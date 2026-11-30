@@ -257,6 +257,7 @@ async function deliverPendingAudit(kind: AuditKind): Promise<void> {
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
+        redirect: kind === 'chat_deletion' ? 'manual' : 'follow',
         signal: AbortSignal.timeout(5000),
         headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -265,7 +266,7 @@ async function deliverPendingAudit(kind: AuditKind): Promise<void> {
         }),
       });
       status = response.status;
-      if (response.ok) {
+      if (kind === 'chat_deletion' ? status === 204 : response.ok) {
         await collection.deleteOne(filter);
         continue;
       }

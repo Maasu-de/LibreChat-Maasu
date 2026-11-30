@@ -1,6 +1,7 @@
 import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { GOVERNANCE_ENDPOINT } from 'librechat-data-provider';
@@ -707,6 +708,62 @@ it('retries a durable bulk deletion with exactly the IDs committed by MongoDB', 
       deleted_count: 2,
     },
   });
+});
+
+it.each([302, 200])('keeps a deletion queued after HTTP %i until a direct 204', async (status) => {
+  const receiver = express();
+  receiver.use(express.json());
+  let acknowledged = false;
+  let maintenanceVisits = 0;
+  const received: object[] = [];
+  receiver.get('/maintenance', (_req, res) => {
+    maintenanceVisits++;
+    res.type('html').send('<p>Maintenance</p>');
+  });
+  receiver.post('/chat-deletion-audit', (req, res) => {
+    received.push(req.body);
+    if (acknowledged) {
+      res.status(204).end();
+    } else if (status === 302) {
+      res.redirect('/maintenance');
+    } else {
+      res.type('html').send('<p>Maintenance</p>');
+    }
+  });
+  const server = receiver.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing test receiver port');
+    process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL = `http://127.0.0.1:${address.port}/chat-deletion-audit`;
+    await runAsSystem(async () => {
+      await seedHistory('mine', actor.id, 'owned-message');
+      await deleteGovernanceConversations({ user: actor }, methods, 'mine');
+    });
+
+    const original = await deletionOutbox().findOne();
+    expect(original).not.toBeNull();
+    await flushGovernanceGroupAudit();
+    expect(maintenanceVisits).toBe(0);
+    expect(await deletionOutbox().findOne()).toMatchObject({
+      _id: original?._id,
+      payload: original?.payload,
+      status: 'pending',
+      retryCount: 1,
+      lastError: { kind: 'http', status },
+      nextAttemptAt: expect.any(Date),
+    });
+
+    acknowledged = true;
+    await deletionOutbox().updateMany({}, { $set: { nextAttemptAt: new Date(0) } });
+    await flushGovernanceGroupAudit();
+    expect(await deletionOutbox().countDocuments()).toBe(0);
+    expect(received).toEqual([original?.payload, original?.payload]);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
 });
 
 it('rolls back conversation and message deletion when the outbox rejects the event', async () => {
