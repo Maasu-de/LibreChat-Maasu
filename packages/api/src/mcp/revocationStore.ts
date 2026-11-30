@@ -66,6 +66,12 @@ export function mcpRevocationStore(userId: string, connectionId: string) {
     list() {
       return records.find({ scope });
     },
+    async hasPending() {
+      return (await records.findOne({ scope }, { projection: { _id: 1 } })) != null;
+    },
+    async discardPending(session: ClientSession) {
+      return (await records.deleteMany({ scope }, { session })).deletedCount > 0;
+    },
     async read(record: PendingRevocation): Promise<MCPRevocationCredentials> {
       const decoded = JSON.parse(await decryptV2(record.encrypted));
       if (decoded._id !== record._id || decoded.scope !== scope)

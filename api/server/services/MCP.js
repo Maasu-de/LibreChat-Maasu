@@ -6,6 +6,7 @@ const {
   isGovernancePilotEnabled,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
+  hasPendingMCPProviderRevocation,
   isGovernanceMCPOAuthAuthorized,
   PENDING_STALE_MS,
   MCPOAuthHandler,
@@ -1048,6 +1049,7 @@ async function getServerConnectionStatus(
       oauthServers.has(serverName),
       {
         isAuthorized: isGovernanceMCPOAuthAuthorized,
+        hasPendingProviderRevocation: hasPendingMCPProviderRevocation,
         isReconnecting: (...args) => getOAuthReconnectionManager().isReconnecting(...args),
         checkFlowStatus: checkOAuthFlowStatus,
       },

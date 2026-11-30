@@ -2,6 +2,7 @@ import { getTenantId } from '@librechat/data-schemas';
 import type { MCPServerStatus } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ParsedServerConfig } from '~/mcp/types';
+import { mcpRevocationStore } from '~/mcp/revocationStore';
 import { getGovernanceMCPOAuthBinding } from './authorization';
 import type { isGovernanceMCPOAuthAuthorized } from './oauth';
 import { isGovernanceRemoteMCP } from './mcp';
@@ -19,6 +20,7 @@ export async function getGovernanceMCPConfigs(
 
 interface GovernanceMCPStatusDependencies {
   isAuthorized: typeof isGovernanceMCPOAuthAuthorized;
+  hasPendingProviderRevocation: typeof hasPendingMCPProviderRevocation;
   isReconnecting: (userId: string, serverName: string) => boolean;
   checkFlowStatus: (
     userId: string,
@@ -31,6 +33,13 @@ interface GovernanceMCPStatusDependencies {
   }>;
 }
 
+export function hasPendingMCPProviderRevocation(
+  userId: string,
+  connectionId: string,
+): Promise<boolean> {
+  return mcpRevocationStore(userId, connectionId).hasPending();
+}
+
 export async function getGovernanceMCPConnectionStatus(
   userId: string,
   serverName: string,
@@ -40,10 +49,13 @@ export async function getGovernanceMCPConnectionStatus(
   deps: GovernanceMCPStatusDependencies,
 ): Promise<MCPServerStatus> {
   const binding = getGovernanceMCPOAuthBinding(config);
-  const authorizationComplete =
+  const [authorizationComplete, providerRevocationPending] =
     requiresOAuth && config.dbId
-      ? await deps.isAuthorized(userId, config.dbId, binding)
-      : undefined;
+      ? await Promise.all([
+          deps.isAuthorized(userId, config.dbId, binding),
+          deps.hasPendingProviderRevocation(userId, config.dbId),
+        ])
+      : [];
   let connectionState =
     connection.stale || authorizationComplete === false
       ? ('disconnected' as const)
@@ -66,5 +78,6 @@ export async function getGovernanceMCPConnectionStatus(
     requiresOAuth,
     connectionState,
     ...(authorizationComplete != null ? { authorizationComplete } : {}),
+    ...(providerRevocationPending && { providerRevocationPending }),
   };
 }

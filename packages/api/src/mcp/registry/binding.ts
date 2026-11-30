@@ -110,11 +110,14 @@ export function preserveOmittedOAuthBindingFields(
       existingOAuth.token_endpoint_auth_methods_supported !== undefined && {
         token_endpoint_auth_methods_supported: existingOAuth.token_endpoint_auth_methods_supported,
       }),
-    ...(updatedOAuth.revocation_endpoint === undefined &&
+    ...(!Object.prototype.hasOwnProperty.call(updatedOAuth, 'revocation_endpoint') &&
       existingOAuth.revocation_endpoint !== undefined && {
         revocation_endpoint: existingOAuth.revocation_endpoint,
       }),
-    ...(updatedOAuth.revocation_endpoint_auth_methods_supported === undefined &&
+    ...(!Object.prototype.hasOwnProperty.call(
+      updatedOAuth,
+      'revocation_endpoint_auth_methods_supported',
+    ) &&
       existingOAuth.revocation_endpoint_auth_methods_supported !== undefined && {
         revocation_endpoint_auth_methods_supported:
           existingOAuth.revocation_endpoint_auth_methods_supported,

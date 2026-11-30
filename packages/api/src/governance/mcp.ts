@@ -1,5 +1,6 @@
 import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
 import { Constants, SystemRoles } from 'librechat-data-provider';
+import mongoose from 'mongoose';
 import type { MCPManager } from '~/mcp/MCPManager';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { AppConfig, AllMethods } from '@librechat/data-schemas';
@@ -35,6 +36,7 @@ import {
 
 import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '~/mcp/registry/binding';
 import { isOAuthServer } from '~/mcp/utils';
+import { mcpRevocationStore } from '~/mcp/revocationStore';
 
 const routingQueryParameters = new Set(['tenant', 'api-version', 'toolset']);
 
@@ -255,6 +257,8 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
   const revoke: RequestHandler<{ serverName: string }> = async (req, res) => {
     const request = req as ServerRequest;
     const { serverName } = req.params;
+    const discardPending =
+      isGovernancePilotEnabled() && req.body?.discardPendingProviderRevocation === true;
     let config: ParsedServerConfig | undefined;
     let revocationCommitted = false;
     let provider: MCPProviderRevocation = { outcome: 'failure', reason: 'not_attempted' };
@@ -266,6 +270,43 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       }
       const userId = request.user.id;
       const connectionId = config.dbId;
+      if (discardPending) {
+        // Drop only this administrator's retry credentials. Do not read the
+        // tokens, contact the provider, or change any active authorization.
+        const session = await mongoose.startSession();
+        let discarded: boolean;
+        try {
+          discarded = await session.withTransaction(
+            async () => {
+              if (!(await mcpRevocationStore(userId, connectionId).discardPending(session))) {
+                return false;
+              }
+              await queueGovernanceMCPAudit(
+                request,
+                'mcp.oauth.provider_revocation',
+                connectionId,
+                'failure',
+                session,
+                provider,
+              );
+              return true;
+            },
+            { writeConcern: { w: 'majority' } },
+          );
+        } finally {
+          await session.endSession();
+        }
+        if (!discarded) {
+          res.status(409).json({ message: 'No pending provider revocation for this account' });
+          return;
+        }
+        res.json({
+          success: false,
+          provider_revocation: provider,
+          provider_retry_discarded: true,
+        });
+        return;
+      }
       if (isGovernancePilotEnabled()) {
         await getGovernanceMCPOAuthGeneration(userId, connectionId);
         provider =
@@ -310,6 +351,11 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
           : {}),
       });
     } catch {
+      if (discardPending) {
+        await recordGovernanceMCPFailure(request, 'mcp.oauth.provider_revocation', config?.dbId);
+        res.status(503).json({ message: 'Could not discard the pending provider revocation' });
+        return;
+      }
       if (revocationCommitted) {
         logger.warn('[Governance MCP] Provider revocation cleanup remains pending');
         res.status(503).json({

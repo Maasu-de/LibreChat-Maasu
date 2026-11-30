@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useCallback, useState } from 'react';
 import { useForm } from 'react-hook-form';
-import type { MCPServerCreateParams } from 'librechat-data-provider';
+import type { MCPServerCreateParams, MCPServerUpdateParams } from 'librechat-data-provider';
 import {
   useCreateMCPServerMutation,
   useUpdateMCPServerMutation,
@@ -243,9 +243,18 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
       }
 
       const params: MCPServerCreateParams = { config };
+      const clearOAuthRevocationEndpoint =
+        administration &&
+        Boolean(server?.config.oauth?.revocation_endpoint) &&
+        formData.auth.auth_type === AuthTypeEnum.OAuth &&
+        !formData.auth.oauth_revocation_url?.trim();
+      const updateData: MCPServerUpdateParams = {
+        ...params,
+        ...(clearOAuthRevocationEndpoint && { clearOAuthRevocationEndpoint: true }),
+      };
 
       const result = server
-        ? await updateMutation.mutateAsync({ serverName: server.serverName, data: params })
+        ? await updateMutation.mutateAsync({ serverName: server.serverName, data: updateData })
         : await createMutation.mutateAsync(params);
 
       showToast({

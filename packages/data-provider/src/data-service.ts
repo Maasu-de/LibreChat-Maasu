@@ -1407,5 +1407,11 @@ export const getActiveJobs = (): Promise<ActiveJobsResponse> => {
 
 export const inspectMCPServer = (serverName: string): Promise<mcp.MCPInspectionResponse> =>
   request.get(endpoints.mcpInspect(serverName));
-export const revokeMCPOAuth = (serverName: string): Promise<q.MCPRevocationResponse> =>
-  request.post(endpoints.mcpOAuthRevoke(serverName));
+export const revokeMCPOAuth = (
+  serverName: string,
+  discardPendingProviderRevocation = false,
+): Promise<q.MCPRevocationResponse> =>
+  request.post(
+    endpoints.mcpOAuthRevoke(serverName),
+    discardPendingProviderRevocation ? { discardPendingProviderRevocation: true } : undefined,
+  );

@@ -35,6 +35,8 @@ export type MCPServerCreateParams = {
  */
 export type MCPServerUpdateParams = {
   config?: MCPServerUserInput; // UI fields only (title, description, url, oauth, iconPath)
+  /** Governed MCP only. Explicitly remove an OAuth revocation endpoint override. */
+  clearOAuthRevocationEndpoint?: true;
 };
 
 /**

@@ -159,10 +159,14 @@ export const useInspectMCPServerMutation = (): UseMutationResult<
 export const useRevokeMCPAuthorizationMutation = (): UseMutationResult<
   t.MCPRevocationResponse,
   Error,
-  string
+  { serverName: string; discardPendingProviderRevocation?: true }
 > => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.revokeMCPOAuth(serverName), {
-    onSettled: () => queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
-  });
+  return useMutation(
+    ({ serverName, discardPendingProviderRevocation }) =>
+      discardPendingProviderRevocation
+        ? dataService.revokeMCPOAuth(serverName, true)
+        : dataService.revokeMCPOAuth(serverName),
+    { onSettled: () => queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]) },
+  );
 };

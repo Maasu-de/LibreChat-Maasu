@@ -197,6 +197,7 @@ export interface MCPServerStatus {
   requiresOAuth: boolean;
   connectionState: 'disconnected' | 'connecting' | 'connected' | 'error';
   authorizationComplete?: boolean;
+  providerRevocationPending?: boolean;
 }
 
 export interface MCPOAuthAttempt {
@@ -316,4 +317,5 @@ export type MCPRevocationResponse = {
   success: boolean;
   local_disconnection?: { outcome: 'success' | 'failure' };
   provider_revocation?: MCPProviderRevocation;
+  provider_retry_discarded?: boolean;
 };

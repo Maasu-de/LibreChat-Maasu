@@ -261,4 +261,26 @@ describe('administrative MCP connection form', () => {
     expect(result.current.methods.getValues('auth.api_key')).toBe('');
     expect(result.current.methods.getValues('auth.oauth_client_secret')).toBe('');
   });
+
+  it('sends an explicit clear when a governed edit removes the revocation override', async () => {
+    const server: MCPServerDefinition = {
+      serverName: 'remote',
+      effectivePermissions: 7,
+      config: {
+        type: 'sse',
+        url: 'https://remote.example/mcp',
+        oauth: { client_id: 'client', revocation_endpoint: 'https://identity.example/revoke' },
+      },
+    };
+    const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
+    act(() => result.current.methods.setValue('auth.oauth_revocation_url', '   '));
+    await act(async () => result.current.onSubmit());
+    expect(mockUpdate).toHaveBeenLastCalledWith({
+      serverName: 'remote',
+      data: {
+        config: expect.objectContaining({ oauth: { client_id: 'client' } }),
+        clearOAuthRevocationEndpoint: true,
+      },
+    });
+  });
 });

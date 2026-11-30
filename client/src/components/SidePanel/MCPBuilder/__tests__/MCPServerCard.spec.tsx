@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ToastProvider } from '@librechat/client';
 import { dataService, QueryKeys } from 'librechat-data-provider';
 import type { MCPInspectionResponse } from 'librechat-data-provider';
 import type { MCPServerDefinition } from '~/hooks';
@@ -41,6 +42,53 @@ jest.mock('librechat-data-provider', () => {
 });
 
 describe('administrator OAuth authorization status', () => {
+  it('requires confirmation to discard the current account’s pending provider retry', async () => {
+    const client = new QueryClient();
+    const revoke = jest.mocked(dataService.revokeMCPOAuth);
+    revoke.mockClear().mockResolvedValueOnce({
+      success: false,
+      provider_revocation: { outcome: 'failure', reason: 'not_attempted' },
+      provider_retry_discarded: true,
+    });
+    const card = (administration: boolean) => (
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <MCPAdministrationContext.Provider value={administration}>
+            <MCPServerCard
+              server={{ serverName: 'remote', config: initialConfig, effectivePermissions: 7 }}
+              canCreateEditMCPs
+              getServerStatusIconProps={(serverName) => ({
+                serverName,
+                isInitializing: false,
+                canCancel: false,
+                onConfigClick: jest.fn(),
+                onCancel: jest.fn(),
+                serverStatus: {
+                  connectionState: 'disconnected',
+                  requiresOAuth: true,
+                  providerRevocationPending: true,
+                },
+              })}
+            />
+          </MCPAdministrationContext.Provider>
+        </ToastProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(card(false));
+    const trigger = 'com_ui_mcp_discard_provider_retry';
+    expect(screen.queryByRole('button', { name: trigger })).not.toBeInTheDocument();
+    rerender(card(true));
+    fireEvent.click(screen.getByRole('button', { name: trigger }));
+    expect(screen.getByText('com_ui_mcp_discard_provider_retry_confirm')).toBeInTheDocument();
+    expect(revoke).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'com_ui_mcp_confirm_discard_provider_retry' }),
+    );
+    await waitFor(() => expect(revoke).toHaveBeenCalledWith('remote', true));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    client.clear();
+  });
+
   it('keeps a user-clickable OAuth link available while the admin is waiting', () => {
     const authorizationUrl = 'https://identity.example/authorize?state=fixture';
     mockGetOAuthUrl.mockReturnValue(authorizationUrl);
@@ -301,7 +349,7 @@ it('refreshes authorization status when revocation returns an error after local 
   });
 
   await act(async () => {
-    await expect(result.current.mutateAsync('remote')).rejects.toThrow(
+    await expect(result.current.mutateAsync({ serverName: 'remote' })).rejects.toThrow(
       'audit could not be recorded',
     );
   });

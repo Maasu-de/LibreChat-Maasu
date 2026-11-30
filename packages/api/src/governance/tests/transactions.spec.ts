@@ -42,6 +42,10 @@ app.use((req, _res, next) => {
   void schemas.runAsSystem(async () => next());
 });
 const outbox = () => mongoose.connection.db!.collection('governance_group_audit_outbox');
+async function hasPendingRetry(userId: string, connectionId: string): Promise<boolean> {
+  const { hasPendingMCPProviderRevocation } = await import('../connections');
+  return schemas.runAsSystem(() => hasPendingMCPProviderRevocation(userId, connectionId));
+}
 const config = {
   type: 'sse',
   url: 'https://mcp.example/server',
@@ -67,6 +71,16 @@ beforeAll(async () => {
   app.post('/servers', controllers.createMCPServerController);
   app.patch('/servers/:serverName', controllers.updateMCPServerController);
   app.delete('/servers/:serverName', controllers.deleteMCPServerController);
+  const { createGovernanceMCPHandlers, requireGovernanceMCPAdministrator } = await import('../mcp');
+  const { revoke } = createGovernanceMCPHandlers({
+    getRegistry: () => mockRegistry,
+    getManager: () => ({ disconnectUserConnection: async () => {} }),
+    discover: async () => ({ tools: [], oauthRequired: false, oauthUrl: null }),
+    revoke: async () => {
+      throw new Error('Discard must not contact the provider');
+    },
+  });
+  app.post('/servers/:serverName/revoke', requireGovernanceMCPAdministrator, revoke);
 }, 120000);
 
 afterAll(async () => {
@@ -430,6 +444,84 @@ it('keeps the connection available while a provider revocation needs retry', asy
 
   await expect(connection.revoke(actor)).resolves.toEqual({ outcome: 'success' });
   await connection.remove().expect(200);
+});
+
+it('lets the retry owner recover from a permanently broken provider endpoint without claiming revocation', async () => {
+  const connection = await createOAuthConnection();
+  await connection.grant(actor);
+  connection.revokeOAuthToken.mockRejectedValue(
+    Object.assign(new Error('Bad endpoint'), { status: 404 }),
+  );
+  await expect(connection.revoke(actor)).resolves.toMatchObject({ outcome: 'failure' });
+  const replacement = {
+    ...oauthConfig.oauth,
+    revocation_endpoint: 'https://identity.example/new-revoke',
+  };
+  await connection.edit({ oauth: replacement }).expect(409);
+  await connection.remove().expect(409);
+  expect(await hasPendingRetry(actor.id, connection.dbId)).toBe(true);
+
+  await request(app)
+    .post(`/servers/${connection.serverName}/revoke`)
+    .send({ discardPendingProviderRevocation: true })
+    .expect(200, {
+      success: false,
+      provider_revocation: { outcome: 'failure', reason: 'not_attempted' },
+      provider_retry_discarded: true,
+    });
+  expect(await hasPendingRetry(actor.id, connection.dbId)).toBe(false);
+  expect(connection.revokeOAuthToken).toHaveBeenCalledTimes(1);
+  expect(
+    await outbox().findOne({ 'payload.action': 'mcp.oauth.provider_revocation' }),
+  ).toMatchObject({
+    payload: {
+      actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
+      resource: { type: 'mcp_connection', id: connection.dbId },
+      outcome: 'failure',
+      reason: 'not_attempted',
+    },
+  });
+  await connection.edit({ oauth: replacement }).expect(200);
+  await connection.remove().expect(200);
+});
+
+it('never discloses or discards a different administrator’s pending provider retry', async () => {
+  const connection = await createOAuthConnection();
+  const other = await schemas.runAsSystem(() =>
+    models.User.create({
+      email: 'retry-owner@example.test',
+      provider: 'openid',
+      role: 'GOVERNANCE_ADMIN',
+      openidIssuer: 'https://identity.example',
+      openidId: 'retry-owner',
+    }),
+  );
+  await connection.grant(other);
+  connection.revokeOAuthToken.mockRejectedValueOnce(new Error('Provider unavailable'));
+  await expect(connection.revoke(other)).resolves.toMatchObject({ outcome: 'failure' });
+  expect(await hasPendingRetry(actor.id, connection.dbId)).toBe(false);
+  expect(await hasPendingRetry(other.id, connection.dbId)).toBe(true);
+  await request(app)
+    .post(`/servers/${connection.serverName}/revoke`)
+    .send({ discardPendingProviderRevocation: true })
+    .expect(409);
+  expect(await hasPendingRetry(other.id, connection.dbId)).toBe(true);
+  expect(await outbox().countDocuments({ 'payload.action': 'mcp.oauth.provider_revocation' })).toBe(
+    0,
+  );
+});
+
+it('keeps retry credentials when the discard audit cannot be written', async () => {
+  const connection = await createOAuthConnection();
+  await connection.grant(actor);
+  connection.revokeOAuthToken.mockRejectedValueOnce(new Error('Provider unavailable'));
+  await expect(connection.revoke(actor)).resolves.toMatchObject({ outcome: 'failure' });
+  failAudit();
+  await request(app)
+    .post(`/servers/${connection.serverName}/revoke`)
+    .send({ discardPendingProviderRevocation: true })
+    .expect(503);
+  expect(await hasPendingRetry(actor.id, connection.dbId)).toBe(true);
 });
 
 it('rejects an earlier OAuth completion after the target changes or the connection is deleted', async () => {
@@ -948,6 +1040,48 @@ it.each(['authorization_url', 'token_url', 'client_id', 'revocation_endpoint'])(
     expect(response.text).not.toContain('oauth-secret');
   },
 );
+
+it('distinguishes omitting a revocation override from clearing it without the stored secret', async () => {
+  const original = {
+    ...oauthConfig,
+    oauth: {
+      ...oauthConfig.oauth,
+      client_secret: 'oauth-secret',
+      revocation_endpoint_auth_methods_supported: ['client_secret_basic'],
+    },
+  };
+  const created = await request(app).post('/servers').send({ config: original }).expect(201);
+  const path = `/servers/${created.body.serverName}`;
+  const omitted = { ...basicOAuthConfig, title: 'Renamed connection' };
+  const retained = await request(app).patch(path).send({ config: omitted }).expect(200);
+  expect(retained.body.oauth.revocation_endpoint).toBe(original.oauth.revocation_endpoint);
+
+  const rejected = await request(app)
+    .patch(path)
+    .send({ config: omitted, clearOAuthRevocationEndpoint: true })
+    .expect(400);
+  expect(rejected.body.error).toBe('MCP_OAUTH_SECRET_REENTRY_REQUIRED');
+  expect(rejected.text).not.toContain(original.oauth.client_secret);
+
+  const cleared = await request(app)
+    .patch(path)
+    .send({
+      config: {
+        ...omitted,
+        oauth: { ...omitted.oauth, client_secret: original.oauth.client_secret },
+      },
+      clearOAuthRevocationEndpoint: true,
+    })
+    .expect(200);
+  expect(cleared.body.oauth.revocation_endpoint).toBeUndefined();
+  expect(cleared.text).not.toContain(original.oauth.client_secret);
+  const stored = await schemas.runAsSystem(() =>
+    mockRegistry.getServerConfig(created.body.serverName, actor.id),
+  );
+  expect(stored?.oauth?.revocation_endpoint).toBeUndefined();
+  expect(stored?.oauth?.revocation_endpoint_auth_methods_supported).toBeUndefined();
+  expect(stored?.oauth?.client_secret).toBe(original.oauth.client_secret);
+});
 
 it.each(['API key', 'OAuth secret'])(
   'rejects %s rebinding at the database boundary',

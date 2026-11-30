@@ -9,6 +9,7 @@ import MCPCardActions from './MCPCardActions';
 import { useMCPServerManager, useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 import MCPInspection from './MCPInspection';
+import MCPProviderRevocationRecovery from './MCPProviderRevocationRecovery';
 import { useMCPAdministration } from './administration';
 
 interface MCPServerCardProps {
@@ -166,6 +167,9 @@ export default function MCPServerCard({
             >
               {localize('com_ui_mcp_continue_oauth')}
             </a>
+          )}
+          {administration && serverStatus?.providerRevocationPending && (
+            <MCPProviderRevocationRecovery serverName={server.serverName} />
           )}
         </div>
 

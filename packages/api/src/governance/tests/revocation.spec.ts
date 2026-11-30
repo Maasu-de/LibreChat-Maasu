@@ -544,6 +544,56 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
   }
 });
 
+it.each([{ methods: ['none'] }, { methods: undefined }])(
+  'revokes a public-client token without sending a secret (%j)',
+  async ({ methods }) => {
+    const { MCPOAuthHandler } = await import('~/mcp/oauth');
+    const received: Record<string, string>[] = [];
+    const provider = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = new URLSearchParams(Buffer.concat(chunks).toString());
+      received.push(Object.fromEntries(body));
+      const valid =
+        body.get('client_id') === 'public-client' &&
+        !body.has('client_secret') &&
+        !req.headers.authorization;
+      res.writeHead(valid ? 200 : 400).end();
+    });
+    const close = trackSockets(provider);
+    provider.listen(0, '127.0.0.1');
+    try {
+      await once(provider, 'listening');
+      const address = provider.address();
+      if (!address || typeof address === 'string') throw new Error('OAuth fixture has no TCP port');
+      const origin = `http://127.0.0.1:${address.port}`;
+      await MCPOAuthHandler.revokeOAuthToken(
+        serverName,
+        'test-refresh-token',
+        'refresh',
+        {
+          serverUrl: `${origin}/mcp`,
+          clientId: 'public-client',
+          clientSecret: '',
+          revocationEndpoint: `${origin}/revoke`,
+          revocationEndpointAuthMethodsSupported: methods,
+        },
+        {},
+        [origin],
+      );
+      expect(received).toEqual([
+        {
+          client_id: 'public-client',
+          token: 'test-refresh-token',
+          token_type_hint: 'refresh_token',
+        },
+      ]);
+    } finally {
+      await close();
+    }
+  },
+);
+
 it('retries provider revocation without restoring the locally disconnected tokens', async () => {
   const { createMCPOAuthDisconnect } = await import('~/mcp/disconnect');
   const { MCPOAuthHandler } = await import('~/mcp/oauth');

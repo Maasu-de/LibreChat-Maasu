@@ -42,6 +42,7 @@ export default function useSideNavLinks({
   endpointType,
   interfaceConfig,
   endpointsConfig,
+  governancePilotEnabled = false,
   includeHidePanel = true,
 }: {
   hidePanel?: () => void;
@@ -50,6 +51,7 @@ export default function useSideNavLinks({
   endpointType?: EModelEndpoint | null;
   interfaceConfig: Partial<TInterfaceConfig>;
   endpointsConfig: TEndpointsConfig;
+  governancePilotEnabled?: boolean;
   includeHidePanel?: boolean;
 }) {
   const hasAccessToPrompts = useHasAccess({
@@ -194,7 +196,7 @@ export default function useSideNavLinks({
     }
 
     if (
-      interfaceConfig.mcpServers?.use !== false &&
+      !governancePilotEnabled &&
       ((hasAccessToUseMCPSettings && availableMCPServers && availableMCPServers.length > 0) ||
         hasAccessToCreateMCP)
     ) {
@@ -230,7 +232,7 @@ export default function useSideNavLinks({
     hasAccessToMemories,
     hasAccessToReadMemories,
     interfaceConfig.parameters,
-    interfaceConfig.mcpServers?.use,
+    governancePilotEnabled,
     endpointType,
     hasAccessToBookmarks,
     availableMCPServers,

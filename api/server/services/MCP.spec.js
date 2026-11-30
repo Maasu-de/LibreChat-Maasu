@@ -30,6 +30,7 @@ jest.mock('@librechat/api', () => {
     ...actual,
     sendEvent: jest.fn(),
     isGovernanceMCPOAuthAuthorized: jest.fn().mockResolvedValue(false),
+    hasPendingMCPProviderRevocation: jest.fn().mockResolvedValue(false),
     get isMCPDomainAllowed() {
       return mockIsMCPDomainAllowed;
     },

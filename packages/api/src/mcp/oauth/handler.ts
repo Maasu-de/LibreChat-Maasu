@@ -1641,7 +1641,10 @@ export class MCPOAuthHandler {
     const body = new URLSearchParams({ token });
     body.set('token_type_hint', tokenType === 'refresh' ? 'refresh_token' : 'access_token');
 
-    if (authMethod === 'client_secret_basic') {
+    if (!metadata.clientSecret) {
+      // A public client identifies itself without authenticating with a secret.
+      body.set('client_id', metadata.clientId);
+    } else if (authMethod === 'client_secret_basic') {
       const credentials = Buffer.from(`${metadata.clientId}:${metadata.clientSecret}`).toString(
         'base64',
       );

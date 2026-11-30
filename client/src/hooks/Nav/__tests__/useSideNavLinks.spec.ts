@@ -17,13 +17,19 @@ jest.mock('~/components/SidePanel/Files/Panel', () => () => null);
 jest.mock('~/components/Prompts', () => ({ PromptsAccordion: () => null }));
 jest.mock('~/components/Skills', () => ({ SkillsAccordion: () => null }));
 
-it.each([false, undefined])('respects the existing MCP chat interface setting %s', (use) => {
+it.each([
+  { governancePilotEnabled: false, use: false, visible: true },
+  { governancePilotEnabled: false, use: undefined, visible: true },
+  { governancePilotEnabled: true, use: false, visible: false },
+  { governancePilotEnabled: true, use: true, visible: false },
+])('preserves standalone creation and hides chat MCP in governed mode (%j)', (settings) => {
   const { result } = renderHook(() =>
     useSideNavLinks({
       keyProvided: false,
-      interfaceConfig: { mcpServers: { use } },
+      governancePilotEnabled: settings.governancePilotEnabled,
+      interfaceConfig: { mcpServers: { use: settings.use, create: true } },
       endpointsConfig: {},
     }),
   );
-  expect(result.current.some((link) => link.id === 'mcp-builder')).toBe(use !== false);
+  expect(result.current.some((link) => link.id === 'mcp-builder')).toBe(settings.visible);
 });

@@ -251,6 +251,16 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       requireApiKeyReentryForRebinding(existingServer.config, config);
       config = prepareOAuthSecretReuse(existingServer.config, config);
     }
+    if (governed && config.oauth) {
+      // The update handler marks a clear with own undefined properties so
+      // neither binding check inherits the overrides. Keep them out of BSON.
+      const oauth = { ...config.oauth };
+      if (oauth.revocation_endpoint === undefined) delete oauth.revocation_endpoint;
+      if (oauth.revocation_endpoint_auth_methods_supported === undefined) {
+        delete oauth.revocation_endpoint_auth_methods_supported;
+      }
+      config = { ...config, oauth };
+    }
 
     let configToSave: ParsedServerConfig = sanitizeUserManagedOAuthConfig({
       ...config,

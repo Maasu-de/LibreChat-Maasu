@@ -46,6 +46,7 @@ export default function useUnifiedSidebarLinks() {
     endpointType,
     interfaceConfig,
     endpointsConfig,
+    governancePilotEnabled: startupConfig?.governancePilotEnabled,
     includeHidePanel: false,
   });
 

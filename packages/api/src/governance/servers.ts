@@ -136,11 +136,36 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
         await rejectGovernanceMCPUpdate(request, res, customIconError, connectionId);
         return;
       }
+      const input = validation.data;
+      const clearEndpoint = req.body.clearOAuthRevocationEndpoint === true;
+      if (
+        clearEndpoint &&
+        (!input.oauth ||
+          input.oauth.revocation_endpoint !== undefined ||
+          input.oauth.revocation_endpoint_auth_methods_supported !== undefined)
+      ) {
+        await rejectGovernanceMCPUpdate(
+          request,
+          res,
+          { message: 'Clearing the OAuth revocation override requires OAuth without an override' },
+          connectionId,
+        );
+        return;
+      }
+      // Explicit undefined marks a clear, while fields omitted from the request
+      // may still be inherited when reusing a stored client secret.
+      if (clearEndpoint && input.oauth) {
+        input.oauth = {
+          ...input.oauth,
+          revocation_endpoint: undefined,
+          revocation_endpoint_auth_methods_supported: undefined,
+        };
+      }
       const config = await deps
         .getRegistry()
         .updateServer(
           serverName,
-          validation.data,
+          input,
           'DB',
           request.user?.id,
           createGovernanceMCPMutation(request, 'mcp.updated'),
