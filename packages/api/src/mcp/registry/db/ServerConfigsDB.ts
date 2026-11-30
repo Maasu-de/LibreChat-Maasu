@@ -228,13 +228,14 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       );
     }
 
-    if (isGovernancePilotEnabled() && !isGovernanceRemoteMCP(config)) {
+    const governed = isGovernancePilotEnabled();
+    if (governed && !isGovernanceRemoteMCP(config)) {
       throw new Error('Invalid administrative MCP connection');
     }
 
     const existingServer = await this._dbMethods.findMCPServerByServerName(serverName, session);
 
-    if (existingServer) {
+    if (governed && existingServer) {
       requireApiKeyReentryForRebinding(existingServer.config, config);
       config = prepareOAuthSecretReuse(existingServer.config, config);
     }
@@ -253,8 +254,8 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     configToSave = await this.encryptConfig(configToSave);
 
     if (
-      config.oauth &&
-      !config.oauth.client_secret &&
+      (!governed || config.oauth) &&
+      !config.oauth?.client_secret &&
       existingServer?.config?.oauth?.client_secret
     ) {
       configToSave = {

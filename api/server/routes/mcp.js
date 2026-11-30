@@ -22,6 +22,7 @@ const {
   createGovernanceMCPHandlers,
   createGovernanceMCPOAuthFailureHandler,
   createGovernanceMCPOAuthCompletion,
+  createGovernanceMCPOAuthCancellation,
   createSafeUser,
   MCPOAuthHandler,
   MCPTokenStorage,
@@ -75,6 +76,11 @@ const OAUTH_CSRF_COOKIE_PATH = '/api/mcp';
 const failGovernanceMCPOAuth = createGovernanceMCPOAuthFailureHandler({
   getFlowManager: () => getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
   findUser: db.findUser,
+  getServerConfig: (...args) => getMCPServersRegistry().getServerConfig(...args),
+});
+
+const cancelGovernanceMCPOAuth = createGovernanceMCPOAuthCancellation({
+  getFlowManager: () => getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
   getServerConfig: (...args) => getMCPServersRegistry().getServerConfig(...args),
 });
 
@@ -734,6 +740,7 @@ router.get('/oauth/status/:flowId', requireJwtAuth, async (req, res) => {
  * This endpoint cancels a pending OAuth flow
  */
 router.post('/oauth/cancel/:serverName', requireJwtAuth, async (req, res) => {
+  if (isGovernancePilotEnabled()) return cancelGovernanceMCPOAuth(req, res);
   try {
     const { serverName } = req.params;
     const user = req.user;

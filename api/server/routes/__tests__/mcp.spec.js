@@ -799,6 +799,7 @@ describe('MCP Routes', () => {
           '507f1f77bcf86cd799439011',
           expect.objectContaining({ userId: actor.id, serverName: 'test-server', binding }),
           0,
+          crypto.createHash('sha256').update(flowId).digest('hex'),
         );
         expect(MCPOAuthHandler.completeOAuthFlow).toHaveBeenCalledWith(
           flowId,
@@ -910,6 +911,7 @@ describe('MCP Routes', () => {
           '507f1f77bcf86cd799439011',
           expect.objectContaining({ userId: actor.id, serverName: 'test-server' }),
           0,
+          crypto.createHash('sha256').update(flowId).digest('hex'),
         );
       });
     });
@@ -1151,6 +1153,7 @@ describe('MCP Routes', () => {
             connection.dbId,
             expect.objectContaining({ userId: actor.id, serverName: 'test-server', binding }),
             0,
+            crypto.createHash('sha256').update(flowId).digest('hex'),
           );
         }
       },

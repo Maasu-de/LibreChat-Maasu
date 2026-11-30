@@ -42,16 +42,19 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-it.each([false, true])(
-  'completes the typed callback atomically; audit failure: %s',
-  async (failAudit) => {
-    const { createGovernanceMCPOAuthCompletion } = await import('../callback');
+it.each(['success', 'audit failure', 'cancelled'] as const)(
+  'completes the typed callback atomically with outcome %s',
+  async (outcome) => {
+    const { createGovernanceMCPOAuthCancellation, createGovernanceMCPOAuthCompletion } =
+      await import('../callback');
     const { getGovernanceMCPOAuthBinding } = await import('../authorization');
+    const { getTenantId } = await import('@librechat/data-schemas');
     const { MCPOAuthHandler } = await import('~/mcp/oauth');
     const { FlowStateManager } = await import('~/flow/manager');
     const config = { type: 'sse' as const, url: 'https://mcp.example/server', dbId: connectionId };
     const binding = getGovernanceMCPOAuthBinding(config)!;
-    const flowId = MCPOAuthHandler.generateFlowId(actor.id, serverName, undefined, binding);
+    const tenantId = await fixture.runAsSystem(async () => getTenantId());
+    const flowId = MCPOAuthHandler.generateFlowId(actor.id, serverName, tenantId, binding);
     const flowManager = new FlowStateManager<import('~/mcp/oauth').MCPOAuthTokens | null>(
       new Keyv(),
       { ttl: 60000, ci: true },
@@ -60,17 +63,33 @@ it.each([false, true])(
       userId: actor.id,
       serverName,
       serverUrl: config.url,
+      tenantId,
       binding,
       state: 'callback-state',
       clientInfo: { client_id: 'client', client_secret: 'client-secret' },
     };
     await flowManager.initFlow(flowId, 'mcp_oauth', flowState);
+    const app = express();
+    const cancel = createGovernanceMCPOAuthCancellation({
+      getFlowManager: () => flowManager,
+      getServerConfig: async () => config,
+    });
+    app.post('/:serverName/cancel', (req, res, next) => {
+      (req as ServerRequest).user = actor;
+      return cancel(req, res, next);
+    });
+    let cancelResponse: request.Response | undefined;
     const complete = createGovernanceMCPOAuthCompletion({
       findUser: fixture.methods.findUser,
       getServerConfig: async () => config,
       tokenMethods: fixture.methods,
       handler: {
-        completeOAuthFlow: async () => ({ ...tokenData().tokens, obtained_at: Date.now() }),
+        completeOAuthFlow: async () => {
+          if (outcome === 'cancelled') {
+            cancelResponse = await request(app).post(`/${serverName}/cancel`);
+          }
+          return { ...tokenData().tokens, obtained_at: Date.now() };
+        },
         buildStoredClientMetadata: MCPOAuthHandler.buildStoredClientMetadata,
         generateTokenFlowId: MCPOAuthHandler.generateTokenFlowId.bind(MCPOAuthHandler),
       },
@@ -78,7 +97,6 @@ it.each([false, true])(
       storeAuthorization: administration.storeGovernanceMCPOAuth,
       withGeneration: authorization.withGovernanceMCPOAuthGeneration,
     });
-    const app = express();
     app.get('/:serverName', (req, res) =>
       complete(req, res, {
         flowId,
@@ -90,15 +108,32 @@ it.each([false, true])(
       }),
     );
     await fixture.runAsSystem(async () => {
-      const failure = failAudit ? failAuditWrites() : undefined;
+      const failure = outcome === 'audit failure' ? failAuditWrites() : undefined;
       const response = await request(app).get(`/${serverName}`);
       failure?.mockRestore();
+      if (outcome === 'cancelled') {
+        expect(cancelResponse).toMatchObject({
+          status: 200,
+          body: { success: true, message: 'MCP OAuth flow cancelled' },
+        });
+      }
+      const success = outcome === 'success';
       expect(response.status).toBe(302);
-      expect(response.headers.location).toContain(failAudit ? '/oauth/error' : '/oauth/success');
-      expect(await fixture.models.Token.countDocuments()).toBe(failAudit ? 0 : 3);
+      expect(response.headers.location).toContain(success ? '/oauth/success' : '/oauth/error');
+      expect(await fixture.models.Token.countDocuments()).toBe(success ? 3 : 0);
       const flow = await flowManager.getFlowState(flowId, 'mcp_oauth');
-      expect(flow?.status).toBe(failAudit ? 'FAILED' : 'COMPLETED');
-      if (!failAudit) {
+      expect(flow?.status).toBe(success ? 'COMPLETED' : 'FAILED');
+      if (outcome === 'cancelled') {
+        expect(flow?.error).toBe('User cancelled OAuth flow');
+        expect((await outbox().findOne())?.payload).toMatchObject({
+          action: 'mcp.oauth.authorized',
+          outcome: 'failure',
+        });
+        expect(
+          await authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
+        ).toBe(false);
+      }
+      if (success) {
         expect(flow?.result).toBeNull();
         expect((await outbox().findOne())?.payload).toMatchObject({
           action: 'mcp.oauth.authorized',
@@ -121,6 +156,40 @@ it.each([false, true])(
     });
   },
 );
+
+it('cancels a new OAuth attempt without erasing an earlier grant', async () => {
+  await fixture.runAsSystem(async () => {
+    const binding = 'grant-binding';
+    const commit = async (generation: number, attemptId: string) =>
+      administration.storeGovernanceMCPOAuth(
+        { user: actor } as ServerRequest,
+        connectionId,
+        { ...tokenData(), binding },
+        generation,
+        attemptId,
+      );
+    await commit(
+      await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId),
+      'first',
+    );
+    const generation = await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId);
+    await expect(
+      authorization.cancelGovernanceMCPOAuthGeneration(actor.id, connectionId, generation, 'first'),
+    ).resolves.toBe(false);
+    await expect(
+      authorization.cancelGovernanceMCPOAuthGeneration(actor.id, connectionId, generation, 'next'),
+    ).resolves.toBe(true);
+    const current = await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId);
+    await expect(commit(current, 'next')).rejects.toThrow(
+      authorization.GovernanceMCPOAuthStaleError,
+    );
+    await expect(
+      authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
+    ).resolves.toBe(true);
+    expect(await fixture.models.Token.countDocuments()).toBe(3);
+    expect(await outbox().countDocuments()).toBe(1);
+  });
+});
 
 it('commits encrypted access, refresh, and client tokens with the authorization event', async () => {
   await fixture.runAsSystem(async () => {

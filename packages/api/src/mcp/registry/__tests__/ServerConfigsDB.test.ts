@@ -568,41 +568,53 @@ describe('ServerConfigsDB', () => {
       expect(retrieved?.apiKey?.key).toBe('new-api-key');
     });
 
-    it('requires API key re-entry when authorization type changes', async () => {
-      const config: ParsedServerConfig = {
-        type: 'sse',
-        url: 'https://example.com/mcp',
-        title: 'API Key Auth Type Change Test',
-        apiKey: {
-          source: 'admin',
-          authorization_type: 'bearer',
-          key: 'my-api-key',
-        },
-      };
-      const created = await serverConfigsDB.add('temp-name', config, userId);
-
-      // Update: change from bearer to custom header, without providing key
-      const updatedConfig: ParsedServerConfig = {
-        type: 'sse',
-        url: 'https://example.com/mcp',
-        title: 'API Key Auth Type Change Test',
-        apiKey: {
-          source: 'admin',
-          authorization_type: 'custom',
-          custom_header: 'X-My-Api-Key',
-          // An omitted key must remain bound to its original authorization settings.
-        },
-      };
-      await expect(
-        serverConfigsDB.update(created.serverName, updatedConfig, userId),
-      ).rejects.toMatchObject({ code: 'MCP_API_KEY_REENTRY_REQUIRED' });
-
-      // Rejected updates preserve the original credential binding.
-      const retrieved = await serverConfigsDB.get(created.serverName, userId);
-      expect(retrieved?.apiKey?.key).toBe('my-api-key');
-      expect(retrieved?.apiKey?.authorization_type).toBe('bearer');
-      expect(retrieved?.apiKey?.custom_header).toBeUndefined();
-    });
+    it.each([true, false])(
+      'requires API key re-entry when authorization type changes only in governed mode: %s',
+      async (governed) => {
+        const restore = jest.replaceProperty(process, 'env', {
+          ...process.env,
+          GOVERNANCE_PILOT_ENABLED: String(governed),
+        });
+        try {
+          const owner = governed
+            ? (
+                await mongoose.models.User.create({
+                  email: 'mcp-reentry@example.test',
+                  provider: 'openid',
+                  role: 'GOVERNANCE_ADMIN',
+                })
+              ).id
+            : userId;
+          const config: ParsedServerConfig = {
+            ...createSSEConfig('API Key Auth Type Change Test'),
+            apiKey: { source: 'admin', authorization_type: 'bearer', key: 'my-api-key' },
+          };
+          const created = await serverConfigsDB.add('temp-name', config, owner);
+          const updatedConfig: ParsedServerConfig = {
+            ...config,
+            apiKey: {
+              source: 'admin',
+              authorization_type: 'custom',
+              custom_header: 'X-My-Api-Key',
+            },
+          };
+          const update = serverConfigsDB.update(created.serverName, updatedConfig, owner);
+          if (governed) {
+            await expect(update).rejects.toMatchObject({ code: 'MCP_API_KEY_REENTRY_REQUIRED' });
+          } else {
+            await update;
+          }
+          const retrieved = await serverConfigsDB.get(created.serverName, owner);
+          expect(retrieved?.apiKey).toMatchObject({
+            key: 'my-api-key',
+            authorization_type: governed ? 'bearer' : 'custom',
+          });
+          expect(retrieved?.apiKey?.custom_header).toBe(governed ? undefined : 'X-My-Api-Key');
+        } finally {
+          restore.restore();
+        }
+      },
+    );
 
     it('should NOT preserve apiKey.key when switching from admin to user source', async () => {
       // Create server with admin-provided API key

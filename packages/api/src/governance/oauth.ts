@@ -8,6 +8,8 @@ interface Authorization {
   authorized?: boolean;
   binding?: string;
   publications?: number;
+  committedAttempt?: string;
+  cancelledAttempt?: string;
 }
 
 export class GovernanceMCPOAuthStaleError extends Error {
@@ -83,17 +85,49 @@ export async function claimGovernanceMCPOAuthGeneration(
   generation: number,
   session: ClientSession,
   binding?: string,
+  attemptId?: string,
 ): Promise<void> {
   const result = await authorizations().updateOne(
-    { _id: authorizationId(userId, connectionId), generation },
+    {
+      _id: authorizationId(userId, connectionId),
+      generation,
+      ...(attemptId && {
+        committedAttempt: { $ne: attemptId },
+        cancelledAttempt: { $ne: attemptId },
+      }),
+    },
     {
       $inc: { generation: 1 },
-      $set: { authorized: true, ...(binding ? { binding } : {}) },
+      $set: {
+        authorized: true,
+        ...(binding && { binding }),
+        ...(attemptId && { committedAttempt: attemptId }),
+      },
       ...(!binding ? { $unset: { binding: '' } } : {}),
     },
     { session },
   );
   if (result.modifiedCount !== 1) throw new GovernanceMCPOAuthStaleError();
+}
+
+/** Fence a pending exchange without revoking an earlier, still-active grant. */
+export async function cancelGovernanceMCPOAuthGeneration(
+  userId: string,
+  connectionId: string,
+  generation: number,
+  attemptId: string,
+): Promise<boolean> {
+  const result = await authorizations().updateOne(
+    {
+      _id: authorizationId(userId, connectionId),
+      generation,
+      committedAttempt: { $ne: attemptId },
+      cancelledAttempt: { $ne: attemptId },
+    },
+    { $inc: { generation: 1 }, $set: { cancelledAttempt: attemptId } },
+    { writeConcern: { w: 'majority' } },
+  );
+  return result.modifiedCount === 1;
 }
 
 export async function advanceGovernanceMCPOAuthGeneration(

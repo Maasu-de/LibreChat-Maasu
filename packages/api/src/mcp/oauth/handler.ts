@@ -924,7 +924,7 @@ export class MCPOAuthHandler {
         error: sanitizeMCPErrorForLogging(error),
         flowId,
       });
-      await flowManager.failFlow(flowId, this.FLOW_TYPE, error as Error);
+      if (completeFlow) await flowManager.failFlow(flowId, this.FLOW_TYPE, error as Error);
       throw error;
     }
   }

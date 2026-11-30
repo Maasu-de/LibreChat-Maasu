@@ -142,6 +142,7 @@ export async function storeGovernanceMCPOAuth(
   connectionId: string,
   params: Parameters<typeof MCPTokenStorage.storeTokens>[0],
   generation: number,
+  attemptId?: string,
 ): Promise<void> {
   await mutateGovernanceMCP(
     req,
@@ -154,6 +155,7 @@ export async function storeGovernanceMCPOAuth(
           generation,
           session,
           params.binding,
+          attemptId,
         );
       }
       await MCPTokenStorage.storeTokens({
