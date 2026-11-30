@@ -1,7 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const request = require('supertest');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { SystemRoles } = require('librechat-data-provider');
 
 jest.mock('~/cache', () => ({ getLogStores: require('~/cache/getLogStores') }));
@@ -49,11 +49,18 @@ let mongo;
 const originalEnv = {
   ALLOW_ACCOUNT_DELETION: process.env.ALLOW_ACCOUNT_DELETION,
   GOVERNANCE_PILOT_ENABLED: process.env.GOVERNANCE_PILOT_ENABLED,
+  GOVERNANCE_CHAT_DELETION_AUDIT_URL: process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL,
+  LIBRECHAT_SERVICE_CREDENTIAL: process.env.LIBRECHAT_SERVICE_CREDENTIAL,
 };
 
 app.use(express.json());
 app.use((req, res, next) => {
-  req.user = { id: user.id, role: user.role };
+  req.user = {
+    id: user.id,
+    role: user.role,
+    openidIssuer: user.openidIssuer,
+    openidId: user.openidId,
+  };
   next();
 });
 app.use('/api/user', require('../user'));
@@ -61,7 +68,10 @@ app.use('/api/messages', require('../messages'));
 app.use('/api/convos', require('../convos'));
 
 beforeAll(async () => {
-  mongo = await MongoMemoryServer.create({ binary: { runtimeDownload: false } });
+  mongo = await MongoMemoryReplSet.create({
+    binary: { runtimeDownload: false },
+    replSet: { count: 1 },
+  });
   await mongoose.connect(mongo.getUri());
 });
 
@@ -69,7 +79,15 @@ beforeEach(async () => {
   await mongoose.connection.dropDatabase();
   process.env.ALLOW_ACCOUNT_DELETION = 'false';
   process.env.GOVERNANCE_PILOT_ENABLED = 'true';
-  user = await User.create({ email: 'employee@example.test', provider: 'openid', role: 'USER' });
+  process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL = 'https://audit.example.test/internal/deletion';
+  process.env.LIBRECHAT_SERVICE_CREDENTIAL = 'test-credential';
+  user = await User.create({
+    email: 'employee@example.test',
+    provider: 'openid',
+    role: 'USER',
+    openidIssuer: 'https://identity.example.test',
+    openidId: 'employee-subject',
+  });
   await Conversation.create({
     conversationId: 'owned-conversation',
     user: user.id,
