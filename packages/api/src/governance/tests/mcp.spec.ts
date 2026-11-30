@@ -155,11 +155,36 @@ describe('remote administrative connection input', () => {
     process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = ' region, workspace, ';
     expect(isGovernanceRemoteMCP(config)).toBe(true);
     expect(isGovernanceRemoteMCP({ ...config, url: config.url + '&unapproved=value' })).toBe(false);
+  });
+
+  it.each(['authorization_url', 'token_url', 'revocation_endpoint'])(
+    'accepts only approved non-secret routing keys on OAuth %s',
+    (field) => {
+      const withEndpoint = (query: string) =>
+        MCPServerUserInputSchema.parse({
+          type: 'streamable-http',
+          url: 'https://mcp.example/server',
+          oauth: { [field]: `https://identity.example/oauth?${query}` },
+        });
+      expect(isGovernanceRemoteMCP(withEndpoint('tenant=acme'))).toBe(true);
+      expect(isGovernanceRemoteMCP(withEndpoint('region=eu'))).toBe(false);
+      process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'region,client_secret';
+      expect(isGovernanceRemoteMCP(withEndpoint('region=eu'))).toBe(true);
+      expect(isGovernanceRemoteMCP(withEndpoint('region=eu&unapproved=value'))).toBe(false);
+      expect(isGovernanceRemoteMCP(withEndpoint('region=eu&client_secret=secret'))).toBe(false);
+    },
+  );
+
+  it('keeps the OAuth callback URL free of query parameters', () => {
+    process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'region';
     expect(
-      isGovernanceRemoteMCP({
-        ...config,
-        oauth: { token_url: 'https://identity.example/token?region=eu' },
-      }),
+      isGovernanceRemoteMCP(
+        MCPServerUserInputSchema.parse({
+          type: 'streamable-http',
+          url: 'https://mcp.example/server',
+          oauth: { redirect_uri: 'https://chat.example/callback?region=eu' },
+        }),
+      ),
     ).toBe(false);
   });
 

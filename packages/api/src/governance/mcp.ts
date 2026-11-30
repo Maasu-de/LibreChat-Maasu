@@ -104,14 +104,11 @@ export function isGovernanceRemoteMCP(
   if ('oauth_headers' in candidate && Object.keys(candidate.oauth_headers ?? {}).length)
     return false;
   if (!isGovernanceMCPUrl(candidate.url, true)) return false;
-  return [
-    candidate.oauth?.authorization_url,
-    candidate.oauth?.token_url,
-    candidate.oauth?.revocation_endpoint,
-    candidate.oauth?.redirect_uri,
-  ]
-    .filter((value): value is string => typeof value === 'string' && Boolean(value))
-    .every((value) => isGovernanceMCPUrl(value));
+  const oauth = candidate.oauth;
+  if (oauth?.redirect_uri && !isGovernanceMCPUrl(oauth.redirect_uri)) return false;
+  return [oauth?.authorization_url, oauth?.token_url, oauth?.revocation_endpoint].every(
+    (value) => !value || isGovernanceMCPUrl(value, true),
+  );
 }
 
 export function preserveGovernanceMCPSecrets(
