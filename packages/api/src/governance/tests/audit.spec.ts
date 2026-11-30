@@ -1,6 +1,7 @@
 import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
+import { setTimeout as delay } from 'node:timers/promises';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { GOVERNANCE_ENDPOINT } from 'librechat-data-provider';
 import { createModels, createMethods, runAsSystem } from '@librechat/data-schemas';
@@ -348,6 +349,47 @@ it('recovers abandoned delivery leases and excludes active leases across workers
   await outbox().updateMany({}, { $set: { leaseUntil: new Date(0) } });
   await flushGovernanceGroupAudit();
   expect(await outbox().countDocuments()).toBe(0);
+});
+
+it('drains newly queued group events while deletion delivery is still in flight', async () => {
+  const deletionStarted = Promise.withResolvers<void>();
+  const deletionResponse = Promise.withResolvers<Response>();
+  const deliveredGroup = Promise.withResolvers<boolean>();
+  const success = new Response(null, { status: 204 });
+  const sink = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+    if (url === process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL) {
+      deletionStarted.resolve();
+      return deletionResponse.promise;
+    }
+    deliveredGroup.resolve(true);
+    return success;
+  });
+
+  await runAsSystem(async () => {
+    await seedHistory('mine', actor.id, 'owned-message');
+    await deleteGovernanceConversations({ user: actor }, methods, 'mine');
+  });
+  const firstFlush = flushGovernanceGroupAudit();
+  const pendingFlushes = [firstFlush];
+  try {
+    await deletionStarted.promise;
+    expect((await request(app).post('/groups').send({ name: 'Independent delivery' })).status).toBe(
+      201,
+    );
+    for (let tick = 0; tick < 50; tick++) {
+      pendingFlushes.push(flushGovernanceGroupAudit());
+      if (await Promise.race([deliveredGroup.promise, delay(20, false)])) break;
+    }
+    expect(sink.mock.calls.map(([url]) => url)).toEqual([
+      process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL,
+      process.env.GOVERNANCE_AUDIT_URL,
+    ]);
+  } finally {
+    deletionResponse.resolve(success);
+    await Promise.all(pendingFlushes);
+  }
+  expect(await outbox().countDocuments()).toBe(0);
+  expect(await deletionOutbox().countDocuments()).toBe(0);
 });
 
 async function seedHistory(conversationId: string, user: string, messageId: string) {

@@ -225,7 +225,7 @@ export async function commitAuditedChatDeletion<T>(
   }
 }
 
-let delivery: Promise<void> | undefined;
+const deliveries: Partial<Record<AuditKind, Promise<void>>> = {};
 
 const RETRY_BASE_MS = 5000;
 const RETRY_MAX_MS = 5 * 60 * 1000;
@@ -328,19 +328,19 @@ export async function replayGovernanceGroupAudit(mutationIds: string[]): Promise
   return results.reduce((count, result) => count + result.modifiedCount, 0);
 }
 
-/** Retain pending events on network failures; duplicate deliveries are deduplicated by the Gateway. */
-export function flushGovernanceGroupAudit(): Promise<void> {
-  if (delivery) return delivery;
-  delivery = Promise.allSettled(auditKinds.map((kind) => deliverPendingAudit(kind)))
-    .then((results) => {
-      if (results.some((result) => result.status === 'rejected')) {
-        logger.warn('[Governance audit] Delivery pending; durable events will be retried');
-      }
+function flushAuditQueue(kind: AuditKind): Promise<void> {
+  return (deliveries[kind] ??= deliverPendingAudit(kind)
+    .catch(() => {
+      logger.warn('[Governance audit] Delivery pending; durable events will be retried', { kind });
     })
     .finally(() => {
-      delivery = undefined;
-    });
-  return delivery;
+      delete deliveries[kind];
+    }));
+}
+
+/** Retain pending events on network failures; duplicate deliveries are deduplicated by the Gateway. */
+export async function flushGovernanceGroupAudit(): Promise<void> {
+  await Promise.all(auditKinds.map(flushAuditQueue));
 }
 
 let worker: ReturnType<typeof setInterval> | undefined;
