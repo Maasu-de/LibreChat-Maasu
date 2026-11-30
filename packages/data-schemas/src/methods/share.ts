@@ -420,6 +420,40 @@ export async function preserveSharedMessageBoundaries(
   }
 }
 
+type PopulatedShare = Omit<t.ISharedLink, 'messages'> & { messages: (t.IMessage | null)[] };
+
+async function readSharedMessages(
+  mongoose: typeof import('mongoose'),
+  filter: FilterQuery<t.ISharedLink>,
+): Promise<PopulatedShare | null> {
+  const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
+  const read = (session?: ClientSession) =>
+    SharedLink.findOne(filter)
+      .session(session ?? null)
+      .populate<{ messages: (t.IMessage | null)[] }>({
+        path: 'messages',
+        select: '-_id -__v -user',
+        options: { session, retainNullValues: true },
+      })
+      .select('-__v')
+      .lean<PopulatedShare | null>()
+      .exec();
+
+  try {
+    // Population issues a second read. Both reads must see the same side of a deletion.
+    return await mongoose.connection.getClient().withSession({ snapshot: true }, read);
+  } catch (error) {
+    if (
+      !(error instanceof mongoose.mongo.MongoServerError) ||
+      error.codeName !== 'NotAReplicaSet'
+    ) {
+      throw error;
+    }
+    // A standalone server cannot commit the deletion transaction that reconnects replies.
+    return read();
+  }
+}
+
 /** Factory function that takes mongoose instance and returns the methods */
 export function createShareMethods(mongoose: typeof import('mongoose')): {
   getSharedLink: (user: string, conversationId: string) => Promise<t.GetShareLinkResult>;
@@ -477,18 +511,10 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
   ): Promise<t.SharedMessagesResult | null> {
     try {
       const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const query = shareObjectId
-        ? SharedLink.findOne({ _id: shareObjectId, ...activeExpirationFilter<t.ISharedLink>() })
-        : SharedLink.findOne({ shareId, ...activeExpirationFilter<t.ISharedLink>() });
-
-      const share = (await query
-        .populate({
-          path: 'messages',
-          select: '-_id -__v -user',
-          options: { retainNullValues: true },
-        })
-        .select('-__v')
-        .lean()) as (Omit<t.ISharedLink, 'messages'> & { messages: (t.IMessage | null)[] }) | null;
+      const share = await readSharedMessages(mongoose, {
+        ...(shareObjectId ? { _id: shareObjectId } : { shareId }),
+        ...activeExpirationFilter<t.ISharedLink>(),
+      });
 
       if (!share?.conversationId) {
         return null;
@@ -1006,16 +1032,10 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
   ): Promise<t.SharedFileSnapshot | t.SharedFileSnapshot[] | null> {
     try {
       const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const share = (await SharedLink.findOne({
+      const share = await readSharedMessages(mongoose, {
         shareId,
         ...activeExpirationFilter<t.ISharedLink>(),
-      })
-        .populate({
-          path: 'messages',
-          select: '-_id -__v -user',
-          options: { retainNullValues: true },
-        })
-        .lean()) as (Omit<t.ISharedLink, 'messages'> & { messages: (t.IMessage | null)[] }) | null;
+      });
 
       if (!share) {
         return null;

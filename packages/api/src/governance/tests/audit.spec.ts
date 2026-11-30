@@ -442,6 +442,51 @@ it.each(['audited', 'ordinary'])(
   },
 );
 
+it('keeps the original branch boundary when deletion commits during population', async () => {
+  await runAsSystem(async () => {
+    const user = actor.id;
+    const conversationId = '58658902-d9a4-43ea-8364-196321f37f03';
+    await seedHistory(conversationId, user, 'root');
+    const root = await models.Message.findOne({ user, conversationId, messageId: 'root' }).orFail();
+    const messages = await models.Message.create(
+      [
+        { messageId: 'target', parentMessageId: 'root' },
+        { messageId: 'sibling', parentMessageId: 'root' },
+        { messageId: 'outside', parentMessageId: 'sibling' },
+      ].map((message) => ({ ...message, user, conversationId, text: message.messageId })),
+    );
+    const shareId = 'concurrent-branch';
+    await models.SharedLink.create({
+      user,
+      conversationId,
+      shareId,
+      targetMessageId: 'target',
+      snapshotFiles: false,
+      messages: [root._id, ...messages.map(({ _id }) => _id)],
+    });
+    const contents = async () =>
+      (await methods.getSharedMessages(shareId))?.messages.map(({ text }) => text);
+    const original = await contents();
+    expect(original).toHaveLength(3);
+    expect(original).not.toContain('outside');
+
+    const populate = models.SharedLink.populate.bind(models.SharedLink);
+    const interleavedRead = jest
+      .spyOn(models.SharedLink, 'populate')
+      .mockImplementationOnce(async (docs, options) => {
+        await deleteGovernanceMessage({ user: actor }, methods, conversationId, 'sibling');
+        return populate(docs, options);
+      });
+
+    expect(await contents()).toEqual(original);
+    expect(interleavedRead).toHaveBeenCalled();
+    expect(await models.Message.findOne({ user, messageId: 'outside' })).toMatchObject({
+      parentMessageId: 'root',
+    });
+    expect(await contents()).toEqual([]);
+  });
+});
+
 it('reconnects late generation writes through deleted parents without restoring deleted messages', async () => {
   await runAsSystem(async () => {
     const conversationId = '906dcd21-f1cd-4aa2-9b45-3e50a9f4c64c';
