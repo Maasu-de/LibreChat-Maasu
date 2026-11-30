@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
@@ -575,6 +576,7 @@ it('commits create, update, and delete with matching success events and encrypte
   const created = await schemas.runAsSystem(() =>
     models.MCPServer.findOne({ serverName: name }).lean(),
   );
+  expect(created).toMatchObject({ author: actor._id, managedByGovernance: true });
   expect(JSON.stringify(created)).not.toContain('confidential-service-key');
   const id = created!._id.toString();
   const update = await request(app)
@@ -602,6 +604,55 @@ it('commits create, update, and delete with matching success events and encrypte
     ['mcp.deleted', 'success', id],
   ]);
   expect(JSON.stringify(events)).not.toContain('confidential-service-key');
+});
+
+it('saves explicitly configured OAuth for SSE endpoints that only challenge GET', async () => {
+  const existing = await create();
+  const { MCPServersRegistry } = await import('~/mcp/registry/MCPServersRegistry');
+  const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
+  jest.mocked(MCPServerInspector.inspect).mockRestore();
+
+  const requests: string[] = [];
+  const remote = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    if (req.url === '/events' && req.method === 'GET') {
+      res.writeHead(401, { 'WWW-Authenticate': 'Bearer realm="fixture"' }).end();
+      return;
+    }
+    res.writeHead(req.url === '/events' ? 405 : 404).end();
+  });
+  await new Promise<void>((resolve) => remote.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = remote.address();
+    if (!address || typeof address === 'string') throw new Error('SSE fixture has no TCP port');
+    const origin = `http://127.0.0.1:${address.port}`;
+    mockRegistry = new MCPServersRegistry(mongoose, [origin]);
+    const input = {
+      ...basicOAuthConfig,
+      url: `${origin}/events`,
+      oauth: {
+        client_id: 'fixture-client',
+        authorization_url: `${origin}/authorize`,
+        token_url: `${origin}/token`,
+      },
+    };
+
+    const created = await request(app).post('/servers').send({ config: input }).expect(201);
+    const updated = await request(app)
+      .patch(`/servers/${existing}`)
+      .send({ config: input })
+      .expect(200);
+
+    for (const { body } of [created, updated]) {
+      expect(body).toMatchObject({ type: 'sse', requiresOAuth: true, oauth: input.oauth });
+    }
+    expect(requests).toEqual([]);
+  } finally {
+    remote.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      remote.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
 });
 
 it.each(['no authentication', 'API key'] as const)(

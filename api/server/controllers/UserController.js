@@ -127,8 +127,8 @@ const deleteUserFiles = async (req) => {
 /**
  * Deletes MCP servers solely owned by the user and cleans up their ACLs.
  * Disconnects live sessions for deleted servers before removing DB records.
- * Servers with other owners are left intact; the caller is responsible for
- * removing the user's own ACL principal entries separately.
+ * Governed connections and servers with other owners are left intact. The caller
+ * is responsible for removing the user's own ACL principal entries separately.
  *
  * Also handles legacy (pre-ACL) MCP servers that only have the author field set,
  * ensuring they are not orphaned if no permission migration has been run.
@@ -145,7 +145,8 @@ const deleteUserMcpServers = async (userId) => {
     const userObjectId = new mongoose.Types.ObjectId(userId);
     const soleOwnedIds = await db.getSoleOwnedResourceIds(userObjectId, ResourceType.MCPSERVER);
 
-    const authoredServers = await MCPServer.find({ author: userObjectId })
+    const personalConnection = { managedByGovernance: { $ne: true } };
+    const authoredServers = await MCPServer.find({ ...personalConnection, author: userObjectId })
       .select('_id serverName')
       .lean();
 
@@ -160,21 +161,28 @@ const deleteUserMcpServers = async (userId) => {
         : [];
     const migratedIds = new Set(migratedEntries.map((e) => e.resourceId.toString()));
     const legacyServers = authoredServers.filter((s) => !migratedIds.has(s._id.toString()));
-    const legacyServerIds = legacyServers.map((s) => s._id);
-
-    const allServerIdsToDelete = [...soleOwnedIds, ...legacyServerIds];
-
-    if (allServerIdsToDelete.length === 0) {
-      return;
-    }
-
     const aclOwnedServers =
       soleOwnedIds.length > 0
         ? await MCPServer.find({ _id: { $in: soleOwnedIds } })
-            .select('serverName')
+            .select('serverName managedByGovernance')
             .lean()
         : [];
-    const allServersToDelete = [...aclOwnedServers, ...legacyServers];
+    const governedIds = new Set(
+      aclOwnedServers
+        .filter((server) => server.managedByGovernance)
+        .map((server) => String(server._id)),
+    );
+    const allServerIdsToDelete = [
+      ...soleOwnedIds.filter((id) => !governedIds.has(String(id))),
+      ...legacyServers.map((server) => server._id),
+    ];
+    if (allServerIdsToDelete.length === 0) {
+      return;
+    }
+    const allServersToDelete = [
+      ...aclOwnedServers.filter((server) => !server.managedByGovernance),
+      ...legacyServers,
+    ];
 
     const mcpManager = getMCPManager();
     if (mcpManager) {
@@ -191,7 +199,7 @@ const deleteUserMcpServers = async (userId) => {
       resourceId: { $in: allServerIdsToDelete },
     });
 
-    await MCPServer.deleteMany({ _id: { $in: allServerIdsToDelete } });
+    await MCPServer.deleteMany({ ...personalConnection, _id: { $in: allServerIdsToDelete } });
   } catch (error) {
     logger.error('[deleteUserMcpServers] General error:', error);
   }

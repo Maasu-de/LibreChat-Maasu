@@ -183,7 +183,8 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       );
     }
 
-    if (isGovernancePilotEnabled() && !isGovernanceRemoteMCP(config)) {
+    const governed = isGovernancePilotEnabled();
+    if (governed && !isGovernanceRemoteMCP(config)) {
       throw new Error('Invalid administrative MCP connection');
     }
 
@@ -202,6 +203,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       {
         config: encryptedConfig,
         author: userId,
+        ...(governed && { managedByGovernance: true }),
         reservedServerNames,
       },
       session,

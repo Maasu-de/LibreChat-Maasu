@@ -4,6 +4,13 @@ import type { MCPOptions } from 'librechat-data-provider';
 import type { MCPServerDocument } from '../types';
 import logger from '~/config/winston';
 
+interface MCPServerCreateData {
+  config: MCPOptions;
+  author: string | Types.ObjectId;
+  managedByGovernance?: boolean;
+  reservedServerNames?: Iterable<string>;
+}
+
 const NORMALIZED_LIMIT_DEFAULT = 20;
 const MAX_CREATE_RETRIES = 5;
 const RETRY_BASE_DELAY_MS = 25;
@@ -46,11 +53,7 @@ function generateServerNameFromTitle(title: string): string {
 
 export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   createMCPServer: (
-    data: {
-      config: MCPOptions;
-      author: string | Types.ObjectId;
-      reservedServerNames?: Iterable<string>;
-    },
+    data: MCPServerCreateData,
     session?: ClientSession,
   ) => Promise<MCPServerDocument>;
   findMCPServerByServerName: (
@@ -139,11 +142,7 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
    * @returns The created MCP server document
    */
   async function createMCPServer(
-    data: {
-      config: MCPOptions;
-      author: string | Types.ObjectId;
-      reservedServerNames?: Iterable<string>;
-    },
+    data: MCPServerCreateData,
     session?: ClientSession,
   ): Promise<MCPServerDocument> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
@@ -162,7 +161,12 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
           serverName = `mcp-${nanoid(16)}`;
         }
 
-        const newServer = new MCPServer({ serverName, config: data.config, author: data.author });
+        const newServer = new MCPServer({
+          serverName,
+          config: data.config,
+          author: data.author,
+          managedByGovernance: data.managedByGovernance,
+        });
         await newServer.save({ session });
 
         return newServer.toObject() as MCPServerDocument;
