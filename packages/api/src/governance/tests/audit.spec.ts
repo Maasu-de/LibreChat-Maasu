@@ -2,11 +2,11 @@ import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import { Constants, GOVERNANCE_ENDPOINT } from 'librechat-data-provider';
+import { GOVERNANCE_ENDPOINT } from 'librechat-data-provider';
 import { createModels, createMethods, runAsSystem } from '@librechat/data-schemas';
 import type { IUser } from '@librechat/data-schemas';
 import type { ServerRequest } from '~/types/http';
-import { deleteGovernanceConversations, deleteGovernanceMessage } from '../deletion';
+import { deleteGovernanceConversations } from '../deletion';
 import { isGovernancePilotEnabled } from '../mode';
 import { createAdminGroupsHandlers } from '../../admin/groups';
 import {
@@ -19,7 +19,9 @@ const environment = process.env;
 let replica: MongoMemoryReplSet;
 let actor: IUser;
 const models = createModels(mongoose);
-const methods = createMethods(mongoose, { coordinateMessageDeletion: isGovernancePilotEnabled });
+const methods = createMethods(mongoose, {
+  coordinateConversationDeletion: isGovernancePilotEnabled,
+});
 const handlers = createAdminGroupsHandlers({
   ...methods,
   listGroups: (filter = {}) =>
@@ -358,232 +360,6 @@ async function seedHistory(conversationId: string, user: string, messageId: stri
   await models.Message.create({ conversationId, user, messageId, text: 'Private text' });
 }
 
-it('audits only the authenticated user’s single-message deletion and skips repeats', async () => {
-  actor.role = 'USER';
-  await runAsSystem(async () => {
-    await seedHistory('mine', actor.id, 'owned-message');
-    await models.Message.create({
-      user: actor.id,
-      conversationId: 'mine',
-      messageId: 'reply',
-      parentMessageId: 'owned-message',
-    });
-    await seedHistory('theirs', 'other-user', 'other-message');
-    await deleteGovernanceMessage({ user: actor }, methods, 'theirs', 'other-message');
-    expect(await deletionOutbox().countDocuments()).toBe(0);
-
-    await deleteGovernanceMessage({ user: actor }, methods, 'mine', 'owned-message');
-    await deleteGovernanceMessage({ user: actor }, methods, 'mine', 'owned-message');
-
-    expect(await models.Message.exists({ messageId: 'owned-message' })).toBeNull();
-    expect(await models.Conversation.exists({ conversationId: 'mine' })).toBeTruthy();
-    expect(await models.Message.findOne({ messageId: 'reply' })).toMatchObject({
-      parentMessageId: '00000000-0000-0000-0000-000000000000',
-    });
-    expect(await models.Message.exists({ messageId: 'other-message' })).toBeTruthy();
-    const [event] = await deletionOutbox().find().toArray();
-    expect(await deletionOutbox().countDocuments()).toBe(1);
-    expect(event.payload).toEqual({
-      occurred_at: event.createdAt.toISOString(),
-      outcome: 'success',
-      actor: { issuer: 'https://identity.example', user_id: 'stable-subject' },
-      resource: {
-        type: 'chat_deletion',
-        id: event._id,
-        scope: 'message',
-        conversation_id: 'mine',
-        message_id: 'owned-message',
-        deleted_count: 1,
-      },
-    });
-  });
-});
-
-it.each(['audited', 'ordinary'])(
-  'preserves a shared snapshot after %s message deletion',
-  async (mode) => {
-    await runAsSystem(async () => {
-      const user = actor.id;
-      const conversationId = 'e6ea9659-e339-4482-a490-81fb13841008';
-      await seedHistory(conversationId, user, 'root');
-      const root = await models.Message.findOne({ user, conversationId, messageId: 'root' });
-      const [target, excluded, child] = await models.Message.create(
-        [
-          { messageId: 'target', parentMessageId: 'root' },
-          { messageId: 'excluded', parentMessageId: 'target' },
-          { messageId: 'child', parentMessageId: 'excluded' },
-        ].map((message) => ({ ...message, user, conversationId, text: message.messageId })),
-      );
-      const shareId = 'branch-snapshot';
-      await models.SharedLink.create({
-        user,
-        conversationId,
-        shareId,
-        targetMessageId: 'target',
-        messages: [root!._id, target._id, excluded._id, child._id],
-      });
-      const contents = async () =>
-        (await methods.getSharedMessages(shareId))?.messages.map(({ text }) => text);
-      const deleteMessage = (messageId: string) =>
-        mode === 'audited'
-          ? deleteGovernanceMessage({ user: actor }, methods, conversationId, messageId)
-          : methods.deleteMessages({ user, conversationId, messageId });
-
-      const original = await contents();
-      expect(original).toHaveLength(2);
-      await deleteMessage('excluded');
-      expect(
-        await models.Message.exists({ user, conversationId, messageId: 'excluded' }),
-      ).toBeNull();
-      expect(await contents()).toEqual(original);
-      await deleteMessage('target');
-      expect(await contents()).toEqual([]);
-    });
-  },
-);
-
-it('keeps the original branch boundary when deletion commits during population', async () => {
-  await runAsSystem(async () => {
-    const user = actor.id;
-    const conversationId = '58658902-d9a4-43ea-8364-196321f37f03';
-    await seedHistory(conversationId, user, 'root');
-    const root = await models.Message.findOne({ user, conversationId, messageId: 'root' }).orFail();
-    const messages = await models.Message.create(
-      [
-        { messageId: 'target', parentMessageId: 'root' },
-        { messageId: 'sibling', parentMessageId: 'root' },
-        { messageId: 'outside', parentMessageId: 'sibling' },
-      ].map((message) => ({ ...message, user, conversationId, text: message.messageId })),
-    );
-    const shareId = 'concurrent-branch';
-    await models.SharedLink.create({
-      user,
-      conversationId,
-      shareId,
-      targetMessageId: 'target',
-      snapshotFiles: false,
-      messages: [root._id, ...messages.map(({ _id }) => _id)],
-    });
-    const contents = async () =>
-      (await methods.getSharedMessages(shareId))?.messages.map(({ text }) => text);
-    const original = await contents();
-    expect(original).toHaveLength(3);
-    expect(original).not.toContain('outside');
-
-    const populate = models.SharedLink.populate.bind(models.SharedLink);
-    const interleavedRead = jest
-      .spyOn(models.SharedLink, 'populate')
-      .mockImplementationOnce(async (docs, options) => {
-        await deleteGovernanceMessage({ user: actor }, methods, conversationId, 'sibling');
-        return populate(docs, options);
-      });
-
-    expect(await contents()).toEqual(original);
-    expect(interleavedRead).toHaveBeenCalled();
-    expect(await models.Message.findOne({ user, messageId: 'outside' })).toMatchObject({
-      parentMessageId: 'root',
-    });
-    expect(await contents()).toEqual([]);
-  });
-});
-
-it('reconnects late generation writes through deleted parents without restoring deleted messages', async () => {
-  await runAsSystem(async () => {
-    const conversationId = '906dcd21-f1cd-4aa2-9b45-3e50a9f4c64c';
-    const user = actor.id;
-    const ctx = { userId: user };
-    await seedHistory(conversationId, user, 'root');
-    const prompt = {
-      conversationId,
-      messageId: 'prompt',
-      parentMessageId: 'earlier',
-      isCreatedByUser: true,
-    };
-    await methods.saveMessage(ctx, {
-      conversationId,
-      messageId: 'earlier',
-      parentMessageId: 'root',
-    });
-    await methods.saveMessage(ctx, prompt);
-
-    await deleteGovernanceMessage({ user: actor }, methods, conversationId, 'prompt');
-    await deleteGovernanceMessage({ user: actor }, methods, conversationId, 'earlier');
-
-    expect(await methods.saveMessage(ctx, prompt)).toBeNull();
-    expect(await models.Message.exists({ user, messageId: 'prompt' })).toBeNull();
-    const reply = { conversationId, messageId: 'late-reply', parentMessageId: 'prompt' };
-    expect(await methods.saveMessage(ctx, reply)).toMatchObject({ parentMessageId: 'root' });
-    await deleteGovernanceMessage({ user: actor }, methods, conversationId, 'late-reply');
-    expect(
-      await deletionOutbox().findOne({ 'payload.resource.message_id': 'late-reply' }),
-    ).toMatchObject({
-      payload: { resource: { request_message_id: 'prompt' } },
-    });
-  });
-});
-
-it('serializes concurrent reply persistence and deletion of its parent', async () => {
-  await runAsSystem(async () => {
-    const conversationId = '77a33a4e-77e4-43e4-ad0e-c044abf2ff9e';
-    const user = actor.id;
-    await seedHistory(conversationId, user, 'parent');
-    await Promise.all([
-      methods.saveMessage(
-        { userId: user },
-        { conversationId, messageId: 'reply', parentMessageId: 'parent' },
-      ),
-      deleteGovernanceMessage({ user: actor }, methods, conversationId, 'parent'),
-    ]);
-
-    expect(await methods.getMessage({ user, messageId: 'reply' })).toMatchObject({
-      parentMessageId: Constants.NO_PARENT,
-    });
-    expect(await models.Message.exists({ user, messageId: 'parent' })).toBeNull();
-    expect(await deletionOutbox().countDocuments()).toBe(1);
-  });
-});
-
-it.each([false, true])(
-  'correlates a deleted assistant reply with the original request (prompt deleted first: %s)',
-  async (deletePromptFirst) => {
-    await runAsSystem(async () => {
-      const conversationId = 'multi-turn';
-      const user = actor.id;
-      await seedHistory(conversationId, user, 'first-prompt');
-      await models.Message.create([
-        {
-          conversationId,
-          user,
-          messageId: 'prompt',
-          isCreatedByUser: true,
-          parentMessageId: 'first-prompt',
-        },
-        { conversationId, user, messageId: 'reply', parentMessageId: 'prompt' },
-      ]);
-      if (deletePromptFirst) {
-        await deleteGovernanceMessage({ user: actor }, methods, conversationId, 'prompt');
-        expect(await models.Message.exists({ user, messageId: 'prompt' })).toBeNull();
-      }
-
-      await deleteGovernanceMessage({ user: actor }, methods, conversationId, 'reply');
-
-      expect(await models.Message.exists({ user, messageId: 'reply' })).toBeNull();
-      expect(
-        await deletionOutbox().findOne({ 'payload.resource.message_id': 'reply' }),
-      ).toMatchObject({
-        payload: {
-          resource: {
-            scope: 'message',
-            conversation_id: conversationId,
-            message_id: 'reply',
-            request_message_id: 'prompt',
-          },
-        },
-      });
-    });
-  },
-);
-
 it.each(['single', 'bulk'])('blocks late generation saves after %s deletion', async (scope) => {
   await runAsSystem(async () => {
     const deletedId = '33a1e6d7-823a-44e0-a800-deacc274226d';
@@ -617,6 +393,7 @@ it.each(['single', 'bulk'])('blocks late generation saves after %s deletion', as
 });
 
 it('audits one conversation and reports cleanup failure after commit', async () => {
+  actor.role = 'USER';
   await runAsSystem(async () => {
     await seedHistory('mine', actor.id, 'owned-message');
     await seedHistory('theirs', 'other-user', 'other-message');
@@ -630,7 +407,10 @@ it('audits one conversation and reports cleanup failure after commit', async () 
       messages: { deletedCount: 1 },
       cleanupFailures: ['tool_calls'],
     });
-    expect(cleanup).toHaveBeenCalledWith(actor.id, ['mine']);
+    expect(cleanup).toHaveBeenCalledWith(actor.id, 'mine');
+    expect(await deleteGovernanceConversations({ user: actor }, methods, 'mine')).toMatchObject({
+      deletedCount: 0,
+    });
     expect(await models.Conversation.exists({ conversationId: 'mine' })).toBeNull();
     expect(await models.Message.exists({ messageId: 'owned-message' })).toBeNull();
     expect(await models.Conversation.exists({ conversationId: 'theirs' })).toBeTruthy();
@@ -642,7 +422,7 @@ it('audits one conversation and reports cleanup failure after commit', async () 
 });
 
 it.each([false, true])(
-  'clears owned orphan tool calls independently of the bulk audit (has conversation: %s)',
+  'clears owned orphan links and tool calls independently of the bulk audit (has conversation: %s)',
   async (hasConversation) => {
     await runAsSystem(async () => {
       const user = actor.id;
@@ -651,6 +431,10 @@ it.each([false, true])(
       const [owned, unrelated] = await models.ToolCall.create([
         { ...toolCall, user },
         { ...toolCall, user: otherUser },
+      ]);
+      const [ownedLink, unrelatedLink] = await models.SharedLink.create([
+        { conversationId: 'orphan', user },
+        { conversationId: 'orphan', user: otherUser.toString() },
       ]);
       if (hasConversation) {
         await seedHistory('current', user, 'current-message');
@@ -662,6 +446,8 @@ it.each([false, true])(
       expect(result.cleanupFailures).toBeUndefined();
       expect(await models.ToolCall.exists({ _id: owned._id })).toBeNull();
       expect(await models.ToolCall.exists({ _id: unrelated._id })).not.toBeNull();
+      expect(await models.SharedLink.exists({ _id: ownedLink._id })).toBeNull();
+      expect(await models.SharedLink.exists({ _id: unrelatedLink._id })).not.toBeNull();
       const events = await deletionOutbox().find().toArray();
       if (hasConversation) {
         expect(events).toMatchObject([
@@ -676,7 +462,6 @@ it.each([false, true])(
 
 it.each([false, true])('cleans up search after commit (search task fails: %s)', async (fails) => {
   await runAsSystem(async () => {
-    await seedHistory('message-chat', actor.id, 'single-message');
     await seedHistory('conversation-chat', actor.id, 'conversation-message');
     const deleteIndexedMessages = jest.fn(async (ids: string[]) => {
       expect(await models.Message.countDocuments({ messageId: { $in: ids } })).toBe(0);
@@ -684,13 +469,12 @@ it.each([false, true])('cleans up search after commit (search task fails: %s)', 
     });
     const deleteIndexedConversations = jest.fn(async (ids: string[]) => {
       expect(await models.Conversation.countDocuments({ conversationId: { $in: ids } })).toBe(0);
-      expect(await deletionOutbox().countDocuments()).toBe(2);
+      expect(await deletionOutbox().countDocuments()).toBe(1);
       if (fails) throw new Error('Meili cleanup task ended with failed');
     });
     Object.assign(models.Message, { deleteFromMeili: deleteIndexedMessages });
     Object.assign(models.Conversation, { deleteFromMeili: deleteIndexedConversations });
     try {
-      await deleteGovernanceMessage({ user: actor }, methods, 'message-chat', 'single-message');
       const result = await deleteGovernanceConversations(
         { user: actor },
         methods,
@@ -704,10 +488,7 @@ it.each([false, true])('cleans up search after commit (search task fails: %s)', 
           'payload.resource.conversation_id': 'conversation-chat',
         }),
       ).toMatchObject({ payload: { outcome: 'success' } });
-      expect(deleteIndexedMessages.mock.calls).toEqual([
-        [['single-message']],
-        [['conversation-message']],
-      ]);
+      expect(deleteIndexedMessages.mock.calls).toEqual([[['conversation-message']]]);
       await Promise.all(deleteIndexedMessages.mock.results.map((result) => result.value));
       expect(deleteIndexedConversations).toHaveBeenCalledWith(['conversation-chat']);
     } finally {
@@ -767,9 +548,6 @@ it('rolls back conversation and message deletion when the outbox rejects the eve
       await seedHistory('mine', actor.id, 'owned-message');
       await expect(
         deleteGovernanceConversations({ user: actor }, methods, 'mine'),
-      ).rejects.toThrow();
-      await expect(
-        deleteGovernanceMessage({ user: actor }, methods, 'mine', 'owned-message'),
       ).rejects.toThrow();
       expect(await models.Conversation.exists({ conversationId: 'mine' })).toBeTruthy();
       expect(await models.Message.exists({ messageId: 'owned-message' })).toBeTruthy();

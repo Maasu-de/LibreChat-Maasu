@@ -7,7 +7,7 @@ const methods = createMethods(mongoose, {
   matchModelName,
   findMatchingPattern,
   getCache: getLogStores,
-  coordinateMessageDeletion: isGovernancePilotEnabled,
+  coordinateConversationDeletion: isGovernancePilotEnabled,
 });
 
 const seedDatabase = async () => {

@@ -317,7 +317,9 @@ export function createConversationMethods(
               _id: {
                 $in: [
                   { user: userId, conversationId },
-                  ...(newConversationId ? [{ user: userId, conversationId: newConversationId }] : []),
+                  ...(newConversationId
+                    ? [{ user: userId, conversationId: newConversationId }]
+                    : []),
                 ],
               },
             },

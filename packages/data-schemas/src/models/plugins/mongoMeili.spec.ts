@@ -2,8 +2,6 @@ import mongoose from 'mongoose';
 import { EModelEndpoint } from 'librechat-data-provider';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoMeili, { type SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
-import { createSharedLinkModel } from '~/models/sharedLink';
-import { createMessageMethods } from '~/methods/message';
 import { createConversationModel } from '~/models/convo';
 import { createMessageModel } from '~/models/message';
 
@@ -133,34 +131,6 @@ describe('Meilisearch Mongoose plugin', () => {
     );
   });
 
-  test('commits a coordinated message deletion with the search plugin registered', async () => {
-    const Message = createMessageModel(mongoose);
-    const Conversation = createConversationModel(mongoose);
-    createSharedLinkModel(mongoose);
-    const methods = createMessageMethods(mongoose);
-    const filter = {
-      user: new mongoose.Types.ObjectId().toString(),
-      conversationId: new mongoose.Types.ObjectId().toString(),
-      messageId: new mongoose.Types.ObjectId().toString(),
-    };
-    await Conversation.create({
-      user: filter.user,
-      conversationId: filter.conversationId,
-      endpoint: EModelEndpoint.openAI,
-    });
-    await Message.create({ ...filter, isCreatedByUser: true });
-
-    const deletion = await mongoose.connection.transaction((session) =>
-      methods.deleteMessageAndReconnectReplies(filter, session),
-    );
-
-    expect(deletion).not.toBeNull();
-    expect(await Message.exists(filter)).toBeNull();
-    expect(mockDeleteDocument).not.toHaveBeenCalled();
-    expect(mockDeleteDocuments).not.toHaveBeenCalled();
-    await Conversation.collection.deleteOne({ conversationId: filter.conversationId });
-  });
-
   test('saving conversation indexes with expiredAt=null w/ meilisearch', async () => {
     await createConversationModel(mongoose).create({
       conversationId: new mongoose.Types.ObjectId(),
@@ -274,7 +244,7 @@ describe('Meilisearch Mongoose plugin', () => {
       await writeStarted;
       await mongoose.connection.transaction(
         async (session) =>
-          await Message.findOneAndDelete({ _id: message._id }, { session }).orFail(),
+          await Message.deleteMany({ conversationId: message.conversationId }, { session }),
       );
       await Message.deleteFromMeili([messageId]);
     } finally {
@@ -808,14 +778,14 @@ describe('Meilisearch Mongoose plugin', () => {
       },
     );
 
-    test('removes a deleted message submitted by an in-flight sync batch', async () => {
+    test('removes messages from a deleted conversation after an in-flight sync batch', async () => {
       const Message = createMessageModel(mongoose) as unknown as SchemaWithMeiliMethods;
       const user = new mongoose.Types.ObjectId().toString();
       const conversationId = new mongoose.Types.ObjectId().toString();
       const [removed, kept] = ['removed', 'kept'].map((label) => ({
         _id: new mongoose.Types.ObjectId(),
         messageId: `${conversationId}-${label}`,
-        conversationId,
+        conversationId: `${conversationId}-${label}`,
         user,
       }));
       await Message.collection.insertMany([removed, kept]);
@@ -832,7 +802,7 @@ describe('Meilisearch Mongoose plugin', () => {
       // Commit deletion and finish its cleanup before the stale batch reaches MeiliSearch.
       mockAddDocumentsInBatches.mockImplementationOnce(async () => {
         await mongoose.connection.transaction(async (session) => {
-          await Message.deleteMany({ _id: removed._id }, { session });
+          await Message.deleteMany({ conversationId: removed.conversationId, user }, { session });
         });
         await Message.deleteFromMeili([removed.messageId]);
         indexedMessages.add(removed.messageId);

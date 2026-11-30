@@ -921,15 +921,6 @@ export const branchMessage = async (
   return request.post(endpoints.messagesBranch(), payload);
 };
 
-export function deleteMessage(conversationId: string, messageId: string): Promise<void> {
-  return request.delete(
-    endpoints.messages({
-      conversationId: encodeURIComponent(conversationId),
-      messageId: encodeURIComponent(messageId),
-    }),
-  );
-}
-
 export function getMessagesByConvoId(conversationId: string): Promise<s.TMessage[]> {
   if (
     conversationId === config.Constants.NEW_CONVO ||

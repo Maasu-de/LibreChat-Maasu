@@ -8,8 +8,6 @@ const {
 } = require('librechat-data-provider');
 const {
   unescapeLaTeX,
-  isGovernancePilotEnabled,
-  deleteGovernanceMessage,
   countTokens,
   sendFeedbackScore,
   traceIdForMessage,
@@ -71,24 +69,24 @@ router.get('/', async (req, res) => {
         messageId: { $in: messageIds },
       });
 
-      const dbMessageMap = new Map(dbMessages.map((message) => [message.messageId, message]));
+      const dbMessageMap = {};
+      for (const dbMessage of dbMessages) {
+        dbMessageMap[dbMessage.messageId] = dbMessage;
+      }
 
       const activeMessages = [];
       for (const message of cleanedMessages) {
         const convo = result.convoMap[message.conversationId];
-        const dbMessage = dbMessageMap.get(message.messageId);
-        if (!dbMessage || dbMessage.conversationId !== message.conversationId) {
-          continue;
-        }
+        const dbMessage = dbMessageMap[message.messageId];
 
         activeMessages.push({
           ...message,
           title: convo.title,
           conversationId: message.conversationId,
           model: convo.model,
-          isCreatedByUser: dbMessage.isCreatedByUser,
-          endpoint: dbMessage.endpoint,
-          iconURL: dbMessage.iconURL,
+          isCreatedByUser: dbMessage?.isCreatedByUser,
+          endpoint: dbMessage?.endpoint,
+          iconURL: dbMessage?.iconURL,
         });
       }
 
@@ -466,11 +464,7 @@ router.put('/:conversationId/:messageId/feedback', validateMessageReq, async (re
 router.delete('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
   try {
     const { conversationId, messageId } = req.params;
-    if (isGovernancePilotEnabled()) {
-      await deleteGovernanceMessage(req, db, conversationId, messageId);
-    } else {
-      await db.deleteMessages({ messageId, conversationId, user: req.user.id });
-    }
+    await db.deleteMessages({ messageId, conversationId, user: req.user.id });
     res.status(204).send();
   } catch (error) {
     logger.error('Error deleting message:', error);

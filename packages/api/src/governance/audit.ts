@@ -38,7 +38,6 @@ interface GroupAuditDelivery extends AuditDeliveryState {
 }
 
 type ChatDeletionScope =
-  | { scope: 'message'; conversation_id: string; message_id: string; request_message_id?: string }
   | { scope: 'conversation'; conversation_id: string }
   | { scope: 'all_conversations'; conversation_ids: string[] };
 
