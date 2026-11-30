@@ -21,6 +21,13 @@ export class MCPConnectionNotFoundError extends Error {
   }
 }
 
+export class MCPToolDiscoveryIncompleteError extends Error {
+  constructor() {
+    super('MCP tool discovery did not complete');
+    this.name = 'MCPToolDiscoveryIncompleteError';
+  }
+}
+
 export class MCPOAuthRevocationRequiredError extends Error {
   public readonly code: 'MCP_OAUTH_REVOCATION_REQUIRED' = MCPErrorCodes.OAUTH_REVOCATION_REQUIRED;
   public readonly statusCode = 409;

@@ -23,6 +23,8 @@ export default function MCPBuilderPanel() {
     availableMCPServers,
     isLoading,
     isError,
+    isFetchingServers,
+    refetchServers,
     getServerStatusIconProps,
     getConfigDialogProps,
   } = useMCPServerManager();
@@ -116,7 +118,19 @@ export default function MCPBuilderPanel() {
         </div>
 
         {/* Server Cards List */}
-        {administration && isError && <p role="alert">{localize('com_ui_error')}</p>}
+        {administration && isError && (
+          <div className="flex flex-wrap items-center gap-3">
+            <p role="alert">{localize('com_ui_mcp_connections_load_failed')}</p>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isFetchingServers}
+              onClick={() => void refetchServers()}
+            >
+              {localize('com_ui_retry')}
+            </Button>
+          </div>
+        )}
         {!(administration && isError) &&
           (isLoading ? (
             <div className="flex items-center justify-center p-8">

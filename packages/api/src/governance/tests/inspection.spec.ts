@@ -10,6 +10,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
+import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import {
   InMemoryTokenStore,
   createOAuthMCPServer,
@@ -17,6 +18,7 @@ import {
 } from '~/mcp/__tests__/helpers/oauthTestServer';
 
 let factory: typeof import('~/mcp/MCPConnectionFactory').MCPConnectionFactory;
+let mcpConfig: typeof import('~/mcp/mcpConfig').mcpConfig;
 let tokens: typeof import('~/mcp/oauth').MCPTokenStorage;
 let oauth: typeof import('~/mcp/oauth').MCPOAuthHandler;
 let FlowManager: typeof import('~/flow/manager').FlowStateManager;
@@ -28,6 +30,7 @@ beforeAll(async () => {
   process.env.CREDS_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   process.env.CREDS_IV = '0123456789abcdef0123456789abcdef';
   factory = (await import('~/mcp/MCPConnectionFactory')).MCPConnectionFactory;
+  ({ mcpConfig } = await import('~/mcp/mcpConfig'));
   ({ MCPTokenStorage: tokens, MCPOAuthHandler: oauth } = await import('~/mcp/oauth'));
   FlowManager = (await import('~/flow/manager')).FlowStateManager;
 });
@@ -103,7 +106,7 @@ it.each([false, true])(
   },
 );
 
-it.each(['empty list', 'listing failure', 'no tool capability'] as const)(
+it.each(['empty list', 'listing failure', 'no tool capability', 'size limit'] as const)(
   'reports the SDK inspection result for %s',
   async (scenario) => {
     const transports = new Set<StreamableHTTPServerTransport>();
@@ -121,6 +124,9 @@ it.each(['empty list', 'listing failure', 'no tool capability'] as const)(
           listingAuthorization.push(req.headers.authorization);
           if (scenario === 'listing failure' && req.headers.authorization) {
             throw new McpError(ErrorCode.InternalError, 'Provider echoed confidential-service-key');
+          }
+          if (scenario === 'size limit') {
+            return { tools: [{ name: 'example', inputSchema: { type: 'object' } }] };
           }
           return { tools: [] };
         });
@@ -141,6 +147,10 @@ it.each(['empty list', 'listing failure', 'no tool capability'] as const)(
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('MCP fixture has no TCP port');
     let connection: Awaited<ReturnType<typeof factory.discoverTools>>['connection'] = null;
+    const sizeLimit =
+      scenario === 'size limit'
+        ? jest.replaceProperty(mcpConfig, 'TOOLS_LIST_MAX_BYTES', 1)
+        : undefined;
     try {
       const discovery = factory.discoverTools(
         {
@@ -163,6 +173,8 @@ it.each(['empty list', 'listing failure', 'no tool capability'] as const)(
       );
       if (scenario === 'listing failure') {
         await expect(discovery).rejects.toThrow('MCP tool discovery failed');
+      } else if (scenario === 'size limit') {
+        await expect(discovery).rejects.toBeInstanceOf(MCPToolDiscoveryIncompleteError);
       } else {
         const result = await discovery;
         connection = result.connection;
@@ -173,6 +185,7 @@ it.each(['empty list', 'listing failure', 'no tool capability'] as const)(
       );
       expect(toolCalls).toBe(0);
     } finally {
+      sizeLimit?.restore();
       await connection?.disconnect();
       await Promise.all([...transports].map((transport) => transport.close()));
       await closeServer();

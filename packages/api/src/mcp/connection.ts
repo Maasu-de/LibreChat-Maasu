@@ -26,6 +26,7 @@ import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
 import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
 import { withTimeout } from '~/utils/promise';
+import { MCPToolDiscoveryIncompleteError } from './errors';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
@@ -2267,8 +2268,8 @@ export class MCPConnection extends EventEmitter {
    *
    * Pagination is bounded by {@link mcpConfig.TOOLS_LIST_MAX_PAGES}, aggregate
    * tool count, approximate serialized size, elapsed time, and a repeated-cursor
-   * guard. On error, the tools already fetched are returned rather than discarded,
-   * and the method never throws unless strict discovery is requested.
+   * guard. Incomplete discovery returns the tools already fetched unless strict
+   * discovery is requested, in which case it throws.
    */
   async fetchTools(strict = false): Promise<MCPListToolsResult['tools']> {
     const capabilities = strict ? this.client.getServerCapabilities() : undefined;
@@ -2282,6 +2283,11 @@ export class MCPConnection extends EventEmitter {
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     let totalBytes = 0;
+    const stopIncomplete = (budget?: string): MCPListToolsResult['tools'] => {
+      if (budget) this.warnToolsListBudgetExceeded(budget, allTools.length);
+      if (strict) throw new MCPToolDiscoveryIncompleteError();
+      return allTools;
+    };
 
     for (let page = 1; page <= maxPages; page++) {
       const exhaustedBudget = getToolsListBudgetExceededReason(
@@ -2291,14 +2297,12 @@ export class MCPConnection extends EventEmitter {
         maxBytes,
       );
       if (exhaustedBudget != null) {
-        this.warnToolsListBudgetExceeded(exhaustedBudget, allTools.length);
-        return allTools;
+        return stopIncomplete(exhaustedBudget);
       }
 
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
-        this.warnToolsListBudgetExceeded('time', allTools.length);
-        return allTools;
+        return stopIncomplete('time');
       }
 
       const result = await this.listToolsPage(cursor, remainingMs);
@@ -2310,14 +2314,12 @@ export class MCPConnection extends EventEmitter {
 
       for (const tool of result.tools) {
         if (allTools.length >= maxTools) {
-          this.warnToolsListBudgetExceeded('tool count', allTools.length);
-          return allTools;
+          return stopIncomplete('tool count');
         }
 
         const toolBytes = getApproximateToolBytes(tool);
         if (totalBytes + toolBytes > maxBytes) {
-          this.warnToolsListBudgetExceeded('size', allTools.length);
-          return allTools;
+          return stopIncomplete('size');
         }
 
         allTools.push(tool);
@@ -2336,15 +2338,14 @@ export class MCPConnection extends EventEmitter {
         maxBytes,
       );
       if (nextPageBudget != null) {
-        this.warnToolsListBudgetExceeded(nextPageBudget, allTools.length);
-        return allTools;
+        return stopIncomplete(nextPageBudget);
       }
 
       if (seenCursors.has(nextCursor)) {
         logger.warn(
           `${this.getLogPrefix()} MCP server returned a repeated tools/list cursor; stopping pagination after ${page} page(s).`,
         );
-        return allTools;
+        return stopIncomplete();
       }
 
       seenCursors.add(nextCursor);
@@ -2354,7 +2355,7 @@ export class MCPConnection extends EventEmitter {
     logger.warn(
       `${this.getLogPrefix()} Reached the tools/list pagination limit of ${maxPages} page(s); some tools may be omitted. Set MCP_TOOLS_LIST_MAX_PAGES higher if this server legitimately exposes more.`,
     );
-    return allTools;
+    return stopIncomplete();
   }
 
   private warnToolsListBudgetExceeded(reason: string, toolCount: number): void {

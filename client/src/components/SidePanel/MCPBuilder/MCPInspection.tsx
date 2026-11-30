@@ -8,6 +8,12 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
   const localize = useLocalize();
   const inspection = useInspectMCPServerMutation();
   const expanded = inspection.isSuccess || inspection.isError;
+  const connectionFailureMessage = inspection.data?.oauthRequired
+    ? 'com_ui_mcp_inspection_authorize_first'
+    : 'com_ui_mcp_server_connection_failed';
+  const failureMessage = inspection.data?.incomplete
+    ? 'com_ui_mcp_inspection_incomplete'
+    : connectionFailureMessage;
 
   return (
     <div className="mcp-inspection space-y-3 border-x border-b border-border-light p-3">
@@ -25,13 +31,7 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
         />
       </Button>
       {(inspection.isError || inspection.data?.success === false) && (
-        <p role="alert">
-          {localize(
-            inspection.data?.oauthRequired
-              ? 'com_ui_mcp_inspection_authorize_first'
-              : 'com_ui_mcp_server_connection_failed',
-          )}
-        </p>
+        <p role="alert">{localize(failureMessage)}</p>
       )}
       {inspection.data?.success && (
         <div role="status" className="space-y-3">

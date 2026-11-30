@@ -63,4 +63,18 @@ describe('MCP connection inspection', () => {
     );
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
+
+  it('distinguishes an incomplete inspection from a successful inspection with no tools', async () => {
+    jest.mocked(dataService.inspectMCPServer).mockResolvedValue({
+      success: false,
+      incomplete: true,
+      tools: [],
+    });
+    renderInspection();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('com_ui_mcp_inspection_incomplete');
+    expect(screen.queryByText('com_ui_mcp_no_tools')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
 });

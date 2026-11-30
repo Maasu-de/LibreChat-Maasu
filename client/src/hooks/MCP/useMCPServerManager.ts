@@ -66,6 +66,8 @@ export function useMCPServerManager({
     data: loadedServers,
     isLoading,
     isError,
+    isFetching: isFetchingServers,
+    refetch: refetchServers,
   } = useMCPServersQuery({
     enabled: mcpEnabled,
   });
@@ -745,6 +747,8 @@ export function useMCPServerManager({
     availableMCPServersMap: mcpEnabled ? loadedServers : undefined,
     isLoading,
     isError,
+    isFetchingServers,
+    refetchServers,
     connectionStatus: mcpEnabled ? connectionStatus : undefined,
     initializeServer,
     cancelOAuthFlow,

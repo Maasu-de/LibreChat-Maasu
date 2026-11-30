@@ -3,6 +3,7 @@ import request from 'supertest';
 import { MCPServerUserInputSchema } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
 import type { ParsedServerConfig } from '~/mcp/types';
+import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import {
   isGovernanceMCPApi,
   isGovernanceRemoteMCP,
@@ -375,6 +376,18 @@ describe('administrative inspection and revocation', () => {
       }),
     );
     expect(JSON.stringify(response.body)).not.toContain('service-secret');
+  });
+
+  it('reports incomplete discovery separately from a completed inspection', async () => {
+    const { server, discover } = setup();
+    discover.mockRejectedValueOnce(new MCPToolDiscoveryIncompleteError());
+
+    const response = await request(server)
+      .get('/inspect/remote')
+      .expect(200)
+      .expect('Cache-Control', 'no-store');
+
+    expect(response.body).toEqual({ success: false, incomplete: true, tools: [] });
   });
 
   it('reports an inspection error without returning provider messages or tools', async () => {

@@ -24,6 +24,7 @@ import {
   recordGovernanceMCPFailure,
 } from './audit';
 import { createSafeUser } from '~/utils/env';
+import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { MCPOAuthHandler, MCPTokenStorage } from '~/mcp/oauth';
 import { validateGovernanceMCPOAuthBrowser } from './browser';
 import { PENDING_STALE_MS } from '~/flow/manager';
@@ -247,8 +248,12 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
           inputSchema,
         })),
       });
-    } catch {
+    } catch (error) {
       await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
+      if (error instanceof MCPToolDiscoveryIncompleteError) {
+        res.json({ success: false, incomplete: true, tools: [] });
+        return;
+      }
       res
         .status(500)
         .json({ success: false, tools: [], message: 'MCP connection inspection failed' });
