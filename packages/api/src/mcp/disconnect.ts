@@ -26,9 +26,23 @@ interface MCPOAuthDisconnectDependencies {
   >;
   storage: Pick<
     typeof MCPTokenStorage,
-    'getClientInfoAndMetadata' | 'getTokensForRevocation' | 'deleteUserTokens'
+    'getClientInfoAndMetadata' | 'getTokens' | 'getTokensForRevocation' | 'deleteUserTokens'
   >;
   getBinding: typeof getGovernanceMCPOAuthBinding;
+}
+
+function hasProviderRevocationEndpoint({
+  revocationEndpoint,
+}: MCPRevocationCredentials['target']): boolean {
+  if (!revocationEndpoint) return false;
+  try {
+    const url = new URL(revocationEndpoint);
+    return (
+      ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password && !url.hash
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function createMCPOAuthDisconnect(
@@ -158,6 +172,9 @@ export function createMCPOAuthDisconnect(
     { tokens, target, headers }: MCPRevocationCredentials,
     appConfig?: DisconnectConfig,
   ): Promise<{ outcome: MCPProviderRevocation; remaining: MCPRevocationCredentials['tokens'] }> => {
+    if (isGovernancePilotEnabled() && !hasProviderRevocationEndpoint(target)) {
+      return { outcome: { outcome: 'failure', reason: 'not_attempted' }, remaining: {} };
+    }
     let outcome: MCPProviderRevocation = { outcome: 'success' };
     const remaining: MCPRevocationCredentials['tokens'] = {};
     for (const [type, key] of [
@@ -215,12 +232,17 @@ export function createMCPOAuthDisconnect(
           missing = 'client_metadata_unavailable';
           return;
         }
+        const target = revocationTarget(serverConfig, data);
+        if (!hasProviderRevocationEndpoint(target)) {
+          missing = 'not_attempted';
+          return;
+        }
         const tokens = await deps.storage.getTokensForRevocation(lookup);
         if (!tokens?.access_token && !tokens?.refresh_token) return;
         await store.save(
           {
             tokens,
-            target: revocationTarget(serverConfig, data),
+            target,
             headers: serverConfig.oauth_headers,
           },
           session,
@@ -235,7 +257,7 @@ export function createMCPOAuthDisconnect(
           credentials,
           appConfig,
         );
-        if (result.outcome === 'success') {
+        if (!remaining.access_token && !remaining.refresh_token) {
           await store.remove(record);
         } else {
           await store.retain(record, { ...credentials, tokens: remaining });
@@ -275,12 +297,15 @@ export function createMCPOAuthDisconnect(
     }
     let tokens: Awaited<ReturnType<typeof MCPTokenStorage.getTokensForRevocation>> = null;
     try {
-      tokens = await deps.storage.getTokensForRevocation({
+      const lookup = {
         userId,
         serverName,
         findToken: deps.tokenMethods.findToken,
         ...(binding ? { binding } : {}),
-      });
+      };
+      tokens = isGovernancePilotEnabled()
+        ? await deps.storage.getTokensForRevocation(lookup)
+        : await deps.storage.getTokens(lookup);
     } catch (error) {
       logger.warn(
         `[maybeUninstallOAuthMCP] Unable to load OAuth tokens for ${serverName}; clearing local token state.`,

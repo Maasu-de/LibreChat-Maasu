@@ -2,7 +2,7 @@ import { Keyv } from 'keyv';
 import { createHash } from 'crypto';
 import { logger } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
-import type { GovernanceMCPMutation } from '~/governance/audit';
+import type { GovernanceMCPMutation, RecordOrphanedMCPDisconnect } from '~/governance/audit';
 import type { IServerConfigsRepositoryInterface } from './ServerConfigsRepositoryInterface';
 import type * as t from '~/mcp/types';
 import {
@@ -585,14 +585,27 @@ export class MCPServersRegistry {
       const { client_secret: _inspectionSecret, ...oauth } = parsedConfig.oauth;
       parsedConfig = { ...parsedConfig, oauth };
     }
-    const persist = async (session?: ClientSession) => {
+    const persist = async (
+      session?: ClientSession,
+      recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+    ) => {
       if (mutation) {
         const existing = await configRepo.get(serverName, userId, session);
         if (!existing?.dbId || existing.dbId !== storedConfig?.dbId) {
           throw new MCPConnectionNotFoundError();
         }
       }
-      await configRepo.update(serverName, parsedConfig, userId, session);
+      if (storageLocation === 'DB' && recordOrphanedDisconnect) {
+        await this.dbConfigsRepo.update(
+          serverName,
+          parsedConfig,
+          userId,
+          session,
+          recordOrphanedDisconnect,
+        );
+      } else {
+        await configRepo.update(serverName, parsedConfig, userId, session);
+      }
       if (!mutation) return parsedConfig;
       const updated = await configRepo.get(serverName, userId, session);
       if (!updated?.dbId) throw new MCPConnectionNotFoundError();
@@ -836,10 +849,14 @@ export class MCPServersRegistry {
     const configRepo = this.getConfigRepository(storageLocation);
     if (mutation) {
       await mutation(
-        async (session) => {
+        async (session, recordOrphanedDisconnect) => {
           const existing = await configRepo.get(serverName, userId, session);
           if (!existing?.dbId) throw new Error('MCP connection not found');
-          await configRepo.remove(serverName, userId, session);
+          if (storageLocation === 'DB' && recordOrphanedDisconnect) {
+            await this.dbConfigsRepo.remove(serverName, userId, session, recordOrphanedDisconnect);
+          } else {
+            await configRepo.remove(serverName, userId, session);
+          }
           return existing.dbId;
         },
         (id) => id,

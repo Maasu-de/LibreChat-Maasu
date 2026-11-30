@@ -144,8 +144,15 @@ export async function queueGovernanceMCPAudit(
   );
 }
 
+export type RecordOrphanedMCPDisconnect = (connectionId: string) => Promise<void>;
+
+type GovernedMCPWrite<T> = (
+  session?: ClientSession,
+  recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+) => Promise<T>;
+
 export type GovernanceMCPMutation = <T>(
-  operation: (session?: ClientSession) => Promise<T>,
+  operation: GovernedMCPWrite<T>,
   connectionId: string | ((result: T) => string),
 ) => Promise<T>;
 
@@ -153,7 +160,7 @@ export type GovernanceMCPMutation = <T>(
 export async function mutateGovernanceMCP<T>(
   req: ServerRequest,
   action: MCPAuditAction,
-  operation: (session?: ClientSession) => Promise<T>,
+  operation: GovernedMCPWrite<T>,
   connectionId: string | ((result: T) => string),
 ): Promise<T> {
   if (!isGovernancePilotEnabled()) return operation();
@@ -165,7 +172,26 @@ export async function mutateGovernanceMCP<T>(
     try {
       return await session.withTransaction(
         async () => {
-          const result = await operation(session);
+          const result = await operation(session, async (id) => {
+            await queueGovernanceMCPAudit(
+              req,
+              'mcp.oauth.disconnected_locally',
+              id,
+              'success',
+              session,
+            );
+            await queueGovernanceMCPAudit(
+              req,
+              'mcp.oauth.provider_revocation',
+              id,
+              'failure',
+              session,
+              {
+                outcome: 'failure',
+                reason: 'not_attempted',
+              },
+            );
+          });
           const id = typeof connectionId === 'function' ? connectionId(result) : connectionId;
           await queueGovernanceMCPAudit(req, action, id, 'success', session);
           return result;

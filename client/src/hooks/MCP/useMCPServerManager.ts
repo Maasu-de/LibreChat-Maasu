@@ -570,9 +570,13 @@ export function useMCPServerManager({
           onSuccess: ({ provider_revocation: provider }) => {
             const failed = provider?.outcome === 'failure';
             const retryable = ['provider_unavailable', 'provider_rejected', 'provider_error'];
-            const failureMessage = retryable.includes(provider?.reason ?? '')
+            const providerFailureMessage = retryable.includes(provider?.reason ?? '')
               ? 'com_ui_mcp_disconnected_provider_retry'
               : 'com_ui_mcp_disconnected_provider_failed';
+            const failureMessage =
+              provider?.reason === 'not_attempted'
+                ? 'com_ui_mcp_disconnected_no_revocation_endpoint'
+                : providerFailureMessage;
             showToast({
               message: localize(failed ? failureMessage : 'com_nav_mcp_access_revoked'),
               status: failed ? 'error' : 'success',

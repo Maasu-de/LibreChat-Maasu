@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import type { ClientSession } from 'mongoose';
+import type { ClientSession, Model } from 'mongoose';
 import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '../binding';
 import { logger, encryptV2, decryptV2, createMethods } from '@librechat/data-schemas';
 import {
@@ -9,14 +9,20 @@ import {
   PrincipalType,
   PermissionBits,
 } from 'librechat-data-provider';
-import type { AllMethods, MCPServerDocument } from '@librechat/data-schemas';
+import type { AllMethods, IUser, MCPServerDocument } from '@librechat/data-schemas';
+import type { RecordOrphanedMCPDisconnect } from '~/governance/audit';
 
 import type { IServerConfigsRepositoryInterface } from '~/mcp/registry/ServerConfigsRepositoryInterface';
 import type { ParsedServerConfig, AddServerResult } from '~/mcp/types';
 import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import { GovernanceMCPOAuthStaleError, hasGovernanceMCPOAuthGrant } from '~/governance/oauth';
+import {
+  advanceGovernanceMCPOAuthGeneration,
+  getGovernanceMCPOAuthGrantOwners,
+  GovernanceMCPOAuthStaleError,
+} from '~/governance/oauth';
 import { MCPOAuthRevocationRequiredError } from '~/mcp/errors';
-import { hasPendingMCPRevocation } from '~/mcp/revocationStore';
+import { discardPendingMCPRevocations, getPendingMCPRevocationOwners } from '~/mcp/revocationStore';
+import { MCPTokenStorage } from '~/mcp/oauth/tokens';
 import { isGovernanceRemoteMCP } from '~/governance/mcp';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { AccessControlService } from '~/acl/accessControlService';
@@ -226,6 +232,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     config: ParsedServerConfig,
     userId?: string,
     session?: ClientSession,
+    recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
   ): Promise<void> {
     if (!userId) {
       throw new Error(
@@ -302,22 +309,51 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
         binding !== getGovernanceMCPOAuthBinding(next) ||
         (isOAuthServer(previous) && !isOAuthServer(next))
       ) {
-        await this.requireOAuthRevocation(previous.dbId!, binding, session);
+        await this.clearOrRequireOAuthRevocation(
+          serverName,
+          previous.dbId!,
+          binding,
+          session,
+          recordOrphanedDisconnect,
+        );
       }
     }
   }
 
-  private async requireOAuthRevocation(
+  /** Orphaned grants are invalidated locally without using a former administrator’s credentials. */
+  private async clearOrRequireOAuthRevocation(
+    serverName: string,
     connectionId: string,
     binding: string | undefined,
     session: ClientSession,
+    recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
   ): Promise<void> {
-    if (
-      (binding && (await hasGovernanceMCPOAuthGrant(connectionId, binding, session))) ||
-      (await hasPendingMCPRevocation(connectionId, session))
-    ) {
-      throw new MCPOAuthRevocationRequiredError();
+    const grants = binding
+      ? await getGovernanceMCPOAuthGrantOwners(connectionId, binding, session)
+      : [];
+    const pending = await getPendingMCPRevocationOwners(connectionId, session);
+    const owners = [...new Set([...grants, ...pending])];
+    if (!owners.length) return;
+
+    const users = this.mongoose.models.User as Model<IUser>;
+    const activeOwner = await users
+      .exists({ _id: { $in: owners }, provider: 'openid', role: SystemRoles.GOVERNANCE_ADMIN })
+      .session(session);
+    if (activeOwner || !recordOrphanedDisconnect) throw new MCPOAuthRevocationRequiredError();
+
+    for (const owner of grants) {
+      await advanceGovernanceMCPOAuthGeneration(owner, connectionId, session);
+      await MCPTokenStorage.deleteUserTokens({
+        userId: owner,
+        serverName,
+        binding,
+        deleteToken: async (filter) => {
+          await this._dbMethods.deleteTokens(filter, session);
+        },
+      });
     }
+    await discardPendingMCPRevocations(connectionId, pending, session);
+    await recordOrphanedDisconnect(connectionId);
   }
 
   /** Take a write lock so a grant cannot commit after a concurrent edit or deletion. */
@@ -363,16 +399,23 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @param serverName - The serverName of the server to remove
    * @param userId - User performing the deletion (for logging)
    */
-  public async remove(serverName: string, userId?: string, session?: ClientSession): Promise<void> {
+  public async remove(
+    serverName: string,
+    userId?: string,
+    session?: ClientSession,
+    recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+  ): Promise<void> {
     logger.debug(`[ServerConfigsDB.remove] removing ${serverName}. UserId: ${userId}`);
     const deletedServer = await this._dbMethods.deleteMCPServer(serverName, session);
     if (deletedServer && deletedServer._id) {
       if (isGovernancePilotEnabled() && session) {
         const config = await this.mapDBServerToParsedConfig(deletedServer);
-        await this.requireOAuthRevocation(
+        await this.clearOrRequireOAuthRevocation(
+          serverName,
           deletedServer._id.toString(),
           getGovernanceMCPOAuthBinding(config),
           session,
+          recordOrphanedDisconnect,
         );
       }
       logger.debug(`[ServerConfigsDB.remove] removing all permissions entries of ${serverName}.`);

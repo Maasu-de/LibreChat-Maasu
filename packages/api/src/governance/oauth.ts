@@ -34,21 +34,27 @@ export function governanceMCPOAuthConnectionScope(connectionId: string): RegExp 
   return new RegExp(`^${escapeRegExp(tenant)},.*,${escapeRegExp(connection)}$`);
 }
 
-export async function hasGovernanceMCPOAuthGrant(
+export function governanceMCPOAuthScopeOwner(scope: string): string {
+  const [, owner]: [string | null, string, string] = JSON.parse(scope);
+  return owner;
+}
+
+export async function getGovernanceMCPOAuthGrantOwners(
   connectionId: string,
   binding: string,
   session: ClientSession,
-): Promise<boolean> {
-  return (
-    (await authorizations().findOne(
+): Promise<string[]> {
+  return authorizations()
+    .find(
       {
         _id: { $regex: governanceMCPOAuthConnectionScope(connectionId) },
         authorized: true,
         binding,
       },
       { session, projection: { _id: 1 } },
-    )) != null
-  );
+    )
+    .map(({ _id }) => governanceMCPOAuthScopeOwner(_id))
+    .toArray();
 }
 
 export async function getGovernanceMCPOAuthGeneration(

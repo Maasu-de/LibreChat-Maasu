@@ -31,7 +31,7 @@ jest.mock('@librechat/api', () => ({
   },
   MCPTokenStorage: {
     getClientInfoAndMetadata: jest.fn(),
-    getTokensForRevocation: jest.fn(),
+    getTokens: jest.fn(),
     deleteUserTokens: jest.fn().mockResolvedValue(undefined),
   },
   isGovernancePilotEnabled: () => process.env.GOVERNANCE_PILOT_ENABLED === 'true',
@@ -239,7 +239,7 @@ describe('updateUserPluginsController MCP OAuth cleanup', () => {
     });
     expect(flowManager.deleteFlow).toHaveBeenCalledWith('user-1:test-server', 'mcp_get_tokens');
     expect(flowManager.deleteFlow).toHaveBeenCalledWith('user-1:test-server', 'mcp_oauth');
-    expect(MCPTokenStorage.getTokensForRevocation).not.toHaveBeenCalled();
+    expect(MCPTokenStorage.getTokens).not.toHaveBeenCalled();
     expect(MCPOAuthHandler.revokeOAuthToken).not.toHaveBeenCalled();
   });
 
@@ -308,13 +308,13 @@ describe('updateUserPluginsController MCP OAuth cleanup', () => {
       clientInfo: { client_id: 'client-1' },
       clientMetadata: {},
     });
-    MCPTokenStorage.getTokensForRevocation.mockRejectedValue(new Error('token lookup failed'));
+    MCPTokenStorage.getTokens.mockRejectedValue(new Error('token lookup failed'));
 
     const res = createResponse();
     await updateUserPluginsController(createRequest(), res);
 
     expect(res.status).toHaveBeenCalledWith(200);
-    expect(MCPTokenStorage.getTokensForRevocation).toHaveBeenCalledWith({
+    expect(MCPTokenStorage.getTokens).toHaveBeenCalledWith({
       userId: 'user-1',
       serverName: 'test-server',
       findToken: mockFindToken,
@@ -339,7 +339,7 @@ describe('updateUserPluginsController MCP OAuth cleanup', () => {
       clientInfo: { client_id: 'client-1', client_secret: 'secret-1' },
       clientMetadata: { revocation_endpoint: 'https://example.com/revoke' },
     });
-    MCPTokenStorage.getTokensForRevocation.mockResolvedValue({
+    MCPTokenStorage.getTokens.mockResolvedValue({
       access_token: 'access-token',
       refresh_token: 'refresh-token',
     });
@@ -349,7 +349,7 @@ describe('updateUserPluginsController MCP OAuth cleanup', () => {
     await updateUserPluginsController(createRequest(), res);
 
     expect(res.status).toHaveBeenCalledWith(200);
-    expect(MCPTokenStorage.getTokensForRevocation).toHaveBeenCalledWith({
+    expect(MCPTokenStorage.getTokens).toHaveBeenCalledWith({
       userId: 'user-1',
       serverName: 'test-server',
       findToken: mockFindToken,
@@ -397,7 +397,7 @@ describe('updateUserPluginsController MCP OAuth cleanup', () => {
       clientInfo: { client_id: 'client-1', client_secret: 'secret-1' },
       clientMetadata: {},
     });
-    MCPTokenStorage.getTokensForRevocation.mockResolvedValue({
+    MCPTokenStorage.getTokens.mockResolvedValue({
       access_token: 'access-token',
     });
     MCPOAuthHandler.revokeOAuthToken.mockResolvedValue();
@@ -429,7 +429,7 @@ describe('updateUserPluginsController MCP OAuth cleanup', () => {
       clientInfo: { client_id: 'client-1', client_secret: 'secret-1' },
       clientMetadata: {},
     });
-    MCPTokenStorage.getTokensForRevocation.mockResolvedValue({
+    MCPTokenStorage.getTokens.mockResolvedValue({
       refresh_token: 'refresh-token',
     });
     MCPOAuthHandler.revokeOAuthToken.mockResolvedValue();

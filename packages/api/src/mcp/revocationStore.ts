@@ -3,7 +3,11 @@ import mongoose from 'mongoose';
 import { decryptV2, encryptV2 } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
 import type { MCPOAuthHandler, MCPOAuthTokens } from './oauth';
-import { governanceMCPOAuthConnectionScope, governanceMCPOAuthScope } from '~/governance/oauth';
+import {
+  governanceMCPOAuthConnectionScope,
+  governanceMCPOAuthScopeOwner,
+  governanceMCPOAuthScope,
+} from '~/governance/oauth';
 
 export interface MCPRevocationCredentials {
   tokens: Pick<Partial<MCPOAuthTokens>, 'access_token' | 'refresh_token'>;
@@ -23,15 +27,27 @@ function pendingRevocations() {
   return db.collection<PendingRevocation>('governance_mcp_pending_revocations');
 }
 
-export async function hasPendingMCPRevocation(
+export async function getPendingMCPRevocationOwners(
   connectionId: string,
   session: ClientSession,
-): Promise<boolean> {
-  return (
-    (await pendingRevocations().findOne(
-      { scope: governanceMCPOAuthConnectionScope(connectionId) },
-      { session, projection: { _id: 1 } },
-    )) != null
+): Promise<string[]> {
+  const scopes = await pendingRevocations().distinct(
+    'scope',
+    { scope: governanceMCPOAuthConnectionScope(connectionId) },
+    { session },
+  );
+  return scopes.map(governanceMCPOAuthScopeOwner);
+}
+
+export async function discardPendingMCPRevocations(
+  connectionId: string,
+  owners: string[],
+  session: ClientSession,
+): Promise<void> {
+  if (!owners.length) return;
+  await pendingRevocations().deleteMany(
+    { scope: { $in: owners.map((owner) => governanceMCPOAuthScope(owner, connectionId)) } },
+    { session },
   );
 }
 

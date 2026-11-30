@@ -408,6 +408,7 @@ it('retries provider revocation without restoring the locally disconnected token
     url: 'https://mcp.example/server',
     dbId: connectionId,
     requiresOAuth: true,
+    oauth: { revocation_endpoint: 'https://identity.example/revoke' },
   };
   const binding = getGovernanceMCPOAuthBinding(config)!;
   const revokeOAuthToken = jest

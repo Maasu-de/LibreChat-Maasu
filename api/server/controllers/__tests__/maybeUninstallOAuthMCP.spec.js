@@ -1,4 +1,5 @@
 const mockGetTokensForRevocation = jest.fn();
+const mockGetTokens = jest.fn();
 const mockDeleteUserTokens = jest.fn();
 const mockGetClientInfoAndMetadata = jest.fn();
 const mockRevokeOAuthToken = jest.fn();
@@ -50,8 +51,7 @@ jest.mock('@librechat/api', () => {
       },
     },
     MCPTokenStorage: {
-      getTokens: (...args) =>
-        jest.requireActual('@librechat/api').MCPTokenStorage.getTokens(...args),
+      getTokens: (...args) => mockGetTokens(...args),
       getTokensForRevocation: (...args) => mockGetTokensForRevocation(...args),
       getClientInfoAndMetadata: (...args) => mockGetClientInfoAndMetadata(...args),
       deleteUserTokens: (...args) => mockDeleteUserTokens(...args),
@@ -173,6 +173,8 @@ function setupOAuthServerFound() {
 describe('maybeUninstallOAuthMCP', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockGetTokens.mockReset();
+    mockGetTokensForRevocation.mockReset();
     mockGetTenantId.mockReturnValue(undefined);
     mockGetGovernanceMCPOAuthBinding.mockReturnValue(undefined);
   });
@@ -181,7 +183,7 @@ describe('maybeUninstallOAuthMCP', () => {
     'returns provider HTTP %s separately after local deletion',
     async (status) => {
       setupOAuthServerFound();
-      mockGetTokensForRevocation.mockResolvedValue({
+      mockGetTokens.mockResolvedValue({
         access_token: 'private-access',
         refresh_token: 'private-refresh',
       });
@@ -210,7 +212,7 @@ describe('maybeUninstallOAuthMCP', () => {
     setupOAuthServerFound();
     const binding = 'current-connection-binding';
     mockGetGovernanceMCPOAuthBinding.mockReturnValue(binding);
-    mockGetTokensForRevocation.mockResolvedValue({
+    mockGetTokens.mockResolvedValue({
       access_token: 'access',
       refresh_token: 'refresh',
     });
@@ -224,7 +226,7 @@ describe('maybeUninstallOAuthMCP', () => {
     expect(mockGetClientInfoAndMetadata).toHaveBeenCalledWith(
       expect.objectContaining({ userId, serverName, binding }),
     );
-    expect(mockGetTokensForRevocation).toHaveBeenCalledWith(
+    expect(mockGetTokens).toHaveBeenCalledWith(
       expect.objectContaining({ userId, serverName, binding }),
     );
     expect(mockDeleteUserTokens).toHaveBeenCalledWith(
@@ -241,10 +243,10 @@ describe('maybeUninstallOAuthMCP', () => {
   });
 
   test.each([false, true])(
-    'commits governed local revocation before provider calls; commit failure: %s',
+    'commits local revocation before provider calls when a transaction is supplied; commit failure: %s',
     async (failCommit) => {
       setupOAuthServerFound();
-      mockGetTokensForRevocation.mockResolvedValue({
+      mockGetTokens.mockResolvedValue({
         access_token: 'access',
         refresh_token: 'refresh',
       });
@@ -351,7 +353,7 @@ describe('maybeUninstallOAuthMCP', () => {
     const previous = process.env.GOVERNANCE_PILOT_ENABLED;
     process.env.GOVERNANCE_PILOT_ENABLED = 'false';
     setupOAuthServerFound();
-    mockGetTokensForRevocation.mockResolvedValue({ access_token: 'cached-access-token' });
+    mockGetTokens.mockResolvedValue({ access_token: 'cached-access-token' });
     mockDeleteUserTokens.mockResolvedValue(undefined);
     mockDeleteFlow.mockResolvedValue(false);
     mockRevokeOAuthToken.mockRejectedValue(new Error('provider unavailable'));
@@ -375,7 +377,7 @@ describe('maybeUninstallOAuthMCP', () => {
     await maybeUninstallOAuthMCP(userId, 'plugin_google_calendar', appConfig);
 
     expect(mockGetServerConfig).not.toHaveBeenCalled();
-    expect(mockGetTokensForRevocation).not.toHaveBeenCalled();
+    expect(mockGetTokens).not.toHaveBeenCalled();
     expect(mockDeleteUserTokens).not.toHaveBeenCalled();
     expect(mockDeleteFlow).not.toHaveBeenCalled();
   });
@@ -387,7 +389,7 @@ describe('maybeUninstallOAuthMCP', () => {
     await maybeUninstallOAuthMCP(userId, pluginKey, appConfig);
 
     expect(mockGetClientInfoAndMetadata).not.toHaveBeenCalled();
-    expect(mockGetTokensForRevocation).not.toHaveBeenCalled();
+    expect(mockGetTokens).not.toHaveBeenCalled();
     expect(mockDeleteUserTokens).toHaveBeenCalledTimes(1);
     expect(mockDeleteUserTokens.mock.calls[0][0]).toMatchObject({ userId, serverName });
     expect(mockDeleteFlow).toHaveBeenCalledTimes(2);
@@ -399,7 +401,7 @@ describe('maybeUninstallOAuthMCP', () => {
 
     await maybeUninstallOAuthMCP(userId, pluginKey, appConfig);
 
-    expect(mockGetTokensForRevocation).not.toHaveBeenCalled();
+    expect(mockGetTokens).not.toHaveBeenCalled();
     expect(mockDeleteUserTokens).toHaveBeenCalledTimes(1);
     expect(mockDeleteUserTokens.mock.calls[0][0]).toMatchObject({ userId, serverName });
     expect(mockDeleteFlow).toHaveBeenCalledTimes(2);
@@ -413,7 +415,7 @@ describe('maybeUninstallOAuthMCP', () => {
 
     await maybeUninstallOAuthMCP(userId, pluginKey, appConfig);
 
-    expect(mockGetTokensForRevocation).not.toHaveBeenCalled();
+    expect(mockGetTokens).not.toHaveBeenCalled();
     expect(mockDeleteUserTokens).toHaveBeenCalledTimes(1);
     expect(mockDeleteUserTokens.mock.calls[0][0]).toMatchObject({ userId, serverName });
     expect(mockDeleteFlow).toHaveBeenCalledTimes(2);
@@ -439,7 +441,7 @@ describe('maybeUninstallOAuthMCP', () => {
 
   test('revokes both tokens and runs cleanup on happy path', async () => {
     setupOAuthServerFound();
-    mockGetTokensForRevocation.mockResolvedValue({
+    mockGetTokens.mockResolvedValue({
       access_token: 'access-abc',
       refresh_token: 'refresh-xyz',
     });
@@ -465,7 +467,7 @@ describe('maybeUninstallOAuthMCP', () => {
 
   test('skips revocation but still runs cleanup when token retrieval fails', async () => {
     setupOAuthServerFound();
-    mockGetTokensForRevocation.mockRejectedValue(new Error('missing'));
+    mockGetTokens.mockRejectedValue(new Error('missing'));
     mockDeleteUserTokens.mockResolvedValue(undefined);
     mockDeleteFlow.mockResolvedValue(undefined);
 
@@ -484,7 +486,7 @@ describe('maybeUninstallOAuthMCP', () => {
 
   test('skips revocation, logs warn, and still runs cleanup on unexpected token-retrieval error', async () => {
     setupOAuthServerFound();
-    mockGetTokensForRevocation.mockRejectedValue(new Error('boom: unreachable'));
+    mockGetTokens.mockRejectedValue(new Error('boom: unreachable'));
     mockDeleteUserTokens.mockResolvedValue(undefined);
     mockDeleteFlow.mockResolvedValue(undefined);
 
@@ -503,7 +505,7 @@ describe('maybeUninstallOAuthMCP', () => {
 
   test('continues cleanup when only one token type is present', async () => {
     setupOAuthServerFound();
-    mockGetTokensForRevocation.mockResolvedValue({ access_token: 'only-access' });
+    mockGetTokens.mockResolvedValue({ access_token: 'only-access' });
     mockRevokeOAuthToken.mockResolvedValue(undefined);
     mockDeleteUserTokens.mockResolvedValue(undefined);
     mockDeleteFlow.mockResolvedValue(undefined);
@@ -518,7 +520,7 @@ describe('maybeUninstallOAuthMCP', () => {
 
   test('still runs cleanup even when both revocation calls fail', async () => {
     setupOAuthServerFound();
-    mockGetTokensForRevocation.mockResolvedValue({
+    mockGetTokens.mockResolvedValue({
       access_token: 'a',
       refresh_token: 'r',
     });
@@ -565,7 +567,7 @@ describe('maybeUninstallOAuthMCP', () => {
       { access: 'expired', governed: false },
       { access: 'missing', governed: false },
     ])(
-      'revokes a stored refresh token with $access access in governed mode $governed',
+      'preserves the mode-specific revocation behavior with $access access in governed mode $governed',
       async ({ access, governed }) => {
         const previous = process.env.GOVERNANCE_PILOT_ENABLED;
         process.env.GOVERNANCE_PILOT_ENABLED = String(governed);
@@ -621,6 +623,7 @@ describe('maybeUninstallOAuthMCP', () => {
             mockGetTokensForRevocation.mockImplementation((args) =>
               MCPTokenStorage.getTokensForRevocation(args),
             );
+            mockGetTokens.mockImplementation((args) => MCPTokenStorage.getTokens(args));
             mockDeleteUserTokens.mockImplementation((args) =>
               MCPTokenStorage.deleteUserTokens(args),
             );
@@ -640,23 +643,33 @@ describe('maybeUninstallOAuthMCP', () => {
 
             await expect(
               maybeUninstallOAuthMCP(actorId, pluginKey, appConfig, governed ? commit : undefined),
-            ).resolves.toEqual({ outcome: 'success' });
+            ).resolves.toEqual(
+              governed
+                ? { outcome: 'success' }
+                : { outcome: 'failure', reason: 'tokens_unavailable' },
+            );
 
-            expect(mockRevokeOAuthToken).toHaveBeenCalledWith(
-              serverName,
-              `refresh-${actorId}-${binding}`,
-              'refresh',
-              expect.objectContaining({ clientId: clientInfo.client_id }),
-              serverConfig.oauth_headers,
-              undefined,
-              undefined,
-            );
-            expect(mockRevokeOAuthToken).toHaveBeenCalledTimes(access === 'expired' ? 2 : 1);
-            expect(read).not.toHaveBeenCalled();
-            expect(refresh).not.toHaveBeenCalled();
-            expect(mockGetTokensForRevocation.mock.invocationCallOrder[0]).toBeLessThan(
-              mockDeleteUserTokens.mock.invocationCallOrder[0],
-            );
+            if (governed) {
+              expect(mockRevokeOAuthToken).toHaveBeenCalledWith(
+                serverName,
+                `refresh-${actorId}-${binding}`,
+                'refresh',
+                expect.objectContaining({ clientId: clientInfo.client_id }),
+                serverConfig.oauth_headers,
+                undefined,
+                undefined,
+              );
+              expect(mockRevokeOAuthToken).toHaveBeenCalledTimes(access === 'expired' ? 2 : 1);
+              expect(read).not.toHaveBeenCalled();
+              expect(refresh).not.toHaveBeenCalled();
+              expect(mockGetTokensForRevocation.mock.invocationCallOrder[0]).toBeLessThan(
+                mockDeleteUserTokens.mock.invocationCallOrder[0],
+              );
+            } else {
+              expect(mockRevokeOAuthToken).not.toHaveBeenCalled();
+              expect(mockGetTokensForRevocation).not.toHaveBeenCalled();
+              expect(read).toHaveBeenCalledTimes(1);
+            }
             expect(commit).toHaveBeenCalledTimes(governed ? 1 : 0);
             expect(
               await models.Token.countDocuments({

@@ -14,6 +14,7 @@ let mockServers: MCPServersListResponse;
 const mockShowToast = jest.fn();
 const mockReinitialize = jest.fn();
 const mockGetOAuthStatus = jest.fn();
+const mockRevokeMCPOAuth = jest.fn();
 
 jest.mock('librechat-data-provider', () => {
   const original = jest.requireActual('librechat-data-provider');
@@ -22,6 +23,7 @@ jest.mock('librechat-data-provider', () => {
     dataService: {
       ...original.dataService,
       getMCPOAuthStatus: (...args: unknown[]) => mockGetOAuthStatus(...args),
+      revokeMCPOAuth: (...args: unknown[]) => mockRevokeMCPOAuth(...args),
     },
   };
 });
@@ -158,6 +160,31 @@ describe('governed MCP management isolation', () => {
       );
     },
   );
+});
+
+it('reports that OAuth was disconnected locally when the provider has no revocation endpoint', async () => {
+  mockStartupConfig = { governancePilotEnabled: true };
+  mockRevokeMCPOAuth.mockResolvedValueOnce({
+    success: false,
+    local_disconnection: { outcome: 'success' },
+    provider_revocation: { outcome: 'failure', reason: 'not_attempted' },
+  });
+  const queryClient = new QueryClient();
+  const { result, unmount } = renderHook(() => useMCPServerManager(), {
+    wrapper: wrapper(true, queryClient),
+  });
+
+  await act(async () => {
+    result.current.revokeOAuthForServer('remote');
+  });
+
+  expect(mockRevokeMCPOAuth).toHaveBeenCalledWith('remote');
+  expect(mockShowToast).toHaveBeenCalledWith({
+    message: 'com_ui_mcp_disconnected_no_revocation_endpoint',
+    status: 'error',
+  });
+  unmount();
+  queryClient.clear();
 });
 
 describe('OAuth authorization completion polling', () => {
