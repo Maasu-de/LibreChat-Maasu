@@ -11,8 +11,37 @@ export default function MCPConnections({ embedded = false }: { embedded?: boolea
   const localize = useLocalize();
   const { isAuthenticated, user } = useAuthContext();
   const { data: startupConfig, isError: startupUnavailable } = useGetStartupConfig();
+  const role = user?.role;
+  const administrator = role === SystemRoles.GOVERNANCE_ADMIN;
+  const hasStartupConfig = startupConfig != null;
   const governed = startupConfig?.governancePilotEnabled === true;
   useGatewaySessionWatch(isAuthenticated);
+
+  useEffect(() => {
+    if (!embedded || !isAuthenticated || !role || !getMCPAdministrationHost()) {
+      return;
+    }
+    if (administrator && !hasStartupConfig && !startupUnavailable) {
+      return;
+    }
+    const status = !administrator
+      ? 'denied'
+      : governed && !startupUnavailable
+        ? 'ready'
+        : 'unavailable';
+    window.top?.postMessage(
+      { type: 'governance:mcp-connections:status', status },
+      window.location.origin,
+    );
+  }, [
+    embedded,
+    isAuthenticated,
+    role,
+    administrator,
+    hasStartupConfig,
+    governed,
+    startupUnavailable,
+  ]);
 
   useEffect(() => {
     if (!embedded || !governed) {
@@ -53,7 +82,7 @@ export default function MCPConnections({ embedded = false }: { embedded?: boolea
     );
   }
 
-  if (user?.role !== SystemRoles.GOVERNANCE_ADMIN) {
+  if (!administrator) {
     return <p role="alert">{localize('com_ui_mcp_admin_required')}</p>;
   }
   if (startupUnavailable) {

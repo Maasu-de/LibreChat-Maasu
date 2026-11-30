@@ -477,6 +477,7 @@ describe('MCP Routes', () => {
         expect(response.status).toBe(200);
         const { flowId, id } = response.body.oauthAttempt;
         expect(response.body).toMatchObject({
+          message: 'OAuth authorization required',
           oauthRequired: true,
           oauthUrl,
           oauthAttempt: { flowId: expect.any(String), id: expect.stringMatching(/^[a-f0-9]{64}$/) },
@@ -503,6 +504,51 @@ describe('MCP Routes', () => {
         expect(completed.body).toMatchObject({ completed: true, attemptId: id });
         const replaced = await request(app).get(path).expect(200);
         expect(replaced.body.attemptId).not.toBe(id);
+        expect(require('@librechat/api').queueGovernanceMCPAudit).not.toHaveBeenCalled();
+      });
+
+      it.each([false, true])(
+        'audits initialization as a failure without an OAuth prompt even when success is %s',
+        async (success) => {
+          mockRegistryInstance.getServerConfig.mockResolvedValue({
+            type: 'streamable-http',
+            url: 'https://mcp.test/server',
+            dbId: connectionId,
+            oauth: {},
+          });
+          require('~/server/services/Tools/mcp').reinitMCPServer.mockResolvedValue({
+            success,
+            oauthRequired: true,
+            oauthUrl: null,
+          });
+
+          const response = await request(app).post('/api/mcp/server/reinitialize').expect(200);
+          expect(response.body).toMatchObject({ success: false, oauthRequired: true });
+          expect(response.body.oauthAttempt).toBeUndefined();
+          expect(require('@librechat/api').queueGovernanceMCPAudit).toHaveBeenCalledWith(
+            expect.objectContaining({ user: actor }),
+            'mcp.inspected',
+            connectionId,
+            'failure',
+          );
+        },
+      );
+
+      it('audits an invalid OAuth prompt as a failure without returning it', async () => {
+        mockRegistryInstance.getServerConfig.mockResolvedValue({
+          type: 'streamable-http',
+          url: 'https://mcp.test/server',
+          dbId: connectionId,
+          oauth: {},
+        });
+        require('~/server/services/Tools/mcp').reinitMCPServer.mockResolvedValue({
+          success: true,
+          oauthRequired: true,
+          oauthUrl: 'https://provider.test/authorize',
+        });
+
+        const response = await request(app).post('/api/mcp/server/reinitialize').expect(500);
+        expect(response.body.oauthUrl).toBeUndefined();
         expect(require('@librechat/api').queueGovernanceMCPAudit).toHaveBeenCalledWith(
           expect.objectContaining({ user: actor }),
           'mcp.inspected',

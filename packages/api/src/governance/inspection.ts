@@ -60,27 +60,38 @@ export function createGovernanceMCPReinitialization(
         return;
       }
       const { success, oauthRequired, oauthUrl } = result;
-      await deps.queueAudit(
-        request,
-        'mcp.inspected',
-        config.dbId,
-        success && !oauthRequired ? 'success' : 'failure',
-      );
+      const inspected = success && !oauthRequired;
       let oauthAttempt: MCPOAuthAttempt | undefined;
-      if (oauthRequired && oauthUrl) {
-        const authorizationUrl = new URL(oauthUrl);
-        if (!['http:', 'https:'].includes(authorizationUrl.protocol)) {
-          throw new Error('Invalid MCP authorization URL');
+      if (success && oauthRequired && oauthUrl) {
+        try {
+          const authorizationUrl = new URL(oauthUrl);
+          if (!['http:', 'https:'].includes(authorizationUrl.protocol)) {
+            throw new Error('Invalid MCP authorization URL');
+          }
+          const id = getGovernanceMCPOAuthAttemptId(authorizationUrl.searchParams.get('state'));
+          if (!id) throw new Error('MCP OAuth attempt is missing state');
+          const flowId = await deps.getFlowId(user.id, serverName);
+          bindGovernanceMCPOAuthBrowser(req, res, flowId);
+          oauthAttempt = { flowId, id };
+        } catch (error) {
+          await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+          throw error;
         }
-        const id = getGovernanceMCPOAuthAttemptId(authorizationUrl.searchParams.get('state'));
-        if (!id) throw new Error('MCP OAuth attempt is missing state');
-        const flowId = await deps.getFlowId(user.id, serverName);
-        bindGovernanceMCPOAuthBrowser(req, res, flowId);
-        oauthAttempt = { flowId, id };
+      } else {
+        await deps.queueAudit(
+          request,
+          'mcp.inspected',
+          config.dbId,
+          inspected ? 'success' : 'failure',
+        );
       }
       res.json({
-        success,
-        message: success ? 'Connection inspected' : 'Connection inspection failed',
+        success: inspected || oauthAttempt != null,
+        message: oauthAttempt
+          ? 'OAuth authorization required'
+          : inspected
+            ? 'Connection inspected'
+            : 'Connection inspection failed',
         oauthUrl,
         serverName,
         oauthRequired,

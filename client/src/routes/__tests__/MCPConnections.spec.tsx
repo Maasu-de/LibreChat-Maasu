@@ -8,6 +8,8 @@ import MCPConnections from '../MCPConnections';
 let mockRole: string = SystemRoles.GOVERNANCE_ADMIN;
 let mockAuthenticated = true;
 let mockGoverned = true;
+let mockStartupConfigLoaded = true;
+let mockStartupUnavailable = false;
 jest.mock('librechat-data-provider', () => ({
   ...jest.requireActual('librechat-data-provider'),
   getMCPAdministrationHost: jest.fn(() => null),
@@ -20,7 +22,10 @@ jest.mock('~/hooks', () => ({
 
 jest.mock('~/data-provider', () => ({
   useGatewaySessionWatch: jest.fn(),
-  useGetStartupConfig: () => ({ data: { governancePilotEnabled: mockGoverned }, isError: false }),
+  useGetStartupConfig: () => ({
+    data: mockStartupConfigLoaded ? { governancePilotEnabled: mockGoverned } : undefined,
+    isError: mockStartupUnavailable,
+  }),
 }));
 
 jest.mock('~/components/SidePanel/MCPBuilder/MCPBuilderPanel', () => ({
@@ -28,10 +33,24 @@ jest.mock('~/components/SidePanel/MCPBuilder/MCPBuilderPanel', () => ({
   default: () => <div data-testid="mcp-management" />,
 }));
 
+function mockEmbeddedHost() {
+  jest.mocked(getMCPAdministrationHost).mockReturnValue({
+    location: {
+      origin: window.location.origin,
+      pathname: '/admin/mcp-connections',
+      assign: jest.fn(),
+    },
+    document: { dispatchEvent: jest.fn() },
+    top: null,
+  });
+}
+
 describe('standalone MCP administration', () => {
   beforeEach(() => {
     mockAuthenticated = true;
     mockGoverned = true;
+    mockStartupConfigLoaded = true;
+    mockStartupUnavailable = false;
     localStorage.clear();
     jest.mocked(getMCPAdministrationHost).mockReturnValue(null);
     mockRole = SystemRoles.GOVERNANCE_ADMIN;
@@ -39,6 +58,7 @@ describe('standalone MCP administration', () => {
 
   afterEach(() => {
     document.cookie = 'aimo-theme=; Path=/; Max-Age=0';
+    jest.restoreAllMocks();
   });
 
   it('shows management in a standalone view for the OIDC governance role', () => {
@@ -48,19 +68,60 @@ describe('standalone MCP administration', () => {
   });
 
   it('fits the Gateway shell without duplicating its heading', () => {
-    jest.mocked(getMCPAdministrationHost).mockReturnValue({
-      location: {
-        origin: window.location.origin,
-        pathname: '/chat/governance/mcp',
-        assign: jest.fn(),
-      },
-      document: { dispatchEvent: jest.fn() },
-      top: null,
-    });
+    mockEmbeddedHost();
     render(<MCPConnections embedded />);
     expect(screen.getByTestId('mcp-management')).toBeInTheDocument();
     expect(screen.queryByRole('heading')).not.toBeInTheDocument();
     expect(screen.getByRole('main')).not.toHaveClass('min-h-screen');
+  });
+
+  it('signals readiness only once the embedded administrator view can render', () => {
+    mockEmbeddedHost();
+    const postMessage = jest.spyOn(window, 'postMessage').mockImplementation(() => {});
+    mockAuthenticated = false;
+    mockStartupConfigLoaded = false;
+    const { rerender } = render(<MCPConnections embedded />);
+    expect(postMessage).not.toHaveBeenCalled();
+    mockAuthenticated = true;
+    rerender(<MCPConnections embedded />);
+    expect(postMessage).not.toHaveBeenCalled();
+    mockStartupConfigLoaded = true;
+    rerender(<MCPConnections embedded />);
+    expect(screen.getByTestId('mcp-management')).toBeInTheDocument();
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: 'governance:mcp-connections:status', status: 'ready' },
+      window.location.origin,
+    );
+  });
+
+  it.each([
+    [SystemRoles.USER, false, 'denied'],
+    [SystemRoles.GOVERNANCE_ADMIN, true, 'unavailable'],
+  ] as const)(
+    'reports the embedded status for %s with startup failure %s',
+    (role, error, status) => {
+      mockEmbeddedHost();
+      mockRole = role;
+      mockStartupConfigLoaded = false;
+      mockStartupUnavailable = error;
+      const postMessage = jest.spyOn(window, 'postMessage').mockImplementation(() => {});
+      render(<MCPConnections embedded />);
+      expect(screen.queryByTestId('mcp-management')).not.toBeInTheDocument();
+      expect(postMessage).toHaveBeenCalledWith(
+        { type: 'governance:mcp-connections:status', status },
+        window.location.origin,
+      );
+    },
+  );
+
+  it('does not send a status for standalone or unrecognized embeds', () => {
+    const postMessage = jest.spyOn(window, 'postMessage').mockImplementation(() => {});
+    mockEmbeddedHost();
+    const { rerender } = render(<MCPConnections />);
+    expect(postMessage).not.toHaveBeenCalled();
+    jest.mocked(getMCPAdministrationHost).mockReturnValue(null);
+    rerender(<MCPConnections embedded />);
+    expect(postMessage).not.toHaveBeenCalled();
   });
 
   it('forwards the Gateway sidebar shortcut in an embed', () => {
