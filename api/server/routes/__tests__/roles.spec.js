@@ -49,6 +49,42 @@ beforeEach(() => {
 });
 
 describe('GET /api/roles/:roleName — isOwnRole authorization', () => {
+  it.each([
+    [SystemRoles.GOVERNANCE_ADMIN, 'openid', true],
+    [SystemRoles.GOVERNANCE_ADMIN, 'local', false],
+    [SystemRoles.ADMIN, 'openid', false],
+    [SystemRoles.USER, 'openid', false],
+  ])(
+    'returns effective MCP permissions for %s using %s without mutating the role',
+    async (role, provider, allowed) => {
+      const pilot = jest.replaceProperty(process, 'env', {
+        ...process.env,
+        GOVERNANCE_PILOT_ENABLED: 'true',
+      });
+      const storedRole = structuredClone(roleDefaults[role]);
+      const ordinaryPermissions = { ...storedRole.permissions.MCP_SERVERS };
+      mockGetRoleByName.mockResolvedValue(storedRole);
+      const app = createApp({ id: 'u1', role, provider });
+      try {
+        const governed = await request(app).get(`/api/roles/${role}`).expect(200);
+        expect(governed.body.permissions.MCP_SERVERS).toEqual({
+          USE: allowed,
+          CREATE: allowed,
+          SHARE: false,
+          SHARE_PUBLIC: false,
+          CONFIGURE_OBO: false,
+        });
+        expect(storedRole.permissions.MCP_SERVERS).toEqual(ordinaryPermissions);
+
+        process.env.GOVERNANCE_PILOT_ENABLED = 'false';
+        const ordinary = await request(app).get(`/api/roles/${role}`).expect(200);
+        expect(ordinary.body.permissions.MCP_SERVERS).toEqual(ordinaryPermissions);
+      } finally {
+        pilot.restore();
+      }
+    },
+  );
+
   it('allows a custom role user to fetch their own role', async () => {
     mockGetRoleByName.mockResolvedValue(staffRole);
     const app = createApp({ id: 'u1', role: 'STAFF' });

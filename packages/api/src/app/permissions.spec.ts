@@ -14,84 +14,50 @@ describe('updateInterfacePermissions - permissions', () => {
     mockGetRoleByName.mockResolvedValue(null);
   });
 
-  it('removes the persisted MCP creation grant when leaving governed mode', async () => {
-    const previous = process.env.GOVERNANCE_PILOT_ENABLED;
-    process.env.GOVERNANCE_PILOT_ENABLED = 'false';
-    try {
-      expect(
-        roleDefaults[SystemRoles.GOVERNANCE_ADMIN].permissions[PermissionTypes.MCP_SERVERS][
-          Permissions.CREATE
-        ],
-      ).toBe(false);
-      const config = {};
-      const interfaceConfig = await loadDefaultInterface({
-        config,
-        configDefaults: { interface: {} } as TConfigDefaults,
-      });
-      mockGetRoleByName.mockImplementation(async (name) => ({
-        name,
-        permissions: {
-          [PermissionTypes.MCP_SERVERS]: { [Permissions.USE]: true, [Permissions.CREATE]: true },
-        },
-      }));
-      await updateInterfacePermissions({
-        appConfig: { config, interfaceConfig } as AppConfig,
-        getRoleByName: mockGetRoleByName,
-        updateAccessPermissions: mockUpdateAccessPermissions,
-      });
-      expect(mockUpdateAccessPermissions).toHaveBeenCalledWith(
-        SystemRoles.GOVERNANCE_ADMIN,
-        expect.objectContaining({
-          [PermissionTypes.MCP_SERVERS]: expect.objectContaining({ [Permissions.CREATE]: false }),
-        }),
-        expect.anything(),
-      );
-    } finally {
-      if (previous === undefined) delete process.env.GOVERNANCE_PILOT_ENABLED;
-      else process.env.GOVERNANCE_PILOT_ENABLED = previous;
-    }
-  });
-
-  it('migrates MCP management permissions only to the governed administrator', async () => {
-    const previous = process.env.GOVERNANCE_PILOT_ENABLED;
-    process.env.GOVERNANCE_PILOT_ENABLED = 'true';
-    const config = {
-      interface: { mcpServers: { use: false, create: false, share: true, public: true } },
-    };
-    const interfaceConfig = await loadDefaultInterface({
-      config,
-      configDefaults: { interface: {} } as TConfigDefaults,
+  it('preserves stored role permissions when switching into and out of governed mode', async () => {
+    const pilot = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      GOVERNANCE_PILOT_ENABLED: 'true',
     });
-    mockGetRoleByName.mockImplementation(async (name) => ({
+    const original = Object.fromEntries(
+      Object.entries(roleDefaults).map(([name, role]) => [
+        name,
+        { ...role.permissions[PermissionTypes.MCP_SERVERS] },
+      ]),
+    );
+    const stored = structuredClone(original);
+    mockGetRoleByName.mockImplementation(async (name: string) => ({
       name,
-      permissions: {
-        [PermissionTypes.MCP_SERVERS]: { [Permissions.USE]: true, [Permissions.CREATE]: true },
-      },
+      permissions: { [PermissionTypes.MCP_SERVERS]: stored[name] },
     }));
     try {
-      await updateInterfacePermissions({
-        appConfig: { config, interfaceConfig } as AppConfig,
-        getRoleByName: mockGetRoleByName,
-        updateAccessPermissions: mockUpdateAccessPermissions,
-      });
-      for (const role of [SystemRoles.USER, SystemRoles.ADMIN, SystemRoles.GOVERNANCE_ADMIN]) {
-        expect(mockUpdateAccessPermissions).toHaveBeenCalledWith(
-          role,
-          expect.objectContaining({
-            [PermissionTypes.MCP_SERVERS]: {
-              [Permissions.USE]: role === SystemRoles.GOVERNANCE_ADMIN,
-              [Permissions.CREATE]: role === SystemRoles.GOVERNANCE_ADMIN,
-              [Permissions.SHARE]: false,
-              [Permissions.SHARE_PUBLIC]: false,
-              [Permissions.CONFIGURE_OBO]: false,
-            },
-          }),
-          expect.anything(),
-        );
+      for (const governed of [true, false]) {
+        process.env.GOVERNANCE_PILOT_ENABLED = String(governed);
+        // The governed deployment supplies a restrictive interface config. It must
+        // not replace grants that should still apply to the ordinary deployment.
+        const config = governed
+          ? {
+              interface: { mcpServers: { use: false, create: false, share: false, public: false } },
+            }
+          : {};
+        const interfaceConfig = await loadDefaultInterface({
+          config,
+          configDefaults: { interface: {} } as TConfigDefaults,
+        });
+        mockUpdateAccessPermissions.mockClear();
+        await updateInterfacePermissions({
+          appConfig: { config, interfaceConfig } as AppConfig,
+          getRoleByName: mockGetRoleByName,
+          updateAccessPermissions: mockUpdateAccessPermissions,
+        });
+        for (const [name, update] of mockUpdateAccessPermissions.mock.calls) {
+          const mcpPermissions = update[PermissionTypes.MCP_SERVERS];
+          if (mcpPermissions) stored[name] = { ...stored[name], ...mcpPermissions };
+        }
+        expect(stored).toEqual(original);
       }
     } finally {
-      if (previous === undefined) delete process.env.GOVERNANCE_PILOT_ENABLED;
-      else process.env.GOVERNANCE_PILOT_ENABLED = previous;
+      pilot.restore();
     }
   });
 

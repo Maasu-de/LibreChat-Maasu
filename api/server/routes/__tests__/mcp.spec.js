@@ -990,39 +990,19 @@ describe('MCP Routes', () => {
       },
     );
 
-    it.each([false, true])(
-      'validates the connection binding before replaying a stored authorization URL; stale: %s',
-      async (stale) => {
-        const connection = {
-          type: 'sse',
-          url: 'https://mcp.test/server',
-          dbId: '507f1f77bcf86cd799439011',
-        };
-        const binding = getGovernanceMCPOAuthBinding(connection);
-        require('~/config').getFlowStateManager.mockReturnValue({
-          getFlowState: jest.fn().mockResolvedValue({
-            status: 'PENDING',
-            createdAt: Date.now(),
-            metadata: {
-              binding,
-              userId: actor.id,
-              serverName: 'test-server',
-              authorizationUrl: 'https://identity.test/authorize',
-            },
-          }),
-        });
-        mockRegistryInstance.getServerConfig.mockResolvedValue({
-          ...connection,
-          ...(stale ? { url: 'https://replacement.test/server' } : {}),
-        });
+    it.each([
+      ['get', 'initiate'],
+      ['post', 'bind'],
+    ])(
+      'blocks the legacy %s OAuth %s route before consulting the registry',
+      async (method, path) => {
+        const { enforceGovernancePilot } = require('@librechat/api');
+        const guardedApp = express();
+        guardedApp.use('/api', enforceGovernancePilot);
+        guardedApp.use(app);
 
-        const response = await request(app)
-          .get('/api/mcp/test-server/oauth/initiate')
-          .query({ userId: actor.id, flowId: `bound:${binding}:${actor.id}:test-server` });
-
-        expect(response.status).toBe(stale ? 403 : 302);
-        if (stale) expect(response.headers.location).toBeUndefined();
-        else expect(response.headers.location).toBe('https://identity.test/authorize');
+        await request(guardedApp)[method](`/api/mcp/test-server/oauth/${path}`).expect(403);
+        expect(mockRegistryInstance.getServerConfig).not.toHaveBeenCalled();
       },
     );
   });

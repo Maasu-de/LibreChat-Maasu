@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { SystemCapabilities } from '@librechat/data-schemas';
-import type { SystemCapability } from '@librechat/data-schemas';
+import { Permissions } from 'librechat-data-provider';
+import type { IUser, SystemCapability } from '@librechat/data-schemas';
+import type { TMcpServersPermissions } from 'librechat-data-provider';
 import type { CapabilityUser, HasCapabilityFn } from '../middleware/capabilities';
 import type { ParsedServerConfig } from '~/mcp/types';
 import { GOVERNANCE_ADMIN_ROLE } from '../auth/administrator';
@@ -27,6 +29,23 @@ export async function getGovernanceGroupCapabilities(
 
 export function isGovernanceAdministrator(role?: string | null): boolean {
   return role === GOVERNANCE_ADMIN_ROLE;
+}
+
+/** Effective permissions for this session, never written to the stored role. */
+export function getGovernanceMCPPermissions(
+  user?: Pick<IUser, 'provider' | 'role'>,
+  roleName: string | undefined = user?.role,
+): TMcpServersPermissions | undefined {
+  if (!isGovernancePilotEnabled()) return;
+  const administrator =
+    user?.provider === 'openid' && user.role === roleName && isGovernanceAdministrator(roleName);
+  return {
+    [Permissions.USE]: administrator,
+    [Permissions.CREATE]: administrator,
+    [Permissions.SHARE]: false,
+    [Permissions.SHARE_PUBLIC]: false,
+    [Permissions.CONFIGURE_OBO]: false,
+  };
 }
 
 /** Includes only the session and lookup APIs required by the group editor. */

@@ -77,14 +77,14 @@ export function isGovernanceMCPApi(method: string, path: string): boolean {
     return (
       /^\/mcp\/servers(?:\/[^/]+(?:\/inspect)?)?$/.test(normalized) ||
       /^\/mcp\/connection\/status(?:\/[^/]+)?$/.test(normalized) ||
-      /^\/mcp\/[^/]+\/oauth\/(initiate|callback)$/.test(normalized) ||
+      /^\/mcp\/[^/]+\/oauth\/callback$/.test(normalized) ||
       /^\/mcp\/oauth\/status\/[^/]+$/.test(normalized)
     );
   }
   if (method === 'POST') {
     return (
       normalized === '/mcp/servers' ||
-      /^\/mcp\/[^/]+\/(reinitialize|oauth\/(bind|callback|revoke))$/.test(normalized) ||
+      /^\/mcp\/[^/]+\/(reinitialize|oauth\/(callback|revoke))$/.test(normalized) ||
       /^\/mcp\/oauth\/cancel\/[^/]+$/.test(normalized)
     );
   }

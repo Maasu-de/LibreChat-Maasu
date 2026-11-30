@@ -727,22 +727,8 @@ export async function updateInterfacePermissions({
     }
 
     if (isGovernancePilotEnabled()) {
-      permissionsToUpdate[PermissionTypes.MCP_SERVERS] = {
-        [Permissions.USE]: roleName === SystemRoles.GOVERNANCE_ADMIN,
-        [Permissions.CREATE]: roleName === SystemRoles.GOVERNANCE_ADMIN,
-        [Permissions.SHARE]: false,
-        [Permissions.SHARE_PUBLIC]: false,
-        [Permissions.CONFIGURE_OBO]: false,
-      };
-    } else if (roleName === SystemRoles.GOVERNANCE_ADMIN) {
-      // Governed startup persists CREATE. Restore the ordinary configuration when opting out.
-      const create = interfaceConfig?.mcpServers?.create ?? false;
-      if (existingPermissions?.[PermissionTypes.MCP_SERVERS]?.[Permissions.CREATE] !== create) {
-        permissionsToUpdate[PermissionTypes.MCP_SERVERS] = {
-          ...permissionsToUpdate[PermissionTypes.MCP_SERVERS],
-          [Permissions.CREATE]: create,
-        };
-      }
+      // Governed MCP permissions are session-specific and must not overwrite the stored role.
+      delete permissionsToUpdate[PermissionTypes.MCP_SERVERS];
     }
 
     // Update permissions if any need updating

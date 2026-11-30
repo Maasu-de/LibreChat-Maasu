@@ -117,17 +117,6 @@ export async function getMCPAuthorizationFlowId(
   return handler.generateFlowId(userId, serverName, getTenantId(), ...(binding ? [binding] : []));
 }
 
-export async function getMCPAuthorizationInitiationBinding(
-  userId: string,
-  serverName: string,
-  capturedBinding: string | undefined,
-  getServerConfig: MCPServersRegistry['getServerConfig'],
-): Promise<string | false | undefined> {
-  if (!isGovernancePilotEnabled()) return;
-  const binding = getGovernanceMCPOAuthBinding(await getServerConfig(serverName, userId));
-  return binding && capturedBinding === binding ? binding : false;
-}
-
 interface GovernanceMCPOAuthCompletionDependencies {
   findUser: AllMethods['findUser'];
   getServerConfig: MCPServersRegistry['getServerConfig'];

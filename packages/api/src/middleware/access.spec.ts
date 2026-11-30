@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import {
   Permissions,
   PermissionTypes,
+  SystemRoles,
   EModelEndpoint,
   EndpointURLs,
 } from 'librechat-data-provider';
@@ -53,6 +54,44 @@ describe('access middleware', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+  });
+
+  it('uses session-specific MCP grants in governed mode and ordinary role grants outside it', async () => {
+    const pilot = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      GOVERNANCE_PILOT_ENABLED: 'true',
+    });
+    const storedPermissions = {
+      [PermissionTypes.MCP_SERVERS]: {
+        [Permissions.USE]: true,
+        [Permissions.CREATE]: true,
+        [Permissions.SHARE]: true,
+      },
+    };
+    mockGetRoleByName.mockResolvedValue({ permissions: storedPermissions });
+    const params = {
+      permissionType: PermissionTypes.MCP_SERVERS,
+      permissions: [Permissions.USE, Permissions.CREATE],
+      getRoleByName: mockGetRoleByName,
+    };
+    const user = mockReq.user as IUser;
+    const administrator = { ...user, role: SystemRoles.GOVERNANCE_ADMIN, provider: 'openid' };
+    try {
+      await expect(checkAccess({ ...params, user: administrator })).resolves.toBe(true);
+      await expect(
+        checkAccess({ ...params, user: administrator, permissions: [Permissions.SHARE] }),
+      ).resolves.toBe(false);
+      for (const role of [SystemRoles.USER, SystemRoles.ADMIN, SystemRoles.GOVERNANCE_ADMIN]) {
+        await expect(checkAccess({ ...params, user: { ...user, role } })).resolves.toBe(false);
+      }
+      expect(mockGetRoleByName).not.toHaveBeenCalled();
+
+      process.env.GOVERNANCE_PILOT_ENABLED = 'false';
+      await expect(checkAccess({ ...params, user })).resolves.toBe(true);
+      expect(mockGetRoleByName).toHaveBeenCalledWith(user.role);
+    } finally {
+      pilot.restore();
+    }
   });
 
   describe('skipAgentCheck', () => {

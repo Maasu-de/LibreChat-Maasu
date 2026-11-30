@@ -79,6 +79,7 @@ export * from './governance/groups';
 export {
   getGovernanceGroupCapabilities,
   getGovernanceMCPOAuthBinding,
+  getGovernanceMCPPermissions,
 } from './governance/authorization';
 export { startGovernanceGroupAuditDelivery, replayGovernanceGroupAudit } from './governance/audit';
 export { createReviewEvent, createApprovalRetryEvent } from './governance/review';

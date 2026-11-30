@@ -58,8 +58,6 @@ describe('governed MCP administration boundary', () => {
     ['get', '/connection/status'],
     ['get', '/connection/status/remote'],
     ['post', '/remote/reinitialize'],
-    ['get', '/remote/oauth/initiate'],
-    ['post', '/remote/oauth/bind'],
     ['get', '/oauth/status/flow'],
     ['post', '/oauth/cancel/remote'],
     ['post', '/remote/oauth/revoke'],
@@ -76,8 +74,10 @@ describe('governed MCP administration boundary', () => {
     ['put', '/servers/remote'],
     ['post', '/servers/remote/inspect'],
     ['get', '/servers/remote/share'],
+    ['get', '/remote/oauth/initiate'],
+    ['post', '/remote/oauth/bind'],
   ] as const)(
-    'blocks execution, secret retrieval and sharing endpoint %s %s',
+    'blocks MCP endpoints outside the administrative flow: %s %s',
     async (method, path) => {
       await expect(request(app())[method](`/api/mcp${path}`)).resolves.toMatchObject({
         status: 403,

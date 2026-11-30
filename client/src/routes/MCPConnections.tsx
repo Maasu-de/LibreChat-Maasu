@@ -1,15 +1,15 @@
 import { useEffect } from 'react';
+import { Spinner } from '@librechat/client';
 import { apiBaseUrl, SystemRoles, getMCPAdministrationHost } from 'librechat-data-provider';
-import { useLocalize } from '~/hooks';
+import { useAuthContext, useLocalize } from '~/hooks';
 import { useGatewaySessionWatch, useGetStartupConfig } from '~/data-provider';
 import MCPBuilderPanel from '~/components/SidePanel/MCPBuilder/MCPBuilderPanel';
 import { MCPAdministrationContext } from '~/components/SidePanel/MCPBuilder/administration';
-import useAuthRedirect from './useAuthRedirect';
 import './MCPConnections.css';
 
 export default function MCPConnections({ embedded = false }: { embedded?: boolean }) {
   const localize = useLocalize();
-  const { isAuthenticated, user } = useAuthRedirect();
+  const { isAuthenticated, user } = useAuthContext();
   const { data: startupConfig, isError: startupUnavailable } = useGetStartupConfig();
   const governed = startupConfig?.governancePilotEnabled === true;
   useGatewaySessionWatch(isAuthenticated);
@@ -45,7 +45,12 @@ export default function MCPConnections({ embedded = false }: { embedded?: boolea
   }, [embedded, governed, isAuthenticated]);
 
   if (!isAuthenticated) {
-    return null;
+    return (
+      <div role="status" className="flex justify-center p-8">
+        <Spinner aria-hidden="true" className="size-6" />
+        <span className="sr-only">{localize('com_ui_loading')}</span>
+      </div>
+    );
   }
 
   if (user?.role !== SystemRoles.GOVERNANCE_ADMIN) {

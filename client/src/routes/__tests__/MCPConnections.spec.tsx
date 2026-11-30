@@ -13,12 +13,8 @@ jest.mock('librechat-data-provider', () => ({
   getMCPAdministrationHost: jest.fn(() => null),
 }));
 
-jest.mock('../useAuthRedirect', () => ({
-  __esModule: true,
-  default: () => ({ isAuthenticated: mockAuthenticated, user: { role: mockRole } }),
-}));
-
 jest.mock('~/hooks', () => ({
+  useAuthContext: () => ({ isAuthenticated: mockAuthenticated, user: { role: mockRole } }),
   useLocalize: () => (key: string) => key,
 }));
 
@@ -141,8 +137,19 @@ describe('standalone MCP administration', () => {
 
   it('waits for the authenticated LibreChat session', () => {
     mockAuthenticated = false;
-    render(<MCPConnections />);
-    expect(screen.queryByTestId('mcp-management')).not.toBeInTheDocument();
+    jest.useFakeTimers();
+    try {
+      const { rerender } = render(<MCPConnections embedded />);
+      act(() => jest.advanceTimersByTime(1100));
+      expect(screen.getByRole('status')).toHaveTextContent('com_ui_loading');
+      expect(screen.queryByTestId('mcp-management')).not.toBeInTheDocument();
+
+      mockAuthenticated = true;
+      rerender(<MCPConnections embedded />);
+      expect(screen.getByTestId('mcp-management')).toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('does not open the management view for a retained role outside governed mode', () => {

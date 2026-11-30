@@ -12,7 +12,6 @@ const {
   isGovernancePilotEnabled,
   createGovernanceMCPReinitialization,
   getMCPAuthorizationFlowId,
-  getMCPAuthorizationInitiationBinding,
   getGovernanceMCPOAuthAttemptId,
   requireGovernanceMCPAdministrator,
   queueGovernanceMCPAudit,
@@ -23,7 +22,6 @@ const {
   createGovernanceMCPOAuthFailureHandler,
   createGovernanceMCPOAuthCompletion,
   createGovernanceMCPOAuthCancellation,
-  bindGovernanceMCPOAuthBrowser,
   validateGovernanceMCPOAuthBrowser,
   showGovernanceMCPOAuthCallback,
   createSafeUser,
@@ -80,10 +78,6 @@ router.use((req, res, next) => {
 });
 
 const OAUTH_CSRF_COOKIE_PATH = '/api/mcp';
-const setMCPBrowserBinding = (req, res, flowId) =>
-  isGovernancePilotEnabled()
-    ? bindGovernanceMCPOAuthBrowser(req, res, flowId)
-    : setOAuthCsrfCookie(res, flowId, OAUTH_CSRF_COOKIE_PATH);
 const setMCPSession = (req, res, next) =>
   isGovernancePilotEnabled() ? next() : setOAuthSession(req, res, next);
 const failGovernanceMCPOAuth = createGovernanceMCPOAuthFailureHandler({
@@ -171,7 +165,7 @@ router.get('/tools', requireJwtAuth, checkMCPUsePermissions, async (req, res) =>
  * Initiate OAuth flow
  * This endpoint is called when the user clicks the auth link in the UI
  */
-router.get('/:serverName/oauth/initiate', requireJwtAuth, setMCPSession, async (req, res) => {
+router.get('/:serverName/oauth/initiate', requireJwtAuth, setOAuthSession, async (req, res) => {
   try {
     const { serverName } = req.params;
     const { userId, flowId } = req.query;
@@ -234,23 +228,13 @@ router.get('/:serverName/oauth/initiate', requireJwtAuth, setMCPSession, async (
       return res.status(400).json({ error: 'Invalid flow state' });
     }
 
-    const binding = await getMCPAuthorizationInitiationBinding(
-      user.id,
-      serverName,
-      flowState.metadata?.binding,
-      (...args) => getMCPServersRegistry().getServerConfig(...args),
-    );
-    if (binding === false) {
-      return res.status(400).json({ error: 'MCP connection authorization is no longer current' });
-    }
-
     if (typeof storedAuthorizationUrl === 'string' && storedAuthorizationUrl.length > 0) {
       logger.debug('[MCP OAuth] Reusing stored authorization URL', {
         serverName,
         userId,
         flowId,
       });
-      setMCPBrowserBinding(req, res, flowId);
+      setOAuthCsrfCookie(res, flowId, OAUTH_CSRF_COOKIE_PATH);
       return res.redirect(storedAuthorizationUrl);
     }
 
@@ -280,7 +264,6 @@ router.get('/:serverName/oauth/initiate', requireJwtAuth, setMCPSession, async (
       undefined,
       allowedAddresses,
       getTenantId(),
-      ...(binding ? [binding] : []),
     );
 
     logger.debug(
@@ -295,7 +278,7 @@ router.get('/:serverName/oauth/initiate', requireJwtAuth, setMCPSession, async (
     const metadataWithUrl = { ...flowMetadata, authorizationUrl, tenantId: getTenantId() };
     await flowManager.initFlow(oauthFlowId, 'mcp_oauth', metadataWithUrl);
     await MCPOAuthHandler.storeStateMapping(flowMetadata.state, oauthFlowId, flowManager);
-    setMCPBrowserBinding(req, res, oauthFlowId);
+    setOAuthCsrfCookie(res, oauthFlowId, OAUTH_CSRF_COOKIE_PATH);
     res.redirect(authorizationUrl);
   } catch (error) {
     logger.error(
@@ -695,7 +678,7 @@ router.get('/oauth/tokens/:flowId', requireJwtAuth, async (req, res) => {
  * (e.g. during chat via SSE). The frontend should call this before opening the OAuth URL
  * so the callback can verify the browser matches the flow initiator.
  */
-router.post('/:serverName/oauth/bind', requireJwtAuth, setMCPSession, async (req, res) => {
+router.post('/:serverName/oauth/bind', requireJwtAuth, setOAuthSession, async (req, res) => {
   try {
     const { serverName } = req.params;
     const user = req.user;
@@ -705,7 +688,7 @@ router.post('/:serverName/oauth/bind', requireJwtAuth, setMCPSession, async (req
     }
 
     const flowId = await getOAuthFlowId(user.id, serverName);
-    setMCPBrowserBinding(req, res, flowId);
+    setOAuthCsrfCookie(res, flowId, OAUTH_CSRF_COOKIE_PATH);
 
     res.json({ success: true });
   } catch (error) {
