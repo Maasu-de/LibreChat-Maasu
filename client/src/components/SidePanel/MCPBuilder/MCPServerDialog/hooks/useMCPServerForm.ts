@@ -259,6 +259,8 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
           errorMessage = localize('com_ui_mcp_api_key_reentry_required');
         } else if (axiosError.response?.data?.error === 'MCP_OAUTH_SECRET_REENTRY_REQUIRED') {
           errorMessage = localize('com_ui_mcp_oauth_secret_reentry_required');
+        } else if (axiosError.response?.data?.error === 'MCP_OAUTH_REVOCATION_REQUIRED') {
+          errorMessage = localize('com_ui_mcp_oauth_revocation_required');
         } else if (axiosError.response?.data?.error === 'MCP_INSPECTION_FAILED') {
           errorMessage = localize('com_ui_mcp_server_connection_failed');
         } else if (axiosError.response?.data?.error === 'MCP_DOMAIN_NOT_ALLOWED') {
@@ -304,8 +306,11 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
 
       if (error && typeof error === 'object' && 'response' in error) {
         const axiosError = error as { response?: { data?: { error?: string } } };
-        if (axiosError.response?.data?.error) {
-          errorMessage = axiosError.response.data.error;
+        const code = axiosError.response?.data?.error;
+        if (code === 'MCP_OAUTH_REVOCATION_REQUIRED') {
+          errorMessage = localize('com_ui_mcp_oauth_revocation_required');
+        } else if (code) {
+          errorMessage = code;
         }
       } else if (error instanceof Error) {
         errorMessage = error.message;

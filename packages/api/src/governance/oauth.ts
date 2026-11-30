@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { getTenantId } from '@librechat/data-schemas';
+import { escapeRegExp, getTenantId } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
 
 interface Authorization {
@@ -24,15 +24,38 @@ function authorizations() {
   return mongoose.connection.db.collection<Authorization>('governance_mcp_oauth_authorizations');
 }
 
-function authorizationId(userId: string, connectionId: string): string {
+export function governanceMCPOAuthScope(userId: string, connectionId: string): string {
   return JSON.stringify([getTenantId() ?? null, userId, connectionId]);
+}
+
+export function governanceMCPOAuthConnectionScope(connectionId: string): RegExp {
+  const tenant = JSON.stringify([getTenantId() ?? null]).slice(0, -1);
+  const connection = JSON.stringify([connectionId]).slice(1);
+  return new RegExp(`^${escapeRegExp(tenant)},.*,${escapeRegExp(connection)}$`);
+}
+
+export async function hasGovernanceMCPOAuthGrant(
+  connectionId: string,
+  binding: string,
+  session: ClientSession,
+): Promise<boolean> {
+  return (
+    (await authorizations().findOne(
+      {
+        _id: { $regex: governanceMCPOAuthConnectionScope(connectionId) },
+        authorized: true,
+        binding,
+      },
+      { session, projection: { _id: 1 } },
+    )) != null
+  );
 }
 
 export async function getGovernanceMCPOAuthGeneration(
   userId: string,
   connectionId: string,
 ): Promise<number> {
-  const _id = authorizationId(userId, connectionId);
+  const _id = governanceMCPOAuthScope(userId, connectionId);
   try {
     const authorization = await authorizations().findOneAndUpdate(
       { _id },
@@ -55,7 +78,7 @@ export async function isGovernanceMCPOAuthAuthorized(
   generation?: number,
 ): Promise<boolean> {
   const authorization = await authorizations().findOne({
-    _id: authorizationId(userId, connectionId),
+    _id: governanceMCPOAuthScope(userId, connectionId),
   });
   return (
     authorization?.authorized === true &&
@@ -70,7 +93,7 @@ export async function getGovernanceMCPOAuthAuthorizedGeneration(
   binding: string,
 ): Promise<number> {
   const authorization = await authorizations().findOne({
-    _id: authorizationId(userId, connectionId),
+    _id: governanceMCPOAuthScope(userId, connectionId),
     authorized: true,
     binding,
   });
@@ -89,7 +112,7 @@ export async function claimGovernanceMCPOAuthGeneration(
 ): Promise<void> {
   const result = await authorizations().updateOne(
     {
-      _id: authorizationId(userId, connectionId),
+      _id: governanceMCPOAuthScope(userId, connectionId),
       generation,
       ...(attemptId && {
         committedAttempt: { $ne: attemptId },
@@ -120,7 +143,7 @@ export async function cancelGovernanceMCPOAuthGeneration(
 ): Promise<boolean> {
   const result = await authorizations().updateOne(
     {
-      _id: authorizationId(userId, connectionId),
+      _id: governanceMCPOAuthScope(userId, connectionId),
       generation,
       committedAttempt: { $ne: attemptId },
       cancelledAttempt: { $ne: attemptId },
@@ -137,7 +160,7 @@ export async function advanceGovernanceMCPOAuthGeneration(
   session: ClientSession,
 ): Promise<void> {
   const result = await authorizations().updateOne(
-    { _id: authorizationId(userId, connectionId) },
+    { _id: governanceMCPOAuthScope(userId, connectionId) },
     { $inc: { generation: 1 }, $set: { authorized: false } },
     { session },
   );
@@ -158,7 +181,7 @@ export async function withGovernanceMCPOAuthGeneration(
       async () => {
         const result = await authorizations().updateOne(
           {
-            _id: authorizationId(userId, connectionId),
+            _id: governanceMCPOAuthScope(userId, connectionId),
             generation,
             ...(binding && { authorized: true, binding }),
           },

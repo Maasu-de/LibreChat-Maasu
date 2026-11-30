@@ -308,6 +308,20 @@ export class MCPServersRegistry {
     return base ? { ...candidate, source: base.source } : candidate;
   }
 
+  public lockGovernanceMCPOAuthConnection(
+    serverName: string,
+    connectionId: string,
+    binding: string,
+    session: ClientSession,
+  ): Promise<void> {
+    return this.dbConfigsRepo.lockGovernanceMCPOAuthConnection(
+      serverName,
+      connectionId,
+      binding,
+      session,
+    );
+  }
+
   /**
    * Returns the full server config map after merging YAML cache, Config-tier overrides,
    * and User-DB entries.

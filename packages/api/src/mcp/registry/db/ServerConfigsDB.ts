@@ -13,9 +13,14 @@ import type { AllMethods, MCPServerDocument } from '@librechat/data-schemas';
 
 import type { IServerConfigsRepositoryInterface } from '~/mcp/registry/ServerConfigsRepositoryInterface';
 import type { ParsedServerConfig, AddServerResult } from '~/mcp/types';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
+import { GovernanceMCPOAuthStaleError, hasGovernanceMCPOAuthGrant } from '~/governance/oauth';
+import { MCPOAuthRevocationRequiredError } from '~/mcp/errors';
+import { hasPendingMCPRevocation } from '~/mcp/revocationStore';
 import { isGovernanceRemoteMCP } from '~/governance/mcp';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { AccessControlService } from '~/acl/accessControlService';
+import { isOAuthServer } from '~/mcp/utils';
 
 /**
  * Regex patterns for credential/env placeholders that should not be allowed in user-provided configs.
@@ -284,7 +289,54 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       };
     }
 
-    await this._dbMethods.updateMCPServer(serverName, { config: configToSave }, session);
+    const updated = await this._dbMethods.updateMCPServer(
+      serverName,
+      { config: configToSave },
+      session,
+    );
+    if (governed && session && existingServer && updated) {
+      const previous = await this.mapDBServerToParsedConfig(existingServer);
+      const next = await this.mapDBServerToParsedConfig(updated);
+      const binding = getGovernanceMCPOAuthBinding(previous);
+      if (
+        binding !== getGovernanceMCPOAuthBinding(next) ||
+        (isOAuthServer(previous) && !isOAuthServer(next))
+      ) {
+        await this.requireOAuthRevocation(previous.dbId!, binding, session);
+      }
+    }
+  }
+
+  private async requireOAuthRevocation(
+    connectionId: string,
+    binding: string | undefined,
+    session: ClientSession,
+  ): Promise<void> {
+    if (
+      (binding && (await hasGovernanceMCPOAuthGrant(connectionId, binding, session))) ||
+      (await hasPendingMCPRevocation(connectionId, session))
+    ) {
+      throw new MCPOAuthRevocationRequiredError();
+    }
+  }
+
+  /** Take a write lock so a grant cannot commit after a concurrent edit or deletion. */
+  public async lockGovernanceMCPOAuthConnection(
+    serverName: string,
+    connectionId: string,
+    binding: string,
+    session: ClientSession,
+  ): Promise<void> {
+    const server = await this.mongoose.models.MCPServer.findOneAndUpdate(
+      { _id: connectionId, serverName },
+      { $inc: { __v: 1 } },
+      { session, timestamps: false },
+    ).lean<MCPServerDocument>();
+    if (!server) throw new GovernanceMCPOAuthStaleError();
+    const config = await this.mapDBServerToParsedConfig(server);
+    if (!isOAuthServer(config) || getGovernanceMCPOAuthBinding(config) !== binding) {
+      throw new GovernanceMCPOAuthStaleError();
+    }
   }
 
   /**
@@ -315,6 +367,14 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     logger.debug(`[ServerConfigsDB.remove] removing ${serverName}. UserId: ${userId}`);
     const deletedServer = await this._dbMethods.deleteMCPServer(serverName, session);
     if (deletedServer && deletedServer._id) {
+      if (isGovernancePilotEnabled() && session) {
+        const config = await this.mapDBServerToParsedConfig(deletedServer);
+        await this.requireOAuthRevocation(
+          deletedServer._id.toString(),
+          getGovernanceMCPOAuthBinding(config),
+          session,
+        );
+      }
       logger.debug(`[ServerConfigsDB.remove] removing all permissions entries of ${serverName}.`);
       await this._aclService.removeAllPermissions({
         resourceType: ResourceType.MCPSERVER,

@@ -7,6 +7,7 @@ export const MCPErrorCodes = {
   INSPECTION_FAILED: 'MCP_INSPECTION_FAILED',
   API_KEY_REENTRY_REQUIRED: 'MCP_API_KEY_REENTRY_REQUIRED',
   OAUTH_SECRET_REENTRY_REQUIRED: 'MCP_OAUTH_SECRET_REENTRY_REQUIRED',
+  OAUTH_REVOCATION_REQUIRED: 'MCP_OAUTH_REVOCATION_REQUIRED',
 } as const;
 
 export type MCPErrorCode = (typeof MCPErrorCodes)[keyof typeof MCPErrorCodes];
@@ -17,6 +18,18 @@ export class MCPConnectionNotFoundError extends Error {
   constructor() {
     super('MCP connection not found');
     this.name = 'MCPConnectionNotFoundError';
+  }
+}
+
+export class MCPOAuthRevocationRequiredError extends Error {
+  public readonly code: 'MCP_OAUTH_REVOCATION_REQUIRED' = MCPErrorCodes.OAUTH_REVOCATION_REQUIRED;
+  public readonly statusCode = 409;
+
+  constructor() {
+    super(
+      'Administrators must revoke their OAuth grants before changing or deleting this connection',
+    );
+    this.name = 'MCPOAuthRevocationRequiredError';
   }
 }
 

@@ -151,7 +151,12 @@ export const requireGovernanceMCPAdministrator: RequestHandler = (req, res, next
 export async function storeGovernanceMCPOAuth(
   req: ServerRequest,
   connectionId: string,
-  params: Parameters<typeof MCPTokenStorage.storeTokens>[0],
+  {
+    lockConnection,
+    ...params
+  }: Parameters<typeof MCPTokenStorage.storeTokens>[0] & {
+    lockConnection?: (session: ClientSession) => Promise<void>;
+  },
   generation: number,
   attemptId?: string,
 ): Promise<void> {
@@ -160,6 +165,7 @@ export async function storeGovernanceMCPOAuth(
     'mcp.oauth.authorized',
     async (session) => {
       if (session) {
+        await lockConnection?.(session);
         await claimGovernanceMCPOAuthGeneration(
           params.userId,
           connectionId,

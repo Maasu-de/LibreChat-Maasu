@@ -9,6 +9,7 @@ import {
   isMCPDomainNotAllowedError,
   isMCPInspectionFailedError,
   MCPApiKeyReentryRequiredError,
+  MCPOAuthRevocationRequiredError,
   MCPOAuthSecretReentryRequiredError,
 } from '~/mcp/errors';
 import { redactServerSecrets } from '~/mcp/utils';
@@ -29,9 +30,10 @@ const customIconError = {
 function sendMutationError(res: Response, error: Error & { statusCode?: number }): void {
   if (
     error instanceof MCPApiKeyReentryRequiredError ||
+    error instanceof MCPOAuthRevocationRequiredError ||
     error instanceof MCPOAuthSecretReentryRequiredError
   ) {
-    res.status(400).json({ error: error.code, message: error.message });
+    res.status(error.statusCode).json({ error: error.code, message: error.message });
     return;
   }
   if (isMCPDomainNotAllowedError(error)) {
@@ -169,9 +171,13 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
         );
       committed = true;
       res.status(200).json({ message: 'MCP server deleted successfully' });
-    } catch {
+    } catch (error) {
       if (!committed) await recordGovernanceMCPFailure(request, 'mcp.deleted', connectionId);
       logger.error('[deleteMCPServer]', 'MCP operation failed');
+      if (error instanceof MCPOAuthRevocationRequiredError) {
+        sendMutationError(res, error);
+        return;
+      }
       res.status(500).json({ message: 'MCP connection operation failed' });
     }
   };

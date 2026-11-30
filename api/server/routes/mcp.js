@@ -101,7 +101,23 @@ const completeGovernanceMCPOAuth = createGovernanceMCPOAuthCompletion({
   },
   handler: MCPOAuthHandler,
   getGeneration: getGovernanceMCPOAuthGeneration,
-  storeAuthorization: storeGovernanceMCPOAuth,
+  storeAuthorization: (req, connectionId, params, generation, attemptId) =>
+    storeGovernanceMCPOAuth(
+      req,
+      connectionId,
+      {
+        ...params,
+        lockConnection: (session) =>
+          getMCPServersRegistry().lockGovernanceMCPOAuthConnection(
+            params.serverName,
+            connectionId,
+            params.binding,
+            session,
+          ),
+      },
+      generation,
+      attemptId,
+    ),
   withGeneration: withGovernanceMCPOAuthGeneration,
 });
 

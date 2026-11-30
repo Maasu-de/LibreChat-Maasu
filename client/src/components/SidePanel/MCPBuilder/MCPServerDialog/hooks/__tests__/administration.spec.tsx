@@ -6,6 +6,7 @@ import { AuthTypeEnum, useMCPServerForm } from '../useMCPServerForm';
 
 const mockCreate = jest.fn().mockResolvedValue({ serverName: 'remote' });
 const mockUpdate = jest.fn().mockResolvedValue({ serverName: 'remote' });
+const mockDelete = jest.fn();
 const mockShowToast = jest.fn();
 
 jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
@@ -13,7 +14,7 @@ jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: moc
 jest.mock('~/data-provider/MCP', () => ({
   useCreateMCPServerMutation: () => ({ mutateAsync: mockCreate }),
   useUpdateMCPServerMutation: () => ({ mutateAsync: mockUpdate }),
-  useDeleteMCPServerMutation: () => ({ mutateAsync: jest.fn() }),
+  useDeleteMCPServerMutation: () => ({ mutateAsync: mockDelete }),
 }));
 
 function Wrapper({ children }: { children: React.ReactNode }) {
@@ -28,6 +29,7 @@ describe('administrative MCP connection form', () => {
     ['update', 'MCP_INVALID_ADMIN_CONNECTION', 'com_ui_mcp_invalid_admin_connection'],
     ['create', 'MCP_INSPECTION_FAILED', 'com_ui_mcp_server_connection_failed'],
     ['update', 'MCP_DOMAIN_NOT_ALLOWED', 'com_ui_mcp_domain_not_allowed'],
+    ['update', 'MCP_OAUTH_REVOCATION_REQUIRED', 'com_ui_mcp_oauth_revocation_required'],
   ])(
     'keeps rejected %s input open and shows safe configuration guidance for %s',
     async (operation, code, message) => {
@@ -69,6 +71,31 @@ describe('administrative MCP connection form', () => {
       expect(onClose).not.toHaveBeenCalled();
     },
   );
+
+  it('keeps the connection available to revoke OAuth access when deletion is blocked', async () => {
+    const onClose = jest.fn();
+    mockDelete.mockRejectedValueOnce({
+      response: { data: { error: 'MCP_OAUTH_REVOCATION_REQUIRED' } },
+    });
+    const server: MCPServerDefinition = {
+      serverName: 'remote',
+      effectivePermissions: 7,
+      config: { type: 'sse', url: 'https://remote.example/mcp' },
+    };
+    const { result } = renderHook(() => useMCPServerForm({ server, onClose }), {
+      wrapper: Wrapper,
+    });
+
+    await act(async () => result.current.handleDelete());
+
+    expect(mockDelete).toHaveBeenCalledWith(server.serverName);
+    expect(mockShowToast).toHaveBeenLastCalledWith({
+      message: 'com_ui_mcp_oauth_revocation_required',
+      status: 'error',
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(result.current.isDeleting).toBe(false);
+  });
 
   it('creates an unauthenticated connection without adding credentials', async () => {
     const onSuccess = jest.fn();

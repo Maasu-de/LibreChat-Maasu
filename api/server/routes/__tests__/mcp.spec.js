@@ -25,6 +25,7 @@ const browserCsrfCookie = (flowId, tokenFlowId = flowId) => {
 
 const mockRegistryInstance = {
   getServerConfig: jest.fn(),
+  lockGovernanceMCPOAuthConnection: jest.fn(),
   getOAuthServers: jest.fn(),
   getAllServerConfigs: jest.fn(),
   ensureConfigServers: jest.fn().mockResolvedValue({}),
@@ -872,9 +873,22 @@ describe('MCP Routes', () => {
         expect(storeGovernanceMCPOAuth).toHaveBeenCalledWith(
           { user: actor },
           '507f1f77bcf86cd799439011',
-          expect.objectContaining({ userId: actor.id, serverName: 'test-server', binding }),
+          expect.objectContaining({
+            userId: actor.id,
+            serverName: 'test-server',
+            binding,
+            lockConnection: expect.any(Function),
+          }),
           0,
           crypto.createHash('sha256').update(flowId).digest('hex'),
+        );
+        const transaction = { id: 'test-transaction' };
+        await storeGovernanceMCPOAuth.mock.calls[0][2].lockConnection(transaction);
+        expect(mockRegistryInstance.lockGovernanceMCPOAuthConnection).toHaveBeenCalledWith(
+          'test-server',
+          '507f1f77bcf86cd799439011',
+          binding,
+          transaction,
         );
         expect(MCPOAuthHandler.completeOAuthFlow).toHaveBeenCalledWith(
           flowId,

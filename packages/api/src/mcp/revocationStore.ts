@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
-import { decryptV2, encryptV2, getTenantId } from '@librechat/data-schemas';
+import { decryptV2, encryptV2 } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
 import type { MCPOAuthHandler, MCPOAuthTokens } from './oauth';
+import { governanceMCPOAuthConnectionScope, governanceMCPOAuthScope } from '~/governance/oauth';
 
 export interface MCPRevocationCredentials {
   tokens: Pick<Partial<MCPOAuthTokens>, 'access_token' | 'refresh_token'>;
@@ -16,12 +17,28 @@ interface PendingRevocation {
   encrypted: string;
 }
 
-/** Retry credentials are deliberately absent from normal token lookup and refresh. */
-export function mcpRevocationStore(userId: string, connectionId: string) {
+function pendingRevocations() {
   const db = mongoose.connection.db;
   if (!db) throw new Error('MCP revocation storage unavailable');
-  const records = db.collection<PendingRevocation>('governance_mcp_pending_revocations');
-  const scope = JSON.stringify([getTenantId() ?? null, userId, connectionId]);
+  return db.collection<PendingRevocation>('governance_mcp_pending_revocations');
+}
+
+export async function hasPendingMCPRevocation(
+  connectionId: string,
+  session: ClientSession,
+): Promise<boolean> {
+  return (
+    (await pendingRevocations().findOne(
+      { scope: governanceMCPOAuthConnectionScope(connectionId) },
+      { session, projection: { _id: 1 } },
+    )) != null
+  );
+}
+
+/** Retry credentials are deliberately absent from normal token lookup and refresh. */
+export function mcpRevocationStore(userId: string, connectionId: string) {
+  const records = pendingRevocations();
+  const scope = governanceMCPOAuthScope(userId, connectionId);
   const encrypt = (_id: string, credentials: MCPRevocationCredentials) =>
     encryptV2(JSON.stringify({ _id, scope, credentials }));
   return {

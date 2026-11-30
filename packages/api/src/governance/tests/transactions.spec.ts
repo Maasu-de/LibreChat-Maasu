@@ -2,8 +2,11 @@ import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { Constants } from 'librechat-data-provider';
+import type { ClientSession } from 'mongoose';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import type { ServerRequest } from '~/types/http';
 
 let mockRegistry: MCPServersRegistry;
 
@@ -81,6 +84,9 @@ beforeEach(async () => {
     await models.MCPServer.deleteMany({});
     await models.AclEntry.deleteMany({});
     await models.User.deleteMany({});
+    await models.Token.deleteMany({});
+    await mongoose.connection.db!.collection('governance_mcp_oauth_authorizations').deleteMany({});
+    await mongoose.connection.db!.collection('governance_mcp_pending_revocations').deleteMany({});
     await outbox().deleteMany({});
     actor = await models.User.create({
       email: 'admin@example.test',
@@ -107,6 +113,197 @@ async function create() {
   expect(response.status).toBe(201);
   return response.body.serverName as string;
 }
+
+const oauthConfig = {
+  type: 'sse',
+  title: 'Managed OAuth',
+  url: 'https://mcp.example/server',
+  oauth: {
+    client_id: 'mcp-client',
+    authorization_url: 'https://identity.example/authorize',
+    token_url: 'https://identity.example/token',
+  },
+};
+
+async function createOAuthConnection() {
+  const { getGovernanceMCPOAuthBinding } = await import('../authorization');
+  const { storeGovernanceMCPOAuth } = await import('../mcp');
+  const { getGovernanceMCPOAuthGeneration, advanceGovernanceMCPOAuthGeneration } = await import(
+    '../oauth'
+  );
+  const { createMCPOAuthDisconnect } = await import('~/mcp/disconnect');
+  const { MCPOAuthHandler, MCPTokenStorage } = await import('~/mcp/oauth');
+  const methods = schemas.createMethods(mongoose);
+  const created = await request(app).post('/servers').send({ config: oauthConfig }).expect(201);
+  const { serverName, dbId } = created.body as { serverName: string; dbId: string };
+  const current = await schemas.runAsSystem(() =>
+    mockRegistry.getServerConfig(serverName, actor.id),
+  );
+  const binding = getGovernanceMCPOAuthBinding(current)!;
+  expect(binding).toBeDefined();
+  const revokeOAuthToken = jest.fn().mockResolvedValue(undefined);
+  const disconnect = createMCPOAuthDisconnect({
+    getRegistry: () => mockRegistry,
+    getFlowManager: () => ({ deleteFlow: async () => true }),
+    tokenMethods: methods,
+    handler: {
+      generateFlowId: MCPOAuthHandler.generateFlowId,
+      generateTokenFlowId: MCPOAuthHandler.generateTokenFlowId,
+      revokeOAuthToken,
+    },
+    storage: MCPTokenStorage,
+    getBinding: getGovernanceMCPOAuthBinding,
+  });
+
+  return {
+    dbId,
+    revokeOAuthToken,
+    edit: (update: Partial<typeof oauthConfig>) =>
+      request(app)
+        .patch(`/servers/${serverName}`)
+        .send({ config: { ...oauthConfig, ...update } }),
+    remove: () => request(app).delete(`/servers/${serverName}`),
+    grant: (owner: IUser, onLock?: () => Promise<void>) =>
+      schemas.runAsSystem(async () =>
+        storeGovernanceMCPOAuth(
+          { user: owner } as ServerRequest,
+          dbId,
+          {
+            userId: owner.id,
+            serverName,
+            binding,
+            tokens: { access_token: 'personal-oauth-access', token_type: 'Bearer' },
+            clientInfo: { client_id: 'mcp-client' },
+            createToken: methods.createToken,
+            updateToken: methods.updateToken,
+            findToken: methods.findToken,
+            lockConnection: async (session: ClientSession) => {
+              await mockRegistry.lockGovernanceMCPOAuthConnection(
+                serverName,
+                dbId,
+                binding,
+                session,
+              );
+              await onLock?.();
+            },
+          },
+          await getGovernanceMCPOAuthGeneration(owner.id, dbId),
+        ),
+      ),
+    revoke: (owner: IUser) =>
+      schemas.runAsSystem(() =>
+        disconnect(
+          owner.id,
+          `${Constants.mcp_prefix}${serverName}`,
+          undefined,
+          async (operation) => {
+            const session = await mongoose.startSession();
+            try {
+              await session.withTransaction(async () => {
+                await advanceGovernanceMCPOAuthGeneration(owner.id, dbId, session);
+                await operation(session);
+              });
+            } finally {
+              await session.endSession();
+            }
+          },
+        ),
+      ),
+  };
+}
+
+it('blocks target edits and deletion until each administrator revokes their own grant', async () => {
+  const connection = await createOAuthConnection();
+  const otherAdmin = await schemas.runAsSystem(() =>
+    models.User.create({
+      email: 'other-admin@example.test',
+      provider: 'openid',
+      role: 'GOVERNANCE_ADMIN',
+      openidIssuer: 'https://identity.example',
+      openidId: 'other-administrator-subject',
+    }),
+  );
+  await connection.grant(actor);
+  await connection.grant(otherAdmin);
+  await connection.edit({ title: 'New display title' }).expect(200);
+
+  const newUrl = 'https://mcp.example/replacement';
+  const blocked = await connection.edit({ url: newUrl }).expect(409);
+  expect(blocked.body).toEqual({
+    error: 'MCP_OAUTH_REVOCATION_REQUIRED',
+    message: expect.any(String),
+  });
+  expect(blocked.text).not.toContain(otherAdmin.openidId);
+  await connection.remove().expect(409);
+  await expect(connection.revoke(actor)).resolves.toEqual({ outcome: 'success' });
+  await connection.remove().expect(409);
+  await expect(connection.revoke(otherAdmin)).resolves.toEqual({ outcome: 'success' });
+
+  const updated = await connection.edit({ url: newUrl }).expect(200);
+  expect(updated.body.url).toBe(newUrl);
+  await connection.remove().expect(200);
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBe(0);
+  expect(
+    (await outbox().find({ 'payload.outcome': 'failure' }).toArray()).map(({ payload }) => [
+      payload.action,
+      payload.resource.id,
+    ]),
+  ).toEqual([
+    ['mcp.updated', connection.dbId],
+    ['mcp.deleted', connection.dbId],
+    ['mcp.deleted', connection.dbId],
+  ]);
+});
+
+it('keeps the connection available while a provider revocation needs retry', async () => {
+  const connection = await createOAuthConnection();
+  await connection.grant(actor);
+  connection.revokeOAuthToken.mockRejectedValueOnce(
+    Object.assign(new Error('Unavailable'), { status: 503 }),
+  );
+  await expect(connection.revoke(actor)).resolves.toMatchObject({ outcome: 'failure' });
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBe(0);
+  await connection.edit({ url: 'https://mcp.example/replacement' }).expect(409);
+  await connection.remove().expect(409);
+
+  await expect(connection.revoke(actor)).resolves.toEqual({ outcome: 'success' });
+  await connection.remove().expect(200);
+});
+
+it('rejects an earlier OAuth completion after the target changes or the connection is deleted', async () => {
+  const connection = await createOAuthConnection();
+  await connection.edit({ url: 'https://mcp.example/replacement' }).expect(200);
+  await expect(connection.grant(actor)).rejects.toThrow(
+    'MCP OAuth authorization is no longer current',
+  );
+  await connection.remove().expect(200);
+  await expect(connection.grant(actor)).rejects.toThrow(
+    'MCP OAuth authorization is no longer current',
+  );
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBe(0);
+});
+
+it('serializes a connection deletion with an OAuth grant that is committing', async () => {
+  const connection = await createOAuthConnection();
+  let notifyLocked!: () => void;
+  let releaseLock!: () => void;
+  const locked = new Promise<void>((resolve) => (notifyLocked = resolve));
+  const release = new Promise<void>((resolve) => (releaseLock = resolve));
+  const grant = connection.grant(actor, async () => {
+    notifyLocked();
+    await release;
+  });
+  const blocked = expect(
+    Promise.race([locked, grant]).then(async () => {
+      const deleting = connection.remove().then((response) => response);
+      releaseLock();
+      await grant;
+      return deleting;
+    }),
+  ).resolves.toMatchObject({ status: 409 });
+  await blocked;
+});
+
 function failAudit(once = false) {
   const database = mongoose.connection.db!;
   const original = database.collection.bind(database);
