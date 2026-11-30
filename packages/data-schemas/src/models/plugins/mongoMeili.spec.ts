@@ -1,7 +1,10 @@
 import mongoose from 'mongoose';
+import { createServer } from 'node:http';
+import { MeiliSearch } from 'meilisearch';
 import { EModelEndpoint } from 'librechat-data-provider';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import mongoMeili, { type SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import type { DocumentWithMeiliIndex, SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import mongoMeili from '~/models/plugins/mongoMeili';
 import { createConversationModel } from '~/models/convo';
 import { createMessageModel } from '~/models/message';
 
@@ -764,6 +767,62 @@ describe('Meilisearch Mongoose plugin', () => {
   });
 
   describe('New batch processing and retry functionality', () => {
+    test('aborts a stalled HTTP response body while polling a deletion task', async () => {
+      const realMeiliSearch = jest.requireActual<typeof import('meilisearch')>('meilisearch');
+      let statusRequested = false;
+      const server = createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/tasks/1') {
+          statusRequested = true;
+          res.flushHeaders();
+          const fallback = setTimeout(() => res.end('{"status":"succeeded"}'), 2_000);
+          res.on('close', () => clearTimeout(fallback));
+        } else if (req.method === 'POST') {
+          res.writeHead(202).end('{"taskUid":1}');
+        } else {
+          res.end('{}');
+        }
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      try {
+        if (!address || typeof address === 'string') throw new Error('HTTP server has no port');
+        const schema = new mongoose.Schema({ docId: String });
+        schema.plugin(mongoMeili, {
+          mongoose,
+          host: `http://127.0.0.1:${address.port}`,
+          apiKey: 'test-key',
+          indexName: 'cleanup_deadline',
+          primaryKey: 'docId',
+        });
+        const model = mongoose.model<DocumentWithMeiliIndex, SchemaWithMeiliMethods>(
+          'CleanupDeadline',
+          schema,
+        );
+
+        const timeout = AbortSignal.timeout;
+        const deadline = jest
+          .spyOn(AbortSignal, 'timeout')
+          .mockImplementationOnce(() => timeout(500));
+        try {
+          jest
+            .mocked(MeiliSearch)
+            .mockImplementationOnce((config) => new realMeiliSearch.MeiliSearch(config));
+          await expect(model.deleteFromMeili(['deleted-message'])).rejects.toThrow();
+          expect(statusRequested).toBe(true);
+          expect(deadline).toHaveBeenCalledWith(10_000);
+        } finally {
+          deadline.mockRestore();
+          mongoose.deleteModel('CleanupDeadline');
+        }
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+      }
+    });
+
     test.each(['failed', 'canceled'])(
       'reports a %s deletion task after submission',
       async (status) => {

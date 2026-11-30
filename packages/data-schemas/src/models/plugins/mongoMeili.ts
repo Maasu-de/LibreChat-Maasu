@@ -16,6 +16,7 @@ import logger from '~/config/meiliLogger';
 import { buildRetentionVisibilityFilter, legacyPermanentExpirationFilter } from '~/utils/retention';
 
 const COMPENSATING_DELETE_ATTEMPTS = 3;
+const MEILI_DELETE_TIMEOUT_MS = 10_000;
 
 interface MongoMeiliOptions {
   host: string;
@@ -731,9 +732,14 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
       await processBatch(ids, syncOptions.batchSize, syncOptions.delayMs, async (batch) => {
         for (let attempt = 1; ; attempt++) {
           try {
-            const enqueued = await index.deleteDocuments(batch);
-            const task = await client.waitForTask(enqueued.taskUid, {
-              timeOutMs: 10000,
+            const cleanupClient = new MeiliSearch({
+              host,
+              apiKey,
+              requestConfig: { signal: AbortSignal.timeout(MEILI_DELETE_TIMEOUT_MS) },
+            });
+            const enqueued = await cleanupClient.index(indexName).deleteDocuments(batch);
+            const task = await cleanupClient.waitForTask(enqueued.taskUid, {
+              timeOutMs: MEILI_DELETE_TIMEOUT_MS,
               intervalMs: 100,
             });
             if (task.status !== 'succeeded') {
