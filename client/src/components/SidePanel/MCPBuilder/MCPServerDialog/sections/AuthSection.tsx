@@ -254,6 +254,26 @@ export default function AuthSection({ isEditMode, serverName }: AuthSectionProps
             </div>
           </div>
 
+          {administration && (
+            <div className="space-y-1.5">
+              <Label htmlFor="oauth_revocation_url" className="text-sm font-medium">
+                {localize('com_ui_mcp_oauth_revocation_url')}{' '}
+                <span className="text-xs text-text-secondary">{localize('com_ui_optional')}</span>
+              </Label>
+              <Input
+                id="oauth_revocation_url"
+                type="url"
+                autoComplete="off"
+                placeholder="https://..."
+                aria-describedby="oauth-revocation-url-help"
+                {...register('auth.oauth_revocation_url')}
+              />
+              <p id="oauth-revocation-url-help" className="text-xs text-text-secondary">
+                {localize('com_ui_mcp_oauth_revocation_url_help')}
+              </p>
+            </div>
+          )}
+
           {/* Scope */}
           <div className="space-y-1.5">
             <Label htmlFor="oauth_scope" className="text-sm font-medium">

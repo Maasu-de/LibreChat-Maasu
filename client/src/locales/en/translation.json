@@ -2,6 +2,8 @@
   "com_ui_mcp_api_key_reentry_required": "Connection settings changed. Re-enter the Service HTTP key to save this MCP server.",
   "com_ui_mcp_oauth_secret_reentry_required": "OAuth settings changed. Re-enter the client secret to save this MCP server.",
   "com_ui_mcp_oauth_revocation_required": "Revoke OAuth access before changing the connection target or deleting this server. Each administrator must revoke their own access and retry any failed provider revocation.",
+  "com_ui_mcp_oauth_revocation_url": "Revocation URL",
+  "com_ui_mcp_oauth_revocation_url_help": "For manually configured OAuth, enter the provider's revocation URL so Revoke can invalidate access at the provider.",
   "com_ui_mcp_disconnected_no_revocation_endpoint": "Disconnected locally. No provider revocation endpoint is available. Revoke access from your provider account if needed.",
   "com_ui_mcp_disconnected_provider_failed": "Disconnected locally. Provider revocation failed; the provider tokens may still be valid.",
   "com_ui_mcp_disconnected_provider_retry": "Disconnected locally. The provider could not revoke access. Select Revoke again to retry.",

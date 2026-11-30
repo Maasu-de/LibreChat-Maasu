@@ -38,6 +38,7 @@ export interface AuthConfig {
   oauth_client_secret?: string;
   oauth_authorization_url?: string;
   oauth_token_url?: string;
+  oauth_revocation_url?: string;
   oauth_scope?: string;
   obo_scopes?: string;
   server_id?: string;
@@ -111,6 +112,9 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
           oauth_client_secret: '', // Never pre-fill secrets
           oauth_authorization_url: server.config.oauth?.authorization_url || '',
           oauth_token_url: server.config.oauth?.token_url || '',
+          oauth_revocation_url: administration
+            ? server.config.oauth?.revocation_endpoint || ''
+            : '',
           oauth_scope: server.config.oauth?.scope || '',
           obo_scopes: 'obo' in server.config && server.config.obo ? server.config.obo.scopes : '',
           server_id: server.serverName,
@@ -135,6 +139,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
         oauth_client_secret: '',
         oauth_authorization_url: '',
         oauth_token_url: '',
+        oauth_revocation_url: '',
         oauth_scope: '',
         obo_scopes: '',
       },
@@ -202,6 +207,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
           formData.auth.oauth_token_url ||
           formData.auth.oauth_scope)
       ) {
+        const revocationUrl = administration ? formData.auth.oauth_revocation_url?.trim() : '';
         config.oauth = {
           ...(formData.auth.oauth_client_id && { client_id: formData.auth.oauth_client_id }),
           ...(formData.auth.oauth_client_secret && {
@@ -211,6 +217,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
             authorization_url: formData.auth.oauth_authorization_url,
           }),
           ...(formData.auth.oauth_token_url && { token_url: formData.auth.oauth_token_url }),
+          ...(revocationUrl && { revocation_endpoint: revocationUrl }),
           ...(formData.auth.oauth_scope && { scope: formData.auth.oauth_scope }),
         };
       }

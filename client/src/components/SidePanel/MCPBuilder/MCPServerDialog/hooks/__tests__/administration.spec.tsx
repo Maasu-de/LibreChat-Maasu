@@ -1,7 +1,9 @@
 import React from 'react';
-import { act, renderHook } from '@testing-library/react';
+import { FormProvider } from 'react-hook-form';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import type { MCPServerDefinition } from '~/hooks';
 import { MCPAdministrationContext } from '../../../administration';
+import AuthSection from '../../sections/AuthSection';
 import { AuthTypeEnum, useMCPServerForm } from '../useMCPServerForm';
 
 const mockCreate = jest.fn().mockResolvedValue({ serverName: 'remote' });
@@ -9,8 +11,15 @@ const mockUpdate = jest.fn().mockResolvedValue({ serverName: 'remote' });
 const mockDelete = jest.fn();
 const mockShowToast = jest.fn();
 
-jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
-jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: mockShowToast }) }));
+jest.mock('~/hooks', () => ({
+  useLocalize: () => (key: string) => key,
+  useHasAccess: () => false,
+  useCopyToClipboard: () => jest.fn(),
+}));
+jest.mock('@librechat/client', () => ({
+  ...jest.requireActual('@librechat/client'),
+  useToastContext: () => ({ showToast: mockShowToast }),
+}));
 jest.mock('~/data-provider/MCP', () => ({
   useCreateMCPServerMutation: () => ({ mutateAsync: mockCreate }),
   useUpdateMCPServerMutation: () => ({ mutateAsync: mockUpdate }),
@@ -167,6 +176,74 @@ describe('administrative MCP connection form', () => {
         config: expect.objectContaining({ oauth: {} }),
       }),
     );
+  });
+
+  it('saves the optional provider revocation URL from the administrator OAuth form', async () => {
+    function Form() {
+      const { methods, onSubmit } = useMCPServerForm({});
+      return (
+        <FormProvider {...methods}>
+          <form onSubmit={onSubmit}>
+            <AuthSection isEditMode={false} />
+          </form>
+        </FormProvider>
+      );
+    }
+    render(<Form />, { wrapper: Wrapper });
+    expect(screen.queryByLabelText(/com_ui_mcp_oauth_revocation_url/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(screen.getByLabelText('com_ui_client_id'), { target: { value: 'client' } });
+    fireEvent.change(screen.getByLabelText('com_ui_auth_url'), {
+      target: { value: 'https://identity.example/authorize' },
+    });
+    fireEvent.change(screen.getByLabelText('com_ui_token_url'), {
+      target: { value: 'https://identity.example/token' },
+    });
+    const revocationInput = screen.getByLabelText(/com_ui_mcp_oauth_revocation_url/);
+    fireEvent.change(revocationInput, {
+      target: { value: 'https://identity.example/oauth/revoke' },
+    });
+    fireEvent.submit(revocationInput.closest('form')!);
+
+    await waitFor(() =>
+      expect(mockCreate).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            oauth: {
+              client_id: 'client',
+              authorization_url: 'https://identity.example/authorize',
+              token_url: 'https://identity.example/token',
+              revocation_endpoint: 'https://identity.example/oauth/revoke',
+            },
+          }),
+        }),
+      ),
+    );
+  });
+
+  it('preserves the configured revocation URL when editing without resending the client secret', async () => {
+    const revocationEndpoint = 'https://identity.example/oauth/revoke';
+    const server: MCPServerDefinition = {
+      serverName: 'remote',
+      effectivePermissions: 7,
+      config: {
+        type: 'sse',
+        url: 'https://remote.example/mcp',
+        oauth: { client_id: 'client', revocation_endpoint: revocationEndpoint },
+      },
+    };
+    const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
+
+    expect(result.current.methods.getValues('auth.oauth_revocation_url')).toBe(revocationEndpoint);
+    await act(async () => result.current.onSubmit());
+    expect(mockUpdate).toHaveBeenLastCalledWith({
+      serverName: 'remote',
+      data: {
+        config: expect.objectContaining({
+          oauth: { client_id: 'client', revocation_endpoint: revocationEndpoint },
+        }),
+      },
+    });
   });
 
   it('never prefills service credentials or OAuth client secrets', () => {
