@@ -46,25 +46,19 @@ export function createGovernanceMCPReinitialization(
         res.status(404).json({ error: `MCP server '${serverName}' not found in configuration` });
         return;
       }
-      await deps.getManager().disconnectUserConnection(user.id, serverName);
-      const result = await deps.reinitialize({
-        user,
-        serverName,
-        serverConfig: config,
-        configServers: undefined,
-        userMCPAuthMap: undefined,
-      });
-      if (!result) {
-        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
-        res.status(500).json({ error: 'Failed to reinitialize MCP server for user' });
-        return;
-      }
-      const { success, oauthRequired, oauthUrl } = result;
-      const inspected = success && !oauthRequired;
+      let result: InitializationResult | undefined;
       let oauthAttempt: MCPOAuthAttempt | undefined;
-      if (success && oauthRequired && oauthUrl) {
-        try {
-          const authorizationUrl = new URL(oauthUrl);
+      try {
+        await deps.getManager().disconnectUserConnection(user.id, serverName);
+        result = await deps.reinitialize({
+          user,
+          serverName,
+          serverConfig: config,
+          configServers: undefined,
+          userMCPAuthMap: undefined,
+        });
+        if (result?.success && result.oauthRequired && result.oauthUrl) {
+          const authorizationUrl = new URL(result.oauthUrl);
           if (!['http:', 'https:'].includes(authorizationUrl.protocol)) {
             throw new Error('Invalid MCP authorization URL');
           }
@@ -73,11 +67,19 @@ export function createGovernanceMCPReinitialization(
           const flowId = await deps.getFlowId(user.id, serverName);
           bindGovernanceMCPOAuthBrowser(req, res, flowId);
           oauthAttempt = { flowId, id };
-        } catch (error) {
-          await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
-          throw error;
         }
-      } else {
+      } catch (error) {
+        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        throw error;
+      }
+      if (!result) {
+        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        res.status(500).json({ error: 'Failed to reinitialize MCP server for user' });
+        return;
+      }
+      const { success, oauthRequired, oauthUrl } = result;
+      const inspected = success && !oauthRequired;
+      if (!oauthAttempt) {
         await deps.queueAudit(
           request,
           'mcp.inspected',

@@ -457,6 +457,32 @@ describe('MCP Routes', () => {
         },
       );
 
+      it.each(['disconnect', 'reinitialize'])(
+        'audits a %s exception after resolving the managed connection',
+        async (stage) => {
+          mockRegistryInstance.getServerConfig.mockResolvedValue({
+            type: 'streamable-http',
+            url: 'https://mcp.test/server',
+            dbId: connectionId,
+          });
+          const { reinitMCPServer } = require('~/server/services/Tools/mcp');
+          const operation =
+            stage === 'disconnect' ? manager.disconnectUserConnection : reinitMCPServer;
+          operation.mockRejectedValueOnce(new Error('Remote transport failed'));
+
+          const response = await request(app).post('/api/mcp/server/reinitialize').expect(500);
+          expect(response.body).toEqual({ error: 'Internal server error' });
+          const { queueGovernanceMCPAudit } = require('@librechat/api');
+          expect(queueGovernanceMCPAudit).toHaveBeenCalledTimes(1);
+          expect(queueGovernanceMCPAudit).toHaveBeenCalledWith(
+            expect.objectContaining({ user: actor }),
+            'mcp.inspected',
+            connectionId,
+            'failure',
+          );
+        },
+      );
+
       it('returns an opaque ID that the administrator can use to track this OAuth attempt', async () => {
         const config = {
           type: 'streamable-http',
@@ -550,6 +576,7 @@ describe('MCP Routes', () => {
 
         const response = await request(app).post('/api/mcp/server/reinitialize').expect(500);
         expect(response.body.oauthUrl).toBeUndefined();
+        expect(require('@librechat/api').queueGovernanceMCPAudit).toHaveBeenCalledTimes(1);
         expect(require('@librechat/api').queueGovernanceMCPAudit).toHaveBeenCalledWith(
           expect.objectContaining({ user: actor }),
           'mcp.inspected',
