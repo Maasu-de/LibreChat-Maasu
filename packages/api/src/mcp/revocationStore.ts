@@ -1,0 +1,53 @@
+import { randomUUID } from 'node:crypto';
+import mongoose from 'mongoose';
+import { decryptV2, encryptV2, getTenantId } from '@librechat/data-schemas';
+import type { ClientSession } from 'mongoose';
+import type { MCPOAuthHandler, MCPOAuthTokens } from './oauth';
+
+export interface MCPRevocationCredentials {
+  tokens: Pick<Partial<MCPOAuthTokens>, 'access_token' | 'refresh_token'>;
+  target: Parameters<typeof MCPOAuthHandler.revokeOAuthToken>[3];
+  headers?: Parameters<typeof MCPOAuthHandler.revokeOAuthToken>[4];
+}
+
+interface PendingRevocation {
+  _id: string;
+  scope: string;
+  encrypted: string;
+}
+
+/** Retry credentials are deliberately absent from normal token lookup and refresh. */
+export function mcpRevocationStore(userId: string, connectionId: string) {
+  const db = mongoose.connection.db;
+  if (!db) throw new Error('MCP revocation storage unavailable');
+  const records = db.collection<PendingRevocation>('governance_mcp_pending_revocations');
+  const scope = JSON.stringify([getTenantId() ?? null, userId, connectionId]);
+  const encrypt = (_id: string, credentials: MCPRevocationCredentials) =>
+    encryptV2(JSON.stringify({ _id, scope, credentials }));
+  return {
+    async save(credentials: MCPRevocationCredentials, session: ClientSession) {
+      const _id = randomUUID();
+      const encrypted = await encrypt(_id, credentials);
+      await records.insertOne({ _id, scope, encrypted }, { session });
+    },
+    list() {
+      return records.find({ scope });
+    },
+    async read(record: PendingRevocation): Promise<MCPRevocationCredentials> {
+      const decoded = JSON.parse(await decryptV2(record.encrypted));
+      if (decoded._id !== record._id || decoded.scope !== scope)
+        throw new Error('MCP revocation record does not match');
+      return decoded.credentials;
+    },
+    async remove(record: PendingRevocation) {
+      await records.deleteOne({ _id: record._id, scope });
+    },
+    async retain(record: PendingRevocation, credentials: MCPRevocationCredentials) {
+      const encrypted = await encrypt(record._id, credentials);
+      await records.updateOne(
+        { _id: record._id, scope, encrypted: record.encrypted },
+        { $set: { encrypted } },
+      );
+    },
+  };
+}

@@ -14,6 +14,15 @@ function generateTestCsrfToken(flowId) {
     .slice(0, 32);
 }
 
+const browserSessionId = 'initiating-librechat-session';
+const browserCsrfCookie = (flowId, tokenFlowId = flowId) => {
+  const { getGovernanceMCPOAuthCookieName } = require('@librechat/api');
+  const token = generateTestCsrfToken(
+    JSON.stringify(['governed-mcp', tokenFlowId, browserSessionId]),
+  );
+  return `${getGovernanceMCPOAuthCookieName(flowId)}=${token}`;
+};
+
 const mockRegistryInstance = {
   getServerConfig: jest.fn(),
   getOAuthServers: jest.fn(),
@@ -194,6 +203,8 @@ describe('MCP Routes', () => {
 
     app.use((req, res, next) => {
       req.user = currentUser ?? { id: 'test-user-id' };
+      req.sessionID = req.get('x-fixture-session') ?? browserSessionId;
+      req.session = {};
       next();
     });
 
@@ -319,14 +330,26 @@ describe('MCP Routes', () => {
       expect(mockRegistryInstance.getServerConfig).toHaveBeenCalledTimes(1);
     });
 
-    it('lets the OAuth callback validate its state without router JWT or admin checks', async () => {
+    it('serves the unauthenticated callback landing without echoing provider credentials', async () => {
       const { requireJwtAuth } = require('~/server/middleware');
       const { requireGovernanceMCPAdministrator } = require('@librechat/api');
       currentUser = { id: actor.id, role: 'USER' };
-      const response = await request(app).get('/api/mcp/remote/oauth/callback').expect(302);
-      expect(response.headers.location).toContain('/oauth/error?error=missing_code');
+      const response = await request(app)
+        .get('/api/mcp/remote/oauth/callback')
+        .query({ code: 'provider-code-fixture', state: 'provider-state-fixture' })
+        .expect(200);
+      expect(response.headers['referrer-policy']).toBe('no-referrer');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.text).toContain('/api/auth/refresh');
+      expect(response.text).not.toMatch(/provider-(code|state)-fixture/);
       expect(requireJwtAuth).not.toHaveBeenCalled();
       expect(requireGovernanceMCPAdministrator).not.toHaveBeenCalled();
+    });
+
+    it('requires the current browser user to be an administrator before callback completion', async () => {
+      currentUser = { ...actor, role: 'USER' };
+      await request(app).post('/api/mcp/remote/oauth/callback').send({ code: 'code' }).expect(403);
+      expect(require('@librechat/api').MCPOAuthHandler.completeOAuthFlow).not.toHaveBeenCalled();
     });
 
     it('passes the validated connection to passive inspection', async () => {
@@ -642,9 +665,9 @@ describe('MCP Routes', () => {
         const { MCPOAuthHandler, MCPTokenStorage } = require('@librechat/api');
         const { logger } = require('@librechat/data-schemas');
         const response = await request(app)
-          .get('/api/mcp/test-server/oauth/callback')
-          .set('Cookie', [`oauth_csrf=${generateTestCsrfToken(flowId)}`])
-          .query({ state, error: 'confidential-provider-error' });
+          .post('/api/mcp/test-server/oauth/callback')
+          .set('Cookie', [browserCsrfCookie(flowId)])
+          .send({ state, error: 'confidential-provider-error' });
         expect(response.headers.location).toContain('/oauth/error?error=authorization_failed');
         expect(manager.failFlow).toHaveBeenCalledWith(flowId, 'mcp_oauth', 'authorization_failed');
         expect((await outbox().findOne()).payload).toMatchObject({
@@ -668,11 +691,13 @@ describe('MCP Routes', () => {
         'does not record or fail a forged callback with the wrong %s',
         async (invalid) => {
           const response = await request(app)
-            .get(`/api/mcp/${invalid === 'path' ? 'another-server' : 'test-server'}/oauth/callback`)
+            .post(
+              `/api/mcp/${invalid === 'path' ? 'another-server' : 'test-server'}/oauth/callback`,
+            )
             .set('Cookie', [
-              `oauth_csrf=${generateTestCsrfToken(invalid === 'cookie' ? 'another-flow' : flowId)}`,
+              browserCsrfCookie(flowId, invalid === 'cookie' ? 'another-flow' : flowId),
             ])
-            .query({ state: invalid === 'state' ? 'forged-state' : state, error: 'access_denied' });
+            .send({ state: invalid === 'state' ? 'forged-state' : state, error: 'access_denied' });
           expect(response.headers.location).toContain('/oauth/error?error=authorization_failed');
           expect(await outbox().countDocuments()).toBe(0);
           expect(manager.failFlow).not.toHaveBeenCalled();
@@ -783,12 +808,16 @@ describe('MCP Routes', () => {
             .mockResolvedValue({ fetchTools: jest.fn().mockResolvedValue([]) }),
         });
         const response = await request(app)
-          .get('/api/mcp/test-server/oauth/callback')
-          .set('Cookie', [`oauth_csrf=${generateTestCsrfToken(flowId)}`])
-          .query({ code: 'authorization-code', state: flowId });
+          .post('/api/mcp/test-server/oauth/callback')
+          .set('Cookie', [browserCsrfCookie(flowId)])
+          .send({ code: 'authorization-code', state: flowId });
         expect(response.status).toBe(302);
         if (role !== 'GOVERNANCE_ADMIN') {
-          expect(response.headers.location).toContain('/oauth/error?error=callback_failed');
+          expect(response.headers.location).toContain(
+            role === 'system'
+              ? '/oauth/error?error=csrf_validation_failed'
+              : '/oauth/error?error=callback_failed',
+          );
           expect(MCPOAuthHandler.completeOAuthFlow).not.toHaveBeenCalled();
           expect(MCPTokenStorage.storeTokens).not.toHaveBeenCalled();
           return;
@@ -863,46 +892,51 @@ describe('MCP Routes', () => {
         });
       });
 
-      it.each(['missing cookies', 'another flow CSRF cookie', 'another administrator session'])(
-        'rejects a fresh pending callback with %s',
-        async (browserBinding) => {
-          const {
-            MCPOAuthHandler,
-            MCPTokenStorage,
-            storeGovernanceMCPOAuth,
-            queueGovernanceMCPAudit,
-          } = require('@librechat/api');
-          let pending = request(app).get('/api/mcp/test-server/oauth/callback');
-          if (browserBinding === 'another flow CSRF cookie') {
-            pending = pending.set('Cookie', [
-              `oauth_csrf=${generateTestCsrfToken('another-flow')}`,
-            ]);
-          } else if (browserBinding === 'another administrator session') {
-            currentUser = { ...actor, id: 'another-administrator' };
-            pending = pending.set('Cookie', [
-              `oauth_session=${generateTestCsrfToken(currentUser.id)}`,
-            ]);
-          }
-          const response = await pending.query({ code: 'authorization-code', state: flowId });
+      it.each([
+        'missing cookies',
+        'another flow CSRF cookie',
+        'another administrator with the original cookie',
+        'the same administrator with a new login session',
+        'only a legacy session cookie',
+      ])('rejects a fresh pending callback with %s', async (browserBinding) => {
+        const {
+          MCPOAuthHandler,
+          MCPTokenStorage,
+          storeGovernanceMCPOAuth,
+          queueGovernanceMCPAudit,
+        } = require('@librechat/api');
+        let pending = request(app).post('/api/mcp/test-server/oauth/callback');
+        if (browserBinding === 'another flow CSRF cookie') {
+          pending = pending.set('Cookie', [browserCsrfCookie(flowId, 'another-flow')]);
+        } else if (browserBinding === 'another administrator with the original cookie') {
+          currentUser = { ...actor, id: 'another-administrator' };
+          pending = pending.set('Cookie', [browserCsrfCookie(flowId)]);
+        } else if (browserBinding === 'the same administrator with a new login session') {
+          pending = pending
+            .set('x-fixture-session', 'a-new-librechat-session')
+            .set('Cookie', [browserCsrfCookie(flowId)]);
+        } else if (browserBinding === 'only a legacy session cookie') {
+          pending = pending.set('Cookie', [`oauth_session=${generateTestCsrfToken(actor.id)}`]);
+        }
+        const response = await pending.send({ code: 'authorization-code', state: flowId });
 
-          expect(response.status).toBe(302);
-          expect(response.headers.location).toContain('/oauth/error?error=csrf_validation_failed');
-          expect(MCPOAuthHandler.completeOAuthFlow).not.toHaveBeenCalled();
-          expect(MCPTokenStorage.storeTokens).not.toHaveBeenCalled();
-          expect(storeGovernanceMCPOAuth).not.toHaveBeenCalled();
-          expect(queueGovernanceMCPAudit).not.toHaveBeenCalled();
-          expect(flowManager.completeFlow).not.toHaveBeenCalled();
-          expect(flowManager.failFlow).not.toHaveBeenCalled();
-          expect(flowManager.deleteFlow).not.toHaveBeenCalled();
-        },
-      );
+        expect(response.status).toBe(302);
+        expect(response.headers.location).toContain('/oauth/error?error=csrf_validation_failed');
+        expect(MCPOAuthHandler.completeOAuthFlow).not.toHaveBeenCalled();
+        expect(MCPTokenStorage.storeTokens).not.toHaveBeenCalled();
+        expect(storeGovernanceMCPOAuth).not.toHaveBeenCalled();
+        expect(queueGovernanceMCPAudit).not.toHaveBeenCalled();
+        expect(flowManager.completeFlow).not.toHaveBeenCalled();
+        expect(flowManager.failFlow).not.toHaveBeenCalled();
+        expect(flowManager.deleteFlow).not.toHaveBeenCalled();
+      });
 
-      it('accepts the initiating administrator session without a per-flow CSRF cookie', async () => {
+      it('accepts the original flow cookie and signed-in administrator session', async () => {
         const { storeGovernanceMCPOAuth } = require('@librechat/api');
         const response = await request(app)
-          .get('/api/mcp/test-server/oauth/callback')
-          .set('Cookie', [`oauth_session=${generateTestCsrfToken(actor.id)}`])
-          .query({ code: 'authorization-code', state: flowId });
+          .post('/api/mcp/test-server/oauth/callback')
+          .set('Cookie', [browserCsrfCookie(flowId)])
+          .send({ code: 'authorization-code', state: flowId });
 
         expect(response.status).toBe(302);
         expect(response.headers.location).toContain('/oauth/success');
@@ -946,9 +980,9 @@ describe('MCP Routes', () => {
         });
 
         const response = await request(app)
-          .get('/api/mcp/test-server/oauth/callback')
-          .set('Cookie', [`oauth_csrf=${generateTestCsrfToken(flowId)}`])
-          .query({ code: 'authorization-code', state: flowId });
+          .post('/api/mcp/test-server/oauth/callback')
+          .set('Cookie', [browserCsrfCookie(flowId)])
+          .send({ code: 'authorization-code', state: flowId });
 
         expect(response.headers.location).toContain('/oauth/error?error=callback_failed');
         expect(MCPOAuthHandler.completeOAuthFlow).not.toHaveBeenCalled();
@@ -1060,9 +1094,9 @@ describe('MCP Routes', () => {
         });
         if (!failAudit) manager.completeFlow.mockRejectedValue(new Error('flow cache unavailable'));
         const response = await request(app)
-          .get('/api/mcp/test-server/oauth/callback')
-          .set('Cookie', [`oauth_csrf=${generateTestCsrfToken(flowId)}`])
-          .query({ code: 'authorization-code', state: flowId });
+          .post('/api/mcp/test-server/oauth/callback')
+          .set('Cookie', [browserCsrfCookie(flowId)])
+          .send({ code: 'authorization-code', state: flowId });
         expect(response.headers.location).toContain(failAudit ? '/oauth/error' : '/oauth/success');
         if (failAudit) {
           expect(manager.completeFlow).not.toHaveBeenCalled();
@@ -1133,9 +1167,9 @@ describe('MCP Routes', () => {
         }
 
         const response = await request(app)
-          .get('/api/mcp/test-server/oauth/callback')
-          .set('Cookie', [`oauth_csrf=${generateTestCsrfToken(flowId)}`])
-          .query({ code: 'authorization-code', state: flowId });
+          .post('/api/mcp/test-server/oauth/callback')
+          .set('Cookie', [browserCsrfCookie(flowId)])
+          .send({ code: 'authorization-code', state: flowId });
 
         expect(response.headers.location).toContain(
           phase === 'before publication' ? '/oauth/success' : '/oauth/error',
@@ -1165,6 +1199,7 @@ describe('MCP Routes', () => {
       mockMCPUseAllowed = false;
       await request(app).get('/api/mcp/servers/remote/inspect').expect(404);
       await request(app).post('/api/mcp/remote/oauth/revoke').expect(404);
+      await request(app).post('/api/mcp/remote/oauth/callback').expect(404);
       expect(mockRegistryInstance.getServerConfig).not.toHaveBeenCalled();
     });
   });

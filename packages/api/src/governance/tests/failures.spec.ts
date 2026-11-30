@@ -21,9 +21,12 @@ let FlowManager: typeof import('~/flow/manager').FlowStateManager;
 let FlowStorage: typeof import('~/flow/storage').FlowStateStorage;
 let staleMs: number;
 let csrf: typeof import('~/oauth/csrf');
+let browserBinding: typeof import('../browser');
 let handlers: typeof import('../mcp');
 const tenantId = 'oauth-tenant';
 const serverName = 'remote';
+const sessionId = 'initiating-session';
+const boundFlow = () => JSON.stringify(['governed-mcp', flowId, sessionId]);
 const state = 'opaque-provider-state';
 const outbox = () => mongoose.connection.db!.collection('governance_group_audit_outbox');
 let mongo: MongoMemoryServer;
@@ -42,6 +45,7 @@ beforeAll(async () => {
   ({ FlowStateManager: FlowManager, PENDING_STALE_MS: staleMs } = await import('~/flow/manager'));
   FlowStorage = (await import('~/flow/storage')).FlowStateStorage;
   csrf = await import('~/oauth/csrf');
+  browserBinding = await import('../browser');
   handlers = await import('../mcp');
   mongo = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
   await mongoose.connect(mongo.getUri());
@@ -104,14 +108,19 @@ function app(requestTenant?: string) {
   const server = express();
   server.use(express.json());
   server.use((req, _res, next) => {
-    req.cookies = {
-      oauth_csrf:
-        req.get('x-test-csrf') ?? req.headers.cookie?.match(/(?:^|;\s*)oauth_csrf=([^;]+)/)?.[1],
-      oauth_session:
-        req.get('x-test-session') ??
-        req.headers.cookie?.match(/(?:^|;\s*)oauth_session=([^;]+)/)?.[1],
-    };
-    Object.assign(req, { user: { id: 'browser-supplied-actor', role: 'USER' } });
+    const cookieName = browserBinding.getGovernanceMCPOAuthCookieName(flowId);
+    req.cookies = Object.fromEntries(
+      (req.headers.cookie ?? '')
+        .split('; ')
+        .filter(Boolean)
+        .map((cookie) => cookie.split('=', 2)),
+    );
+    if (req.get('x-test-csrf')) req.cookies[cookieName] = req.get('x-test-csrf');
+    Object.assign(req, {
+      user: actor,
+      session: {},
+      sessionID: req.get('x-test-session-id') ?? sessionId,
+    });
     if (requestTenant) schemas.tenantStorage.run({ tenantId: requestTenant }, next);
     else next();
   });
@@ -127,8 +136,8 @@ function app(requestTenant?: string) {
       return connection ? { ...connection.config, dbId: connection._id.toString() } : undefined;
     },
   });
-  server.get('/callback/:serverName', handler);
-  server.get('/:serverName/oauth/callback', handler);
+  server.post('/callback/:serverName', handler);
+  server.post('/:serverName/oauth/callback', handler);
   server.patch('/rejected', (req, res) => {
     Object.assign(req, { user: actor });
     return handlers.rejectGovernanceMCPUpdate(
@@ -145,9 +154,9 @@ it('audits a denied authorization using browser cookies under the public chat ba
   process.env.SESSION_COOKIE_SECURE = 'false';
   const { server: callbacks, contexts } = app();
   const server = express();
-  server.get('/chat/api/mcp/bind', (_req, res) => {
-    csrf.setOAuthCsrfCookie(res, flowId, '/api/mcp');
-    csrf.setOAuthSessionCookie(res, actor.id);
+  server.get('/chat/api/mcp/bind', (req, res) => {
+    Object.assign(req, { session: {}, sessionID: sessionId });
+    browserBinding.bindGovernanceMCPOAuthBrowser(req, res, flowId);
     res.sendStatus(204);
   });
   server.use('/chat/api/mcp', callbacks);
@@ -155,8 +164,8 @@ it('audits a denied authorization using browser cookies under the public chat ba
   await browser.get('/chat/api/mcp/bind').expect(204);
 
   const response = await browser
-    .get(`/chat/api/mcp/${serverName}/oauth/callback`)
-    .query({ state, error: 'access_denied' });
+    .post(`/chat/api/mcp/${serverName}/oauth/callback`)
+    .send({ state, error: 'access_denied' });
 
   expect(response.headers.location).toBe('/chat/oauth/error?error=authorization_failed');
   expect((await outbox().findOne())?.payload).toMatchObject({
@@ -173,35 +182,6 @@ it('audits a denied authorization using browser cookies under the public chat ba
   expect(await models.Token.countDocuments({})).toBe(0);
 });
 
-it.each(['csrf', 'session'])(
-  'audits the real flow actor and restores its tenant using the %s browser binding',
-  async (binding) => {
-    const { server, contexts } = app();
-    const response = await request(server)
-      .get(`/callback/${serverName}`)
-      .query({ state, error: 'access_denied', error_description: 'confidential-provider-detail' })
-      .set(
-        binding === 'csrf' ? 'x-test-csrf' : 'x-test-session',
-        csrf.generateOAuthCsrfToken(binding === 'csrf' ? flowId : actor.id),
-      );
-    expect(response.headers.location).toBe('/chat/oauth/error?error=authorization_failed');
-    const event = await outbox().findOne();
-    expect(event?.payload).toMatchObject({
-      action: 'mcp.oauth.authorized',
-      outcome: 'failure',
-      actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
-      resource: { type: 'mcp_connection', id: connectionId },
-    });
-    expect(contexts).toEqual([tenantId, tenantId]);
-    expect(await manager.getFlowState(flowId, 'mcp_oauth')).toMatchObject({
-      status: 'FAILED',
-      error: 'authorization_failed',
-    });
-    expect(JSON.stringify(event)).not.toMatch(/confidential|access_denied|browser-supplied-actor/);
-    expect(await models.Token.countDocuments({})).toBe(0);
-  },
-);
-
 it.each([
   'unknown-state',
   'wrong-state',
@@ -212,6 +192,7 @@ it.each([
   'completed',
   'no-cookie',
   'wrong-cookie',
+  'new-login',
   'wrong-path',
   'request-tenant',
 ])('does not audit or change an untrusted OAuth error callback: %s', async (invalid) => {
@@ -225,14 +206,15 @@ it.each([
   await new FlowStorage<MCPOAuthTokens | null>(store, 600000).set(`mcp_oauth:${flowId}`, flow);
   const { server } = app(invalid === 'request-tenant' ? 'another-tenant' : undefined);
   const callback = request(server)
-    .get(`/callback/${invalid === 'wrong-path' ? 'different-server' : serverName}`)
-    .query({ state: invalid === 'unknown-state' ? 'forged-state' : state, error: 'access_denied' });
+    .post(`/callback/${invalid === 'wrong-path' ? 'different-server' : serverName}`)
+    .send({ state: invalid === 'unknown-state' ? 'forged-state' : state, error: 'access_denied' });
+  if (invalid === 'new-login') callback.set('x-test-session-id', 'new-login-session');
   if (invalid !== 'no-cookie')
     callback.set(
       'x-test-csrf',
       invalid === 'wrong-cookie'
         ? csrf.generateOAuthCsrfToken('another-flow')
-        : csrf.generateOAuthCsrfToken(flowId),
+        : csrf.generateOAuthCsrfToken(boundFlow()),
     );
   const response = await callback;
   expect(response.headers.location).toBe('/chat/oauth/error?error=authorization_failed');
@@ -246,9 +228,9 @@ it('does not audit a callback after the administrator entitlement is removed', a
   );
   const { server } = app();
   await request(server)
-    .get(`/callback/${serverName}`)
-    .query({ state, error: 'access_denied' })
-    .set('x-test-csrf', csrf.generateOAuthCsrfToken(flowId));
+    .post(`/callback/${serverName}`)
+    .send({ state, error: 'access_denied' })
+    .set('x-test-csrf', csrf.generateOAuthCsrfToken(boundFlow()));
   expect(await outbox().countDocuments()).toBe(0);
   expect(await manager.getFlowState(flowId, 'mcp_oauth')).toMatchObject({ status: 'PENDING' });
 });
@@ -263,9 +245,9 @@ it('keeps an audit-storage outage a failed callback without exchanging or storin
     return collection(name, options);
   });
   const response = await request(server)
-    .get(`/callback/${serverName}`)
-    .query({ state, error: 'access_denied' })
-    .set('x-test-csrf', csrf.generateOAuthCsrfToken(flowId));
+    .post(`/callback/${serverName}`)
+    .send({ state, error: 'access_denied' })
+    .set('x-test-csrf', csrf.generateOAuthCsrfToken(boundFlow()));
   expect(response.headers.location).toBe('/chat/oauth/error?error=callback_failed');
   expect(JSON.stringify(response.headers)).not.toContain('confidential');
   expect(await manager.getFlowState(flowId, 'mcp_oauth')).toMatchObject({ status: 'PENDING' });

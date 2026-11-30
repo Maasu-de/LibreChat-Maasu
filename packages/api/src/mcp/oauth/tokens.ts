@@ -527,10 +527,13 @@ export class MCPTokenStorage {
     Pick<MCPOAuthTokens, 'access_token' | 'refresh_token'>
   > | null> {
     const identifier = getTokenIdentifier(serverName, binding);
-    const [accessToken, refreshToken] = await Promise.all([
-      findToken({ userId, type: 'mcp_oauth', identifier }),
-      findToken({ userId, type: 'mcp_oauth_refresh', identifier: `${identifier}:refresh` }),
-    ]);
+    // Governed revocation can perform both reads on a single MongoDB transaction.
+    const accessToken = await findToken({ userId, type: 'mcp_oauth', identifier });
+    const refreshToken = await findToken({
+      userId,
+      type: 'mcp_oauth_refresh',
+      identifier: `${identifier}:refresh`,
+    });
     if (!accessToken && !refreshToken) return null;
     return {
       ...(accessToken && { access_token: await decryptV2(accessToken.token) }),

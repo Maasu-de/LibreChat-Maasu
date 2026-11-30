@@ -567,15 +567,17 @@ export function useMCPServerManager({
     (serverName: string) => {
       if (administration) {
         revokeAuthorizationMutation.mutate(serverName, {
-          onSuccess: (result) =>
+          onSuccess: ({ provider_revocation: provider }) => {
+            const failed = provider?.outcome === 'failure';
+            const retryable = ['provider_unavailable', 'provider_rejected', 'provider_error'];
+            const failureMessage = retryable.includes(provider?.reason ?? '')
+              ? 'com_ui_mcp_disconnected_provider_retry'
+              : 'com_ui_mcp_disconnected_provider_failed';
             showToast({
-              message: localize(
-                result.provider_revocation?.outcome === 'failure'
-                  ? 'com_ui_mcp_disconnected_provider_failed'
-                  : 'com_nav_mcp_access_revoked',
-              ),
-              status: result.provider_revocation?.outcome === 'failure' ? 'error' : 'success',
-            }),
+              message: localize(failed ? failureMessage : 'com_nav_mcp_access_revoked'),
+              status: failed ? 'error' : 'success',
+            });
+          },
           onError: () =>
             showToast({ message: localize('com_nav_mcp_vars_update_error'), status: 'error' }),
         });

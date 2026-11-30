@@ -61,6 +61,7 @@ export * from './governance/config';
 export * from './governance/pilot';
 export * from './governance/mcp';
 export * from './governance/callback';
+export * from './governance/browser';
 export * from './governance/servers';
 export * from './governance/connections';
 export * from './governance/inspection';

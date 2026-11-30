@@ -138,7 +138,7 @@ export function generateCapabilityCheck(deps: CapabilityDeps): {
   ): Promise<boolean> {
     if (isGovernanceAdministrator(user.role)) {
       return (
-        capability === SystemCapabilities.MANAGE_MCP_SERVERS ||
+        (isGovernancePilotEnabled() && capability === SystemCapabilities.MANAGE_MCP_SERVERS) ||
         governanceGroupCapabilities().includes(capability)
       );
     }

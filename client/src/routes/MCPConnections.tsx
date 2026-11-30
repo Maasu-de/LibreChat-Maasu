@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { apiBaseUrl, SystemRoles, getMCPAdministrationHost } from 'librechat-data-provider';
 import { useLocalize } from '~/hooks';
-import { useGatewaySessionWatch } from '~/data-provider';
+import { useGatewaySessionWatch, useGetStartupConfig } from '~/data-provider';
 import MCPBuilderPanel from '~/components/SidePanel/MCPBuilder/MCPBuilderPanel';
 import { MCPAdministrationContext } from '~/components/SidePanel/MCPBuilder/administration';
 import useAuthRedirect from './useAuthRedirect';
@@ -10,10 +10,12 @@ import './MCPConnections.css';
 export default function MCPConnections({ embedded = false }: { embedded?: boolean }) {
   const localize = useLocalize();
   const { isAuthenticated, user } = useAuthRedirect();
+  const { data: startupConfig, isError: startupUnavailable } = useGetStartupConfig();
+  const governed = startupConfig?.governancePilotEnabled === true;
   useGatewaySessionWatch(isAuthenticated);
 
   useEffect(() => {
-    if (!embedded) {
+    if (!embedded || !governed) {
       return;
     }
     const host = getMCPAdministrationHost();
@@ -40,7 +42,7 @@ export default function MCPConnections({ embedded = false }: { embedded?: boolea
     return () => {
       document.removeEventListener('keydown', forwardSidebarShortcut);
     };
-  }, [embedded, isAuthenticated]);
+  }, [embedded, governed, isAuthenticated]);
 
   if (!isAuthenticated) {
     return null;
@@ -48,6 +50,15 @@ export default function MCPConnections({ embedded = false }: { embedded?: boolea
 
   if (user?.role !== SystemRoles.GOVERNANCE_ADMIN) {
     return <p role="alert">{localize('com_ui_mcp_admin_required')}</p>;
+  }
+  if (startupUnavailable) {
+    return <p role="alert">{localize('com_ui_error')}</p>;
+  }
+  if (!startupConfig) {
+    return null;
+  }
+  if (!governed) {
+    return <p role="alert">{localize('com_ui_mcp_connections_unavailable')}</p>;
   }
 
   return (

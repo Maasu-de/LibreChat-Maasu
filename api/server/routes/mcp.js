@@ -23,6 +23,9 @@ const {
   createGovernanceMCPOAuthFailureHandler,
   createGovernanceMCPOAuthCompletion,
   createGovernanceMCPOAuthCancellation,
+  bindGovernanceMCPOAuthBrowser,
+  validateGovernanceMCPOAuthBrowser,
+  showGovernanceMCPOAuthCallback,
   createSafeUser,
   MCPOAuthHandler,
   MCPTokenStorage,
@@ -68,11 +71,21 @@ const { maybeUninstallOAuthMCP } = require('~/server/controllers/UserController'
 const router = Router();
 
 router.use((req, res, next) => {
-  if (!isGovernancePilotEnabled() || /^\/[^/]+\/oauth\/callback$/.test(req.path)) return next();
+  if (
+    !isGovernancePilotEnabled() ||
+    (req.method === 'GET' && /^\/[^/]+\/oauth\/callback\/?$/.test(req.path))
+  )
+    return next();
   return requireJwtAuth(req, res, () => requireGovernanceMCPAdministrator(req, res, next));
 });
 
 const OAUTH_CSRF_COOKIE_PATH = '/api/mcp';
+const setMCPBrowserBinding = (req, res, flowId) =>
+  isGovernancePilotEnabled()
+    ? bindGovernanceMCPOAuthBrowser(req, res, flowId)
+    : setOAuthCsrfCookie(res, flowId, OAUTH_CSRF_COOKIE_PATH);
+const setMCPSession = (req, res, next) =>
+  isGovernancePilotEnabled() ? next() : setOAuthSession(req, res, next);
 const failGovernanceMCPOAuth = createGovernanceMCPOAuthFailureHandler({
   getFlowManager: () => getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
   findUser: db.findUser,
@@ -158,7 +171,7 @@ router.get('/tools', requireJwtAuth, checkMCPUsePermissions, async (req, res) =>
  * Initiate OAuth flow
  * This endpoint is called when the user clicks the auth link in the UI
  */
-router.get('/:serverName/oauth/initiate', requireJwtAuth, setOAuthSession, async (req, res) => {
+router.get('/:serverName/oauth/initiate', requireJwtAuth, setMCPSession, async (req, res) => {
   try {
     const { serverName } = req.params;
     const { userId, flowId } = req.query;
@@ -237,7 +250,7 @@ router.get('/:serverName/oauth/initiate', requireJwtAuth, setOAuthSession, async
         userId,
         flowId,
       });
-      setOAuthCsrfCookie(res, flowId, OAUTH_CSRF_COOKIE_PATH);
+      setMCPBrowserBinding(req, res, flowId);
       return res.redirect(storedAuthorizationUrl);
     }
 
@@ -282,7 +295,7 @@ router.get('/:serverName/oauth/initiate', requireJwtAuth, setOAuthSession, async
     const metadataWithUrl = { ...flowMetadata, authorizationUrl, tenantId: getTenantId() };
     await flowManager.initFlow(oauthFlowId, 'mcp_oauth', metadataWithUrl);
     await MCPOAuthHandler.storeStateMapping(flowMetadata.state, oauthFlowId, flowManager);
-    setOAuthCsrfCookie(res, oauthFlowId, OAUTH_CSRF_COOKIE_PATH);
+    setMCPBrowserBinding(req, res, oauthFlowId);
     res.redirect(authorizationUrl);
   } catch (error) {
     logger.error(
@@ -297,12 +310,22 @@ router.get('/:serverName/oauth/initiate', requireJwtAuth, setOAuthSession, async
  * OAuth callback handler
  * This handles the OAuth callback after the user has authorized the application
  */
-router.get('/:serverName/oauth/callback', async (req, res) => {
+router.get('/:serverName/oauth/callback', (req, res) =>
+  isGovernancePilotEnabled()
+    ? showGovernanceMCPOAuthCallback(req, res)
+    : handleOAuthCallback(req, res),
+);
+router.post('/:serverName/oauth/callback', (req, res) =>
+  isGovernancePilotEnabled() ? handleOAuthCallback(req, res) : res.sendStatus(404),
+);
+
+async function handleOAuthCallback(req, res) {
   const basePath = getBasePath();
-  if (isGovernancePilotEnabled()) res.set('Referrer-Policy', 'no-referrer');
+  const governed = isGovernancePilotEnabled();
+  if (governed) res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
   try {
     const { serverName } = req.params;
-    const { code, state, error: oauthError } = req.query;
+    const { code, state, error: oauthError } = (governed ? req.body : req.query) ?? {};
 
     logger.debug(
       '[MCP OAuth] Callback received',
@@ -381,8 +404,10 @@ router.get('/:serverName/oauth/callback', async (req, res) => {
       return res.redirect(`${basePath}/oauth/error?error=invalid_state`);
     }
 
-    const hasCsrf = validateOAuthCsrf(req, res, flowId, OAUTH_CSRF_COOKIE_PATH);
-    const hasSession = !hasCsrf && validateOAuthSession(req, parsedFlowId.userId);
+    const hasCsrf = governed
+      ? req.user?.id === parsedFlowId.userId && validateGovernanceMCPOAuthBrowser(req, res, flowId)
+      : validateOAuthCsrf(req, res, flowId, OAUTH_CSRF_COOKIE_PATH);
+    const hasSession = !governed && !hasCsrf && validateOAuthSession(req, parsedFlowId.userId);
     let hasActiveFlow = false;
     if (!hasCsrf && !hasSession && !isGovernancePilotEnabled()) {
       const pendingFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
@@ -624,7 +649,7 @@ router.get('/:serverName/oauth/callback', async (req, res) => {
     );
     res.redirect(`${basePath}/oauth/error?error=callback_failed`);
   }
-});
+}
 
 /**
  * Get OAuth tokens for a completed flow
@@ -670,7 +695,7 @@ router.get('/oauth/tokens/:flowId', requireJwtAuth, async (req, res) => {
  * (e.g. during chat via SSE). The frontend should call this before opening the OAuth URL
  * so the callback can verify the browser matches the flow initiator.
  */
-router.post('/:serverName/oauth/bind', requireJwtAuth, setOAuthSession, async (req, res) => {
+router.post('/:serverName/oauth/bind', requireJwtAuth, setMCPSession, async (req, res) => {
   try {
     const { serverName } = req.params;
     const user = req.user;
@@ -680,7 +705,7 @@ router.post('/:serverName/oauth/bind', requireJwtAuth, setOAuthSession, async (r
     }
 
     const flowId = await getOAuthFlowId(user.id, serverName);
-    setOAuthCsrfCookie(res, flowId, OAUTH_CSRF_COOKIE_PATH);
+    setMCPBrowserBinding(req, res, flowId);
 
     res.json({ success: true });
   } catch (error) {
@@ -789,7 +814,7 @@ router.post(
   '/:serverName/reinitialize',
   requireJwtAuth,
   checkMCPUsePermissions,
-  setOAuthSession,
+  setMCPSession,
   async (req, res) => {
     if (isGovernancePilotEnabled()) return reinitializeGovernanceMCP(req, res);
     try {

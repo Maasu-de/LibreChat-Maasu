@@ -9,7 +9,7 @@ import type { queueGovernanceMCPAudit } from './audit';
 import { isGovernanceRemoteMCP } from './mcp';
 import { getGovernanceMCPOAuthAttemptId } from './callback';
 import { createSafeUser } from '~/utils/env';
-import { setOAuthCsrfCookie } from '~/oauth/csrf';
+import { bindGovernanceMCPOAuthBrowser } from './browser';
 
 type InitializationResult = Pick<ToolDiscoveryResult, 'oauthRequired' | 'oauthUrl'> & {
   success: boolean;
@@ -75,7 +75,7 @@ export function createGovernanceMCPReinitialization(
         const id = getGovernanceMCPOAuthAttemptId(authorizationUrl.searchParams.get('state'));
         if (!id) throw new Error('MCP OAuth attempt is missing state');
         const flowId = await deps.getFlowId(user.id, serverName);
-        setOAuthCsrfCookie(res, flowId, '/api/mcp');
+        bindGovernanceMCPOAuthBrowser(req, res, flowId);
         oauthAttempt = { flowId, id };
       }
       res.json({

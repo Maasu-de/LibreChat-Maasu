@@ -7,6 +7,7 @@ import MCPConnections from '../MCPConnections';
 
 let mockRole: string = SystemRoles.GOVERNANCE_ADMIN;
 let mockAuthenticated = true;
+let mockGoverned = true;
 jest.mock('librechat-data-provider', () => ({
   ...jest.requireActual('librechat-data-provider'),
   getMCPAdministrationHost: jest.fn(() => null),
@@ -21,7 +22,10 @@ jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
 }));
 
-jest.mock('~/data-provider', () => ({ useGatewaySessionWatch: jest.fn() }));
+jest.mock('~/data-provider', () => ({
+  useGatewaySessionWatch: jest.fn(),
+  useGetStartupConfig: () => ({ data: { governancePilotEnabled: mockGoverned }, isError: false }),
+}));
 
 jest.mock('~/components/SidePanel/MCPBuilder/MCPBuilderPanel', () => ({
   __esModule: true,
@@ -31,6 +35,7 @@ jest.mock('~/components/SidePanel/MCPBuilder/MCPBuilderPanel', () => ({
 describe('standalone MCP administration', () => {
   beforeEach(() => {
     mockAuthenticated = true;
+    mockGoverned = true;
     localStorage.clear();
     jest.mocked(getMCPAdministrationHost).mockReturnValue(null);
     mockRole = SystemRoles.GOVERNANCE_ADMIN;
@@ -137,6 +142,13 @@ describe('standalone MCP administration', () => {
   it('waits for the authenticated LibreChat session', () => {
     mockAuthenticated = false;
     render(<MCPConnections />);
+    expect(screen.queryByTestId('mcp-management')).not.toBeInTheDocument();
+  });
+
+  it('does not open the management view for a retained role outside governed mode', () => {
+    mockGoverned = false;
+    render(<MCPConnections />);
+    expect(screen.getByRole('alert')).toHaveTextContent('com_ui_mcp_connections_unavailable');
     expect(screen.queryByTestId('mcp-management')).not.toBeInTheDocument();
   });
 });

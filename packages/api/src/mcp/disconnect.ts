@@ -9,6 +9,8 @@ import type { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import type { MCPOAuthHandler, MCPTokenStorage } from './oauth';
 import { mergeMCPRevocationFailure } from './revocation';
+import { mcpRevocationStore } from './revocationStore';
+import type { MCPRevocationCredentials } from './revocationStore';
 import { sanitizeMCPErrorForLogging } from './utils';
 
 type TokenCommit = NonNullable<Parameters<typeof MCPTokenStorage.getTokens>[0]['commitTokens']>;
@@ -42,6 +44,7 @@ export function createMCPOAuthDisconnect(
     serverName: string,
     commitTokenDeletion?: TokenCommit,
     binding?: string,
+    beforeTokenDeletion?: Parameters<TokenCommit>[0],
   ): Promise<void> => {
     const deleteStoredTokens: Parameters<TokenCommit>[0] = async (session) => {
       await deps.storage.deleteUserTokens({
@@ -122,9 +125,67 @@ export function createMCPOAuthDisconnect(
       return;
     }
     await commitTokenDeletion(async (session) => {
+      await beforeTokenDeletion?.(session);
       await clearFlows();
       await deleteStoredTokens(session);
     });
+  };
+
+  const revocationTarget = (
+    config: ParsedServerConfig,
+    data: NonNullable<Awaited<ReturnType<typeof MCPTokenStorage.getClientInfoAndMetadata>>>,
+  ): MCPRevocationCredentials['target'] => {
+    const { clientInfo, clientMetadata } = data;
+    const storedEndpoint = clientMetadata.revocation_endpoint;
+    const storedMethods = clientMetadata.revocation_endpoint_auth_methods_supported;
+    return {
+      serverUrl: config.url ?? '',
+      clientId: clientInfo.client_id,
+      clientSecret: clientInfo.client_secret ?? '',
+      revocationEndpoint:
+        config.oauth?.revocation_endpoint ??
+        (typeof storedEndpoint === 'string' ? storedEndpoint : undefined),
+      revocationEndpointAuthMethodsSupported:
+        config.oauth?.revocation_endpoint_auth_methods_supported ??
+        (Array.isArray(storedMethods) && storedMethods.every((method) => typeof method === 'string')
+          ? storedMethods
+          : undefined),
+    };
+  };
+
+  const revokeAtProvider = async (
+    serverName: string,
+    { tokens, target, headers }: MCPRevocationCredentials,
+    appConfig?: DisconnectConfig,
+  ): Promise<{ outcome: MCPProviderRevocation; remaining: MCPRevocationCredentials['tokens'] }> => {
+    let outcome: MCPProviderRevocation = { outcome: 'success' };
+    const remaining: MCPRevocationCredentials['tokens'] = {};
+    for (const [type, key] of [
+      ['access', 'access_token'],
+      ['refresh', 'refresh_token'],
+    ] as const) {
+      const token = tokens[key];
+      if (!token) continue;
+      try {
+        await deps.handler.revokeOAuthToken(
+          serverName,
+          token,
+          type,
+          target,
+          headers ?? {},
+          appConfig?.mcpSettings?.allowedDomains,
+          appConfig?.mcpSettings?.allowedAddresses,
+        );
+      } catch (error) {
+        remaining[key] = token;
+        outcome = mergeMCPRevocationFailure(outcome, error);
+        logger.error(
+          `[maybeUninstallOAuthMCP] Error revoking OAuth ${type} token for ${serverName}:`,
+          sanitizeMCPErrorForLogging(error),
+        );
+      }
+    }
+    return { outcome, remaining };
   };
 
   return async (userId, pluginKey, appConfig, commitTokenDeletion) => {
@@ -134,6 +195,55 @@ export function createMCPOAuthDisconnect(
     const serverConfig =
       (await registry.getServerConfig(serverName, userId)) ?? appConfig?.mcpServers?.[serverName];
     const binding = serverConfig ? deps.getBinding(serverConfig) : undefined;
+    if (isGovernancePilotEnabled() && commitTokenDeletion && serverConfig?.dbId && binding) {
+      const store = mcpRevocationStore(userId, serverConfig.dbId);
+      let missing: MCPProviderRevocation['reason'] = 'tokens_unavailable';
+      await clearStoredState(userId, serverName, commitTokenDeletion, binding, async (session) => {
+        if (!session) throw new Error('MCP revocation requires a transaction');
+        const lookup = {
+          userId,
+          serverName,
+          binding,
+          findToken: ((query, options) =>
+            deps.tokenMethods.findToken(query, {
+              ...options,
+              session,
+            })) satisfies TokenMethods['findToken'],
+        };
+        const data = await deps.storage.getClientInfoAndMetadata(lookup);
+        if (!data) {
+          missing = 'client_metadata_unavailable';
+          return;
+        }
+        const tokens = await deps.storage.getTokensForRevocation(lookup);
+        if (!tokens?.access_token && !tokens?.refresh_token) return;
+        await store.save(
+          {
+            tokens,
+            target: revocationTarget(serverConfig, data),
+            headers: serverConfig.oauth_headers,
+          },
+          session,
+        );
+      });
+
+      let outcome: MCPProviderRevocation | undefined;
+      for await (const record of store.list()) {
+        const credentials = await store.read(record);
+        const { outcome: result, remaining } = await revokeAtProvider(
+          serverName,
+          credentials,
+          appConfig,
+        );
+        if (result.outcome === 'success') {
+          await store.remove(record);
+        } else {
+          await store.retain(record, { ...credentials, tokens: remaining });
+        }
+        if (result.outcome === 'failure' || outcome == null) outcome = result;
+      }
+      return outcome ?? { outcome: 'failure', reason: missing };
+    }
     const clear = () => clearStoredState(userId, serverName, commitTokenDeletion, binding);
     const oauthServers = await registry.getOAuthServers(userId);
     if (!oauthServers.has(serverName) || !serverConfig) {
@@ -163,7 +273,6 @@ export function createMCPOAuthDisconnect(
       await clear();
       return { outcome: 'failure', reason: 'client_metadata_unavailable' };
     }
-    const { clientInfo, clientMetadata } = clientTokenData;
     let tokens: Awaited<ReturnType<typeof MCPTokenStorage.getTokensForRevocation>> = null;
     try {
       tokens = await deps.storage.getTokensForRevocation({
@@ -178,49 +287,21 @@ export function createMCPOAuthDisconnect(
         sanitizeMCPErrorForLogging(error),
       );
     }
-    const storedEndpoint = clientMetadata.revocation_endpoint;
-    const storedMethods = clientMetadata.revocation_endpoint_auth_methods_supported;
-    const revocationEndpoint =
-      serverConfig.oauth?.revocation_endpoint ??
-      (typeof storedEndpoint === 'string' ? storedEndpoint : undefined);
-    const revocationEndpointAuthMethodsSupported =
-      serverConfig.oauth?.revocation_endpoint_auth_methods_supported ??
-      (Array.isArray(storedMethods) && storedMethods.every((method) => typeof method === 'string')
-        ? storedMethods
-        : undefined);
     if (commitTokenDeletion) await clear();
-    let provider: MCPProviderRevocation =
+    const provider: MCPProviderRevocation =
       tokens?.access_token || tokens?.refresh_token
-        ? { outcome: 'success' }
+        ? (
+            await revokeAtProvider(
+              serverName,
+              {
+                tokens,
+                target: revocationTarget(serverConfig, clientTokenData),
+                headers: serverConfig.oauth_headers,
+              },
+              appConfig,
+            )
+          ).outcome
         : { outcome: 'failure', reason: 'tokens_unavailable' };
-    const revoke = async (token: string | undefined, type: 'access' | 'refresh') => {
-      if (!token) return;
-      try {
-        await deps.handler.revokeOAuthToken(
-          serverName,
-          token,
-          type,
-          {
-            serverUrl: serverConfig.url ?? '',
-            clientId: clientInfo.client_id,
-            clientSecret: clientInfo.client_secret ?? '',
-            revocationEndpoint,
-            revocationEndpointAuthMethodsSupported,
-          },
-          serverConfig.oauth_headers ?? {},
-          appConfig?.mcpSettings?.allowedDomains,
-          appConfig?.mcpSettings?.allowedAddresses,
-        );
-      } catch (error) {
-        provider = mergeMCPRevocationFailure(provider, error);
-        logger.error(
-          `[maybeUninstallOAuthMCP] Error revoking OAuth ${type} token for ${serverName}:`,
-          sanitizeMCPErrorForLogging(error),
-        );
-      }
-    };
-    await revoke(tokens?.access_token, 'access');
-    await revoke(tokens?.refresh_token, 'refresh');
     if (!commitTokenDeletion) await clear();
     return provider;
   };

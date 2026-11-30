@@ -58,8 +58,13 @@ export function generateOAuthCsrfToken(flowId: string, secret?: string): string 
 }
 
 /** Sets a SameSite=Lax CSRF cookie bound to a specific OAuth flow */
-export function setOAuthCsrfCookie(res: Response, flowId: string, cookiePath: string): void {
-  res.cookie(OAUTH_CSRF_COOKIE, generateOAuthCsrfToken(flowId), {
+export function setOAuthCsrfCookie(
+  res: Response,
+  flowId: string,
+  cookiePath: string,
+  cookieName: string = OAUTH_CSRF_COOKIE,
+): void {
+  res.cookie(cookieName, generateOAuthCsrfToken(flowId), {
     httpOnly: true,
     secure: shouldUseSecureCookie(),
     sameSite: 'lax',
@@ -77,9 +82,10 @@ export function validateOAuthCsrf(
   res: Response,
   flowId: string,
   cookiePath: string,
+  cookieName: string = OAUTH_CSRF_COOKIE,
 ): boolean {
-  const cookie = (req.cookies as Record<string, string> | undefined)?.[OAUTH_CSRF_COOKIE];
-  res.clearCookie(OAUTH_CSRF_COOKIE, { path: `${getBasePath()}${cookiePath}` });
+  const cookie = (req.cookies as Record<string, string> | undefined)?.[cookieName];
+  res.clearCookie(cookieName, { path: `${getBasePath()}${cookiePath}` });
   if (!cookie) {
     return false;
   }

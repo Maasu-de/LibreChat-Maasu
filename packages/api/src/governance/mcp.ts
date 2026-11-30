@@ -24,7 +24,7 @@ import {
 } from './audit';
 import { createSafeUser } from '~/utils/env';
 import { MCPOAuthHandler, MCPTokenStorage } from '~/mcp/oauth';
-import { validateOAuthCsrf, validateOAuthSession } from '~/oauth/csrf';
+import { validateGovernanceMCPOAuthBrowser } from './browser';
 import { PENDING_STALE_MS } from '~/flow/manager';
 import { getBasePath } from '~/utils/path';
 import {
@@ -84,7 +84,7 @@ export function isGovernanceMCPApi(method: string, path: string): boolean {
   if (method === 'POST') {
     return (
       normalized === '/mcp/servers' ||
-      /^\/mcp\/[^/]+\/(reinitialize|oauth\/(bind|revoke))$/.test(normalized) ||
+      /^\/mcp\/[^/]+\/(reinitialize|oauth\/(bind|callback|revoke))$/.test(normalized) ||
       /^\/mcp\/oauth\/cancel\/[^/]+$/.test(normalized)
     );
   }
@@ -345,7 +345,7 @@ export function createGovernanceMCPOAuthFailureHandler(
 ): RequestHandler<{ serverName: string }> {
   return async (req, res) => {
     const redirect = `${getBasePath()}/oauth/error?error=`;
-    const { state, error } = req.query;
+    const { state, error } = req.body ?? {};
     const { serverName } = req.params;
     try {
       if (typeof state !== 'string' || !state || typeof error !== 'string' || !error) {
@@ -378,9 +378,10 @@ export function createGovernanceMCPOAuthFailureHandler(
         res.redirect(`${redirect}authorization_failed`);
         return;
       }
-      const browserBound =
-        validateOAuthCsrf(req, res, flowId, '/api/mcp') || validateOAuthSession(req, parsed.userId);
-      if (!browserBound) {
+      if (
+        (req as ServerRequest).user?.id !== parsed.userId ||
+        !validateGovernanceMCPOAuthBrowser(req, res, flowId)
+      ) {
         res.redirect(`${redirect}authorization_failed`);
         return;
       }

@@ -397,3 +397,88 @@ it('keeps local deletion successful and audits a provider 503 separately', async
     expect(JSON.stringify(events)).not.toContain('access-secret');
   });
 });
+
+it('retries provider revocation without restoring the locally disconnected tokens', async () => {
+  const { createMCPOAuthDisconnect } = await import('~/mcp/disconnect');
+  const { MCPOAuthHandler } = await import('~/mcp/oauth');
+  const { getGovernanceMCPOAuthBinding } = await import('../authorization');
+  const { Constants } = await import('librechat-data-provider');
+  const config = {
+    type: 'sse' as const,
+    url: 'https://mcp.example/server',
+    dbId: connectionId,
+    requiresOAuth: true,
+  };
+  const binding = getGovernanceMCPOAuthBinding(config)!;
+  const revokeOAuthToken = jest
+    .fn()
+    .mockRejectedValueOnce(Object.assign(new Error('provider unavailable'), { status: 503 }))
+    .mockResolvedValue(undefined);
+  const createDisconnect = () =>
+    createMCPOAuthDisconnect({
+      getRegistry: () => ({
+        getServerConfig: async () => config,
+        getOAuthServers: async () => new Set([serverName]),
+      }),
+      getFlowManager: () => ({ deleteFlow: async () => true }),
+      tokenMethods: fixture.methods,
+      handler: {
+        generateFlowId: MCPOAuthHandler.generateFlowId,
+        generateTokenFlowId: MCPOAuthHandler.generateTokenFlowId,
+        revokeOAuthToken,
+      },
+      storage,
+      getBinding: getGovernanceMCPOAuthBinding,
+    });
+
+  await fixture.runAsSystem(async () => {
+    await administration.storeGovernanceMCPOAuth(
+      { user: actor } as ServerRequest,
+      connectionId,
+      { ...tokenData(), binding },
+      await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId),
+    );
+    const records = mongoose.connection.db!.collection('governance_mcp_pending_revocations');
+    const commit = async (
+      operation: Parameters<
+        NonNullable<Parameters<ReturnType<typeof createMCPOAuthDisconnect>>[3]>
+      >[0],
+    ) => {
+      const session = await mongoose.startSession();
+      try {
+        await session.withTransaction(async () => {
+          await authorization.advanceGovernanceMCPOAuthGeneration(actor.id, connectionId, session);
+          await operation(session);
+        });
+      } finally {
+        await session.endSession();
+      }
+    };
+
+    const pluginKey = `${Constants.mcp_prefix}${serverName}`;
+    await expect(createDisconnect()(actor.id, pluginKey, undefined, commit)).resolves.toMatchObject(
+      {
+        outcome: 'failure',
+        reason: 'provider_unavailable',
+      },
+    );
+    expect(
+      await authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
+    ).toBe(false);
+    expect(await fixture.models.Token.countDocuments()).toBe(0);
+    const pending = await records.find().toArray();
+    expect(pending).toHaveLength(1);
+    expect(JSON.stringify(pending)).not.toMatch(/access-secret|refresh-secret|client-secret/);
+
+    await expect(createDisconnect()(actor.id, pluginKey, undefined, commit)).resolves.toEqual({
+      outcome: 'success',
+    });
+    expect(revokeOAuthToken.mock.calls.map((args) => args[1])).toEqual([
+      'access-secret',
+      'refresh-secret',
+      'access-secret',
+    ]);
+    expect(await records.countDocuments()).toBe(0);
+    expect(await fixture.models.Token.countDocuments()).toBe(0);
+  });
+});

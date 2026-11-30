@@ -109,7 +109,7 @@ describe('governed MCP administration boundary', () => {
 
   it('allows only the OAuth callback in the unauthenticated callback route family', () => {
     expect(isGovernanceMCPApi('GET', '/mcp/remote/oauth/callback')).toBe(true);
-    expect(isGovernanceMCPApi('POST', '/mcp/remote/oauth/callback')).toBe(false);
+    expect(isGovernanceMCPApi('POST', '/mcp/remote/oauth/callback')).toBe(true);
     expect(isGovernanceMCPApi('GET', '/mcp/remote/oauth/tokens')).toBe(false);
     expect(isGovernanceMCPApi('GET', '/mcp/oauth/tokens/flow')).toBe(false);
   });
