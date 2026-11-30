@@ -308,12 +308,13 @@ export async function deleteConvoSharedLinksWithCleanup(
 
 export async function deleteAllSharedLinksWithCleanup(
   user: string,
-  options?: { awaitPermissions?: boolean },
+  options?: { awaitPermissions?: boolean; recordIds?: Types.ObjectId[] },
 ): Promise<{ message: string; deletedCount: number }> {
   const SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
-  const links = await SharedLink.find({ user }).select('_id').lean();
+  const filter = { user, ...(options?.recordIds && { _id: { $in: options.recordIds } }) };
+  const links = await SharedLink.find(filter).select('_id').lean();
   const ids = links.map((l) => l._id);
-  const result = await SharedLink.deleteMany({ user });
+  const result = await SharedLink.deleteMany(filter);
 
   if (ids.length > 0) {
     const cleanup = cleanupBulkSharedLinkPermissions(ids);

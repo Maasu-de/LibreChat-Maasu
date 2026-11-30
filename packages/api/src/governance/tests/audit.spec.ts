@@ -5,7 +5,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { GOVERNANCE_ENDPOINT } from 'librechat-data-provider';
 import { createModels, createMethods, runAsSystem } from '@librechat/data-schemas';
-import type { IUser } from '@librechat/data-schemas';
+import type { ClientSession, FilterQuery } from 'mongoose';
+import type { IConversation, IUser } from '@librechat/data-schemas';
 import type { ServerRequest } from '~/types/http';
 import { deleteGovernanceConversations } from '../deletion';
 import { isGovernancePilotEnabled } from '../mode';
@@ -86,6 +87,7 @@ beforeEach(async () => {
     await models.ConversationTag.deleteMany({});
     await models.Message.deleteMany({});
     await models.SharedLink.deleteMany({});
+    await models.ToolCall.deleteMany({});
     await models.Group.deleteMany({});
     await models.User.deleteMany({});
     await outbox().deleteMany({});
@@ -524,6 +526,56 @@ it.each([false, true])(
     });
   },
 );
+
+it('keeps shared links and tool calls for a chat saved outside the bulk deletion snapshot', async () => {
+  await runAsSystem(async () => {
+    const user = actor.id;
+    await seedHistory('deleted', user, 'deleted-message');
+    const [deletedTool, survivingTool, orphanTool] = await models.ToolCall.create(
+      ['deleted', 'surviving', 'orphan'].map((conversationId) => ({
+        user,
+        conversationId,
+        messageId: `${conversationId}-message`,
+        toolId: 'tool',
+      })),
+    );
+    const [deletedLink, survivingLink, orphanLink] = await models.SharedLink.create(
+      ['deleted', 'surviving', 'orphan'].map((conversationId) => ({ user, conversationId })),
+    );
+    const deleteConvos = methods.deleteConvos;
+    const result = await deleteGovernanceConversations(
+      { user: actor },
+      {
+        ...methods,
+        deleteConvos: (async (
+          owner: string,
+          filter: FilterQuery<IConversation>,
+          session: ClientSession,
+        ) => {
+          const deletion = await deleteConvos(owner, filter, session);
+          // The separate write lands after the transaction has selected and deleted its chats.
+          await seedHistory('surviving', user, 'surviving-message');
+          return deletion;
+        }) as typeof deleteConvos,
+      },
+    );
+
+    expect(result).toMatchObject({ deletedCount: 1 });
+    expect(result.cleanupFailures).toBeUndefined();
+    expect(await models.Conversation.exists({ user, conversationId: 'surviving' })).not.toBeNull();
+    expect(await models.ToolCall.exists({ _id: survivingTool._id })).not.toBeNull();
+    expect(await models.SharedLink.exists({ _id: survivingLink._id })).not.toBeNull();
+    expect(
+      await models.ToolCall.countDocuments({ _id: { $in: [deletedTool._id, orphanTool._id] } }),
+    ).toBe(0);
+    expect(
+      await models.SharedLink.countDocuments({ _id: { $in: [deletedLink._id, orphanLink._id] } }),
+    ).toBe(0);
+    expect(await deletionOutbox().find().toArray()).toMatchObject([
+      { payload: { resource: { conversation_ids: ['deleted'], deleted_count: 1 } } },
+    ]);
+  });
+});
 
 it.each([false, true])('cleans up search after commit (search task fails: %s)', async (fails) => {
   await runAsSystem(async () => {
