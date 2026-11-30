@@ -38,19 +38,33 @@ import { isOAuthServer } from '~/mcp/utils';
 
 const routingQueryParameters = new Set(['tenant', 'api-version', 'toolset']);
 
+function allowedRoutingQueryParameters(): Set<string> {
+  const allowed = new Set(routingQueryParameters);
+  for (const entry of (process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS ?? '').split(',')) {
+    const name = entry.trim();
+    if (!/^[a-z][a-z0-9_.-]*$/i.test(name)) continue;
+    const normalized = name.toLowerCase().replace(/[_.-]/g, '');
+    if (
+      /auth|token|secret|passw|credential|signature|session|cookie|apikey|bearer/.test(
+        normalized,
+      ) ||
+      /^(key|code|sig|pw|pwd)$/.test(normalized)
+    )
+      continue;
+    allowed.add(name);
+  }
+  return allowed;
+}
+
 function isGovernanceMCPUrl(value: string, allowRoutingParameters = false): boolean {
   try {
     const url = new URL(value);
-    const allowedQuery = allowRoutingParameters
-      ? Array.from(url.searchParams.keys()).every((name) => routingQueryParameters.has(name))
-      : !url.search;
-    return (
-      ['http:', 'https:'].includes(url.protocol) &&
-      !url.username &&
-      !url.password &&
-      allowedQuery &&
-      !url.hash
-    );
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash)
+      return false;
+    if (!url.search) return true;
+    if (!allowRoutingParameters) return false;
+    const allowed = allowedRoutingQueryParameters();
+    return Array.from(url.searchParams.keys()).every((name) => allowed.has(name));
   } catch {
     return false;
   }

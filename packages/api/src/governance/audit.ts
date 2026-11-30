@@ -20,6 +20,7 @@ export type MCPAuditAction =
   | 'mcp.deleted'
   | 'mcp.inspected'
   | 'mcp.oauth.authorized'
+  | 'mcp.oauth.cancelled'
   | 'mcp.oauth.revoked'
   | 'mcp.oauth.disconnected_locally'
   | 'mcp.oauth.provider_revocation';

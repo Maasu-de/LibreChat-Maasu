@@ -42,7 +42,7 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-it.each(['success', 'audit failure', 'cancelled'] as const)(
+it.each(['success', 'audit failure', 'cancelled', 'cancellation audit failure'] as const)(
   'completes the typed callback atomically with outcome %s',
   async (outcome) => {
     const { createGovernanceMCPOAuthCancellation, createGovernanceMCPOAuthCompletion } =
@@ -85,8 +85,14 @@ it.each(['success', 'audit failure', 'cancelled'] as const)(
       tokenMethods: fixture.methods,
       handler: {
         completeOAuthFlow: async () => {
-          if (outcome === 'cancelled') {
-            cancelResponse = await request(app).post(`/${serverName}/cancel`);
+          if (outcome === 'cancelled' || outcome === 'cancellation audit failure') {
+            const auditFailure =
+              outcome === 'cancellation audit failure' ? failAuditWrites() : null;
+            try {
+              cancelResponse = await request(app).post(`/${serverName}/cancel`);
+            } finally {
+              auditFailure?.mockRestore();
+            }
           }
           return { ...tokenData().tokens, obtained_at: Date.now() };
         },
@@ -117,7 +123,14 @@ it.each(['success', 'audit failure', 'cancelled'] as const)(
           body: { success: true, message: 'MCP OAuth flow cancelled' },
         });
       }
-      const success = outcome === 'success';
+      if (outcome === 'cancellation audit failure') {
+        expect(cancelResponse).toMatchObject({
+          status: 500,
+          body: { error: 'Failed to cancel OAuth flow' },
+        });
+        expect(await outbox().countDocuments({ 'payload.action': 'mcp.oauth.cancelled' })).toBe(0);
+      }
+      const success = outcome === 'success' || outcome === 'cancellation audit failure';
       expect(response.status).toBe(302);
       expect(response.headers.location).toContain(success ? '/oauth/success' : '/oauth/error');
       expect(await fixture.models.Token.countDocuments()).toBe(success ? 3 : 0);
@@ -125,10 +138,28 @@ it.each(['success', 'audit failure', 'cancelled'] as const)(
       expect(flow?.status).toBe(success ? 'COMPLETED' : 'FAILED');
       if (outcome === 'cancelled') {
         expect(flow?.error).toBe('User cancelled OAuth flow');
-        expect((await outbox().findOne())?.payload).toMatchObject({
+        const cancellation = await outbox().findOne({ 'payload.action': 'mcp.oauth.cancelled' });
+        expect(cancellation?.payload).toMatchObject({
+          action: 'mcp.oauth.cancelled',
+          outcome: 'success',
+          actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
+          resource: { type: 'mcp_connection', id: connectionId },
+          occurred_at: cancellation?.createdAt.toISOString(),
+        });
+        expect(JSON.stringify(cancellation)).not.toMatch(
+          /callback-state|authorization-code|access-secret|client-secret/,
+        );
+        expect(
+          (await outbox().findOne({ 'payload.action': 'mcp.oauth.authorized' }))?.payload,
+        ).toMatchObject({
           action: 'mcp.oauth.authorized',
           outcome: 'failure',
         });
+        await expect(request(app).post(`/${serverName}/cancel`)).resolves.toMatchObject({
+          status: 200,
+          body: { success: true, message: 'No active OAuth flow to cancel' },
+        });
+        expect(await outbox().countDocuments({ 'payload.action': 'mcp.oauth.cancelled' })).toBe(1);
         expect(
           await authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
         ).toBe(false);

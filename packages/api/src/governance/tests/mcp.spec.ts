@@ -25,6 +25,7 @@ beforeEach(() => {
     ...environment,
     GOVERNANCE_PILOT_ENABLED: 'true',
     GOVERNANCE_MCP_AUDIT_URL: 'https://gateway.example/internal/mcp-audit',
+    GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS: '',
     LIBRECHAT_SERVICE_CREDENTIAL: 'test-credential',
   };
 });
@@ -142,6 +143,35 @@ describe('remote administrative connection input', () => {
     (type) => {
       const config = MCPServerUserInputSchema.parse({ type, url: 'https://mcp.example/server' });
       expect(isGovernanceRemoteMCP(config)).toBe(true);
+    },
+  );
+
+  it('allows only explicitly configured extra non-secret routing keys', () => {
+    const config = MCPServerUserInputSchema.parse({
+      type: 'streamable-http',
+      url: 'https://mcp.example/server?tenant=acme&region=eu&workspace=read',
+    });
+    expect(isGovernanceRemoteMCP(config)).toBe(false);
+    process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = ' region, workspace, ';
+    expect(isGovernanceRemoteMCP(config)).toBe(true);
+    expect(isGovernanceRemoteMCP({ ...config, url: config.url + '&unapproved=value' })).toBe(false);
+    expect(
+      isGovernanceRemoteMCP({
+        ...config,
+        oauth: { token_url: 'https://identity.example/token?region=eu' },
+      }),
+    ).toBe(false);
+  });
+
+  it.each(['api_key', 'client_secret', '%61pi_key', 'custom_auth', 'signature', 'code'])(
+    'rejects credential-like query parameter %s even if added to the configuration',
+    (name) => {
+      process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'region,api_key,' + name;
+      const config = MCPServerUserInputSchema.parse({
+        type: 'sse',
+        url: `https://mcp.example/server?region=eu&${name}=secret`,
+      });
+      expect(isGovernanceRemoteMCP(config)).toBe(false);
     },
   );
 

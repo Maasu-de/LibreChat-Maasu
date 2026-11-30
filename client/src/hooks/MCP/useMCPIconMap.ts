@@ -1,12 +1,14 @@
 import { useMemo } from 'react';
-import { useMCPServersQuery } from '~/data-provider';
+import { useGetStartupConfig, useMCPServersQuery } from '~/data-provider';
 
 export function useMCPIconMap(): Map<string, string> {
-  const { data: servers } = useMCPServersQuery();
+  const { data: startupConfig } = useGetStartupConfig();
+  const enabled = startupConfig != null && !startupConfig.governancePilotEnabled;
+  const { data: servers } = useMCPServersQuery({ enabled });
 
   return useMemo(() => {
     const map = new Map<string, string>();
-    if (!servers) {
+    if (!enabled || !servers) {
       return map;
     }
     for (const [serverName, config] of Object.entries(servers)) {
@@ -15,5 +17,5 @@ export function useMCPIconMap(): Map<string, string> {
       }
     }
     return map;
-  }, [servers]);
+  }, [enabled, servers]);
 }

@@ -2271,6 +2271,9 @@ export class MCPConnection extends EventEmitter {
    * and the method never throws unless strict discovery is requested.
    */
   async fetchTools(strict = false): Promise<MCPListToolsResult['tools']> {
+    const capabilities = strict ? this.client.getServerCapabilities() : undefined;
+    if (capabilities != null && capabilities.tools == null) return [];
+
     const maxPages = mcpConfig.TOOLS_LIST_MAX_PAGES;
     const maxTools = mcpConfig.TOOLS_LIST_MAX_TOOLS;
     const maxBytes = mcpConfig.TOOLS_LIST_MAX_BYTES;

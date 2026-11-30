@@ -116,6 +116,7 @@ export async function cancelGovernanceMCPOAuthGeneration(
   connectionId: string,
   generation: number,
   attemptId: string,
+  session?: ClientSession,
 ): Promise<boolean> {
   const result = await authorizations().updateOne(
     {
@@ -125,7 +126,7 @@ export async function cancelGovernanceMCPOAuthGeneration(
       cancelledAttempt: { $ne: attemptId },
     },
     { $inc: { generation: 1 }, $set: { cancelledAttempt: attemptId } },
-    { writeConcern: { w: 'majority' } },
+    session ? { session } : { writeConcern: { w: 'majority' } },
   );
   return result.modifiedCount === 1;
 }

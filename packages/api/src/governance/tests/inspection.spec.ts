@@ -103,9 +103,9 @@ it.each([false, true])(
   },
 );
 
-it.each([false, true])(
-  'distinguishes an empty SDK tool list from an authenticated listing failure: %s',
-  async (failed) => {
+it.each(['empty list', 'listing failure', 'no tool capability'] as const)(
+  'reports the SDK inspection result for %s',
+  async (scenario) => {
     const transports = new Set<StreamableHTTPServerTransport>();
     let toolCalls = 0;
     const listingAuthorization: (string | undefined)[] = [];
@@ -114,19 +114,21 @@ it.each([false, true])(
       transports.add(transport);
       const sdk = new Server(
         { name: serverName, version: '1.0.0' },
-        { capabilities: { tools: {} } },
+        { capabilities: scenario === 'no tool capability' ? { resources: {} } : { tools: {} } },
       );
-      sdk.setRequestHandler(ListToolsRequestSchema, async () => {
-        listingAuthorization.push(req.headers.authorization);
-        if (failed && req.headers.authorization) {
-          throw new McpError(ErrorCode.InternalError, 'Provider echoed confidential-service-key');
-        }
-        return { tools: [] };
-      });
-      sdk.setRequestHandler(CallToolRequestSchema, async () => {
-        toolCalls++;
-        return { content: [] };
-      });
+      if (scenario !== 'no tool capability') {
+        sdk.setRequestHandler(ListToolsRequestSchema, async () => {
+          listingAuthorization.push(req.headers.authorization);
+          if (scenario === 'listing failure' && req.headers.authorization) {
+            throw new McpError(ErrorCode.InternalError, 'Provider echoed confidential-service-key');
+          }
+          return { tools: [] };
+        });
+        sdk.setRequestHandler(CallToolRequestSchema, async () => {
+          toolCalls++;
+          return { content: [] };
+        });
+      }
       res.on('close', () => {
         transports.delete(transport);
         void sdk.close();
@@ -159,14 +161,16 @@ it.each([false, true])(
         { user: administrator },
         true,
       );
-      if (failed) {
+      if (scenario === 'listing failure') {
         await expect(discovery).rejects.toThrow('MCP tool discovery failed');
       } else {
         const result = await discovery;
         connection = result.connection;
         expect(result).toMatchObject({ tools: [], oauthRequired: false, oauthUrl: null });
       }
-      expect(listingAuthorization).toEqual(['Bearer confidential-service-key']);
+      expect(listingAuthorization).toEqual(
+        scenario === 'no tool capability' ? [] : ['Bearer confidential-service-key'],
+      );
       expect(toolCalls).toBe(0);
     } finally {
       await connection?.disconnect();
