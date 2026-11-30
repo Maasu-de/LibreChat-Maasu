@@ -83,6 +83,7 @@ beforeEach(async () => {
   delete process.env.GOVERNANCE_API_BASE_URL;
   await runAsSystem(async () => {
     await models.Conversation.deleteMany({});
+    await models.ConversationTag.deleteMany({});
     await models.Message.deleteMany({});
     await models.SharedLink.deleteMany({});
     await models.Group.deleteMany({});
@@ -459,6 +460,28 @@ it('audits one conversation and reports cleanup failure after commit', async () 
     expect(await deletionOutbox().countDocuments()).toBe(1);
     expect(await deletionOutbox().findOne()).toMatchObject({
       payload: { resource: { scope: 'conversation', conversation_id: 'mine', deleted_count: 1 } },
+    });
+  });
+});
+
+it('reports bookmark write failure without changing the committed deletion outcome', async () => {
+  await runAsSystem(async () => {
+    await seedHistory('mine', actor.id, 'owned-message');
+    await models.Conversation.updateOne({ conversationId: 'mine' }, { tags: ['bookmark'] });
+    const bookmark = await models.ConversationTag.create({
+      user: actor.id,
+      tag: 'bookmark',
+      count: 1,
+    });
+    jest.spyOn(models.ConversationTag, 'bulkWrite').mockRejectedValueOnce(new Error('test'));
+
+    const result = await deleteGovernanceConversations({ user: actor }, methods, 'mine');
+
+    expect(result).toMatchObject({ deletedCount: 1, cleanupFailures: ['conversation_metadata'] });
+    expect(await models.Conversation.exists({ conversationId: 'mine' })).toBeNull();
+    expect(await models.ConversationTag.findById(bookmark._id)).toMatchObject({ count: 1 });
+    expect(await deletionOutbox().findOne()).toMatchObject({
+      payload: { outcome: 'success', resource: { conversation_id: 'mine', deleted_count: 1 } },
     });
   });
 });

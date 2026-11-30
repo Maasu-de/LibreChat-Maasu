@@ -887,8 +887,12 @@ export function createConversationMethods(
           messages: deleteMessagesResult,
           conversationIds,
           cleanup: async () => {
-            await decrementTagCounts(mongoose, user, tagDecrements);
-            await refreshProjects();
+            const outcomes = await Promise.allSettled([
+              decrementTagCounts(mongoose, user, tagDecrements, { throwOnError: true }),
+              refreshProjects(),
+            ]);
+            const failure = outcomes.find((outcome) => outcome.status === 'rejected');
+            if (failure) throw failure.reason;
           },
           cleanupSearch: async () => {
             const outcomes = await Promise.allSettled([

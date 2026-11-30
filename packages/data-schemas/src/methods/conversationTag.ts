@@ -22,6 +22,7 @@ export async function decrementTagCounts(
   mongoose: typeof import('mongoose'),
   user: string,
   tags: string[],
+  options?: { throwOnError?: boolean },
 ): Promise<void> {
   if (!tags.length) {
     return;
@@ -56,6 +57,7 @@ export async function decrementTagCounts(
 
     await tenantSafeBulkWrite(ConversationTag, bulkOps);
   } catch (error) {
+    if (options?.throwOnError) throw error;
     logger.error('[decrementTagCounts] Error decrementing tag counts', error);
   }
 }
