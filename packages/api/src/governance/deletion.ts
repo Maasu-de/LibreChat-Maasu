@@ -63,11 +63,11 @@ export async function deleteGovernanceConversations(
     },
   );
 
-  if (!conversationIds.length) return result;
+  if (conversationId && !conversationIds.length) return result;
   const tasks = {
     conversation_metadata: cleanup,
     search_index: cleanupSearch,
-    tool_calls: () => db.deleteToolCalls(user, conversationIds),
+    tool_calls: () => db.deleteToolCalls(user, conversationId ? conversationIds : undefined),
     shared_links: () => deleteSharedLinksForConversations(user, conversationIds),
   };
   const entries = Object.entries(tasks);

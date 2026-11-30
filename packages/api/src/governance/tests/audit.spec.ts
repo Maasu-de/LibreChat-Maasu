@@ -641,6 +641,39 @@ it('audits one conversation and reports cleanup failure after commit', async () 
   });
 });
 
+it.each([false, true])(
+  'clears owned orphan tool calls independently of the bulk audit (has conversation: %s)',
+  async (hasConversation) => {
+    await runAsSystem(async () => {
+      const user = actor.id;
+      const otherUser = new mongoose.Types.ObjectId();
+      const toolCall = { conversationId: 'orphan', messageId: 'old-message', toolId: 'tool' };
+      const [owned, unrelated] = await models.ToolCall.create([
+        { ...toolCall, user },
+        { ...toolCall, user: otherUser },
+      ]);
+      if (hasConversation) {
+        await seedHistory('current', user, 'current-message');
+      }
+
+      const result = await deleteGovernanceConversations({ user: actor }, methods);
+
+      expect(result.deletedCount).toBe(Number(hasConversation));
+      expect(result.cleanupFailures).toBeUndefined();
+      expect(await models.ToolCall.exists({ _id: owned._id })).toBeNull();
+      expect(await models.ToolCall.exists({ _id: unrelated._id })).not.toBeNull();
+      const events = await deletionOutbox().find().toArray();
+      if (hasConversation) {
+        expect(events).toMatchObject([
+          { payload: { resource: { conversation_ids: ['current'], deleted_count: 1 } } },
+        ]);
+      } else {
+        expect(events).toEqual([]);
+      }
+    });
+  },
+);
+
 it.each([false, true])('cleans up search after commit (search task fails: %s)', async (fails) => {
   await runAsSystem(async () => {
     await seedHistory('message-chat', actor.id, 'single-message');
