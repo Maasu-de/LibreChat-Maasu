@@ -405,6 +405,60 @@ async function seedHistory(conversationId: string, user: string, messageId: stri
   await models.Message.create({ conversationId, user, messageId, text: 'Private text' });
 }
 
+it.each([
+  [
+    'the sibling of the internal group endpoint',
+    'https://audit.example/prefix/api/v1/internal/group-audit/',
+    '',
+    'https://audit.example/prefix/api/v1/internal/chat-deletion-audit',
+  ],
+  [
+    'the explicit deletion override',
+    'https://audit.example/api/v1/internal/group-audit',
+    'https://deletion.example/custom',
+    'https://deletion.example/custom',
+  ],
+  [
+    'the model base when no audit URLs are configured',
+    '',
+    '',
+    'https://models.example/prefix/api/v1/internal/chat-deletion-audit',
+  ],
+])('delivers single and bulk deletion events to %s', async (_, groupUrl, deletionUrl, endpoint) => {
+  process.env.GOVERNANCE_AUDIT_URL = groupUrl;
+  process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL = deletionUrl;
+  process.env.GOVERNANCE_API_BASE_URL = 'https://models.example/prefix/v1/';
+  const sink = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+    return new Response(null, { status: url === endpoint ? 204 : 404 });
+  });
+
+  await runAsSystem(async () => {
+    await seedHistory('single', actor.id, 'single-message');
+    await seedHistory('bulk', actor.id, 'bulk-message');
+    await deleteGovernanceConversations({ user: actor }, methods, 'single');
+    await deleteGovernanceConversations({ user: actor }, methods);
+  });
+  await flushGovernanceGroupAudit();
+
+  expect(sink.mock.calls.map(([url]) => url)).toEqual([endpoint, endpoint]);
+  expect(await deletionOutbox().countDocuments()).toBe(0);
+});
+
+it('requires a deletion override for a custom group route', async () => {
+  process.env.GOVERNANCE_AUDIT_URL = 'https://audit.example/custom-group-audit';
+  delete process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL;
+  process.env.GOVERNANCE_API_BASE_URL = 'https://models.example/v1';
+
+  await runAsSystem(async () => {
+    await seedHistory('mine', actor.id, 'owned-message');
+    await expect(deleteGovernanceConversations({ user: actor }, methods, 'mine')).rejects.toThrow(
+      'Governance chat deletion audit is not configured',
+    );
+    expect(await models.Conversation.exists({ conversationId: 'mine' })).toBeTruthy();
+  });
+  expect(await deletionOutbox().countDocuments()).toBe(0);
+});
+
 it.each(['single', 'bulk'])('blocks late generation saves after %s deletion', async (scope) => {
   await runAsSystem(async () => {
     const deletedId = '33a1e6d7-823a-44e0-a800-deacc274226d';

@@ -60,12 +60,11 @@ function outbox(kind: AuditKind) {
   return mongoose.connection.db.collection<AuditDelivery>(`governance_${kind}_audit_outbox`);
 }
 
-function getGovernanceAuditUrl(kind?: AuditDelivery['kind']): string | undefined {
+function getGovernanceAuditUrl(kind: AuditKind = 'group'): string | undefined {
   const chatDeletion = kind === 'chat_deletion';
-  const explicit = (
-    chatDeletion ? process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL : process.env.GOVERNANCE_AUDIT_URL
-  )?.trim();
-  const configured = explicit || process.env.GOVERNANCE_API_BASE_URL?.trim();
+  const groupUrl = process.env.GOVERNANCE_AUDIT_URL?.trim();
+  const explicit = chatDeletion ? process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL?.trim() : groupUrl;
+  const configured = explicit || groupUrl || process.env.GOVERNANCE_API_BASE_URL?.trim();
   if (!configured) return;
   try {
     const url = new URL(configured);
@@ -77,12 +76,13 @@ function getGovernanceAuditUrl(kind?: AuditDelivery['kind']): string | undefined
       url.hash
     )
       return;
-    if (!explicit) {
-      const path = url.pathname.replace(/\/+$/, '');
-      if (!path.endsWith('/v1')) return;
-      const route = chatDeletion ? 'chat-deletion-audit' : 'group-audit';
-      url.pathname = path.replace(/\/v1$/, `/api/v1/internal/${route}`);
-    }
+    if (explicit) return url.href;
+
+    const path = url.pathname.replace(/\/+$/, '');
+    const suffix = groupUrl ? /\/group-audit$/ : /\/v1$/;
+    if (!suffix.test(path)) return;
+    const route = chatDeletion ? 'chat-deletion-audit' : 'group-audit';
+    url.pathname = path.replace(suffix, groupUrl ? `/${route}` : `/api/v1/internal/${route}`);
     return url.href;
   } catch {
     return;

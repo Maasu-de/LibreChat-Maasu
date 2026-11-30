@@ -73,10 +73,14 @@ different internal endpoint, set `GOVERNANCE_AUDIT_URL`, for example
 An unavailable audit service leaves durable pending events for retry; a missing
 audit endpoint or credential prevents group mutations.
 
-Governed chat history deletions use the same durable delivery worker. The chat
-deletion endpoint defaults to the Gateway base URL with `/v1` replaced by
-`/api/v1/internal/chat-deletion-audit`. Set `GOVERNANCE_CHAT_DELETION_AUDIT_URL`
-to override it. Enable the receiver before rolling out the deletion routes.
+Governed chat history deletions use the same durable delivery worker. Set
+`GOVERNANCE_CHAT_DELETION_AUDIT_URL` to use an explicit receiver. Otherwise, the
+worker replaces the terminal `/group-audit` path segment in `GOVERNANCE_AUDIT_URL`
+with `/chat-deletion-audit`, preserving the audit host and path prefix. A custom
+group route requires the explicit deletion URL. When neither audit URL is set,
+the worker derives the receiver from `GOVERNANCE_API_BASE_URL` by replacing
+`/v1` with `/api/v1/internal/chat-deletion-audit`. Enable the receiver before
+rolling out the deletion routes.
 A failed cleanup of related data is reported separately from the committed
 deletion. As with group events, rejected deliveries can be replayed after the
 configuration or receiver is corrected.
