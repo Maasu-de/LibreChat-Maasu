@@ -62,7 +62,7 @@ async function revokeAuthorization(
     }),
     getManager: () => ({ disconnectUserConnection: async () => {} }),
     discover: async () => ({ tools: [], oauthRequired: false, oauthUrl: null }),
-    revoke: async (userId, _plugin, _config, commit) => {
+    revoke: async (userId, _plugin, _config, commit, recordProviderOutcome) => {
       if (!commit) throw new Error('Governed deletion must supply a transaction');
       await commit(async (session) =>
         storage.deleteUserTokens({
@@ -73,6 +73,7 @@ async function revokeAuthorization(
           },
         }),
       );
+      await recordProviderOutcome?.(provider);
       return provider;
     },
   });
@@ -404,7 +405,7 @@ it('keeps local deletion successful and audits a provider 503 separately', async
   });
 });
 
-it('authorizes then revokes both tokens at the configured endpoint of a manually registered client', async () => {
+async function authorizeAndRevoke(auditUnavailable: boolean) {
   const { createGovernanceMCPOAuthCompletion } = await import('../callback');
   const { getGovernanceMCPOAuthBinding } = await import('../authorization');
   const { createMCPOAuthDisconnect } = await import('~/mcp/disconnect');
@@ -412,6 +413,7 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
   const { MCPOAuthHandler } = await import('~/mcp/oauth');
   const tokens = tokenData().tokens;
   const revoked: [string | null, string | null][] = [];
+  let auditFailure: ReturnType<typeof failAuditWrites> | undefined;
   const provider = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -423,6 +425,7 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
     }
     if (req.method === 'POST' && req.url === '/oauth/revoke') {
       revoked.push([body.get('token_type_hint'), body.get('token')]);
+      if (auditUnavailable && revoked.length === 2) auditFailure = failAuditWrites();
       res.writeHead(200).end();
       return;
     }
@@ -484,7 +487,7 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
       withGeneration: authorization.withGovernanceMCPOAuthGeneration,
     });
 
-    await fixture.runAsSystem(async () => {
+    return await fixture.runAsSystem(async () => {
       const { flowId, flowMetadata } = await MCPOAuthHandler.initiateOAuthFlow(
         serverName,
         config.url,
@@ -521,26 +524,52 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
         await authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
       ).toBe(true);
 
-      await request(app)
-        .post(`/${serverName}/revoke`)
-        .expect(200, {
-          success: true,
-          local_disconnection: { outcome: 'success' },
-          provider_revocation: { outcome: 'success' },
-        });
-      expect(revoked).toEqual([
+      const requestRevocation = () => request(app).post(`/${serverName}/revoke`);
+      const success = {
+        success: true,
+        local_disconnection: { outcome: 'success' },
+        provider_revocation: { outcome: 'success' },
+      };
+      const tokenRequests = [
         ['access_token', tokens.access_token],
         ['refresh_token', tokens.refresh_token],
-      ]);
+      ];
+      const pending = mongoose.connection.db!.collection('governance_mcp_pending_revocations');
+      const providerEvents = { 'payload.action': 'mcp.oauth.provider_revocation' };
+      if (auditUnavailable) {
+        await requestRevocation().expect(503, {
+          ...success,
+          success: false,
+          message: 'Provider revocation audit could not be recorded',
+        });
+        auditFailure?.mockRestore();
+        expect(revoked).toEqual(tokenRequests);
+        expect(await fixture.models.Token.countDocuments()).toBe(0);
+        expect(await pending.countDocuments()).toBe(1);
+        expect(await outbox().countDocuments(providerEvents)).toBe(0);
+      }
+      await requestRevocation().expect(200, success);
+      expect(revoked).toEqual(
+        auditUnavailable ? [...tokenRequests, ...tokenRequests] : tokenRequests,
+      );
       expect(resolveAllowlists).toHaveBeenCalledWith({ userId: actor.id });
       expect(await fixture.models.Token.countDocuments()).toBe(0);
-      expect(
-        await outbox().findOne({ 'payload.action': 'mcp.oauth.provider_revocation' }),
-      ).toMatchObject({ payload: { outcome: 'success' } });
+      expect(await pending.countDocuments()).toBe(0);
+      const events = await outbox().find(providerEvents).toArray();
+      return events.map(({ payload }) => payload.outcome);
     });
   } finally {
+    auditFailure?.mockRestore();
     await close();
   }
+}
+
+it('authorizes then revokes both tokens at the configured endpoint of a manually registered client', async () => {
+  expect(await authorizeAndRevoke(false)).toEqual(['success']);
+});
+
+it('preserves the retry record when a successful provider revocation cannot be audited', async () => {
+  expect(await authorizeAndRevoke(true)).toEqual(['success']);
 });
 
 it.each([{ methods: ['none'] }, { methods: undefined }])(

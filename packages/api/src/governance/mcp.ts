@@ -3,7 +3,8 @@ import { Constants, SystemRoles } from 'librechat-data-provider';
 import mongoose from 'mongoose';
 import type { MCPManager } from '~/mcp/MCPManager';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
-import type { AppConfig, AllMethods } from '@librechat/data-schemas';
+import type { AllMethods } from '@librechat/data-schemas';
+import type { createMCPOAuthDisconnect } from '~/mcp/disconnect';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
 import type { FlowStateManager } from '~/flow/manager';
 import type { ZodIssue } from 'zod';
@@ -203,12 +204,7 @@ interface GovernanceMCPDependencies {
     serverName: string;
     serverConfig: ParsedServerConfig;
   }) => Promise<ToolDiscoveryResult>;
-  revoke: (
-    userId: string,
-    pluginKey: string,
-    appConfig?: AppConfig,
-    commitTokenDeletion?: (operation: (session?: ClientSession) => Promise<void>) => Promise<void>,
-  ) => Promise<MCPProviderRevocation | void>;
+  revoke: ReturnType<typeof createMCPOAuthDisconnect>;
 }
 
 export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
@@ -314,6 +310,20 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       }
       if (isGovernancePilotEnabled()) {
         await getGovernanceMCPOAuthGeneration(userId, connectionId);
+        const recordProviderOutcome = async (
+          outcome: MCPProviderRevocation,
+          session?: ClientSession,
+        ) => {
+          provider = outcome;
+          await queueGovernanceMCPAudit(
+            request,
+            'mcp.oauth.provider_revocation',
+            connectionId,
+            outcome.outcome,
+            session,
+            outcome,
+          );
+        };
         provider =
           (await deps.revoke(
             userId,
@@ -333,15 +343,8 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
               );
               revocationCommitted = true;
             },
+            recordProviderOutcome,
           )) ?? provider;
-        await queueGovernanceMCPAudit(
-          request,
-          'mcp.oauth.provider_revocation',
-          connectionId,
-          provider.outcome,
-          undefined,
-          provider,
-        );
       } else {
         await deps.revoke(userId, `${Constants.mcp_prefix}${serverName}`, request.config);
         await deps.getManager().disconnectUserConnection(userId, serverName);

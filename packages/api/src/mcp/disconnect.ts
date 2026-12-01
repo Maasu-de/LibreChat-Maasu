@@ -1,8 +1,10 @@
 import { getTenantId, logger } from '@librechat/data-schemas';
 import { Constants } from 'librechat-data-provider';
+import mongoose from 'mongoose';
 import type { AppConfig, TokenMethods } from '@librechat/data-schemas';
 import type { MCPProviderRevocation } from 'librechat-data-provider';
 import type { FlowStateManager } from '~/flow/manager';
+import type { ClientSession } from 'mongoose';
 import type { MCPAllowlistResolver, MCPServersRegistry } from './registry/MCPServersRegistry';
 import type { ParsedServerConfig } from './types';
 import type { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
@@ -14,6 +16,10 @@ import type { MCPRevocationCredentials } from './revocationStore';
 import { sanitizeMCPErrorForLogging } from './utils';
 
 type TokenCommit = NonNullable<Parameters<typeof MCPTokenStorage.getTokens>[0]['commitTokens']>;
+type RecordProviderOutcome = (
+  outcome: MCPProviderRevocation,
+  session?: ClientSession,
+) => Promise<void>;
 type DisconnectConfig = AppConfig & { mcpServers?: Record<string, ParsedServerConfig> };
 type MCPAllowlists = Awaited<ReturnType<MCPAllowlistResolver>>;
 
@@ -56,6 +62,7 @@ export function createMCPOAuthDisconnect(
   pluginKey: string,
   appConfig?: DisconnectConfig,
   commitTokenDeletion?: TokenCommit,
+  recordProviderOutcome?: RecordProviderOutcome,
 ) => Promise<MCPProviderRevocation | void> {
   const clearStoredState = async (
     userId: string,
@@ -209,8 +216,12 @@ export function createMCPOAuthDisconnect(
     return { outcome, remaining };
   };
 
-  return async (userId, pluginKey, appConfig, commitTokenDeletion) => {
+  return async (userId, pluginKey, appConfig, commitTokenDeletion, recordProviderOutcome) => {
     if (!pluginKey.startsWith(Constants.mcp_prefix)) return;
+    const finish = async (outcome: MCPProviderRevocation) => {
+      await recordProviderOutcome?.(outcome);
+      return outcome;
+    };
     const serverName = pluginKey.replace(Constants.mcp_prefix, '');
     const registry = deps.getRegistry();
     const serverConfig =
@@ -254,28 +265,47 @@ export function createMCPOAuthDisconnect(
         );
       });
 
-      let outcome: MCPProviderRevocation | undefined;
+      // MongoDB can retry the audit transaction, so keep provider calls outside it.
+      const results = [];
       for await (const record of store.list()) {
         const credentials = await store.read(record);
-        const { outcome: result, remaining } = await revokeAtProvider(
-          serverName,
-          credentials,
-          allowlists,
-        );
-        if (!remaining.access_token && !remaining.refresh_token) {
-          await store.remove(record);
-        } else {
-          await store.retain(record, { ...credentials, tokens: remaining });
-        }
-        if (result.outcome === 'failure' || outcome == null) outcome = result;
+        const { outcome, remaining } = await revokeAtProvider(serverName, credentials, allowlists);
+        results.push({
+          record,
+          outcome,
+          retry:
+            remaining.access_token || remaining.refresh_token
+              ? { ...credentials, tokens: remaining }
+              : undefined,
+        });
       }
-      return outcome ?? { outcome: 'failure', reason: missing };
+      const session = await mongoose.startSession();
+      try {
+        return await session.withTransaction(
+          async () => {
+            let outcome: MCPProviderRevocation | undefined;
+            for (const { record, retry, outcome: result } of results) {
+              const changed = retry
+                ? await store.retain(record, retry, session)
+                : await store.remove(record, session);
+              if (!changed) continue;
+              if (result.outcome === 'failure' || outcome == null) outcome = result;
+            }
+            outcome ??= { outcome: 'failure', reason: missing };
+            await recordProviderOutcome?.(outcome, session);
+            return outcome;
+          },
+          { writeConcern: { w: 'majority' } },
+        );
+      } finally {
+        await session.endSession();
+      }
     }
     const clear = () => clearStoredState(userId, serverName, commitTokenDeletion, binding);
     const oauthServers = await registry.getOAuthServers(userId);
     if (!oauthServers.has(serverName) || !serverConfig) {
       await clear();
-      return { outcome: 'failure', reason: 'client_metadata_unavailable' };
+      return finish({ outcome: 'failure', reason: 'client_metadata_unavailable' });
     }
     let clientTokenData: Awaited<ReturnType<typeof MCPTokenStorage.getClientInfoAndMetadata>>;
     try {
@@ -291,14 +321,14 @@ export function createMCPOAuthDisconnect(
         sanitizeMCPErrorForLogging(error),
       );
       await clear();
-      return { outcome: 'failure', reason: 'client_metadata_unavailable' };
+      return finish({ outcome: 'failure', reason: 'client_metadata_unavailable' });
     }
     if (!clientTokenData) {
       logger.info(
         `[maybeUninstallOAuthMCP] Missing OAuth client metadata for ${serverName}; clearing local MCP OAuth state only.`,
       );
       await clear();
-      return { outcome: 'failure', reason: 'client_metadata_unavailable' };
+      return finish({ outcome: 'failure', reason: 'client_metadata_unavailable' });
     }
     let tokens: Awaited<ReturnType<typeof MCPTokenStorage.getTokensForRevocation>> = null;
     try {
@@ -333,6 +363,6 @@ export function createMCPOAuthDisconnect(
           ).outcome
         : { outcome: 'failure', reason: 'tokens_unavailable' };
     if (!commitTokenDeletion) await clear();
-    return provider;
+    return finish(provider);
   };
 }

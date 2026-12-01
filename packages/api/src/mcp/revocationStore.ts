@@ -78,15 +78,25 @@ export function mcpRevocationStore(userId: string, connectionId: string) {
         throw new Error('MCP revocation record does not match');
       return decoded.credentials;
     },
-    async remove(record: PendingRevocation) {
-      await records.deleteOne({ _id: record._id, scope });
+    async remove(record: PendingRevocation, session: ClientSession) {
+      const result = await records.deleteOne(
+        { _id: record._id, scope, encrypted: record.encrypted },
+        { session },
+      );
+      return result.deletedCount > 0;
     },
-    async retain(record: PendingRevocation, credentials: MCPRevocationCredentials) {
+    async retain(
+      record: PendingRevocation,
+      credentials: MCPRevocationCredentials,
+      session: ClientSession,
+    ) {
       const encrypted = await encrypt(record._id, credentials);
-      await records.updateOne(
+      const result = await records.updateOne(
         { _id: record._id, scope, encrypted: record.encrypted },
         { $set: { encrypted } },
+        { session },
       );
+      return result.matchedCount > 0;
     },
   };
 }
