@@ -12,7 +12,7 @@ import { isGovernancePilotEnabled } from '~/governance/mode';
 import type { MCPOAuthHandler, MCPTokenStorage } from './oauth';
 import { mergeMCPRevocationFailure } from './revocation';
 import { mcpRevocationStore } from './revocationStore';
-import type { MCPRevocationCredentials } from './revocationStore';
+import type { MCPRevocationCredentials, PendingRevocation } from './revocationStore';
 import { sanitizeMCPErrorForLogging } from './utils';
 
 type TokenCommit = NonNullable<Parameters<typeof MCPTokenStorage.getTokens>[0]['commitTokens']>;
@@ -266,7 +266,11 @@ export function createMCPOAuthDisconnect(
       });
 
       // MongoDB can retry the audit transaction, so keep provider calls outside it.
-      const results = [];
+      const results: {
+        record: PendingRevocation;
+        outcome: MCPProviderRevocation;
+        retry?: MCPRevocationCredentials;
+      }[] = [];
       for await (const record of store.list()) {
         const credentials = await store.read(record);
         const { outcome, remaining } = await revokeAtProvider(serverName, credentials, allowlists);

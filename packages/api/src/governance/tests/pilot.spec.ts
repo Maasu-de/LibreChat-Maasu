@@ -1,14 +1,19 @@
 import express from 'express';
 import request from 'supertest';
-import { AppService, mergeConfigOverrides } from '@librechat/data-schemas';
+import mongoose from 'mongoose';
+import { AppService, createModels, mergeConfigOverrides } from '@librechat/data-schemas';
 import {
   AgentCapabilities,
+  Constants,
   createPayload,
   EModelEndpoint,
+  FileSources,
   GOVERNANCE_AGENT_MODEL_PARAMETERS,
+  PrincipalModel,
+  PrincipalType,
+  SystemRoles,
 } from 'librechat-data-provider';
-import { Constants, FileSources } from 'librechat-data-provider';
-import type { AppConfig, IConfig } from '@librechat/data-schemas';
+import type { AppConfig } from '@librechat/data-schemas';
 import type { ServerRequest } from '~/types';
 import { restrictGovernanceConfig, restrictGovernanceAppConfig } from '../config';
 import { enforceGovernancePilot, createGovernanceHistoryGuard } from '../pilot';
@@ -582,13 +587,17 @@ describe('pilot configuration', () => {
         }),
       }),
     );
-    const override = {
+    const { Config } = createModels(mongoose);
+    const override = new Config({
+      principalType: PrincipalType.ROLE,
+      principalId: SystemRoles.GOVERNANCE_ADMIN,
+      principalModel: PrincipalModel.ROLE,
       priority: 1,
       overrides: {
         mcpSettings: { allowedDomains: ['https://admin-mcp.test'] },
         mcpServers: { external: { url: 'https://base.test' } },
       },
-    } as IConfig;
+    });
     const merged = restrictGovernanceAppConfig(mergeConfigOverrides(base, [override]));
     expect(merged.mcpSettings).toEqual({
       allowedDomains: ['https://admin-mcp.test'],

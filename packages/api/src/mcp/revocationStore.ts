@@ -15,7 +15,7 @@ export interface MCPRevocationCredentials {
   headers?: Parameters<typeof MCPOAuthHandler.revokeOAuthToken>[4];
 }
 
-interface PendingRevocation {
+export interface PendingRevocation {
   _id: string;
   scope: string;
   encrypted: string;

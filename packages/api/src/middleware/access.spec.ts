@@ -23,6 +23,16 @@ jest.mock('@librechat/data-schemas', () => ({
   },
 }));
 
+function createUserFixture(role: IUser['role'], provider: IUser['provider']): IUser {
+  return {
+    id: 'user123',
+    role,
+    email: 'test@example.com',
+    emailVerified: true,
+    provider,
+  } as IUser;
+}
+
 describe('access middleware', () => {
   let mockReq: Partial<Request>;
   let mockRes: Partial<Response>;
@@ -31,13 +41,7 @@ describe('access middleware', () => {
 
   beforeEach(() => {
     mockReq = {
-      user: {
-        id: 'user123',
-        role: 'user',
-        email: 'test@example.com',
-        emailVerified: true,
-        provider: 'local',
-      } as IUser,
+      user: createUserFixture('user', 'local'),
       body: {},
       originalUrl: '/api/test',
       method: 'POST',
@@ -75,14 +79,16 @@ describe('access middleware', () => {
       getRoleByName: mockGetRoleByName,
     };
     const user = mockReq.user as IUser;
-    const administrator = { ...user, role: SystemRoles.GOVERNANCE_ADMIN, provider: 'openid' };
+    const administrator = createUserFixture(SystemRoles.GOVERNANCE_ADMIN, 'openid');
     try {
       await expect(checkAccess({ ...params, user: administrator })).resolves.toBe(true);
       await expect(
         checkAccess({ ...params, user: administrator, permissions: [Permissions.SHARE] }),
       ).resolves.toBe(false);
       for (const role of [SystemRoles.USER, SystemRoles.ADMIN, SystemRoles.GOVERNANCE_ADMIN]) {
-        await expect(checkAccess({ ...params, user: { ...user, role } })).resolves.toBe(false);
+        await expect(
+          checkAccess({ ...params, user: createUserFixture(role, 'local') }),
+        ).resolves.toBe(false);
       }
       expect(mockGetRoleByName).not.toHaveBeenCalled();
 
