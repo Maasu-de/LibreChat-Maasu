@@ -2394,6 +2394,11 @@ export class MCPConnection extends EventEmitter {
     }
   }
 
+  /** Return the current local state without probing the remote server. */
+  public getConnectionState(): t.ConnectionState {
+    return this.connectionState;
+  }
+
   public async isConnected(): Promise<boolean> {
     // First check if we're in a connected state
     if (this.connectionState !== 'connected') {

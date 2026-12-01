@@ -303,6 +303,11 @@ export function useMCPServerManager({
             ? attemptStatus?.attemptId === oauthAttempt.id && attemptStatus.completed
             : serverStatus?.connectionState === 'connected';
           if (completed) {
+            // The parallel status request may have finished before the OAuth grant was committed.
+            if (oauthAttempt) {
+              await queryClient.refetchQueries([QueryKeys.mcpConnectionStatus]);
+              if (!isCurrentPoll()) return;
+            }
             if (timeoutId) {
               clearTimeout(timeoutId);
             }

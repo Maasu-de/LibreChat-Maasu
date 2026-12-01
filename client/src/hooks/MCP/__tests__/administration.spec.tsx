@@ -251,6 +251,49 @@ describe('OAuth authorization completion polling', () => {
     },
   );
 
+  it('refreshes a stale connection status after the current attempt completes', async () => {
+    const queryClient = new QueryClient();
+    const statusKey = [QueryKeys.mcpConnectionStatus];
+    const staleStatus = {
+      remote: {
+        connectionState: 'disconnected',
+        requiresOAuth: true,
+        authorizationComplete: false,
+      },
+    };
+    const authorizedStatus = {
+      remote: { ...staleStatus.remote, authorizationComplete: true },
+    };
+    const fetchStatus = jest
+      .fn()
+      .mockResolvedValueOnce({ connectionStatus: staleStatus })
+      .mockResolvedValueOnce({ connectionStatus: authorizedStatus });
+    queryClient.setQueryDefaults(statusKey, { queryFn: fetchStatus });
+    queryClient.setQueryData(statusKey, { connectionStatus: staleStatus });
+    mockGetOAuthStatus.mockResolvedValueOnce({
+      attemptId: oauthAttempt.id,
+      completed: true,
+      failed: false,
+    });
+    const { result, unmount } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(true, queryClient),
+    });
+
+    try {
+      await act(async () => {
+        await result.current.initializeServer('remote', false);
+        await jest.advanceTimersByTimeAsync(6000);
+      });
+
+      expect(fetchStatus).toHaveBeenCalledTimes(2);
+      expect(queryClient.getQueryData(statusKey)).toEqual({ connectionStatus: authorizedStatus });
+      expect(result.current.isInitializing('remote')).toBe(false);
+    } finally {
+      unmount();
+      queryClient.clear();
+    }
+  });
+
   it.each([
     { attemptId: 'another-attempt', completed: true, failed: false },
     { attemptId: oauthAttempt.id, completed: false, failed: true },

@@ -273,7 +273,7 @@ export class MCPConnectionFactory {
       // A fresh governed connection has already negotiated capabilities. Skip
       // the health probe, which can fall back to an unguarded tools/list call.
       const connected = governed
-        ? connection.connectionState === 'connected'
+        ? connection.getConnectionState() === 'connected'
         : await connection.isConnected();
       if (connected) {
         if (governed) {
