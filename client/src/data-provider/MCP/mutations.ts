@@ -1,11 +1,13 @@
 import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
 import { useMutation, useQueryClient, UseMutationResult } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
+import { saveMCPServer } from './saveError';
 
 /**
  * Hook for creating a new MCP server
  */
 export const useCreateMCPServerMutation = (options?: {
+  administration?: boolean;
   onMutate?: (variables: t.MCPServerCreateParams) => void;
   onSuccess?: (
     data: t.MCPServerDBObjectResponse,
@@ -15,8 +17,10 @@ export const useCreateMCPServerMutation = (options?: {
   onError?: (error: Error, variables: t.MCPServerCreateParams, context: unknown) => void;
 }): UseMutationResult<t.MCPServerDBObjectResponse, Error, t.MCPServerCreateParams> => {
   const queryClient = useQueryClient();
+  const save = (data: t.MCPServerCreateParams) =>
+    saveMCPServer(() => dataService.createMCPServer(data), options?.administration);
 
-  return useMutation((data: t.MCPServerCreateParams) => dataService.createMCPServer(data), {
+  return useMutation(save, {
     onMutate: (variables) => options?.onMutate?.(variables),
     onError: (error, variables, context) => options?.onError?.(error, variables, context),
     onSuccess: (newServer, variables, context) => {
@@ -47,6 +51,7 @@ export const useCreateMCPServerMutation = (options?: {
  * Hook for updating an existing MCP server
  */
 export const useUpdateMCPServerMutation = (options?: {
+  administration?: boolean;
   onMutate?: (variables: { serverName: string; data: t.MCPServerUpdateParams }) => void;
   onSuccess?: (
     data: t.MCPServerDBObjectResponse,
@@ -67,7 +72,7 @@ export const useUpdateMCPServerMutation = (options?: {
 
   return useMutation(
     ({ serverName, data }: { serverName: string; data: t.MCPServerUpdateParams }) =>
-      dataService.updateMCPServer(serverName, data),
+      saveMCPServer(() => dataService.updateMCPServer(serverName, data), options?.administration),
     {
       onMutate: (variables: { serverName: string; data: t.MCPServerUpdateParams }) =>
         options?.onMutate?.(variables),

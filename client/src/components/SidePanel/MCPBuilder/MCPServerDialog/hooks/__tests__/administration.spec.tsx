@@ -3,6 +3,7 @@ import { FormProvider } from 'react-hook-form';
 import { TokenExchangeMethodEnum } from 'librechat-data-provider';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import type { MCPServerDefinition } from '~/hooks';
+import { GovernedMCPSaveError } from '~/data-provider/MCP/saveError';
 import { MCPAdministrationContext } from '../../../administration';
 import AuthSection from '../../sections/AuthSection';
 import { AuthTypeEnum, useMCPServerForm } from '../useMCPServerForm';
@@ -40,7 +41,8 @@ describe('administrative MCP connection form', () => {
     ['create', 'MCP_INSPECTION_FAILED', 'com_ui_mcp_server_connection_failed'],
     ['update', 'MCP_DOMAIN_NOT_ALLOWED', 'com_ui_mcp_domain_not_allowed'],
     ['update', 'MCP_OAUTH_REVOCATION_REQUIRED', 'com_ui_mcp_oauth_revocation_required'],
-  ])(
+    ['create', undefined, 'com_ui_error'],
+  ] as const)(
     'keeps rejected %s input open and shows safe configuration guidance for %s',
     async (operation, code, message) => {
       const isEditMode = operation === 'update';
@@ -54,14 +56,7 @@ describe('administrative MCP connection form', () => {
       const onSuccess = jest.fn();
       const onClose = jest.fn();
       const mutation = isEditMode ? mockUpdate : mockCreate;
-      mutation.mockRejectedValueOnce({
-        response: {
-          data: {
-            error: code,
-            message: 'Provider rejected https://remote.example/mcp?api_token=private-secret',
-          },
-        },
-      });
+      mutation.mockRejectedValueOnce(new GovernedMCPSaveError(code));
       const { result } = renderHook(() => useMCPServerForm({ server, onSuccess, onClose }), {
         wrapper: Wrapper,
       });
@@ -416,7 +411,11 @@ it.each(['update', 'delete'] as const)(
     const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
     const mutation = operation === 'update' ? mockUpdate : mockDelete;
     mutation
-      .mockRejectedValueOnce({ response: { data: { error: 'MCP_OAUTH_REVOCATION_REQUIRED' } } })
+      .mockRejectedValueOnce(
+        operation === 'update'
+          ? new GovernedMCPSaveError('MCP_OAUTH_REVOCATION_REQUIRED')
+          : { response: { data: { error: 'MCP_OAUTH_REVOCATION_REQUIRED' } } },
+      )
       .mockResolvedValueOnce({ serverName: server.serverName });
     expect(result.current.retryUpdateLocally).toBeUndefined();
     expect(result.current.retryDeleteLocally).toBeUndefined();

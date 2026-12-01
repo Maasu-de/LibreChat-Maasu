@@ -8,6 +8,7 @@ import {
 } from '~/data-provider/MCP';
 import { useToastContext } from '@librechat/client';
 import { useLocalize } from '~/hooks';
+import { getMCPSaveResponseCode, GovernedMCPSaveError } from '~/data-provider/MCP/saveError';
 import { extractServerNameFromUrl, isValidUrl, normalizeUrl } from '../utils/urlUtils';
 import type { MCPServerDefinition } from '~/hooks';
 import { useMCPAdministration } from '../../administration';
@@ -101,8 +102,8 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
   const { showToast } = useToastContext();
 
   // Mutations
-  const createMutation = useCreateMCPServerMutation();
-  const updateMutation = useUpdateMCPServerMutation();
+  const createMutation = useCreateMCPServerMutation({ administration });
+  const updateMutation = useUpdateMCPServerMutation({ administration });
   const deleteMutation = useDeleteMCPServerMutation();
 
   // State
@@ -317,27 +318,26 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
     } catch (error: unknown) {
       let errorMessage = localize('com_ui_error');
 
-      if (error && typeof error === 'object' && 'response' in error) {
-        const axiosError = error as { response?: { data?: { error?: string } } };
-        if (axiosError.response?.data?.error === 'MCP_API_KEY_REENTRY_REQUIRED') {
-          errorMessage = localize('com_ui_mcp_api_key_reentry_required');
-        } else if (axiosError.response?.data?.error === 'MCP_OAUTH_SECRET_REENTRY_REQUIRED') {
-          errorMessage = localize('com_ui_mcp_oauth_secret_reentry_required');
-        } else if (axiosError.response?.data?.error === 'MCP_OAUTH_REVOCATION_REQUIRED') {
-          setUpdateBlocked(true);
-          errorMessage = localize('com_ui_mcp_oauth_revocation_required');
-        } else if (axiosError.response?.data?.error === 'MCP_INSPECTION_FAILED') {
-          errorMessage = localize('com_ui_mcp_server_connection_failed');
-        } else if (axiosError.response?.data?.error === 'MCP_DOMAIN_NOT_ALLOWED') {
-          errorMessage = localize('com_ui_mcp_domain_not_allowed');
-        } else if (axiosError.response?.data?.error === 'MCP_CUSTOM_ICON_NOT_ALLOWED') {
-          errorMessage = localize('com_ui_mcp_custom_icon_not_allowed');
-        } else if (axiosError.response?.data?.error === 'MCP_INVALID_ADMIN_CONNECTION') {
-          errorMessage = localize('com_ui_mcp_invalid_admin_connection');
-        } else if (axiosError.response?.data?.error) {
-          errorMessage = axiosError.response.data.error;
-        }
-      } else if (error instanceof Error) {
+      let code = administration ? undefined : getMCPSaveResponseCode(error);
+      if (error instanceof GovernedMCPSaveError) code = error.code;
+      if (code === 'MCP_API_KEY_REENTRY_REQUIRED') {
+        errorMessage = localize('com_ui_mcp_api_key_reentry_required');
+      } else if (code === 'MCP_OAUTH_SECRET_REENTRY_REQUIRED') {
+        errorMessage = localize('com_ui_mcp_oauth_secret_reentry_required');
+      } else if (code === 'MCP_OAUTH_REVOCATION_REQUIRED') {
+        setUpdateBlocked(true);
+        errorMessage = localize('com_ui_mcp_oauth_revocation_required');
+      } else if (code === 'MCP_INSPECTION_FAILED') {
+        errorMessage = localize('com_ui_mcp_server_connection_failed');
+      } else if (code === 'MCP_DOMAIN_NOT_ALLOWED') {
+        errorMessage = localize('com_ui_mcp_domain_not_allowed');
+      } else if (code === 'MCP_CUSTOM_ICON_NOT_ALLOWED') {
+        errorMessage = localize('com_ui_mcp_custom_icon_not_allowed');
+      } else if (code === 'MCP_INVALID_ADMIN_CONNECTION') {
+        errorMessage = localize('com_ui_mcp_invalid_admin_connection');
+      } else if (!administration && code) {
+        errorMessage = code;
+      } else if (!administration && error instanceof Error && !('response' in error)) {
         errorMessage = error.message;
       }
 
