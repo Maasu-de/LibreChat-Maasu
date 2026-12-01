@@ -17,6 +17,7 @@
   "com_ui_mcp_connections": "MCP Connections",
   "com_ui_mcp_connections_unavailable": "MCP administration is only available in governed mode.",
   "com_ui_mcp_connections_load_failed": "Could not load MCP connections.",
+  "com_ui_mcp_connection_status_load_failed": "Could not load MCP connection status.",
   "com_ui_mcp_connections_description": "Configure and inspect administrator-managed remote MCP connections. Connections are unavailable to users and agents until permitted by governance policy.",
   "com_ui_mcp_admin_required": "A Governance administrator role is required.",
   "com_ui_mcp_custom_icon_not_allowed": "Custom icons are not supported for governed MCP connections.",

@@ -25,6 +25,9 @@ export default function MCPBuilderPanel() {
     isError,
     isFetchingServers,
     refetchServers,
+    isConnectionStatusError,
+    isFetchingConnectionStatus,
+    refetchConnectionStatus,
     getServerStatusIconProps,
     getConfigDialogProps,
   } = useMCPServerManager({ recoverPendingOAuth: administration });
@@ -126,6 +129,19 @@ export default function MCPBuilderPanel() {
               variant="outline"
               disabled={isFetchingServers}
               onClick={() => void refetchServers()}
+            >
+              {localize('com_ui_retry')}
+            </Button>
+          </div>
+        )}
+        {administration && !isError && isConnectionStatusError && (
+          <div className="flex flex-wrap items-center gap-3">
+            <p role="alert">{localize('com_ui_mcp_connection_status_load_failed')}</p>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isFetchingConnectionStatus}
+              onClick={() => void refetchConnectionStatus()}
             >
               {localize('com_ui_retry')}
             </Button>

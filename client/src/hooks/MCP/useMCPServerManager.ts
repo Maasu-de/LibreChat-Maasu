@@ -187,7 +187,12 @@ export function useMCPServerManager({
   // Poll intervals are kept local (not serializable)
   const pollIntervalsRef = useRef<PollIntervals>({});
 
-  const { connectionStatus } = useMCPConnectionStatus({
+  const {
+    connectionStatus,
+    isConnectionStatusError,
+    isFetchingConnectionStatus,
+    refetchConnectionStatus,
+  } = useMCPConnectionStatus({
     enabled: !isLoading && availableMCPServers.length > 0,
     recoverPendingOAuth: administration && recoverPendingOAuth,
   });
@@ -761,6 +766,9 @@ export function useMCPServerManager({
     isFetchingServers,
     refetchServers,
     connectionStatus: mcpEnabled ? connectionStatus : undefined,
+    isConnectionStatusError,
+    isFetchingConnectionStatus,
+    refetchConnectionStatus,
     initializeServer,
     cancelOAuthFlow,
     isInitializing,

@@ -14,7 +14,7 @@ export function useMCPConnectionStatus({
   enabled,
   recoverPendingOAuth = false,
 }: { enabled?: boolean; recoverPendingOAuth?: boolean } = {}) {
-  const { data } = useMCPConnectionStatusQuery({
+  const { data, isError, isFetching, refetch } = useMCPConnectionStatusQuery({
     enabled,
     ...(recoverPendingOAuth && {
       refetchOnMount: 'always',
@@ -24,5 +24,8 @@ export function useMCPConnectionStatus({
 
   return {
     connectionStatus: data?.connectionStatus,
+    isConnectionStatusError: isError,
+    isFetchingConnectionStatus: isFetching,
+    refetchConnectionStatus: refetch,
   };
 }
