@@ -166,6 +166,67 @@ describe('ServerConfigsDB', () => {
       );
     });
 
+    it('keeps managed connections out of personal and agent access when pilot mode is off', async () => {
+      const administrator = await mongoose.models.User.create({
+        email: 'mcp-mode-switch@example.test',
+        provider: 'openid',
+        role: 'GOVERNANCE_ADMIN',
+      });
+      process.env.GOVERNANCE_PILOT_ENABLED = 'false';
+      const personal = await serverConfigsDB.add(
+        'personal',
+        createSSEConfig('Mode switch personal'),
+        administrator.id,
+      );
+      process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+      const managedConfig: ParsedServerConfig = {
+        ...createSSEConfig('Mode switch managed'),
+        apiKey: { source: 'admin', authorization_type: 'bearer', key: 'test-service-key' },
+      };
+      const managed = await serverConfigsDB.add('managed', managedConfig, administrator.id);
+      const agent = await mongoose.models.Agent.create({
+        id: 'agent-mode-switch',
+        name: 'Mode switch agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        author: administrator._id,
+        mcpServerNames: [managed.serverName, personal.serverName],
+      });
+      const agentRole = await mongoose.models.AccessRole.findOne({
+        accessRoleId: AccessRoleIds.AGENT_VIEWER,
+      }).orFail();
+      await mongoose.models.AclEntry.create({
+        principalType: PrincipalType.USER,
+        principalModel: PrincipalModel.USER,
+        principalId: new mongoose.Types.ObjectId(userId2),
+        resourceType: ResourceType.AGENT,
+        resourceId: agent._id,
+        permBits: PermissionBits.VIEW,
+        roleId: agentRole._id,
+        grantedBy: administrator._id,
+      });
+
+      process.env.GOVERNANCE_PILOT_ENABLED = 'false';
+      for (const viewer of [administrator.id, userId2]) {
+        await expect(serverConfigsDB.get(managed.serverName, viewer)).resolves.toBeUndefined();
+        expect(Object.keys(await serverConfigsDB.getAll(viewer))).toEqual([personal.serverName]);
+      }
+      await expect(serverConfigsDB.get(personal.serverName, userId2)).resolves.toMatchObject({
+        consumeOnly: true,
+      });
+      await serverConfigsDB.update(
+        managed.serverName,
+        createSSEConfig('Unmanaged edit'),
+        administrator.id,
+      );
+      await serverConfigsDB.remove(managed.serverName, administrator.id);
+
+      process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+      await expect(
+        serverConfigsDB.get(managed.serverName, administrator.id),
+      ).resolves.toMatchObject(managedConfig);
+    });
+
     it('hides previously stored credential URLs from administrative lists and individual reads', async () => {
       process.env.GOVERNANCE_PILOT_ENABLED = 'true';
       const administrator = await mongoose.models.User.create({

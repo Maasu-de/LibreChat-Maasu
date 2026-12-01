@@ -603,6 +603,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
         : Promise.resolve([]);
     const directResultsPromise = this._dbMethods.getListMCPServersByIds({
       ids: directlyAccessibleMCPIds,
+      governanceManaged: false,
     });
     const [agentMCPServerNames, directResults] = await Promise.all([
       agentMCPServerNamesPromise,
@@ -625,6 +626,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     if (agentOnlyServerNames.length > 0) {
       const agentServers = await this._dbMethods.getListMCPServersByNames({
         names: agentOnlyServerNames,
+        governanceManaged: false,
       });
 
       const agentData = agentServers.data || [];

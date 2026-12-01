@@ -15,6 +15,12 @@ const NORMALIZED_LIMIT_DEFAULT = 20;
 const MAX_CREATE_RETRIES = 5;
 const RETRY_BASE_DELAY_MS = 25;
 
+/** Unscoped maintenance can see both. Personal queries also include legacy unmarked records. */
+function governanceFilter(managed?: boolean): RootFilterQuery<MCPServerDocument> {
+  if (managed === undefined) return {};
+  return { managedByGovernance: managed ? true : { $ne: true } };
+}
+
 /**
  * Helper to check if an error is a MongoDB duplicate key error.
  * Since serverName is the only unique index on MCPServer, any E11000 error
@@ -59,18 +65,20 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   findMCPServerByServerName: (
     serverName: string,
     session?: ClientSession,
-    governanceManagedOnly?: boolean,
+    governanceManaged?: boolean,
   ) => Promise<MCPServerDocument | null>;
   findMCPServerByObjectId: (_id: string | Types.ObjectId) => Promise<MCPServerDocument | null>;
   findMCPServersByAuthor: (authorId: string | Types.ObjectId) => Promise<MCPServerDocument[]>;
   getListMCPServersByIds: ({
     ids,
     otherParams,
+    governanceManaged,
     limit,
     after,
   }: {
     ids?: Types.ObjectId[];
     otherParams?: RootFilterQuery<MCPServerDocument>;
+    governanceManaged?: boolean;
     limit?: number | null;
     after?: string | null;
   }) => Promise<{
@@ -78,19 +86,19 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     has_more: boolean;
     after: string | null;
   }>;
-  getListMCPServersByNames: ({ names }: { names: string[] }) => Promise<{
+  getListMCPServersByNames: (params: { names: string[]; governanceManaged?: boolean }) => Promise<{
     data: MCPServerDocument[];
   }>;
   updateMCPServer: (
     serverName: string,
     updateData: { config?: MCPOptions },
     session?: ClientSession,
-    governanceManagedOnly?: boolean,
+    governanceManaged?: boolean,
   ) => Promise<MCPServerDocument | null>;
   deleteMCPServer: (
     serverName: string,
     session?: ClientSession,
-    governanceManagedOnly?: boolean,
+    governanceManaged?: boolean,
   ) => Promise<MCPServerDocument | null>;
 } {
   /**
@@ -204,12 +212,12 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   async function findMCPServerByServerName(
     serverName: string,
     session?: ClientSession,
-    governanceManagedOnly = false,
+    governanceManaged?: boolean,
   ): Promise<MCPServerDocument | null> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
     return await MCPServer.findOne({
       serverName,
-      ...(governanceManagedOnly && { managedByGovernance: true }),
+      ...governanceFilter(governanceManaged),
     })
       .session(session ?? null)
       .lean<MCPServerDocument>();
@@ -252,11 +260,13 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   async function getListMCPServersByIds({
     ids = [],
     otherParams = {},
+    governanceManaged,
     limit = null,
     after = null,
   }: {
     ids?: Types.ObjectId[];
     otherParams?: RootFilterQuery<MCPServerDocument>;
+    governanceManaged?: boolean;
     limit?: number | null;
     after?: string | null;
   }): Promise<{
@@ -271,7 +281,11 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
       : null;
 
     // Build base query combining accessible servers with other filters
-    const baseQuery: RootFilterQuery<MCPServerDocument> = { ...otherParams, _id: { $in: ids } };
+    const baseQuery: RootFilterQuery<MCPServerDocument> = {
+      ...otherParams,
+      ...governanceFilter(governanceManaged),
+      _id: { $in: ids },
+    };
 
     // Add cursor condition
     if (after) {
@@ -352,11 +366,11 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     serverName: string,
     updateData: { config?: MCPOptions },
     session?: ClientSession,
-    governanceManagedOnly = false,
+    governanceManaged?: boolean,
   ): Promise<MCPServerDocument | null> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
     return await MCPServer.findOneAndUpdate(
-      { serverName, ...(governanceManagedOnly && { managedByGovernance: true }) },
+      { serverName, ...governanceFilter(governanceManaged) },
       { $set: updateData },
       { new: true, runValidators: true, session },
     ).lean<MCPServerDocument>();
@@ -370,11 +384,11 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   async function deleteMCPServer(
     serverName: string,
     session?: ClientSession,
-    governanceManagedOnly = false,
+    governanceManaged?: boolean,
   ): Promise<MCPServerDocument | null> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
     return await MCPServer.findOneAndDelete(
-      { serverName, ...(governanceManagedOnly && { managedByGovernance: true }) },
+      { serverName, ...governanceFilter(governanceManaged) },
       { session },
     ).lean<MCPServerDocument>();
   }
@@ -384,16 +398,23 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
    * @param names - Array of serverName strings to fetch
    * @returns Object containing array of MCP server documents
    */
-  async function getListMCPServersByNames({ names = [] }: { names: string[] }): Promise<{
+  async function getListMCPServersByNames({
+    names = [],
+    governanceManaged,
+  }: {
+    names: string[];
+    governanceManaged?: boolean;
+  }): Promise<{
     data: MCPServerDocument[];
   }> {
     if (names.length === 0) {
       return { data: [] };
     }
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    const servers = await MCPServer.find({ serverName: { $in: names } }).lean<
-      MCPServerDocument[]
-    >();
+    const servers = await MCPServer.find({
+      serverName: { $in: names },
+      ...governanceFilter(governanceManaged),
+    }).lean<MCPServerDocument[]>();
     return { data: servers };
   }
 
