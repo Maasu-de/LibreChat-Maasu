@@ -318,7 +318,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
           (await deps.revoke(
             userId,
             `${Constants.mcp_prefix}${serverName}`,
-            request.config,
+            undefined,
             async (operation) => {
               await mutateGovernanceMCP(
                 request,

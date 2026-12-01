@@ -3,7 +3,7 @@ import { Constants } from 'librechat-data-provider';
 import type { AppConfig, TokenMethods } from '@librechat/data-schemas';
 import type { MCPProviderRevocation } from 'librechat-data-provider';
 import type { FlowStateManager } from '~/flow/manager';
-import type { MCPServersRegistry } from './registry/MCPServersRegistry';
+import type { MCPAllowlistResolver, MCPServersRegistry } from './registry/MCPServersRegistry';
 import type { ParsedServerConfig } from './types';
 import type { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { isGovernancePilotEnabled } from '~/governance/mode';
@@ -15,9 +15,13 @@ import { sanitizeMCPErrorForLogging } from './utils';
 
 type TokenCommit = NonNullable<Parameters<typeof MCPTokenStorage.getTokens>[0]['commitTokens']>;
 type DisconnectConfig = AppConfig & { mcpServers?: Record<string, ParsedServerConfig> };
+type MCPAllowlists = Awaited<ReturnType<MCPAllowlistResolver>>;
 
 interface MCPOAuthDisconnectDependencies {
-  getRegistry: () => Pick<MCPServersRegistry, 'getServerConfig' | 'getOAuthServers'>;
+  getRegistry: () => Pick<
+    MCPServersRegistry,
+    'getServerConfig' | 'getOAuthServers' | 'resolveAllowlists'
+  >;
   getFlowManager: () => Pick<FlowStateManager, 'deleteFlow'>;
   tokenMethods: Pick<TokenMethods, 'findToken' | 'deleteTokens'>;
   handler: Pick<
@@ -170,7 +174,7 @@ export function createMCPOAuthDisconnect(
   const revokeAtProvider = async (
     serverName: string,
     { tokens, target, headers }: MCPRevocationCredentials,
-    appConfig?: DisconnectConfig,
+    allowlists?: MCPAllowlists | null,
   ): Promise<{ outcome: MCPProviderRevocation; remaining: MCPRevocationCredentials['tokens'] }> => {
     if (isGovernancePilotEnabled() && !hasProviderRevocationEndpoint(target)) {
       return { outcome: { outcome: 'failure', reason: 'not_attempted' }, remaining: {} };
@@ -190,8 +194,8 @@ export function createMCPOAuthDisconnect(
           type,
           target,
           headers ?? {},
-          appConfig?.mcpSettings?.allowedDomains,
-          appConfig?.mcpSettings?.allowedAddresses,
+          allowlists?.allowedDomains,
+          allowlists?.allowedAddresses,
         );
       } catch (error) {
         remaining[key] = token;
@@ -213,6 +217,7 @@ export function createMCPOAuthDisconnect(
       (await registry.getServerConfig(serverName, userId)) ?? appConfig?.mcpServers?.[serverName];
     const binding = serverConfig ? deps.getBinding(serverConfig) : undefined;
     if (isGovernancePilotEnabled() && commitTokenDeletion && serverConfig?.dbId && binding) {
+      const allowlists = await registry.resolveAllowlists({ userId });
       const store = mcpRevocationStore(userId, serverConfig.dbId);
       let missing: MCPProviderRevocation['reason'] = 'tokens_unavailable';
       await clearStoredState(userId, serverName, commitTokenDeletion, binding, async (session) => {
@@ -255,7 +260,7 @@ export function createMCPOAuthDisconnect(
         const { outcome: result, remaining } = await revokeAtProvider(
           serverName,
           credentials,
-          appConfig,
+          allowlists,
         );
         if (!remaining.access_token && !remaining.refresh_token) {
           await store.remove(record);
@@ -323,7 +328,7 @@ export function createMCPOAuthDisconnect(
                 target: revocationTarget(serverConfig, clientTokenData),
                 headers: serverConfig.oauth_headers,
               },
-              appConfig,
+              appConfig?.mcpSettings,
             )
           ).outcome
         : { outcome: 'failure', reason: 'tokens_unavailable' };

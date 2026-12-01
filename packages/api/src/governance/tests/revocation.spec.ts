@@ -4,7 +4,7 @@ import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import { Keyv } from 'keyv';
-import { FileSources, MCPServerUserInputSchema } from 'librechat-data-provider';
+import { MCPServerUserInputSchema } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
 import type { ServerRequest } from '~/types/http';
@@ -455,8 +455,13 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
       ci: true,
     });
     const getServerConfig = async () => config;
+    const resolveAllowlists = jest.fn(async () => ({ allowedDomains, useSSRFProtection: false }));
     const revoke = createMCPOAuthDisconnect({
-      getRegistry: () => ({ getServerConfig, getOAuthServers: async () => new Set([serverName]) }),
+      getRegistry: () => ({
+        getServerConfig,
+        getOAuthServers: async () => new Set([serverName]),
+        resolveAllowlists,
+      }),
       getFlowManager: () => flowManager,
       tokenMethods: fixture.methods,
       handler: MCPOAuthHandler,
@@ -495,14 +500,7 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
       await flowManager.initFlow(flowId, 'mcp_oauth', flowMetadata);
       const app = express();
       app.use((req, _res, next) => {
-        const serverRequest = req as ServerRequest;
-        serverRequest.user = actor;
-        serverRequest.config = {
-          config: {},
-          fileStrategy: FileSources.local,
-          imageOutputType: 'png',
-          mcpSettings: { allowedDomains },
-        };
+        (req as ServerRequest).user = actor;
         next();
       });
       app.post('/:serverName/callback', (req, res) =>
@@ -534,6 +532,7 @@ it('authorizes then revokes both tokens at the configured endpoint of a manually
         ['access_token', tokens.access_token],
         ['refresh_token', tokens.refresh_token],
       ]);
+      expect(resolveAllowlists).toHaveBeenCalledWith({ userId: actor.id });
       expect(await fixture.models.Token.countDocuments()).toBe(0);
       expect(
         await outbox().findOne({ 'payload.action': 'mcp.oauth.provider_revocation' }),
@@ -616,6 +615,7 @@ it('retries provider revocation without restoring the locally disconnected token
       getRegistry: () => ({
         getServerConfig: async () => config,
         getOAuthServers: async () => new Set([serverName]),
+        resolveAllowlists: async () => ({ useSSRFProtection: true }),
       }),
       getFlowManager: () => ({ deleteFlow: async () => true }),
       tokenMethods: fixture.methods,
