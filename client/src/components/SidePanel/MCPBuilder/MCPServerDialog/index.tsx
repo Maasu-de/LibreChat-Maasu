@@ -81,7 +81,17 @@ export default function MCPServerDialog({
     },
   });
 
-  const { isEditMode, isSubmitting, isDeleting, onSubmit, handleDelete, resetForm } = formHook;
+  const {
+    isEditMode,
+    isSubmitting,
+    isDeleting,
+    onSubmit,
+    handleDelete,
+    retryUpdateLocally,
+    retryDeleteLocally,
+    clearDeleteConflict,
+    resetForm,
+  } = formHook;
 
   // Reset form when dialog opens
   useEffect(() => {
@@ -119,17 +129,33 @@ export default function MCPServerDialog({
   return (
     <>
       {/* Delete confirmation dialog */}
-      <OGDialog open={showDeleteConfirm} onOpenChange={(isOpen) => setShowDeleteConfirm(isOpen)}>
+      <OGDialog
+        open={showDeleteConfirm}
+        onOpenChange={(isOpen) => {
+          setShowDeleteConfirm(isOpen);
+          if (!isOpen) clearDeleteConflict();
+        }}
+      >
         <OGDialogTemplate
           title={localize('com_ui_delete_mcp_server')}
           className={cn('w-11/12 max-w-md', dialogClassName)}
           overlayClassName={overlayClassName}
           footerClassName={footerClassName}
           description={localize('com_ui_mcp_server_delete_confirm', { 0: server?.serverName })}
+          main={
+            retryDeleteLocally && (
+              <LocalDisconnectAction
+                operation="delete"
+                onConfirm={retryDeleteLocally}
+                busy={isDeleting}
+              />
+            )
+          }
           selection={
             <Button
               onClick={handleDelete}
               variant="destructive"
+              disabled={isDeleting}
               aria-live="polite"
               aria-label={isDeleting ? localize('com_ui_deleting') : localize('com_ui_delete')}
             >
@@ -222,7 +248,18 @@ export default function MCPServerDialog({
           showCloseButton={false}
           className={cn('w-11/12 md:max-w-3xl', dialogClassName)}
           overlayClassName={overlayClassName}
-          main={<MCPServerForm formHook={formHook} />}
+          main={
+            <>
+              <MCPServerForm formHook={formHook} />
+              {retryUpdateLocally && (
+                <LocalDisconnectAction
+                  operation="update"
+                  onConfirm={() => void retryUpdateLocally()}
+                  busy={isSubmitting}
+                />
+              )}
+            </>
+          }
           footerClassName={cn('sm:justify-between', footerClassName)}
           leftButtons={
             isEditMode ? (
@@ -271,5 +308,29 @@ export default function MCPServerDialog({
         />
       </OGDialog>
     </>
+  );
+}
+
+function LocalDisconnectAction({
+  operation,
+  onConfirm,
+  busy,
+}: {
+  operation: 'update' | 'delete';
+  onConfirm: () => void;
+  busy: boolean;
+}) {
+  const localize = useLocalize();
+  return (
+    <div className="space-y-2 rounded-lg border border-border-light p-3">
+      <p className="text-sm">{localize('com_ui_mcp_disconnect_all_locally_description')}</p>
+      <Button type="button" variant="destructive" onClick={onConfirm} disabled={busy}>
+        {localize(
+          operation === 'update'
+            ? 'com_ui_mcp_disconnect_all_locally_update'
+            : 'com_ui_mcp_disconnect_all_locally_delete',
+        )}
+      </Button>
+    </div>
   );
 }

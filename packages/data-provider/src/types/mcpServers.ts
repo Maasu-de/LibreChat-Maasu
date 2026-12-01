@@ -29,11 +29,16 @@ export type MCPServerCreateParams = {
   config: MCPServerUserInput; // UI fields only (title, description, url, oauth, iconPath)
 };
 
+export interface MCPLocalDisconnectParams {
+  /** Governed MCP only. Confirm local-only OAuth cleanup for this exact connection ID. */
+  disconnectOAuthLocallyFor?: string;
+}
+
 /**
  * Parameters for updating an existing user-managed MCP server
  * Note: Only UI-editable fields are allowed (excludes server-managed fields)
  */
-export type MCPServerUpdateParams = {
+export type MCPServerUpdateParams = MCPLocalDisconnectParams & {
   config?: MCPServerUserInput; // UI fields only (title, description, url, oauth, iconPath)
   /** Governed MCP only. Explicitly remove an OAuth revocation endpoint override. */
   clearOAuthRevocationEndpoint?: true;

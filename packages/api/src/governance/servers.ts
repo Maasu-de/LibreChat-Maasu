@@ -21,12 +21,19 @@ interface GovernanceMCPServerDependencies {
     'getServerConfig' | 'addServer' | 'updateServer' | 'removeServer'
   >;
   resolveReservedNames: (req: ServerRequest) => Promise<Iterable<string>>;
+  disconnectUserConnection: (userId: string, serverName: string) => Promise<void>;
 }
 
 const customIconError = {
   error: 'MCP_CUSTOM_ICON_NOT_ALLOWED',
   message: 'Custom icons are not supported for governed MCP connections',
 };
+
+function requestedLocalDisconnect(value: unknown, connectionId?: string): string | undefined {
+  if (value === undefined) return;
+  if (!connectionId || value !== connectionId) throw new MCPConnectionNotFoundError();
+  return connectionId;
+}
 
 function sendMutationError(res: Response, error: Error & { statusCode?: number }): void {
   if (
@@ -59,6 +66,14 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
   update: RequestHandler<{ serverName: string }>;
   delete: RequestHandler<{ serverName: string }>;
 } {
+  const closeLocalConnections = (serverName: string) => async (owners: string[]) => {
+    const settled = await Promise.allSettled(
+      owners.map(async (owner) => deps.disconnectUserConnection(owner, serverName)),
+    );
+    if (settled.some((result) => result.status === 'rejected')) {
+      throw new Error('MCP connection cleanup failed');
+    }
+  };
   const create: RequestHandler = async (req, res) => {
     const request = req as ServerRequest;
     let committed = false;
@@ -138,6 +153,10 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
         return;
       }
       const input = validation.data;
+      const disconnectOAuthLocallyFor = requestedLocalDisconnect(
+        req.body.disconnectOAuthLocallyFor,
+        connectionId,
+      );
       const clearEndpoint = req.body.clearOAuthRevocationEndpoint === true;
       if (
         clearEndpoint &&
@@ -169,7 +188,8 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           input,
           'DB',
           request.user?.id,
-          createGovernanceMCPMutation(request, 'mcp.updated'),
+          createGovernanceMCPMutation(request, 'mcp.updated', closeLocalConnections(serverName)),
+          ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
         );
       committed = true;
       res.status(200).json(redactServerSecrets(config, { canEdit: true }));
@@ -187,13 +207,18 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
     try {
       const existing = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
       connectionId = existing?.dbId;
+      const disconnectOAuthLocallyFor = requestedLocalDisconnect(
+        req.body?.disconnectOAuthLocallyFor,
+        connectionId,
+      );
       await deps
         .getRegistry()
         .removeServer(
           serverName,
           'DB',
           request.user?.id,
-          createGovernanceMCPMutation(request, 'mcp.deleted'),
+          createGovernanceMCPMutation(request, 'mcp.deleted', closeLocalConnections(serverName)),
+          ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
         );
       committed = true;
       res.status(200).json({ message: 'MCP server deleted successfully' });

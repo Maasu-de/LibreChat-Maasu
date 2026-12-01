@@ -206,6 +206,9 @@ export class MCPConnectionFactory {
   protected async discoverToolsInternal(throwOnError = false): Promise<ToolDiscoveryResult> {
     const oauthUrl: string | null = null;
     let oauthRequired = false;
+    const governed = Boolean(this.useOAuth && this.oauthBinding && this.oauthConnectionId);
+    const signal = governed ? this.signal : undefined;
+    signal?.throwIfAborted();
 
     let oauthTokens: MCPOAuthTokens | null = null;
     if (this.usesObo) {
@@ -213,6 +216,7 @@ export class MCPConnectionFactory {
     } else if (this.useOAuth) {
       oauthTokens = await this.getOAuthTokens();
     }
+    signal?.throwIfAborted();
     const connection = new MCPConnection({
       serverName: this.serverName,
       serverConfig: this.serverConfig,
@@ -222,6 +226,15 @@ export class MCPConnectionFactory {
       allowedAddresses: this.allowedAddresses,
       ephemeralConnection: this.ephemeralConnection,
     });
+    const assertCurrent = async () => {
+      signal?.throwIfAborted();
+      await this.assertOAuthGeneration(this.oauthGeneration);
+      signal?.throwIfAborted();
+    };
+    let onAbort: (() => void) | undefined;
+    let cancellation: Promise<never> | undefined;
+    let disposal: Promise<void> | undefined;
+    const dispose = () => (disposal ??= connection.dispose().catch(() => {}));
 
     const oauthHandler = () => {
       logger.info(
@@ -236,14 +249,39 @@ export class MCPConnectionFactory {
     connection.once('oauthRequired', oauthHandler);
 
     try {
+      if (governed) await assertCurrent();
+      if (signal) {
+        signal.throwIfAborted();
+        cancellation = new Promise<never>((_resolve, reject) => {
+          onAbort = () => {
+            void dispose();
+            reject(signal.reason);
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      const whileCurrent = <T>(operation: Promise<T>) =>
+        cancellation ? Promise.race([operation, cancellation]) : operation;
       const connectTimeout = this.connectionTimeout ?? this.serverConfig.initTimeout ?? 30000;
       await withTimeout(
-        connection.connect(),
+        whileCurrent(connection.connect()),
         connectTimeout,
         `Connection timeout after ${connectTimeout}ms`,
       );
 
-      if (await connection.isConnected()) {
+      if (governed) await assertCurrent();
+      // A fresh governed connection has already negotiated capabilities. Skip
+      // the health probe, which can fall back to an unguarded tools/list call.
+      const connected = governed
+        ? connection.connectionState === 'connected'
+        : await connection.isConnected();
+      if (connected) {
+        if (governed) {
+          const tools = await whileCurrent(connection.fetchTools(throwOnError, assertCurrent));
+          await dispose();
+          await assertCurrent();
+          return { tools, connection: null, oauthRequired: false, oauthUrl: null };
+        }
         const tools = throwOnError
           ? await connection.fetchTools(true)
           : await connection.fetchTools();
@@ -252,20 +290,24 @@ export class MCPConnectionFactory {
       }
     } catch (error) {
       MCPConnection.decrementCycleCount(this.serverName);
-      if (throwOnError) {
+      if (governed || throwOnError) {
         connection.removeListener('oauthRequired', oauthHandler);
-        await connection.disconnect().catch(() => {});
-        if (!oauthRequired) throw error;
+        await (governed ? dispose() : connection.disconnect().catch(() => {}));
+        if (!oauthRequired || signal?.aborted || error instanceof GovernanceMCPOAuthStaleError) {
+          throw error;
+        }
         return { tools: null, connection: null, oauthRequired, oauthUrl };
       }
       logger.debug(
         `${this.logPrefix} [Discovery] Connection failed, attempting unauthenticated tool listing`,
       );
+    } finally {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
     }
 
-    if (throwOnError) {
+    if (governed || throwOnError) {
       connection.removeListener('oauthRequired', oauthHandler);
-      await connection.disconnect().catch(() => {});
+      await (governed ? dispose() : connection.disconnect().catch(() => {}));
       return { tools: null, connection: null, oauthRequired, oauthUrl };
     }
 

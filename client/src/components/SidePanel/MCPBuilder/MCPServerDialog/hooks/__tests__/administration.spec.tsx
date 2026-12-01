@@ -284,3 +284,46 @@ describe('administrative MCP connection form', () => {
     });
   });
 });
+
+it.each(['update', 'delete'] as const)(
+  'only requests shared OAuth cleanup after an explicit %s retry',
+  async (operation) => {
+    const server: MCPServerDefinition = {
+      serverName: 'remote',
+      dbId: '64b000000000000000000001',
+      effectivePermissions: 7,
+      config: { type: 'sse', title: 'Remote', url: 'https://remote.example/mcp' },
+    };
+    const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
+    const mutation = operation === 'update' ? mockUpdate : mockDelete;
+    mutation
+      .mockRejectedValueOnce({ response: { data: { error: 'MCP_OAUTH_REVOCATION_REQUIRED' } } })
+      .mockResolvedValueOnce({ serverName: server.serverName });
+    expect(result.current.retryUpdateLocally).toBeUndefined();
+    expect(result.current.retryDeleteLocally).toBeUndefined();
+
+    if (operation === 'update') {
+      const url = 'https://replacement.example/mcp';
+      act(() => result.current.methods.setValue('url', url));
+      await act(async () => result.current.onSubmit());
+      expect(mutation.mock.calls[0][0].data).not.toHaveProperty('disconnectOAuthLocallyFor');
+      expect(result.current.retryDeleteLocally).toBeUndefined();
+      expect(result.current.retryUpdateLocally).toBeDefined();
+      await act(async () => result.current.retryUpdateLocally?.());
+      expect(mutation).toHaveBeenLastCalledWith({
+        serverName: server.serverName,
+        data: { config: expect.objectContaining({ url }), disconnectOAuthLocallyFor: server.dbId },
+      });
+    } else {
+      await act(async () => result.current.handleDelete());
+      expect(mutation.mock.calls[0][0]).toBe(server.serverName);
+      expect(result.current.retryUpdateLocally).toBeUndefined();
+      expect(result.current.retryDeleteLocally).toBeDefined();
+      await act(async () => result.current.retryDeleteLocally?.());
+      expect(mutation).toHaveBeenLastCalledWith({
+        serverName: server.serverName,
+        disconnectOAuthLocallyFor: server.dbId,
+      });
+    }
+  },
+);

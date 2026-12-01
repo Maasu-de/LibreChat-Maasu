@@ -1,7 +1,10 @@
 {
   "com_ui_mcp_api_key_reentry_required": "Connection settings changed. Re-enter the Service HTTP key to save this MCP server.",
   "com_ui_mcp_oauth_secret_reentry_required": "OAuth settings changed. Re-enter the client secret to save this MCP server.",
-  "com_ui_mcp_oauth_revocation_required": "Each administrator must revoke their own access before changing the connection target or deleting this server. If a provider retry cannot succeed, its owner can discard it.",
+  "com_ui_mcp_oauth_revocation_required": "This connection still has administrator OAuth grants or pending revocations. Their owners can revoke access at the provider, or you can disconnect them locally to proceed.",
+  "com_ui_mcp_disconnect_all_locally_description": "This removes all saved OAuth authorizations and pending provider retries for this connection from LibreChat. It does not revoke access at the provider.",
+  "com_ui_mcp_disconnect_all_locally_update": "Disconnect locally and save",
+  "com_ui_mcp_disconnect_all_locally_delete": "Disconnect locally and delete",
   "com_ui_mcp_oauth_revocation_url": "Revocation URL",
   "com_ui_mcp_oauth_revocation_url_help": "For manually configured OAuth, enter the provider's revocation URL so Revoke can invalidate access at the provider.",
   "com_ui_mcp_disconnected_no_revocation_endpoint": "Disconnected locally. No provider revocation endpoint is available. Revoke access from your provider account if needed.",

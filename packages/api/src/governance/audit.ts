@@ -144,11 +144,13 @@ export async function queueGovernanceMCPAudit(
   );
 }
 
-export type RecordOrphanedMCPDisconnect = (connectionId: string) => Promise<void>;
+export type RecordLocalMCPDisconnect = (connectionId: string, owners: string[]) => Promise<void>;
+
+type CloseLocalMCPConnections = (owners: string[]) => Promise<void>;
 
 type GovernedMCPWrite<T> = (
   session?: ClientSession,
-  recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+  recordLocalDisconnect?: RecordLocalMCPDisconnect,
 ) => Promise<T>;
 
 export type GovernanceMCPMutation = <T>(
@@ -162,6 +164,7 @@ export async function mutateGovernanceMCP<T>(
   action: MCPAuditAction,
   operation: GovernedMCPWrite<T>,
   connectionId: string | ((result: T) => string),
+  closeLocalConnections?: CloseLocalMCPConnections,
 ): Promise<T> {
   if (!isGovernancePilotEnabled()) return operation();
   if (!isGovernanceMCPAuditConfigured(req)) {
@@ -170,9 +173,11 @@ export async function mutateGovernanceMCP<T>(
   for (let attempt = 0; attempt < 5; attempt++) {
     const session = await mongoose.startSession();
     try {
-      return await session.withTransaction(
+      const committed = await session.withTransaction(
         async () => {
-          const result = await operation(session, async (id) => {
+          let disconnectedOwners: string[] = [];
+          const result = await operation(session, async (id, owners) => {
+            disconnectedOwners = owners;
             await queueGovernanceMCPAudit(
               req,
               'mcp.oauth.disconnected_locally',
@@ -194,10 +199,18 @@ export async function mutateGovernanceMCP<T>(
           });
           const id = typeof connectionId === 'function' ? connectionId(result) : connectionId;
           await queueGovernanceMCPAudit(req, action, id, 'success', session);
-          return result;
+          return { result, disconnectedOwners };
         },
         { writeConcern: { w: 'majority' } },
       );
+      if (committed.disconnectedOwners.length && closeLocalConnections) {
+        try {
+          await closeLocalConnections(committed.disconnectedOwners);
+        } catch {
+          logger.warn('[Governance MCP] Committed connection cleanup could not close all sessions');
+        }
+      }
+      return committed.result;
     } catch (error) {
       if (
         action !== 'mcp.created' ||
@@ -217,9 +230,11 @@ export async function mutateGovernanceMCP<T>(
 export function createGovernanceMCPMutation(
   req: ServerRequest,
   action: MCPAuditAction,
+  closeLocalConnections?: CloseLocalMCPConnections,
 ): GovernanceMCPMutation | undefined {
   if (!isGovernancePilotEnabled()) return;
-  return (operation, connectionId) => mutateGovernanceMCP(req, action, operation, connectionId);
+  return (operation, connectionId) =>
+    mutateGovernanceMCP(req, action, operation, connectionId, closeLocalConnections);
 }
 
 /** Failed creations use an opaque attempt reference because no connection was persisted. */

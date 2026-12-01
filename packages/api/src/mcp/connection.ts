@@ -2271,7 +2271,10 @@ export class MCPConnection extends EventEmitter {
    * guard. Incomplete discovery returns the tools already fetched unless strict
    * discovery is requested, in which case it throws.
    */
-  async fetchTools(strict = false): Promise<MCPListToolsResult['tools']> {
+  async fetchTools(
+    strict = false,
+    beforePage?: () => Promise<void>,
+  ): Promise<MCPListToolsResult['tools']> {
     const capabilities = strict ? this.client.getServerCapabilities() : undefined;
     if (capabilities != null && capabilities.tools == null) return [];
 
@@ -2305,6 +2308,7 @@ export class MCPConnection extends EventEmitter {
         return stopIncomplete('time');
       }
 
+      if (beforePage) await beforePage();
       const result = await this.listToolsPage(cursor, remainingMs);
       if (result == null) {
         if (strict) throw new Error('MCP tool discovery failed');

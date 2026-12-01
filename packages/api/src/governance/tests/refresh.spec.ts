@@ -4,9 +4,11 @@ import request from 'supertest';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import type { IUser } from '@librechat/data-schemas';
+import type { MCPManager as Manager } from '~/mcp/MCPManager';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
 import type { FlowStateManager } from '~/flow/manager';
 import type { ServerRequest } from '~/types/http';
+import { createOAuthMCPServer } from '~/mcp/__tests__/helpers/oauthTestServer';
 
 let replica: MongoMemoryReplSet;
 let schemas: typeof import('@librechat/data-schemas');
@@ -102,10 +104,11 @@ afterAll(async () => {
   await replica.stop();
 });
 
-async function authorize(accessToken?: string) {
+async function authorize(accessToken?: string, serverConfig = config) {
+  const binding = bindingFor(serverConfig)!;
   await administration.storeGovernanceMCPOAuth(
     { user: actor } as ServerRequest,
-    config.dbId,
+    serverConfig.dbId,
     {
       userId: actor.id,
       serverName,
@@ -116,7 +119,7 @@ async function authorize(accessToken?: string) {
       updateToken: methods.updateToken,
       findToken: methods.findToken,
     },
-    await authorization.getGovernanceMCPOAuthGeneration(actor.id, config.dbId),
+    await authorization.getGovernanceMCPOAuthGeneration(actor.id, serverConfig.dbId),
   );
 }
 
@@ -143,10 +146,11 @@ function factory(refresh: () => Promise<MCPOAuthTokens>) {
   })();
 }
 
-async function revoke() {
+async function revoke(manager?: Manager, serverConfig = config) {
+  const binding = bindingFor(serverConfig)!;
   const handlers = administration.createGovernanceMCPHandlers({
-    getRegistry: () => ({ getServerConfig: async () => config }),
-    getManager: () => ({ disconnectUserConnection: async () => {} }),
+    getRegistry: () => ({ getServerConfig: async () => serverConfig }),
+    getManager: () => manager ?? { disconnectUserConnection: async () => {} },
     discover: async () => ({ tools: [], oauthRequired: false, oauthUrl: null }),
     revoke: async (userId, _plugin, _config, commit) => {
       if (!commit) throw new Error('Expected transactional revocation');
@@ -309,3 +313,72 @@ it('does not let a stale invalid_client response delete a new authorization', as
     );
   });
 });
+
+it.each([
+  ['same-worker handshake', true, false],
+  ['cross-worker handshake', false, false],
+  ['cross-worker listing', false, true],
+] as const)(
+  'does not finish an inspection after revocation during %s',
+  async (_case, sameWorker, duringList) => {
+    const { MCPManager } = await import('~/mcp/MCPManager');
+    const { MCPServersRegistry } = await import('~/mcp/registry/MCPServersRegistry');
+    MCPServersRegistry.createInstance(mongoose, ['127.0.0.1'], ['127.0.0.1']);
+    const manager = new MCPManager();
+    const started = deferred<void>();
+    const resume = deferred<void>();
+    const pause = async () => {
+      started.resolve();
+      await resume.promise;
+    };
+    const listing = jest.fn(duringList ? pause : async () => {});
+    const remote = await createOAuthMCPServer({
+      ...(duringList ? {} : { beforeInitialize: pause }),
+      beforeListTools: listing,
+    });
+    remote.issuedTokens.add('initial-access');
+    remote.tokenIssueTimes.set('initial-access', Date.now());
+    const serverConfig = { ...config, url: remote.url, source: 'user' as const };
+
+    try {
+      await schemas.runAsSystem(async () => {
+        await authorize('initial-access', serverConfig);
+        const result = manager
+          .discoverServerTools({
+            serverName,
+            user: actor,
+            serverConfig,
+            flowManager,
+            tokenMethods: methods,
+            throwOnError: true,
+          })
+          .then(
+            (result) => result,
+            (error: unknown) => error,
+          );
+        await Promise.race([
+          started.promise,
+          result.then(() => {
+            throw new Error('Inspection completed before the fixture paused');
+          }),
+        ]);
+        await revoke(sameWorker ? manager : undefined, serverConfig);
+        expect(await models.Token.countDocuments()).toBe(0);
+        // Only the same worker can abort before the provider replies. Other workers
+        // observe the authorization generation change when the reply arrives.
+        if (sameWorker) {
+          const { withTimeout } = await import('~/utils/promise');
+          expect(await withTimeout(result, 3000)).toBeInstanceOf(
+            authorization.GovernanceMCPOAuthStaleError,
+          );
+        }
+        resume.resolve();
+        expect(await result).toBeInstanceOf(authorization.GovernanceMCPOAuthStaleError);
+        expect(listing).toHaveBeenCalledTimes(duringList ? 1 : 0);
+      });
+    } finally {
+      resume.resolve();
+      await remote.close();
+    }
+  },
+);

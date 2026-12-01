@@ -2,7 +2,7 @@ import { Keyv } from 'keyv';
 import { createHash } from 'crypto';
 import { logger } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
-import type { GovernanceMCPMutation, RecordOrphanedMCPDisconnect } from '~/governance/audit';
+import type { GovernanceMCPMutation, RecordLocalMCPDisconnect } from '~/governance/audit';
 import type { IServerConfigsRepositoryInterface } from './ServerConfigsRepositoryInterface';
 import type * as t from '~/mcp/types';
 import {
@@ -529,13 +529,20 @@ export class MCPServersRegistry {
     storageLocation: 'CACHE' | 'DB',
     userId?: string,
     mutation?: GovernanceMCPMutation,
+    disconnectOAuthLocallyFor?: string,
   ): Promise<t.ParsedServerConfig> {
     const configRepo = this.getConfigRepository(storageLocation);
     const source = (storageLocation === 'CACHE' ? 'yaml' : 'user') as t.MCPServerSource;
 
     const needsStoredConfig = mutation || (config.apiKey?.source === 'admin' && !config.apiKey.key);
     const storedConfig = needsStoredConfig ? await configRepo.get(serverName, userId) : undefined;
-    if (mutation && !storedConfig?.dbId) throw new MCPConnectionNotFoundError();
+    if (
+      mutation &&
+      (!storedConfig?.dbId ||
+        (disconnectOAuthLocallyFor && disconnectOAuthLocallyFor !== storedConfig.dbId))
+    ) {
+      throw new MCPConnectionNotFoundError();
+    }
     let configForInspection = { ...config };
     if (mutation) {
       configForInspection = preserveGovernanceMCPSecrets(configForInspection, storedConfig);
@@ -587,7 +594,7 @@ export class MCPServersRegistry {
     }
     const persist = async (
       session?: ClientSession,
-      recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+      recordLocalDisconnect?: RecordLocalMCPDisconnect,
     ) => {
       if (mutation) {
         const existing = await configRepo.get(serverName, userId, session);
@@ -595,13 +602,14 @@ export class MCPServersRegistry {
           throw new MCPConnectionNotFoundError();
         }
       }
-      if (storageLocation === 'DB' && recordOrphanedDisconnect) {
+      if (storageLocation === 'DB' && recordLocalDisconnect) {
         await this.dbConfigsRepo.update(
           serverName,
           parsedConfig,
           userId,
           session,
-          recordOrphanedDisconnect,
+          recordLocalDisconnect,
+          Boolean(disconnectOAuthLocallyFor),
         );
       } else {
         await configRepo.update(serverName, parsedConfig, userId, session);
@@ -845,15 +853,27 @@ export class MCPServersRegistry {
     storageLocation: 'CACHE' | 'DB',
     userId?: string,
     mutation?: GovernanceMCPMutation,
+    disconnectOAuthLocallyFor?: string,
   ): Promise<void> {
     const configRepo = this.getConfigRepository(storageLocation);
     if (mutation) {
       await mutation(
-        async (session, recordOrphanedDisconnect) => {
+        async (session, recordLocalDisconnect) => {
           const existing = await configRepo.get(serverName, userId, session);
-          if (!existing?.dbId) throw new MCPConnectionNotFoundError();
-          if (storageLocation === 'DB' && recordOrphanedDisconnect) {
-            await this.dbConfigsRepo.remove(serverName, userId, session, recordOrphanedDisconnect);
+          if (
+            !existing?.dbId ||
+            (disconnectOAuthLocallyFor && disconnectOAuthLocallyFor !== existing.dbId)
+          ) {
+            throw new MCPConnectionNotFoundError();
+          }
+          if (storageLocation === 'DB' && recordLocalDisconnect) {
+            await this.dbConfigsRepo.remove(
+              serverName,
+              userId,
+              session,
+              recordLocalDisconnect,
+              Boolean(disconnectOAuthLocallyFor),
+            );
           } else {
             await configRepo.remove(serverName, userId, session);
           }

@@ -10,7 +10,7 @@ import {
   PermissionBits,
 } from 'librechat-data-provider';
 import type { AllMethods, IUser, MCPServerDocument } from '@librechat/data-schemas';
-import type { RecordOrphanedMCPDisconnect } from '~/governance/audit';
+import type { RecordLocalMCPDisconnect } from '~/governance/audit';
 
 import type { IServerConfigsRepositoryInterface } from '~/mcp/registry/ServerConfigsRepositoryInterface';
 import type { ParsedServerConfig, AddServerResult } from '~/mcp/types';
@@ -234,7 +234,8 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     config: ParsedServerConfig,
     userId?: string,
     session?: ClientSession,
-    recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+    recordLocalDisconnect?: RecordLocalMCPDisconnect,
+    disconnectAllLocally = false,
   ): Promise<void> {
     if (!userId) {
       throw new Error(
@@ -335,19 +336,21 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
           previous.dbId!,
           binding,
           session,
-          recordOrphanedDisconnect,
+          recordLocalDisconnect,
+          disconnectAllLocally,
         );
       }
     }
   }
 
-  /** Orphaned grants are invalidated locally without using a former administrator’s credentials. */
+  /** Invalidate grants locally without loading credentials or contacting their provider. */
   private async clearOrRequireOAuthRevocation(
     serverName: string,
     connectionId: string,
     binding: string | undefined,
     session: ClientSession,
-    recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+    recordLocalDisconnect?: RecordLocalMCPDisconnect,
+    disconnectAllLocally = false,
   ): Promise<void> {
     const grants = binding
       ? await getGovernanceMCPOAuthGrantOwners(connectionId, binding, session)
@@ -356,11 +359,14 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     const owners = [...new Set([...grants, ...pending])];
     if (!owners.length) return;
 
-    const users = this.mongoose.models.User as Model<IUser>;
-    const activeOwner = await users
-      .exists({ _id: { $in: owners }, provider: 'openid', role: SystemRoles.GOVERNANCE_ADMIN })
-      .session(session);
-    if (activeOwner || !recordOrphanedDisconnect) throw new MCPOAuthRevocationRequiredError();
+    if (!recordLocalDisconnect) throw new MCPOAuthRevocationRequiredError();
+    if (!disconnectAllLocally) {
+      const users = this.mongoose.models.User as Model<IUser>;
+      const activeOwner = await users
+        .exists({ _id: { $in: owners }, provider: 'openid', role: SystemRoles.GOVERNANCE_ADMIN })
+        .session(session);
+      if (activeOwner) throw new MCPOAuthRevocationRequiredError();
+    }
 
     for (const owner of grants) {
       await advanceGovernanceMCPOAuthGeneration(owner, connectionId, session);
@@ -374,7 +380,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       });
     }
     await discardPendingMCPRevocations(connectionId, pending, session);
-    await recordOrphanedDisconnect(connectionId);
+    await recordLocalDisconnect(connectionId, owners);
   }
 
   /** Take a write lock so a grant cannot commit after a concurrent edit or deletion. */
@@ -424,7 +430,8 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     serverName: string,
     userId?: string,
     session?: ClientSession,
-    recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
+    recordLocalDisconnect?: RecordLocalMCPDisconnect,
+    disconnectAllLocally = false,
   ): Promise<void> {
     logger.debug(`[ServerConfigsDB.remove] removing ${serverName}. UserId: ${userId}`);
     const governed = isGovernancePilotEnabled();
@@ -438,7 +445,8 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
           deletedServer._id.toString(),
           getGovernanceMCPOAuthBinding(config),
           session,
-          recordOrphanedDisconnect,
+          recordLocalDisconnect,
+          disconnectAllLocally,
         );
       }
       logger.debug(`[ServerConfigsDB.remove] removing all permissions entries of ${serverName}.`);

@@ -46,6 +46,7 @@ type GovernanceConnectionAttempt = {
   userId: string;
   serverName: string;
   invalidated: boolean;
+  controller?: AbortController;
 };
 
 /**
@@ -636,10 +637,26 @@ export abstract class UserConnectionManager {
     }
   }
 
+  protected trackGovernanceDiscovery(
+    userId: string,
+    serverName: string,
+  ): { signal: AbortSignal; release: () => void } {
+    const controller = new AbortController();
+    const attempt = { userId, serverName, invalidated: false, controller };
+    this.governanceAttempts.add(attempt);
+    return {
+      signal: controller.signal,
+      release: () => {
+        this.governanceAttempts.delete(attempt);
+      },
+    };
+  }
+
   private invalidateGovernanceAttempts(userId: string, serverName?: string): void {
     for (const attempt of this.governanceAttempts) {
       if (attempt.userId === userId && (!serverName || attempt.serverName === serverName)) {
         attempt.invalidated = true;
+        attempt.controller?.abort(new GovernanceMCPOAuthStaleError());
       }
     }
     for (const [key, pending] of this.pendingConnections) {

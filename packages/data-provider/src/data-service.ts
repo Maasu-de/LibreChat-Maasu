@@ -702,8 +702,12 @@ export const updateMCPServer = async (
 /**
  * Delete an MCP server
  */
-export const deleteMCPServer = async (serverName: string): Promise<{ success: boolean }> => {
-  return request.delete(endpoints.mcpServer(serverName));
+export const deleteMCPServer = async (
+  serverName: string,
+  data?: mcp.MCPLocalDisconnectParams,
+): Promise<{ success: boolean }> => {
+  const url = endpoints.mcpServer(serverName);
+  return data ? request.deleteWithOptions(url, { data }) : request.delete(url);
 };
 
 /**

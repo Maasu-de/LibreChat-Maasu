@@ -34,7 +34,7 @@ export class MCPOAuthRevocationRequiredError extends Error {
 
   constructor() {
     super(
-      'Administrators must revoke their OAuth grants before changing or deleting this connection',
+      'OAuth grants or pending revocations must be cleared before changing or deleting this connection',
     );
     this.name = 'MCPOAuthRevocationRequiredError';
   }

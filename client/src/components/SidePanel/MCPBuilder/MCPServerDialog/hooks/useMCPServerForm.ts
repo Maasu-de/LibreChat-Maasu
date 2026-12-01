@@ -74,6 +74,8 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
   // State
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [updateBlocked, setUpdateBlocked] = useState(false);
+  const [deleteBlocked, setDeleteBlocked] = useState(false);
 
   // Check if editing existing server
   const isEditMode = !!server;
@@ -183,10 +185,12 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
   // Reset form when dialog opens
   const resetForm = useCallback(() => {
     reset(defaultValues);
+    setUpdateBlocked(false);
+    setDeleteBlocked(false);
   }, [reset, defaultValues]);
 
   // Handle form submission
-  const onSubmit = methods.handleSubmit(async (formData: MCPServerFormData) => {
+  const submit = async (formData: MCPServerFormData, disconnectOAuthLocallyFor?: string) => {
     setIsSubmitting(true);
     try {
       const config: Record<string, unknown> = {
@@ -251,6 +255,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
       const updateData: MCPServerUpdateParams = {
         ...params,
         ...(clearOAuthRevocationEndpoint && { clearOAuthRevocationEndpoint: true }),
+        ...(disconnectOAuthLocallyFor && { disconnectOAuthLocallyFor }),
       };
 
       const result = server
@@ -264,6 +269,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
         status: 'success',
       });
 
+      setUpdateBlocked(false);
       const isOAuth = formData.auth.auth_type === AuthTypeEnum.OAuth;
       onSuccess?.(result.serverName, isOAuth && !server);
     } catch (error: unknown) {
@@ -276,6 +282,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
         } else if (axiosError.response?.data?.error === 'MCP_OAUTH_SECRET_REENTRY_REQUIRED') {
           errorMessage = localize('com_ui_mcp_oauth_secret_reentry_required');
         } else if (axiosError.response?.data?.error === 'MCP_OAUTH_REVOCATION_REQUIRED') {
+          setUpdateBlocked(true);
           errorMessage = localize('com_ui_mcp_oauth_revocation_required');
         } else if (axiosError.response?.data?.error === 'MCP_INSPECTION_FAILED') {
           errorMessage = localize('com_ui_mcp_server_connection_failed');
@@ -299,55 +306,71 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
     } finally {
       setIsSubmitting(false);
     }
-  });
+  };
 
   // Handle delete
-  const handleDelete = useCallback(async () => {
-    if (!server) {
-      return;
-    }
-
-    setIsDeleting(true);
-    try {
-      await deleteMutation.mutateAsync(server.serverName);
-
-      showToast({
-        message: localize('com_ui_mcp_server_deleted'),
-        status: 'success',
-      });
-
-      onClose?.();
-    } catch (error: unknown) {
-      let errorMessage = localize('com_ui_error');
-
-      if (error && typeof error === 'object' && 'response' in error) {
-        const axiosError = error as { response?: { data?: { error?: string } } };
-        const code = axiosError.response?.data?.error;
-        if (code === 'MCP_OAUTH_REVOCATION_REQUIRED') {
-          errorMessage = localize('com_ui_mcp_oauth_revocation_required');
-        } else if (code) {
-          errorMessage = code;
-        }
-      } else if (error instanceof Error) {
-        errorMessage = error.message;
+  const deleteServer = useCallback(
+    async (disconnectOAuthLocallyFor?: string) => {
+      if (!server) {
+        return;
       }
 
-      showToast({
-        message: errorMessage,
-        status: 'error',
-      });
-    } finally {
-      setIsDeleting(false);
-    }
-  }, [server, deleteMutation, showToast, localize, onClose]);
+      setIsDeleting(true);
+      try {
+        await deleteMutation.mutateAsync(
+          disconnectOAuthLocallyFor
+            ? { serverName: server.serverName, disconnectOAuthLocallyFor }
+            : server.serverName,
+        );
+        setDeleteBlocked(false);
+
+        showToast({
+          message: localize('com_ui_mcp_server_deleted'),
+          status: 'success',
+        });
+
+        onClose?.();
+      } catch (error: unknown) {
+        let errorMessage = localize('com_ui_error');
+
+        if (error && typeof error === 'object' && 'response' in error) {
+          const axiosError = error as { response?: { data?: { error?: string } } };
+          const code = axiosError.response?.data?.error;
+          if (code === 'MCP_OAUTH_REVOCATION_REQUIRED') {
+            setDeleteBlocked(true);
+            errorMessage = localize('com_ui_mcp_oauth_revocation_required');
+          } else if (code) {
+            errorMessage = code;
+          }
+        } else if (error instanceof Error) {
+          errorMessage = error.message;
+        }
+
+        showToast({
+          message: errorMessage,
+          status: 'error',
+        });
+      } finally {
+        setIsDeleting(false);
+      }
+    },
+    [server, deleteMutation, showToast, localize, onClose],
+  );
 
   return {
     methods,
     isEditMode,
     isSubmitting,
     isDeleting,
-    onSubmit,
-    handleDelete,
+    onSubmit: methods.handleSubmit((data) => submit(data)),
+    handleDelete: () => deleteServer(),
+    retryUpdateLocally:
+      administration && updateBlocked && server?.dbId
+        ? methods.handleSubmit((data) => submit(data, server.dbId))
+        : undefined,
+    retryDeleteLocally:
+      administration && deleteBlocked && server?.dbId ? () => deleteServer(server.dbId) : undefined,
+    clearDeleteConflict: () => setDeleteBlocked(false),
     resetForm,
     server,
   };

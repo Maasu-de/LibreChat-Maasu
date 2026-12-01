@@ -1,4 +1,5 @@
 import pick from 'lodash/pick';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { logger } from '@librechat/data-schemas';
 import { Permissions, PermissionTypes } from 'librechat-data-provider';
@@ -224,26 +225,39 @@ export class MCPManager extends UserConnectionManager {
       return { tools: null, oauthRequired: true, oauthUrl: null };
     }
 
-    const result = await MCPConnectionFactory.discoverTools(
-      basic,
-      {
-        user,
-        useOAuth: true,
-        flowManager: args.flowManager,
-        tokenMethods: args.tokenMethods,
-        signal: args.signal,
-        oauthStart: args.oauthStart,
-        customUserVars: args.customUserVars,
-        requestBody: args.requestBody,
-        graphTokenResolver: args.graphTokenResolver,
-        connectionTimeout: args.connectionTimeout,
-        oboTokenResolver: args.oboTokenResolver,
-        oboTrustChecker: args.oboTrustChecker,
-      },
-      args.throwOnError,
-    );
-
-    return finalizeDiscoveryResult(result);
+    const attempt =
+      user.id && getGovernanceMCPOAuthBinding(serverConfig)
+        ? this.trackGovernanceDiscovery(user.id, serverName)
+        : undefined;
+    const signal =
+      attempt && args.signal
+        ? AbortSignal.any([attempt.signal, args.signal])
+        : (attempt?.signal ?? args.signal);
+    try {
+      const result = await MCPConnectionFactory.discoverTools(
+        basic,
+        {
+          user,
+          useOAuth: true,
+          flowManager: args.flowManager,
+          tokenMethods: args.tokenMethods,
+          signal,
+          oauthStart: args.oauthStart,
+          customUserVars: args.customUserVars,
+          requestBody: args.requestBody,
+          graphTokenResolver: args.graphTokenResolver,
+          connectionTimeout: args.connectionTimeout,
+          oboTokenResolver: args.oboTokenResolver,
+          oboTrustChecker: args.oboTrustChecker,
+        },
+        args.throwOnError,
+      );
+      const discovery = await finalizeDiscoveryResult(result);
+      if (attempt) signal?.throwIfAborted();
+      return discovery;
+    } finally {
+      attempt?.release();
+    }
   }
 
   /** Returns all available tool functions from app-level connections */

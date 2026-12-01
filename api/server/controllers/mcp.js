@@ -41,6 +41,8 @@ const db = require('~/models');
 const governanceMCPServers = createGovernanceMCPServerHandlers({
   getRegistry: getMCPServersRegistry,
   resolveReservedNames: resolveMcpConfigNames,
+  disconnectUserConnection: (userId, serverName) =>
+    getMCPManager().disconnectUserConnection(userId, serverName),
 });
 
 /**

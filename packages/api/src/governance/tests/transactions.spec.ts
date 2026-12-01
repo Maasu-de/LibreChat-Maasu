@@ -10,6 +10,7 @@ import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ServerRequest } from '~/types/http';
 
 let mockRegistry: MCPServersRegistry;
+const mockDisconnectUserConnection = jest.fn().mockResolvedValue(undefined);
 
 jest.mock('@librechat/api', () => ({
   ...jest.requireActual('~/governance/audit'),
@@ -28,7 +29,14 @@ jest.mock(
 jest.mock('~/server/services/Config', () => ({}), { virtual: true });
 jest.mock('~/server/services/PermissionService', () => ({}), { virtual: true });
 jest.mock('~/server/middleware/roles/capabilities', () => ({}), { virtual: true });
-jest.mock('~/config', () => ({ getMCPServersRegistry: () => mockRegistry }), { virtual: true });
+jest.mock(
+  '~/config',
+  () => ({
+    getMCPServersRegistry: () => mockRegistry,
+    getMCPManager: () => ({ disconnectUserConnection: mockDisconnectUserConnection }),
+  }),
+  { virtual: true },
+);
 jest.mock('~/models', () => ({}), { virtual: true });
 
 const environment = process.env;
@@ -69,10 +77,18 @@ beforeAll(async () => {
   await schemas.createMethods(mongoose).seedDefaultRoles();
   await mongoose.connection.db!.createCollection('governance_group_audit_outbox');
   const controllers = await import('../../../../../api/server/controllers/mcp');
-  app.post('/servers', controllers.createMCPServerController);
-  app.patch('/servers/:serverName', controllers.updateMCPServerController);
-  app.delete('/servers/:serverName', controllers.deleteMCPServerController);
   const { createGovernanceMCPHandlers, requireGovernanceMCPAdministrator } = await import('../mcp');
+  app.post('/servers', requireGovernanceMCPAdministrator, controllers.createMCPServerController);
+  app.patch(
+    '/servers/:serverName',
+    requireGovernanceMCPAdministrator,
+    controllers.updateMCPServerController,
+  );
+  app.delete(
+    '/servers/:serverName',
+    requireGovernanceMCPAdministrator,
+    controllers.deleteMCPServerController,
+  );
   const { revoke } = createGovernanceMCPHandlers({
     getRegistry: () => mockRegistry,
     getManager: () => ({ disconnectUserConnection: async () => {} }),
@@ -89,6 +105,7 @@ afterAll(async () => {
   await replica.stop();
 });
 beforeEach(async () => {
+  mockDisconnectUserConnection.mockClear();
   process.env = {
     ...process.env,
     GOVERNANCE_PILOT_ENABLED: 'true',
@@ -186,11 +203,14 @@ async function createOAuthConnection(
     serverName,
     binding,
     revokeOAuthToken,
-    edit: (update: Partial<typeof basicOAuthConfig>) =>
+    edit: (update: Partial<typeof basicOAuthConfig>, disconnectOAuthLocallyFor?: string) =>
       request(app)
         .patch(`/servers/${serverName}`)
-        .send({ config: { ...initialConfig, ...update } }),
-    remove: () => request(app).delete(`/servers/${serverName}`),
+        .send({ config: { ...initialConfig, ...update }, disconnectOAuthLocallyFor }),
+    remove: (disconnectOAuthLocallyFor?: string) => {
+      const deletion = request(app).delete(`/servers/${serverName}`);
+      return disconnectOAuthLocallyFor ? deletion.send({ disconnectOAuthLocallyFor }) : deletion;
+    },
     grant: (owner: IUser, onLock?: () => Promise<void>) =>
       schemas.runAsSystem(async () =>
         storeGovernanceMCPOAuth(
@@ -486,7 +506,7 @@ it('lets the retry owner recover from a permanently broken provider endpoint wit
   await connection.remove().expect(200);
 });
 
-it('never discloses or discards a different administrator’s pending provider retry', async () => {
+it('keeps the personal retry-discard action scoped to its owner', async () => {
   const connection = await createOAuthConnection();
   const other = await schemas.runAsSystem(() =>
     models.User.create({
@@ -1177,3 +1197,104 @@ it.each(['API key', 'OAuth secret'])(
     });
   },
 );
+
+it.each(['update', 'delete'] as const)(
+  'lets an administrator explicitly clear shared OAuth grants locally during %s',
+  async (operation) => {
+    const connection = await createOAuthConnection();
+    const other = await schemas.runAsSystem(() =>
+      models.User.create({
+        email: 'other-owner@example.test',
+        provider: 'openid',
+        role: 'GOVERNANCE_ADMIN',
+        openidIssuer: 'https://identity.example',
+        openidId: 'other-owner',
+      }),
+    );
+    await connection.grant(other);
+    connection.revokeOAuthToken.mockRejectedValueOnce(new Error('Provider unavailable'));
+    await expect(connection.revoke(other)).resolves.toMatchObject({ outcome: 'failure' });
+    await connection.grant(other);
+    await connection.grant(actor);
+    expect(await hasPendingRetry(other.id, connection.dbId)).toBe(true);
+    connection.revokeOAuthToken.mockClear();
+
+    const url = 'https://mcp.example/replacement';
+    const mutate = (id?: string) =>
+      operation === 'update' ? connection.edit({ url }, id) : connection.remove(id);
+    await mutate().expect(409);
+    await mutate('507f1f77bcf86cd799439011').expect(404);
+    expect(mockDisconnectUserConnection).not.toHaveBeenCalled();
+    expect(await hasPendingRetry(other.id, connection.dbId)).toBe(true);
+
+    const result = await mutate(connection.dbId).expect(200);
+    if (operation === 'update') expect(result.body.url).toBe(url);
+    expect(await hasPendingRetry(other.id, connection.dbId)).toBe(false);
+    expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBe(0);
+    const { isGovernanceMCPOAuthAuthorized } = await import('../oauth');
+    for (const owner of [actor, other]) {
+      expect(
+        await schemas.runAsSystem(() =>
+          isGovernanceMCPOAuthAuthorized(owner.id, connection.dbId, connection.binding),
+        ),
+      ).toBe(false);
+      expect(mockDisconnectUserConnection).toHaveBeenCalledWith(owner.id, connection.serverName);
+    }
+    expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+
+    const events = await outbox()
+      .find({
+        'payload.action': {
+          $in: ['mcp.oauth.disconnected_locally', 'mcp.oauth.provider_revocation'],
+        },
+      })
+      .toArray();
+    expect(events.map(({ payload }) => payload)).toEqual([
+      expect.objectContaining({
+        action: 'mcp.oauth.disconnected_locally',
+        actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
+        resource: { type: 'mcp_connection', id: connection.dbId },
+        outcome: 'success',
+      }),
+      expect.objectContaining({
+        action: 'mcp.oauth.provider_revocation',
+        outcome: 'failure',
+        reason: 'not_attempted',
+      }),
+    ]);
+    expect(JSON.stringify(events)).not.toContain(other.openidId);
+    expect(JSON.stringify(events)).not.toContain('personal-oauth-access');
+  },
+);
+
+it('leaves shared OAuth grants intact when their cleanup audit cannot be queued', async () => {
+  const connection = await createOAuthConnection();
+  await connection.grant(actor);
+  failAudit(true);
+
+  await connection.remove(connection.dbId).expect(500);
+
+  const { isGovernanceMCPOAuthAuthorized } = await import('../oauth');
+  expect(
+    await schemas.runAsSystem(() =>
+      isGovernanceMCPOAuthAuthorized(actor.id, connection.dbId, connection.binding),
+    ),
+  ).toBe(true);
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBeGreaterThan(0);
+  expect(
+    await schemas.runAsSystem(() => models.MCPServer.findById(connection.dbId)),
+  ).not.toBeNull();
+  expect(mockDisconnectUserConnection).not.toHaveBeenCalled();
+  expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+});
+
+it('denies shared local cleanup to a regular user', async () => {
+  const connection = await createOAuthConnection();
+  await connection.grant(actor);
+  actor.role = 'USER';
+
+  await connection.remove(connection.dbId).expect(403);
+
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBeGreaterThan(0);
+  expect(mockDisconnectUserConnection).not.toHaveBeenCalled();
+});
