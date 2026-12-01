@@ -122,6 +122,50 @@ describe('ServerConfigsDB', () => {
       },
     );
 
+    it('leaves personal remote connections and their ACLs untouched', async () => {
+      const [owner, administrator] = await mongoose.models.User.create([
+        { email: 'mcp-personal-owner@example.test', provider: 'openid', role: 'USER' },
+        { email: 'mcp-scope-admin@example.test', provider: 'openid', role: 'GOVERNANCE_ADMIN' },
+      ]);
+      const personalConfig = createSSEConfig('Personal remote');
+      delete process.env.GOVERNANCE_PILOT_ENABLED;
+      const personal = await serverConfigsDB.add('personal', personalConfig, owner.id);
+      const personalId = personal.config.dbId;
+      const previous = await mongoose.models.MCPServer.findById(personalId).lean();
+      const aclFilter = { resourceId: personalId, resourceType: ResourceType.MCPSERVER };
+      const acl = await mongoose.models.AclEntry.find(aclFilter).lean();
+
+      process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+      const managed = await serverConfigsDB.add(
+        'managed',
+        createSSEConfig('Governed remote'),
+        administrator.id,
+      );
+      expect(Object.keys(await serverConfigsDB.getAll(administrator.id))).toEqual([
+        managed.serverName,
+      ]);
+      await expect(
+        serverConfigsDB.get(personal.serverName, administrator.id),
+      ).resolves.toBeUndefined();
+      await expect(
+        serverConfigsDB.update(
+          personal.serverName,
+          createSSEConfig('Out of scope'),
+          administrator.id,
+        ),
+      ).rejects.toMatchObject({ statusCode: 404 });
+      await expect(
+        serverConfigsDB.remove(personal.serverName, administrator.id),
+      ).rejects.toMatchObject({ statusCode: 404 });
+      expect(await mongoose.models.MCPServer.findById(personalId).lean()).toEqual(previous);
+      expect(await mongoose.models.AclEntry.find(aclFilter).lean()).toEqual(acl);
+
+      delete process.env.GOVERNANCE_PILOT_ENABLED;
+      await expect(serverConfigsDB.get(personal.serverName, owner.id)).resolves.toMatchObject(
+        personalConfig,
+      );
+    });
+
     it('hides previously stored credential URLs from administrative lists and individual reads', async () => {
       process.env.GOVERNANCE_PILOT_ENABLED = 'true';
       const administrator = await mongoose.models.User.create({
@@ -132,6 +176,7 @@ describe('ServerConfigsDB', () => {
       await mongoose.models.MCPServer.collection.insertOne({
         serverName: 'legacy-query-credential',
         author: administrator._id,
+        managedByGovernance: true,
         config: {
           type: 'sse',
           url: 'https://example.com/mcp?tenant=acme&api_token=legacy-service-secret',

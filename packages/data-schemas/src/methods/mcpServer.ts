@@ -59,6 +59,7 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   findMCPServerByServerName: (
     serverName: string,
     session?: ClientSession,
+    governanceManagedOnly?: boolean,
   ) => Promise<MCPServerDocument | null>;
   findMCPServerByObjectId: (_id: string | Types.ObjectId) => Promise<MCPServerDocument | null>;
   findMCPServersByAuthor: (authorId: string | Types.ObjectId) => Promise<MCPServerDocument[]>;
@@ -84,10 +85,12 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     serverName: string,
     updateData: { config?: MCPOptions },
     session?: ClientSession,
+    governanceManagedOnly?: boolean,
   ) => Promise<MCPServerDocument | null>;
   deleteMCPServer: (
     serverName: string,
     session?: ClientSession,
+    governanceManagedOnly?: boolean,
   ) => Promise<MCPServerDocument | null>;
 } {
   /**
@@ -201,9 +204,13 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   async function findMCPServerByServerName(
     serverName: string,
     session?: ClientSession,
+    governanceManagedOnly = false,
   ): Promise<MCPServerDocument | null> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    return await MCPServer.findOne({ serverName })
+    return await MCPServer.findOne({
+      serverName,
+      ...(governanceManagedOnly && { managedByGovernance: true }),
+    })
       .session(session ?? null)
       .lean<MCPServerDocument>();
   }
@@ -345,10 +352,11 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     serverName: string,
     updateData: { config?: MCPOptions },
     session?: ClientSession,
+    governanceManagedOnly = false,
   ): Promise<MCPServerDocument | null> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
     return await MCPServer.findOneAndUpdate(
-      { serverName },
+      { serverName, ...(governanceManagedOnly && { managedByGovernance: true }) },
       { $set: updateData },
       { new: true, runValidators: true, session },
     ).lean<MCPServerDocument>();
@@ -362,9 +370,13 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
   async function deleteMCPServer(
     serverName: string,
     session?: ClientSession,
+    governanceManagedOnly = false,
   ): Promise<MCPServerDocument | null> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    return await MCPServer.findOneAndDelete({ serverName }, { session }).lean<MCPServerDocument>();
+    return await MCPServer.findOneAndDelete(
+      { serverName, ...(governanceManagedOnly && { managedByGovernance: true }) },
+      { session },
+    ).lean<MCPServerDocument>();
   }
 
   /**

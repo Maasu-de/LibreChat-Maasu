@@ -20,7 +20,7 @@ import {
   getGovernanceMCPOAuthGrantOwners,
   GovernanceMCPOAuthStaleError,
 } from '~/governance/oauth';
-import { MCPOAuthRevocationRequiredError } from '~/mcp/errors';
+import { MCPConnectionNotFoundError, MCPOAuthRevocationRequiredError } from '~/mcp/errors';
 import { discardPendingMCPRevocations, getPendingMCPRevocationOwners } from '~/mcp/revocationStore';
 import { MCPTokenStorage } from '~/mcp/oauth/tokens';
 import { isGovernanceRemoteMCP } from '~/governance/mcp';
@@ -247,7 +247,14 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       throw new Error('Invalid administrative MCP connection');
     }
 
-    const existingServer = await this._dbMethods.findMCPServerByServerName(serverName, session);
+    const existingServer = await this._dbMethods.findMCPServerByServerName(
+      serverName,
+      session,
+      governed,
+    );
+    if (governed && (!existingServer || !isGovernanceRemoteMCP(existingServer.config))) {
+      throw new MCPConnectionNotFoundError();
+    }
 
     if (governed && existingServer) {
       requireApiKeyReentryForRebinding(existingServer.config, config);
@@ -312,7 +319,9 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       serverName,
       { config: configToSave },
       session,
+      governed,
     );
+    if (governed && !updated) throw new MCPConnectionNotFoundError();
     if (governed && session && existingServer && updated) {
       const previous = await this.mapDBServerToParsedConfig(existingServer);
       const next = await this.mapDBServerToParsedConfig(updated);
@@ -376,7 +385,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     session: ClientSession,
   ): Promise<void> {
     const server = await this.mongoose.models.MCPServer.findOneAndUpdate(
-      { _id: connectionId, serverName },
+      { _id: connectionId, serverName, managedByGovernance: true },
       { $inc: { __v: 1 } },
       { session, timestamps: false },
     ).lean<MCPServerDocument>();
@@ -418,9 +427,11 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     recordOrphanedDisconnect?: RecordOrphanedMCPDisconnect,
   ): Promise<void> {
     logger.debug(`[ServerConfigsDB.remove] removing ${serverName}. UserId: ${userId}`);
-    const deletedServer = await this._dbMethods.deleteMCPServer(serverName, session);
+    const governed = isGovernancePilotEnabled();
+    const deletedServer = await this._dbMethods.deleteMCPServer(serverName, session, governed);
+    if (governed && !deletedServer) throw new MCPConnectionNotFoundError();
     if (deletedServer && deletedServer._id) {
-      if (isGovernancePilotEnabled() && session) {
+      if (governed && session) {
         const config = await this.mapDBServerToParsedConfig(deletedServer);
         await this.clearOrRequireOAuthRevocation(
           serverName,
@@ -452,10 +463,11 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     userId?: string,
     session?: ClientSession,
   ): Promise<ParsedServerConfig | undefined> {
-    const server = await this._dbMethods.findMCPServerByServerName(serverName, session);
+    const governed = isGovernancePilotEnabled();
+    const server = await this._dbMethods.findMCPServerByServerName(serverName, session, governed);
     if (!server) return undefined;
 
-    if (isGovernancePilotEnabled()) {
+    if (governed) {
       const user = userId ? await this._dbMethods.findUser({ _id: userId }) : null;
       if (
         user?.provider !== 'openid' ||
@@ -529,7 +541,9 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     if (isGovernancePilotEnabled()) {
       const user = userId ? await this._dbMethods.findUser({ _id: userId }) : null;
       if (user?.provider !== 'openid' || user.role !== SystemRoles.GOVERNANCE_ADMIN) return {};
-      const servers = await this.mongoose.models.MCPServer.find({}).lean<MCPServerDocument[]>();
+      const servers = await this.mongoose.models.MCPServer.find({
+        managedByGovernance: true,
+      }).lean<MCPServerDocument[]>();
       const remoteServers = servers.filter((server) => isGovernanceRemoteMCP(server.config));
       const configs = await Promise.all(
         remoteServers.map((server) => this.mapDBServerToParsedConfig(server)),

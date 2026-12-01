@@ -9,6 +9,7 @@ import {
   isMCPDomainNotAllowedError,
   isMCPInspectionFailedError,
   MCPApiKeyReentryRequiredError,
+  MCPConnectionNotFoundError,
   MCPOAuthRevocationRequiredError,
   MCPOAuthSecretReentryRequiredError,
 } from '~/mcp/errors';
@@ -199,7 +200,10 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
     } catch (error) {
       if (!committed) await recordGovernanceMCPFailure(request, 'mcp.deleted', connectionId);
       logger.error('[deleteMCPServer]', 'MCP operation failed');
-      if (error instanceof MCPOAuthRevocationRequiredError) {
+      if (
+        error instanceof MCPConnectionNotFoundError ||
+        error instanceof MCPOAuthRevocationRequiredError
+      ) {
         sendMutationError(res, error);
         return;
       }

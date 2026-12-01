@@ -963,21 +963,25 @@ it('rolls back an update when enqueue fails and records the actual failed outcom
   });
 });
 
-it('does not convert a hidden legacy connection into a governed connection', async () => {
-  const legacyConfig = {
-    type: 'websocket',
-    url: 'wss://legacy.example/mcp',
-    title: 'Legacy WebSocket',
-  };
+it.each([
+  ['unmanaged remote', { type: 'sse', url: 'https://legacy.example/mcp' }, false],
+  ['unsupported marked', { type: 'websocket', url: 'wss://legacy.example/mcp' }, true],
+])('does not change or delete a hidden %s connection', async (_label, legacyConfig, marked) => {
   const legacy = await schemas.runAsSystem(() =>
-    models.MCPServer.create({ serverName: 'legacy', author: actor._id, config: legacyConfig }),
+    models.MCPServer.create({
+      serverName: 'legacy',
+      author: actor._id,
+      config: legacyConfig,
+      ...(marked && { managedByGovernance: true }),
+    }),
   );
   const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
   await request(app).patch('/servers/legacy').send({ config }).expect(404);
+  await request(app).delete('/servers/legacy').expect(404);
   expect(MCPServerInspector.inspect).not.toHaveBeenCalled();
-  expect(
-    (await schemas.runAsSystem(() => models.MCPServer.findById(legacy._id).lean()))?.config,
-  ).toEqual(legacyConfig);
+  const persisted = await schemas.runAsSystem(() => models.MCPServer.findById(legacy._id).lean());
+  expect(persisted?.config).toEqual(legacyConfig);
+  expect(persisted?.managedByGovernance).toBe(marked ? true : undefined);
   expect(await outbox().countDocuments()).toBe(0);
 });
 
@@ -991,6 +995,7 @@ it('does not update a replacement record created during inspection', async () =>
       await models.MCPServer.create({
         serverName: name,
         author: actor._id,
+        managedByGovernance: true,
         config: replacementConfig,
       });
     });

@@ -851,7 +851,7 @@ export class MCPServersRegistry {
       await mutation(
         async (session, recordOrphanedDisconnect) => {
           const existing = await configRepo.get(serverName, userId, session);
-          if (!existing?.dbId) throw new Error('MCP connection not found');
+          if (!existing?.dbId) throw new MCPConnectionNotFoundError();
           if (storageLocation === 'DB' && recordOrphanedDisconnect) {
             await this.dbConfigsRepo.remove(serverName, userId, session, recordOrphanedDisconnect);
           } else {
