@@ -11,6 +11,10 @@ import type { ServerRequest } from '~/types/http';
 
 let mockRegistry: MCPServersRegistry;
 const mockDisconnectUserConnection = jest.fn().mockResolvedValue(undefined);
+const mockDiscover = jest
+  .fn()
+  .mockResolvedValue({ tools: [], oauthRequired: false, oauthUrl: null });
+const mockReinitialize = jest.fn().mockResolvedValue({ success: true, oauthRequired: false });
 
 jest.mock('@librechat/api', () => ({
   ...jest.requireActual('~/governance/audit'),
@@ -23,12 +27,22 @@ jest.mock('@librechat/api', () => ({
 }));
 jest.mock(
   '~/server/services/MCP',
-  () => ({ resolveMcpConfigNames: jest.fn().mockResolvedValue([]) }),
+  () => ({
+    resolveMcpConfigNames: jest.fn().mockResolvedValue([]),
+    resolveAllMcpConfigs: (userId: string, user: IUser) =>
+      jest
+        .requireActual<typeof import('../connections')>('../connections')
+        .getGovernanceMCPConfigs(mockRegistry, userId, user.role),
+  }),
   { virtual: true },
 );
 jest.mock('~/server/services/Config', () => ({}), { virtual: true });
 jest.mock('~/server/services/PermissionService', () => ({}), { virtual: true });
-jest.mock('~/server/middleware/roles/capabilities', () => ({}), { virtual: true });
+jest.mock(
+  '~/server/middleware/roles/capabilities',
+  () => ({ hasCapability: jest.fn().mockResolvedValue(true) }),
+  { virtual: true },
+);
 jest.mock(
   '~/config',
   () => ({
@@ -78,6 +92,8 @@ beforeAll(async () => {
   await mongoose.connection.db!.createCollection('governance_group_audit_outbox');
   const controllers = await import('../../../../../api/server/controllers/mcp');
   const { createGovernanceMCPHandlers, requireGovernanceMCPAdministrator } = await import('../mcp');
+  app.get('/servers', requireGovernanceMCPAdministrator, controllers.getMCPServersList);
+  app.get('/servers/:serverName', requireGovernanceMCPAdministrator, controllers.getMCPServerById);
   app.post('/servers', requireGovernanceMCPAdministrator, controllers.createMCPServerController);
   app.patch(
     '/servers/:serverName',
@@ -89,14 +105,24 @@ beforeAll(async () => {
     requireGovernanceMCPAdministrator,
     controllers.deleteMCPServerController,
   );
-  const { revoke } = createGovernanceMCPHandlers({
+  const { createGovernanceMCPReinitialization } = await import('../inspection');
+  const reinitialize = createGovernanceMCPReinitialization({
+    getRegistry: () => mockRegistry,
+    getManager: () => ({ disconnectUserConnection: mockDisconnectUserConnection }),
+    reinitialize: mockReinitialize,
+    getFlowId: async () => 'test-flow',
+    queueAudit: (await import('../audit')).queueGovernanceMCPAudit,
+  });
+  app.post('/servers/:serverName/reinitialize', requireGovernanceMCPAdministrator, reinitialize);
+  const { inspect, revoke } = createGovernanceMCPHandlers({
     getRegistry: () => mockRegistry,
     getManager: () => ({ disconnectUserConnection: async () => {} }),
-    discover: async () => ({ tools: [], oauthRequired: false, oauthUrl: null }),
+    discover: mockDiscover,
     revoke: async () => {
       throw new Error('Discard must not contact the provider');
     },
   });
+  app.get('/servers/:serverName/inspect', requireGovernanceMCPAdministrator, inspect);
   app.post('/servers/:serverName/revoke', requireGovernanceMCPAdministrator, revoke);
 }, 120000);
 
@@ -106,6 +132,8 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   mockDisconnectUserConnection.mockClear();
+  mockDiscover.mockClear();
+  mockReinitialize.mockClear();
   process.env = {
     ...process.env,
     GOVERNANCE_PILOT_ENABLED: 'true',
@@ -165,8 +193,12 @@ const oauthConfig = {
   },
 };
 
+type TestOAuthConfig = typeof basicOAuthConfig & {
+  oauth: { revocation_endpoint?: string };
+};
+
 async function createOAuthConnection(
-  initialConfig: typeof basicOAuthConfig = oauthConfig,
+  initialConfig: TestOAuthConfig = oauthConfig,
   discoveredRevocationEndpoint?: string,
 ) {
   const { getGovernanceMCPOAuthBinding } = await import('../authorization');
@@ -203,7 +235,7 @@ async function createOAuthConnection(
     serverName,
     binding,
     revokeOAuthToken,
-    edit: (update: Partial<typeof basicOAuthConfig>, disconnectOAuthLocallyFor?: string) =>
+    edit: (update: Partial<TestOAuthConfig>, disconnectOAuthLocallyFor?: string) =>
       request(app)
         .patch(`/servers/${serverName}`)
         .send({ config: { ...initialConfig, ...update }, disconnectOAuthLocallyFor }),
@@ -983,9 +1015,64 @@ it('rolls back an update when enqueue fails and records the actual failed outcom
   });
 });
 
+it('keeps a connection visible and repairable after its routing key is removed', async () => {
+  process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'workspace';
+  const legacy = { ...basicOAuthConfig, url: basicOAuthConfig.url + '?workspace=team' };
+  const connection = await createOAuthConnection(legacy, oauthConfig.oauth.revocation_endpoint);
+  await connection.grant(actor);
+  delete process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS;
+
+  const list = await request(app).get('/servers').expect(200);
+  expect(list.body[connection.serverName]).toMatchObject({
+    dbId: connection.dbId,
+    url: legacy.url,
+  });
+  const details = await request(app).get(`/servers/${connection.serverName}`).expect(200);
+  expect(details.body).toMatchObject({ dbId: connection.dbId, url: legacy.url });
+  await request(app).get(`/servers/${connection.serverName}/inspect`).expect(400);
+  expect(mockDiscover).not.toHaveBeenCalled();
+  await request(app).post(`/servers/${connection.serverName}/reinitialize`).expect(400);
+  expect(mockReinitialize).not.toHaveBeenCalled();
+  await connection.edit({ title: 'Still disallowed' }).expect(400);
+
+  // A separate, allowed provider endpoint can still revoke this administrator's grant.
+  await expect(connection.revoke(actor)).resolves.toEqual({ outcome: 'success' });
+  expect(connection.revokeOAuthToken).toHaveBeenCalledTimes(1);
+  await connection.edit({ url: basicOAuthConfig.url }).expect(200);
+  await request(app).get(`/servers/${connection.serverName}/inspect`).expect(200);
+  expect(mockDiscover).toHaveBeenCalledTimes(1);
+  await connection.remove().expect(200);
+});
+
+it('disconnects locally without contacting an OAuth revocation URL blocked by a routing change', async () => {
+  process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'workspace';
+  const connection = await createOAuthConnection({
+    ...oauthConfig,
+    oauth: {
+      ...oauthConfig.oauth,
+      revocation_endpoint: oauthConfig.oauth.revocation_endpoint + '?workspace=team',
+    },
+  });
+  await connection.grant(actor);
+  delete process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS;
+
+  await expect(connection.revoke(actor)).resolves.toEqual({
+    outcome: 'failure',
+    reason: 'not_attempted',
+  });
+  expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+  expect(await hasPendingRetry(actor.id, connection.dbId)).toBe(true);
+  await request(app)
+    .post(`/servers/${connection.serverName}/revoke`)
+    .send({ discardPendingProviderRevocation: true })
+    .expect(200);
+  await connection.remove().expect(200);
+});
+
 it.each([
   ['unmanaged remote', { type: 'sse', url: 'https://legacy.example/mcp' }, false],
   ['unsupported marked', { type: 'websocket', url: 'wss://legacy.example/mcp' }, true],
+  ['secret URL', { type: 'sse', url: 'https://legacy.example/mcp?client_secret=fixture' }, true],
 ])('does not change or delete a hidden %s connection', async (_label, legacyConfig, marked) => {
   const legacy = await schemas.runAsSystem(() =>
     models.MCPServer.create({
@@ -996,6 +1083,8 @@ it.each([
     }),
   );
   const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
+  await request(app).get('/servers/legacy').expect(404);
+  expect((await request(app).get('/servers').expect(200)).body).not.toHaveProperty('legacy');
   await request(app).patch('/servers/legacy').send({ config }).expect(404);
   await request(app).delete('/servers/legacy').expect(404);
   expect(MCPServerInspector.inspect).not.toHaveBeenCalled();

@@ -6,7 +6,7 @@ import type { MCPManager } from '~/mcp/MCPManager';
 import type { RequestHandler } from 'express';
 import type { ServerRequest } from '~/types/http';
 import type { queueGovernanceMCPAudit } from './audit';
-import { isGovernanceRemoteMCP } from './mcp';
+import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from './mcp';
 import { getGovernanceMCPOAuthAttemptId } from './callback';
 import { createSafeUser } from '~/utils/env';
 import { bindGovernanceMCPOAuthBrowser } from './browser';
@@ -42,8 +42,14 @@ export function createGovernanceMCPReinitialization(
     }
     try {
       const config = await deps.getRegistry().getServerConfig(serverName, user.id);
-      if (!config?.dbId || !isGovernanceRemoteMCP(config)) {
+      if (!config?.dbId || !isGovernanceStoredRemoteMCP(config)) {
         res.status(404).json({ error: `MCP server '${serverName}' not found in configuration` });
+        return;
+      }
+      const connectionId = config.dbId;
+      if (!isGovernanceRemoteMCP(config)) {
+        await deps.queueAudit(request, 'mcp.inspected', connectionId, 'failure');
+        res.status(400).json({ success: false, error: 'MCP routing is not allowed' });
         return;
       }
       let result: InitializationResult | undefined;
@@ -87,13 +93,10 @@ export function createGovernanceMCPReinitialization(
           inspected ? 'success' : 'failure',
         );
       }
+      const inspectionMessage = inspected ? 'Connection inspected' : 'Connection inspection failed';
       res.json({
         success: inspected || oauthAttempt != null,
-        message: oauthAttempt
-          ? 'OAuth authorization required'
-          : inspected
-            ? 'Connection inspected'
-            : 'Connection inspection failed',
+        message: oauthAttempt ? 'OAuth authorization required' : inspectionMessage,
         oauthUrl,
         serverName,
         oauthRequired,

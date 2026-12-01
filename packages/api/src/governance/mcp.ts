@@ -42,36 +42,45 @@ import { mcpRevocationStore } from '~/mcp/revocationStore';
 
 const routingQueryParameters = new Set(['tenant', 'api-version', 'toolset']);
 
+function isNonSecretRoutingParameter(name: string): boolean {
+  if (!/^[a-z][a-z0-9_.-]*$/i.test(name)) return false;
+  const normalized = name.toLowerCase().replace(/[_.-]/g, '');
+  return (
+    !/auth|token|secret|passw|credential|signature|session|cookie|apikey|bearer/.test(normalized) &&
+    !/^(key|code|sig|pw|pwd)$/.test(normalized)
+  );
+}
+
 function allowedRoutingQueryParameters(): Set<string> {
   const allowed = new Set(routingQueryParameters);
   for (const entry of (process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS ?? '').split(',')) {
     const name = entry.trim();
-    if (!/^[a-z][a-z0-9_.-]*$/i.test(name)) continue;
-    const normalized = name.toLowerCase().replace(/[_.-]/g, '');
-    if (
-      /auth|token|secret|passw|credential|signature|session|cookie|apikey|bearer/.test(
-        normalized,
-      ) ||
-      /^(key|code|sig|pw|pwd)$/.test(normalized)
-    )
-      continue;
-    allowed.add(name);
+    if (isNonSecretRoutingParameter(name)) allowed.add(name);
   }
   return allowed;
 }
 
-function isGovernanceMCPUrl(value: string, allowRoutingParameters = false): boolean {
+function isGovernanceMCPUrl(
+  value: string,
+  acceptsQueryParameter?: (name: string) => boolean,
+): boolean {
   try {
     const url = new URL(value);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash)
       return false;
     if (!url.search) return true;
-    if (!allowRoutingParameters) return false;
-    const allowed = allowedRoutingQueryParameters();
-    return Array.from(url.searchParams.keys()).every((name) => allowed.has(name));
+    return (
+      acceptsQueryParameter != null &&
+      Array.from(url.searchParams.keys()).every(acceptsQueryParameter)
+    );
   } catch {
     return false;
   }
+}
+
+export function isGovernanceMCPRoutingUrl(value: string): boolean {
+  const allowed = allowedRoutingQueryParameters();
+  return isGovernanceMCPUrl(value, (name) => allowed.has(name));
 }
 
 /** The administrative surface cannot expose execution, sharing, or token retrieval. */
@@ -95,8 +104,9 @@ export function isGovernanceMCPApi(method: string, path: string): boolean {
   return ['PATCH', 'DELETE'].includes(method) && /^\/mcp\/servers\/[^/]+$/.test(normalized);
 }
 
-export function isGovernanceRemoteMCP(
+function isGovernanceRemoteConfig(
   config: MCPOptions | MCPServerUserInput,
+  acceptsRoutingUrl: (value: string) => boolean,
 ): config is MCPOptions {
   const candidate = config as MCPOptions;
   if (candidate.type !== 'streamable-http' && candidate.type !== 'http' && candidate.type !== 'sse')
@@ -107,11 +117,26 @@ export function isGovernanceRemoteMCP(
   if ('headers' in candidate && Object.keys(candidate.headers ?? {}).length) return false;
   if ('oauth_headers' in candidate && Object.keys(candidate.oauth_headers ?? {}).length)
     return false;
-  if (!isGovernanceMCPUrl(candidate.url, true)) return false;
+  if (!acceptsRoutingUrl(candidate.url)) return false;
   const oauth = candidate.oauth;
   if (oauth?.redirect_uri && !isGovernanceMCPUrl(oauth.redirect_uri)) return false;
   return [oauth?.authorization_url, oauth?.token_url, oauth?.revocation_endpoint].every(
-    (value) => !value || isGovernanceMCPUrl(value, true),
+    (value) => !value || acceptsRoutingUrl(value),
+  );
+}
+
+export function isGovernanceRemoteMCP(
+  config: MCPOptions | MCPServerUserInput,
+): config is MCPOptions {
+  return isGovernanceRemoteConfig(config, isGovernanceMCPRoutingUrl);
+}
+
+/** Keep previously saved remote connections visible for repair and removal when routing rules change. */
+export function isGovernanceStoredRemoteMCP(
+  config: MCPOptions | MCPServerUserInput,
+): config is MCPOptions {
+  return isGovernanceRemoteConfig(config, (value) =>
+    isGovernanceMCPUrl(value, isNonSecretRoutingParameter),
   );
 }
 
@@ -218,8 +243,14 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
     res.set('Cache-Control', 'no-store');
     try {
       config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
-      if (!config?.dbId || !isGovernanceRemoteMCP(config)) {
+      if (!config?.dbId || !isGovernanceStoredRemoteMCP(config)) {
         res.status(404).json({ message: 'MCP connection not found' });
+        return;
+      }
+      const connectionId = config.dbId;
+      if (!isGovernanceRemoteMCP(config)) {
+        await recordGovernanceMCPFailure(request, 'mcp.inspected', connectionId);
+        res.status(400).json({ success: false, tools: [], message: 'MCP routing is not allowed' });
         return;
       }
       const result = await deps.discover({
@@ -449,7 +480,7 @@ export function createGovernanceMCPOAuthFailureHandler(
           actor?.provider !== 'openid' ||
           actor.role !== SystemRoles.GOVERNANCE_ADMIN ||
           !connection?.dbId ||
-          !isGovernanceRemoteMCP(connection)
+          !isGovernanceStoredRemoteMCP(connection)
         )
           return;
         await queueGovernanceMCPAudit(

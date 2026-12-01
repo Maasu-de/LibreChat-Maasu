@@ -23,7 +23,7 @@ import {
 import { MCPConnectionNotFoundError, MCPOAuthRevocationRequiredError } from '~/mcp/errors';
 import { discardPendingMCPRevocations, getPendingMCPRevocationOwners } from '~/mcp/revocationStore';
 import { MCPTokenStorage } from '~/mcp/oauth/tokens';
-import { isGovernanceRemoteMCP } from '~/governance/mcp';
+import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from '~/governance/mcp';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { AccessControlService } from '~/acl/accessControlService';
 import { isOAuthServer } from '~/mcp/utils';
@@ -253,13 +253,16 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       session,
       governed,
     );
-    if (governed && (!existingServer || !isGovernanceRemoteMCP(existingServer.config))) {
+    if (governed && (!existingServer || !isGovernanceStoredRemoteMCP(existingServer.config))) {
       throw new MCPConnectionNotFoundError();
     }
 
     if (governed && existingServer) {
       requireApiKeyReentryForRebinding(existingServer.config, config);
       config = prepareOAuthSecretReuse(existingServer.config, config);
+      if (!isGovernanceRemoteMCP(config)) {
+        throw new Error('Invalid administrative MCP connection');
+      }
     }
     if (governed && config.oauth) {
       // The update handler marks a clear with own undefined properties so
@@ -480,7 +483,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       if (
         user?.provider !== 'openid' ||
         user.role !== SystemRoles.GOVERNANCE_ADMIN ||
-        !isGovernanceRemoteMCP(server.config)
+        !isGovernanceStoredRemoteMCP(server.config)
       )
         return undefined;
       return this.mapDBServerToParsedConfig(server);
@@ -552,7 +555,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       const servers = await this.mongoose.models.MCPServer.find({
         managedByGovernance: true,
       }).lean<MCPServerDocument[]>();
-      const remoteServers = servers.filter((server) => isGovernanceRemoteMCP(server.config));
+      const remoteServers = servers.filter((server) => isGovernanceStoredRemoteMCP(server.config));
       const configs = await Promise.all(
         remoteServers.map((server) => this.mapDBServerToParsedConfig(server)),
       );

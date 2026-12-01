@@ -8,6 +8,7 @@ import type { ClientSession } from 'mongoose';
 import type { MCPAllowlistResolver, MCPServersRegistry } from './registry/MCPServersRegistry';
 import type { ParsedServerConfig } from './types';
 import type { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
+import { isGovernanceMCPRoutingUrl } from '~/governance/mcp';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import type { MCPOAuthHandler, MCPTokenStorage } from './oauth';
 import { mergeMCPRevocationFailure } from './revocation';
@@ -271,9 +272,22 @@ export function createMCPOAuthDisconnect(
         outcome: MCPProviderRevocation;
         retry?: MCPRevocationCredentials;
       }[] = [];
+      const configuredEndpoint = serverConfig.oauth?.revocation_endpoint;
+      // Retry credentials may still reference a configured URL whose routing key was removed.
+      const blockedEndpoint =
+        configuredEndpoint && !isGovernanceMCPRoutingUrl(configuredEndpoint)
+          ? configuredEndpoint
+          : undefined;
       for await (const record of store.list()) {
         const credentials = await store.read(record);
-        const { outcome, remaining } = await revokeAtProvider(serverName, credentials, allowlists);
+        const blocked =
+          blockedEndpoint != null && credentials.target.revocationEndpoint === blockedEndpoint;
+        const { outcome, remaining } = blocked
+          ? {
+              outcome: { outcome: 'failure', reason: 'not_attempted' } as const,
+              remaining: credentials.tokens,
+            }
+          : await revokeAtProvider(serverName, credentials, allowlists);
         results.push({
           record,
           outcome,

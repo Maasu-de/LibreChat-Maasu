@@ -15,7 +15,7 @@ import {
   MCPInspectionFailedError,
   isMCPDomainNotAllowedError,
 } from '~/mcp/errors';
-import { preserveGovernanceMCPSecrets } from '~/governance/mcp';
+import { isGovernanceRemoteMCP, preserveGovernanceMCPSecrets } from '~/governance/mcp';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { sanitizeMCPErrorForLogging } from '~/mcp/utils';
 import { MCPServerInspector } from './MCPServerInspector';
@@ -546,6 +546,9 @@ export class MCPServersRegistry {
     let configForInspection = { ...config };
     if (mutation) {
       configForInspection = preserveGovernanceMCPSecrets(configForInspection, storedConfig);
+      if (!isGovernanceRemoteMCP(configForInspection)) {
+        throw new Error('Invalid administrative MCP connection');
+      }
     } else if (config.apiKey?.source === 'admin' && !config.apiKey?.key) {
       if (storedConfig?.apiKey?.key) {
         configForInspection = {

@@ -10,7 +10,7 @@ const {
   checkAccess,
   isGovernancePilotEnabled,
   createGovernanceMCPServerHandlers,
-  isGovernanceRemoteMCP,
+  isGovernanceStoredRemoteMCP,
   isUserSourced,
   MCPErrorCodes,
   redactServerSecrets,
@@ -413,7 +413,7 @@ const getMCPServerById = async (req, res) => {
 
     if (
       !parsedConfig ||
-      (governed && (!parsedConfig.dbId || !isGovernanceRemoteMCP(parsedConfig)))
+      (governed && (!parsedConfig.dbId || !isGovernanceStoredRemoteMCP(parsedConfig)))
     ) {
       return res.status(404).json({ message: 'MCP server not found' });
     }

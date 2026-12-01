@@ -15,6 +15,7 @@ import {
 } from './audit';
 import { getGovernanceMCPOAuthBinding } from './authorization';
 import type { storeGovernanceMCPOAuth } from './mcp';
+import { isGovernanceRemoteMCP } from './mcp';
 import type { withGovernanceMCPOAuthGeneration } from './oauth';
 import {
   GovernanceMCPOAuthStaleError,
@@ -180,6 +181,9 @@ export function createGovernanceMCPOAuthCompletion(
           pendingFlow.metadata?.binding !== flowState.binding
         ) {
           throw new GovernanceMCPOAuthStaleError();
+        }
+        if (!isGovernanceRemoteMCP(config)) {
+          throw new Error('MCP routing is not allowed');
         }
         const tokens = await deps.handler.completeOAuthFlow(
           flowId,

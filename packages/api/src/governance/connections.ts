@@ -5,7 +5,7 @@ import type { ParsedServerConfig } from '~/mcp/types';
 import { mcpRevocationStore } from '~/mcp/revocationStore';
 import { getGovernanceMCPOAuthBinding } from './authorization';
 import type { isGovernanceMCPOAuthAuthorized } from './oauth';
-import { isGovernanceRemoteMCP } from './mcp';
+import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from './mcp';
 
 export async function getGovernanceMCPConfigs(
   registry: Pick<MCPServersRegistry, 'getAllServerConfigs'>,
@@ -14,7 +14,9 @@ export async function getGovernanceMCPConfigs(
 ): Promise<Record<string, ParsedServerConfig>> {
   const configs = await registry.getAllServerConfigs(userId, undefined, role);
   return Object.fromEntries(
-    Object.entries(configs).filter(([, config]) => config.dbId && isGovernanceRemoteMCP(config)),
+    Object.entries(configs).filter(
+      ([, config]) => config.dbId && isGovernanceStoredRemoteMCP(config),
+    ),
   );
 }
 
@@ -56,10 +58,13 @@ export async function getGovernanceMCPConnectionStatus(
           deps.hasPendingProviderRevocation(userId, config.dbId),
         ])
       : [];
-  let connectionState =
-    connection.stale || authorizationComplete === false
-      ? ('disconnected' as const)
-      : connection.connectionState || 'disconnected';
+  let connectionState: MCPServerStatus['connectionState'] = 'error';
+  if (isGovernanceRemoteMCP(config)) {
+    connectionState =
+      connection.stale || authorizationComplete === false
+        ? 'disconnected'
+        : connection.connectionState || 'disconnected';
+  }
   if (connectionState === 'disconnected' && requiresOAuth && !authorizationComplete) {
     if (deps.isReconnecting(userId, serverName)) {
       connectionState = 'connecting';
