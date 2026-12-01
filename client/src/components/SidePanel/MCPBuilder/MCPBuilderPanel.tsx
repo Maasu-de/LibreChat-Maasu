@@ -27,7 +27,7 @@ export default function MCPBuilderPanel() {
     refetchServers,
     getServerStatusIconProps,
     getConfigDialogProps,
-  } = useMCPServerManager();
+  } = useMCPServerManager({ recoverPendingOAuth: administration });
 
   const hasCreateAccess = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,

@@ -15,6 +15,7 @@ import MCPServerList from '../MCPServerList';
 import MCPServerCard from '../MCPServerCard';
 
 const mockGetOAuthUrl = jest.fn();
+const mockCancelOAuth = jest.fn();
 
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
@@ -23,7 +24,7 @@ jest.mock('~/hooks', () => ({
     initializeServer: jest.fn(),
     revokeOAuthForServer: jest.fn(),
     getOAuthUrl: mockGetOAuthUrl,
-    cancelOAuthFlow: jest.fn(),
+    cancelOAuthFlow: mockCancelOAuth,
   }),
 }));
 jest.mock('../MCPServerDialog', () => ({ __esModule: true, default: () => null }));
@@ -118,6 +119,37 @@ describe('administrator OAuth authorization status', () => {
     rerender(renderCard(false, true));
     expect(link).not.toBeInTheDocument();
     rerender(renderCard(true, false));
+    expect(
+      screen.queryByRole('link', { name: 'com_ui_mcp_continue_oauth' }),
+    ).not.toBeInTheDocument();
+    client.clear();
+  });
+
+  it('offers a way to restart pending authorization without a local OAuth link', () => {
+    mockGetOAuthUrl.mockReturnValue(null);
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <MCPAdministrationContext.Provider value={true}>
+          <MCPServerCard
+            server={{ serverName: 'remote', config: initialConfig, effectivePermissions: 7 }}
+            canCreateEditMCPs
+            getServerStatusIconProps={(serverName) => ({
+              serverName,
+              isInitializing: true,
+              canCancel: true,
+              onConfigClick: jest.fn(),
+              onCancel: jest.fn(),
+              serverStatus: { connectionState: 'connecting', requiresOAuth: true },
+            })}
+          />
+        </MCPAdministrationContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText('com_ui_mcp_oauth_pending')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_cancel_authorization' }));
+    expect(mockCancelOAuth).toHaveBeenCalledWith('remote');
     expect(
       screen.queryByRole('link', { name: 'com_ui_mcp_continue_oauth' }),
     ).not.toBeInTheDocument();

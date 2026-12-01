@@ -48,7 +48,12 @@ type PollIntervals = Record<string, NodeJS.Timeout | null>;
 export function useMCPServerManager({
   conversationId,
   storageContextKey,
-}: { conversationId?: string | null; storageContextKey?: string } = {}) {
+  recoverPendingOAuth = false,
+}: {
+  conversationId?: string | null;
+  storageContextKey?: string;
+  recoverPendingOAuth?: boolean;
+} = {}) {
   const localize = useLocalize();
   const administration = useMCPAdministration();
   const queryClient = useQueryClient();
@@ -184,6 +189,7 @@ export function useMCPServerManager({
 
   const { connectionStatus } = useMCPConnectionStatus({
     enabled: !isLoading && availableMCPServers.length > 0,
+    recoverPendingOAuth: administration && recoverPendingOAuth,
   });
 
   const updateServerInitState = useCallback(

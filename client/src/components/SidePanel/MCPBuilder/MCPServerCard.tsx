@@ -1,5 +1,5 @@
 import { useState, useRef } from 'react';
-import { MCPIcon } from '@librechat/client';
+import { Button, MCPIcon } from '@librechat/client';
 import { PermissionBits, hasPermissions } from 'librechat-data-provider';
 import type { MCPServerStatusIconProps } from '~/components/MCP/MCPServerStatusIcon';
 import type { MCPServerDefinition } from '~/hooks';
@@ -48,6 +48,12 @@ export default function MCPServerCard({
     hasCustomUserVars = false,
   } = statusIconProps;
   const oauthUrl = administration && isInitializing ? getOAuthUrl(server.serverName) : null;
+  const recoveredOAuth =
+    administration &&
+    !oauthUrl &&
+    canCancel &&
+    serverStatus?.connectionState === 'connecting' &&
+    serverStatus.requiresOAuth;
 
   const canEditThisServer = hasPermissions(server.effectivePermissions, PermissionBits.EDIT);
   const displayName = server.config?.title || server.serverName;
@@ -168,6 +174,14 @@ export default function MCPServerCard({
               {localize('com_ui_mcp_continue_oauth')}
             </a>
           )}
+          {recoveredOAuth && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
+              <span>{localize('com_ui_mcp_oauth_pending')}</span>
+              <Button size="sm" variant="outline" onClick={handleCancel}>
+                {localize('com_ui_mcp_cancel_authorization')}
+              </Button>
+            </div>
+          )}
           {administration && serverStatus?.providerRevocationPending && (
             <MCPProviderRevocationRecovery serverName={server.serverName} />
           )}
@@ -179,7 +193,7 @@ export default function MCPServerCard({
             serverName={server.serverName}
             serverStatus={actionStatus}
             isInitializing={isInitializing}
-            canCancel={canCancel}
+            canCancel={canCancel && !recoveredOAuth}
             hasCustomUserVars={!administration && hasCustomUserVars}
             canEdit={canEdit}
             editButtonRef={triggerRef}
