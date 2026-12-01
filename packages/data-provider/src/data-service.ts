@@ -1419,3 +1419,6 @@ export const revokeMCPOAuth = (
     endpoints.mcpOAuthRevoke(serverName),
     discardPendingProviderRevocation ? { discardPendingProviderRevocation: true } : undefined,
   );
+
+export const retryMCPOAuthRevocation = (serverName: string): Promise<q.MCPRevocationResponse> =>
+  request.post(endpoints.mcpOAuthRevoke(serverName), { retryPendingProviderRevocation: true });

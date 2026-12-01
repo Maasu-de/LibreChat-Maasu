@@ -37,19 +37,25 @@ jest.mock('librechat-data-provider', () => {
       getMCPServers: jest.fn(),
       inspectMCPServer: jest.fn(),
       revokeMCPOAuth: jest.fn(),
+      retryMCPOAuthRevocation: jest.fn(),
       updateMCPServer: jest.fn(),
     },
   };
 });
 
 describe('administrator OAuth authorization status', () => {
-  it('requires confirmation to discard the current account’s pending provider retry', async () => {
+  it('offers a separate retry action and requires confirmation to discard it', async () => {
     const client = new QueryClient();
     const revoke = jest.mocked(dataService.revokeMCPOAuth);
     revoke.mockClear().mockResolvedValueOnce({
       success: false,
       provider_revocation: { outcome: 'failure', reason: 'not_attempted' },
       provider_retry_discarded: true,
+    });
+    const retry = jest.mocked(dataService.retryMCPOAuthRevocation);
+    retry.mockClear().mockResolvedValueOnce({
+      success: false,
+      provider_revocation: { outcome: 'failure', reason: 'provider_unavailable' },
     });
     const card = (administration: boolean) => (
       <QueryClientProvider client={client}>
@@ -65,8 +71,9 @@ describe('administrator OAuth authorization status', () => {
                 onConfigClick: jest.fn(),
                 onCancel: jest.fn(),
                 serverStatus: {
-                  connectionState: 'disconnected',
+                  connectionState: 'connected',
                   requiresOAuth: true,
+                  authorizationComplete: true,
                   providerRevocationPending: true,
                 },
               })}
@@ -78,7 +85,13 @@ describe('administrator OAuth authorization status', () => {
     const { rerender } = render(card(false));
     const trigger = 'com_ui_mcp_discard_provider_retry';
     expect(screen.queryByRole('button', { name: trigger })).not.toBeInTheDocument();
+    const retryLabel = 'com_ui_mcp_retry_provider_revocation';
+    expect(screen.queryByRole('button', { name: retryLabel })).not.toBeInTheDocument();
     rerender(card(true));
+    fireEvent.click(screen.getByRole('button', { name: retryLabel }));
+    await waitFor(() => expect(retry).toHaveBeenCalledWith('remote'));
+    expect(revoke).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole('button', { name: trigger })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: trigger }));
     expect(screen.getByText('com_ui_mcp_discard_provider_retry_confirm')).toBeInTheDocument();
     expect(revoke).not.toHaveBeenCalled();

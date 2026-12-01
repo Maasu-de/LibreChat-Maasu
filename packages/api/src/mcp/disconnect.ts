@@ -64,6 +64,7 @@ export function createMCPOAuthDisconnect(
   appConfig?: DisconnectConfig,
   commitTokenDeletion?: TokenCommit,
   recordProviderOutcome?: RecordProviderOutcome,
+  retryPendingConnectionId?: string,
 ) => Promise<MCPProviderRevocation | void> {
   const clearStoredState = async (
     userId: string,
@@ -217,7 +218,76 @@ export function createMCPOAuthDisconnect(
     return { outcome, remaining };
   };
 
-  return async (userId, pluginKey, appConfig, commitTokenDeletion, recordProviderOutcome) => {
+  const processPendingRevocations = async (
+    serverName: string,
+    store: ReturnType<typeof mcpRevocationStore>,
+    config: ParsedServerConfig,
+    allowlists: MCPAllowlists,
+    recordProviderOutcome?: RecordProviderOutcome,
+  ): Promise<MCPProviderRevocation | undefined> => {
+    // MongoDB can retry the audit transaction, so keep provider calls outside it.
+    const results: {
+      record: PendingRevocation;
+      outcome: MCPProviderRevocation;
+      retry?: MCPRevocationCredentials;
+    }[] = [];
+    const configuredEndpoint = config.oauth?.revocation_endpoint;
+    // Retry credentials may still reference a configured URL whose routing key was removed.
+    const blockedEndpoint =
+      configuredEndpoint && !isGovernanceMCPRoutingUrl(configuredEndpoint)
+        ? configuredEndpoint
+        : undefined;
+    const records = await store.list().toArray();
+    if (!records.length) return;
+    for (const record of records) {
+      const credentials = await store.read(record);
+      const blocked =
+        blockedEndpoint != null && credentials.target.revocationEndpoint === blockedEndpoint;
+      const { outcome, remaining } = blocked
+        ? {
+            outcome: { outcome: 'failure', reason: 'not_attempted' } as const,
+            remaining: credentials.tokens,
+          }
+        : await revokeAtProvider(serverName, credentials, allowlists);
+      results.push({
+        record,
+        outcome,
+        retry:
+          remaining.access_token || remaining.refresh_token
+            ? { ...credentials, tokens: remaining }
+            : undefined,
+      });
+    }
+    const session = await mongoose.startSession();
+    try {
+      return await session.withTransaction(
+        async () => {
+          let outcome: MCPProviderRevocation | undefined;
+          for (const { record, retry, outcome: result } of results) {
+            const changed = retry
+              ? await store.retain(record, retry, session)
+              : await store.remove(record, session);
+            if (!changed) continue;
+            if (result.outcome === 'failure' || outcome == null) outcome = result;
+          }
+          if (outcome) await recordProviderOutcome?.(outcome, session);
+          return outcome;
+        },
+        { writeConcern: { w: 'majority' } },
+      );
+    } finally {
+      await session.endSession();
+    }
+  };
+
+  return async (
+    userId,
+    pluginKey,
+    appConfig,
+    commitTokenDeletion,
+    recordProviderOutcome,
+    retryPendingConnectionId,
+  ) => {
     if (!pluginKey.startsWith(Constants.mcp_prefix)) return;
     const finish = async (outcome: MCPProviderRevocation) => {
       await recordProviderOutcome?.(outcome);
@@ -227,6 +297,17 @@ export function createMCPOAuthDisconnect(
     const registry = deps.getRegistry();
     const serverConfig =
       (await registry.getServerConfig(serverName, userId)) ?? appConfig?.mcpServers?.[serverName];
+    if (retryPendingConnectionId != null) {
+      if (!isGovernancePilotEnabled() || serverConfig?.dbId !== retryPendingConnectionId) return;
+      // Retry the isolated records without reading or disconnecting the current grant.
+      return processPendingRevocations(
+        serverName,
+        mcpRevocationStore(userId, retryPendingConnectionId),
+        serverConfig,
+        await registry.resolveAllowlists({ userId }),
+        recordProviderOutcome,
+      );
+    }
     const binding = serverConfig ? deps.getBinding(serverConfig) : undefined;
     if (isGovernancePilotEnabled() && commitTokenDeletion && serverConfig?.dbId && binding) {
       const allowlists = await registry.resolveAllowlists({ userId });
@@ -266,58 +347,14 @@ export function createMCPOAuthDisconnect(
         );
       });
 
-      // MongoDB can retry the audit transaction, so keep provider calls outside it.
-      const results: {
-        record: PendingRevocation;
-        outcome: MCPProviderRevocation;
-        retry?: MCPRevocationCredentials;
-      }[] = [];
-      const configuredEndpoint = serverConfig.oauth?.revocation_endpoint;
-      // Retry credentials may still reference a configured URL whose routing key was removed.
-      const blockedEndpoint =
-        configuredEndpoint && !isGovernanceMCPRoutingUrl(configuredEndpoint)
-          ? configuredEndpoint
-          : undefined;
-      for await (const record of store.list()) {
-        const credentials = await store.read(record);
-        const blocked =
-          blockedEndpoint != null && credentials.target.revocationEndpoint === blockedEndpoint;
-        const { outcome, remaining } = blocked
-          ? {
-              outcome: { outcome: 'failure', reason: 'not_attempted' } as const,
-              remaining: credentials.tokens,
-            }
-          : await revokeAtProvider(serverName, credentials, allowlists);
-        results.push({
-          record,
-          outcome,
-          retry:
-            remaining.access_token || remaining.refresh_token
-              ? { ...credentials, tokens: remaining }
-              : undefined,
-        });
-      }
-      const session = await mongoose.startSession();
-      try {
-        return await session.withTransaction(
-          async () => {
-            let outcome: MCPProviderRevocation | undefined;
-            for (const { record, retry, outcome: result } of results) {
-              const changed = retry
-                ? await store.retain(record, retry, session)
-                : await store.remove(record, session);
-              if (!changed) continue;
-              if (result.outcome === 'failure' || outcome == null) outcome = result;
-            }
-            outcome ??= { outcome: 'failure', reason: missing };
-            await recordProviderOutcome?.(outcome, session);
-            return outcome;
-          },
-          { writeConcern: { w: 'majority' } },
-        );
-      } finally {
-        await session.endSession();
-      }
+      const outcome = await processPendingRevocations(
+        serverName,
+        store,
+        serverConfig,
+        allowlists,
+        recordProviderOutcome,
+      );
+      return outcome ?? finish({ outcome: 'failure', reason: missing });
     }
     const clear = () => clearStoredState(userId, serverName, commitTokenDeletion, binding);
     const oauthServers = await registry.getOAuthServers(userId);

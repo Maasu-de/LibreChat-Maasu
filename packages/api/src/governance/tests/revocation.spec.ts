@@ -622,11 +622,10 @@ it.each([{ methods: ['none'] }, { methods: undefined }])(
   },
 );
 
-it('retries provider revocation without restoring the locally disconnected tokens', async () => {
+it('retries only the old provider revocation after the administrator reauthorizes', async () => {
   const { createMCPOAuthDisconnect } = await import('~/mcp/disconnect');
   const { MCPOAuthHandler } = await import('~/mcp/oauth');
   const { getGovernanceMCPOAuthBinding } = await import('../authorization');
-  const { Constants } = await import('librechat-data-provider');
   const config = {
     type: 'sse' as const,
     url: 'https://mcp.example/server',
@@ -639,23 +638,36 @@ it('retries provider revocation without restoring the locally disconnected token
     .fn()
     .mockRejectedValueOnce(Object.assign(new Error('provider unavailable'), { status: 503 }))
     .mockResolvedValue(undefined);
-  const createDisconnect = () =>
-    createMCPOAuthDisconnect({
-      getRegistry: () => ({
-        getServerConfig: async () => config,
-        getOAuthServers: async () => new Set([serverName]),
-        resolveAllowlists: async () => ({ useSSRFProtection: true }),
-      }),
-      getFlowManager: () => ({ deleteFlow: async () => true }),
-      tokenMethods: fixture.methods,
-      handler: {
-        generateFlowId: MCPOAuthHandler.generateFlowId,
-        generateTokenFlowId: MCPOAuthHandler.generateTokenFlowId,
-        revokeOAuthToken,
-      },
-      storage,
-      getBinding: getGovernanceMCPOAuthBinding,
-    });
+  const disconnectUserConnection = jest.fn(async () => {});
+  const revoke = createMCPOAuthDisconnect({
+    getRegistry: () => ({
+      getServerConfig: async () => config,
+      getOAuthServers: async () => new Set([serverName]),
+      resolveAllowlists: async () => ({ useSSRFProtection: true }),
+    }),
+    getFlowManager: () => ({ deleteFlow: async () => true }),
+    tokenMethods: fixture.methods,
+    handler: {
+      generateFlowId: MCPOAuthHandler.generateFlowId,
+      generateTokenFlowId: MCPOAuthHandler.generateTokenFlowId,
+      revokeOAuthToken,
+    },
+    storage,
+    getBinding: getGovernanceMCPOAuthBinding,
+  });
+  const handlers = administration.createGovernanceMCPHandlers({
+    getRegistry: () => ({ getServerConfig: async () => config }),
+    getManager: () => ({ disconnectUserConnection }),
+    discover: async () => ({ tools: [], oauthRequired: false, oauthUrl: null }),
+    revoke,
+  });
+  const app = express();
+  app.use(express.json(), (req, _res, next) => {
+    (req as ServerRequest).user = actor;
+    next();
+  });
+  app.post('/:serverName/revoke', handlers.revoke);
+  const requestRevocation = () => request(app).post(`/${serverName}/revoke`);
 
   await fixture.runAsSystem(async () => {
     await administration.storeGovernanceMCPOAuth(
@@ -665,29 +677,11 @@ it('retries provider revocation without restoring the locally disconnected token
       await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId),
     );
     const records = mongoose.connection.db!.collection('governance_mcp_pending_revocations');
-    const commit = async (
-      operation: Parameters<
-        NonNullable<Parameters<ReturnType<typeof createMCPOAuthDisconnect>>[3]>
-      >[0],
-    ) => {
-      const session = await mongoose.startSession();
-      try {
-        await session.withTransaction(async () => {
-          await authorization.advanceGovernanceMCPOAuthGeneration(actor.id, connectionId, session);
-          await operation(session);
-        });
-      } finally {
-        await session.endSession();
-      }
-    };
-
-    const pluginKey = `${Constants.mcp_prefix}${serverName}`;
-    await expect(createDisconnect()(actor.id, pluginKey, undefined, commit)).resolves.toMatchObject(
-      {
-        outcome: 'failure',
-        reason: 'provider_unavailable',
-      },
-    );
+    await requestRevocation().expect(200, {
+      success: false,
+      local_disconnection: { outcome: 'success' },
+      provider_revocation: { outcome: 'failure', reason: 'provider_unavailable', http_status: 503 },
+    });
     expect(
       await authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
     ).toBe(false);
@@ -696,15 +690,52 @@ it('retries provider revocation without restoring the locally disconnected token
     expect(pending).toHaveLength(1);
     expect(JSON.stringify(pending)).not.toMatch(/access-secret|refresh-secret|client-secret/);
 
-    await expect(createDisconnect()(actor.id, pluginKey, undefined, commit)).resolves.toEqual({
-      outcome: 'success',
-    });
+    const generation = await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId);
+    const newGrant = {
+      ...tokenData(),
+      tokens: {
+        access_token: 'new-access',
+        refresh_token: 'new-refresh',
+        token_type: 'Bearer',
+      },
+      binding,
+    };
+    await administration.storeGovernanceMCPOAuth(
+      { user: actor } as ServerRequest,
+      connectionId,
+      newGrant,
+      generation,
+    );
+
+    const activeGeneration = await authorization.getGovernanceMCPOAuthGeneration(
+      actor.id,
+      connectionId,
+    );
+    const retry = () => requestRevocation().send({ retryPendingProviderRevocation: true });
+    await retry().expect(200, { success: true, provider_revocation: { outcome: 'success' } });
+    await retry().expect(409);
     expect(revokeOAuthToken.mock.calls.map((args) => args[1])).toEqual([
       'access-secret',
       'refresh-secret',
       'access-secret',
     ]);
     expect(await records.countDocuments()).toBe(0);
-    expect(await fixture.models.Token.countDocuments()).toBe(0);
+    expect(disconnectUserConnection).toHaveBeenCalledTimes(1);
+    expect(await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId)).toBe(
+      activeGeneration,
+    );
+    expect(
+      await authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
+    ).toBe(true);
+    expect(await storage.getTokens(newGrant)).toMatchObject(newGrant.tokens);
+    expect(
+      await outbox().countDocuments({ 'payload.action': 'mcp.oauth.disconnected_locally' }),
+    ).toBe(1);
+    expect(
+      await outbox().countDocuments({
+        'payload.action': 'mcp.oauth.provider_revocation',
+        'payload.outcome': 'success',
+      }),
+    ).toBe(1);
   });
 });

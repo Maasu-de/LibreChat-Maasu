@@ -291,6 +291,12 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
     const { serverName } = req.params;
     const discardPending =
       isGovernancePilotEnabled() && req.body?.discardPendingProviderRevocation === true;
+    const retryPending =
+      isGovernancePilotEnabled() && req.body?.retryPendingProviderRevocation === true;
+    if (discardPending && retryPending) {
+      res.status(400).json({ message: 'Choose either retry or discard for pending revocation' });
+      return;
+    }
     let config: ParsedServerConfig | undefined;
     let revocationCommitted = false;
     let provider: MCPProviderRevocation = { outcome: 'failure', reason: 'not_attempted' };
@@ -340,7 +346,6 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         return;
       }
       if (isGovernancePilotEnabled()) {
-        await getGovernanceMCPOAuthGeneration(userId, connectionId);
         const recordProviderOutcome = async (
           outcome: MCPProviderRevocation,
           session?: ClientSession,
@@ -355,6 +360,24 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
             outcome,
           );
         };
+        if (retryPending) {
+          const result = await deps.revoke(
+            userId,
+            `${Constants.mcp_prefix}${serverName}`,
+            undefined,
+            undefined,
+            recordProviderOutcome,
+            connectionId,
+          );
+          if (!result) {
+            res.status(409).json({ message: 'No pending provider revocation for this account' });
+            return;
+          }
+          res.json({ success: result.outcome === 'success', provider_revocation: result });
+          return;
+        }
+
+        await getGovernanceMCPOAuthGeneration(userId, connectionId);
         provider =
           (await deps.revoke(
             userId,
@@ -390,9 +413,13 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
           : {}),
       });
     } catch {
-      if (discardPending) {
+      if (discardPending || retryPending) {
         await recordGovernanceMCPFailure(request, 'mcp.oauth.provider_revocation', config?.dbId);
-        res.status(503).json({ message: 'Could not discard the pending provider revocation' });
+        res.status(503).json({
+          message: retryPending
+            ? 'Could not retry the pending provider revocation'
+            : 'Could not discard the pending provider revocation',
+        });
         return;
       }
       if (revocationCommitted) {
