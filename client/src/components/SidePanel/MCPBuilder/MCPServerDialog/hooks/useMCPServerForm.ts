@@ -61,6 +61,40 @@ interface UseMCPServerFormProps {
   onClose?: () => void;
 }
 
+type OAuthConfig = NonNullable<MCPServerDefinition['config']['oauth']>;
+
+const uneditableOAuthFields = [
+  'redirect_uri',
+  'token_exchange_method',
+  'grant_types_supported',
+  'response_types_supported',
+  'code_challenge_methods_supported',
+  'skip_code_challenge_check',
+] as const satisfies ReadonlyArray<keyof OAuthConfig>;
+
+/** Carry forward only non-secret fields accepted by the governed update API. */
+function retainedOAuthOptions(
+  existing: OAuthConfig | undefined,
+  tokenUrl: string | undefined,
+  revocationUrl: string | undefined,
+) {
+  if (!existing) return {};
+  const fields: ReadonlyArray<keyof OAuthConfig> = [
+    ...uneditableOAuthFields,
+    ...(existing.token_url === tokenUrl
+      ? (['token_endpoint_auth_methods_supported'] as const)
+      : []),
+    ...(existing.revocation_endpoint === revocationUrl
+      ? (['revocation_endpoint_auth_methods_supported'] as const)
+      : []),
+  ];
+  return Object.fromEntries(
+    fields
+      .filter((field) => existing[field] !== undefined)
+      .map((field) => [field, existing[field]]),
+  );
+}
+
 export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFormProps) {
   const localize = useLocalize();
   const administration = useMCPAdministration();
@@ -211,8 +245,16 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
           formData.auth.oauth_token_url ||
           formData.auth.oauth_scope)
       ) {
-        const revocationUrl = administration ? formData.auth.oauth_revocation_url?.trim() : '';
+        const revocationUrl = administration
+          ? formData.auth.oauth_revocation_url?.trim() || undefined
+          : undefined;
         config.oauth = {
+          ...(administration &&
+            retainedOAuthOptions(
+              server?.config.oauth,
+              formData.auth.oauth_token_url || undefined,
+              revocationUrl,
+            )),
           ...(formData.auth.oauth_client_id && { client_id: formData.auth.oauth_client_id }),
           ...(formData.auth.oauth_client_secret && {
             client_secret: formData.auth.oauth_client_secret,

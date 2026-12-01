@@ -1,5 +1,6 @@
 import React from 'react';
 import { FormProvider } from 'react-hook-form';
+import { TokenExchangeMethodEnum } from 'librechat-data-provider';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import type { MCPServerDefinition } from '~/hooks';
 import { MCPAdministrationContext } from '../../../administration';
@@ -246,6 +247,117 @@ describe('administrative MCP connection form', () => {
     });
   });
 
+  it.each([undefined, 'stored-client-secret'])(
+    'retains unmanaged OAuth settings on a rename without sending the stored secret (%s)',
+    async (storedSecret) => {
+      const oauth = {
+        client_id: 'fixture-client',
+        authorization_url: 'https://identity.example/oauth/authorize',
+        token_url: 'https://identity.example/oauth/token',
+        revocation_endpoint: 'https://identity.example/oauth/revoke',
+        scope: 'read',
+        redirect_uri: 'https://chat.example/oauth/callback',
+        token_exchange_method: TokenExchangeMethodEnum.DefaultPost,
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        token_endpoint_auth_methods_supported: ['client_secret_post'],
+        response_types_supported: ['code'],
+        code_challenge_methods_supported: ['S256'],
+        skip_code_challenge_check: true,
+        revocation_endpoint_auth_methods_supported: ['client_secret_post'],
+      };
+      const server: MCPServerDefinition = {
+        serverName: 'remote',
+        effectivePermissions: 7,
+        config: {
+          type: 'sse',
+          url: 'https://remote.example/mcp',
+          oauth: { ...oauth, client_secret: storedSecret },
+        },
+      };
+      const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
+      act(() => result.current.methods.setValue('title', 'Renamed'));
+
+      await act(async () => result.current.onSubmit());
+
+      expect(mockUpdate).toHaveBeenLastCalledWith({
+        serverName: 'remote',
+        data: {
+          config: { type: 'sse', url: 'https://remote.example/mcp', title: 'Renamed', oauth },
+        },
+      });
+      expect(mockUpdate.mock.lastCall?.[0].data.config.oauth).not.toHaveProperty('client_secret');
+    },
+  );
+
+  it('does not carry an old endpoint authentication method to a replacement endpoint', async () => {
+    const server: MCPServerDefinition = {
+      serverName: 'remote',
+      effectivePermissions: 7,
+      config: {
+        type: 'sse',
+        url: 'https://remote.example/mcp',
+        oauth: {
+          token_url: 'https://identity.example/token',
+          revocation_endpoint: 'https://identity.example/revoke',
+          token_endpoint_auth_methods_supported: ['client_secret_basic'],
+          revocation_endpoint_auth_methods_supported: ['client_secret_post'],
+          skip_code_challenge_check: false,
+        },
+      },
+    };
+    const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
+    act(() => {
+      result.current.methods.setValue('auth.oauth_token_url', 'https://new.example/token');
+      result.current.methods.setValue('auth.oauth_revocation_url', 'https://new.example/revoke');
+    });
+    await act(async () => result.current.onSubmit());
+    expect(mockUpdate.mock.lastCall?.[0].data.config.oauth).toEqual({
+      token_url: 'https://new.example/token',
+      revocation_endpoint: 'https://new.example/revoke',
+      skip_code_challenge_check: false,
+    });
+  });
+
+  it('drops OAuth options when changing auth mode and does not replay a stored service key', async () => {
+    const server: MCPServerDefinition = {
+      serverName: 'remote',
+      effectivePermissions: 7,
+      config: {
+        type: 'sse',
+        url: 'https://remote.example/mcp',
+        oauth: { client_secret: 'stored-oauth-secret', skip_code_challenge_check: true },
+      },
+    };
+    const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
+    act(() => result.current.methods.setValue('auth.auth_type', AuthTypeEnum.None));
+    await act(async () => result.current.onSubmit());
+    expect(mockUpdate.mock.lastCall?.[0].data.config).not.toHaveProperty('oauth');
+
+    const service: MCPServerDefinition = {
+      ...server,
+      config: {
+        type: 'sse',
+        url: 'https://remote.example/mcp',
+        apiKey: {
+          source: 'admin',
+          authorization_type: 'custom',
+          custom_header: 'X-MCP-Key',
+          key: 'stored-service-secret',
+        },
+      },
+    };
+    const serviceForm = renderHook(() => useMCPServerForm({ server: service }), {
+      wrapper: Wrapper,
+    });
+    act(() => serviceForm.result.current.methods.setValue('title', 'Renamed'));
+    await act(async () => serviceForm.result.current.onSubmit());
+    expect(mockUpdate.mock.lastCall?.[0].data.config.apiKey).toEqual({
+      source: 'admin',
+      authorization_type: 'custom',
+      custom_header: 'X-MCP-Key',
+    });
+  });
+
   it('never prefills service credentials or OAuth client secrets', () => {
     const server: MCPServerDefinition = {
       serverName: 'remote',
@@ -269,7 +381,12 @@ describe('administrative MCP connection form', () => {
       config: {
         type: 'sse',
         url: 'https://remote.example/mcp',
-        oauth: { client_id: 'client', revocation_endpoint: 'https://identity.example/revoke' },
+        oauth: {
+          client_id: 'client',
+          revocation_endpoint: 'https://identity.example/revoke',
+          revocation_endpoint_auth_methods_supported: ['client_secret_post'],
+          skip_code_challenge_check: true,
+        },
       },
     };
     const { result } = renderHook(() => useMCPServerForm({ server }), { wrapper: Wrapper });
@@ -278,7 +395,9 @@ describe('administrative MCP connection form', () => {
     expect(mockUpdate).toHaveBeenLastCalledWith({
       serverName: 'remote',
       data: {
-        config: expect.objectContaining({ oauth: { client_id: 'client' } }),
+        config: expect.objectContaining({
+          oauth: { client_id: 'client', skip_code_challenge_check: true },
+        }),
         clearOAuthRevocationEndpoint: true,
       },
     });
