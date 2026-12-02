@@ -41,6 +41,7 @@ import { mcpConfig } from './mcpConfig';
 
 export interface ToolDiscoveryResult {
   tools: Tool[] | null;
+  serverInstructions?: string;
   connection: MCPConnection | null;
   oauthRequired: boolean;
   oauthUrl: string | null;
@@ -278,15 +279,20 @@ export class MCPConnectionFactory {
       if (connected) {
         if (governed) {
           const tools = await whileCurrent(connection.fetchTools(throwOnError, assertCurrent));
+          const inspection = throwOnError ? connection.governanceInspection(tools) : { tools };
           await dispose();
           await assertCurrent();
-          return { tools, connection: null, oauthRequired: false, oauthUrl: null };
+          return { ...inspection, connection: null, oauthRequired: false, oauthUrl: null };
         }
         const tools = throwOnError
           ? await connection.fetchTools(true)
           : await connection.fetchTools();
         connection.removeListener('oauthRequired', oauthHandler);
-        return { tools, connection, oauthRequired: false, oauthUrl: null };
+        const inspection =
+          throwOnError && isGovernancePilotEnabled()
+            ? connection.governanceInspection(tools)
+            : { tools };
+        return { ...inspection, connection, oauthRequired: false, oauthUrl: null };
       }
     } catch (error) {
       MCPConnection.decrementCycleCount(this.serverName);

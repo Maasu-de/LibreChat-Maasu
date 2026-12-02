@@ -56,9 +56,54 @@ export type MCPServerDBObjectResponse = {
 
 export type MCPServersListResponse = Record<string, MCPServerDBObjectResponse>;
 
+export interface MCPGovernanceConnectionDefinition {
+  endpoint: string;
+  transport: 'streamable-http' | 'sse';
+  authentication: {
+    mode: 'none' | 'oauth' | 'api-key';
+    scheme?: 'basic' | 'bearer' | 'custom';
+    header?: string;
+  };
+  authorizationScope?: string[];
+  oauth?: Omit<
+    NonNullable<MCPOptions['oauth']>,
+    'client_id' | 'client_secret' | 'scope' | 'audience' | 'forward_audience_on_refresh'
+  >;
+  serverInstructions?: string | true;
+}
+
+export interface MCPGovernanceToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema: JSONSchema7;
+  outputSchema?: JSONSchema7;
+  annotations?: {
+    title?: string;
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
+  execution?: { taskSupport?: 'optional' | 'required' | 'forbidden' };
+}
+
+export interface MCPGovernanceDefinition<T> {
+  id: string;
+  definition: T;
+  fingerprint: string;
+  available: boolean;
+  changedFields: (keyof T)[];
+}
+
+export interface MCPGovernanceDefinitions {
+  connection: MCPGovernanceDefinition<MCPGovernanceConnectionDefinition>;
+  tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[];
+}
+
 export interface MCPInspectionResponse {
   success: boolean;
   oauthRequired?: boolean;
   incomplete?: boolean;
+  governance?: MCPGovernanceDefinitions;
   tools: { name: string; description?: string; inputSchema: JSONSchema7 }[];
 }

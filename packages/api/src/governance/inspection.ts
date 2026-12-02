@@ -8,10 +8,14 @@ import type { ServerRequest } from '~/types/http';
 import type { queueGovernanceMCPAudit } from './audit';
 import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from './mcp';
 import { getGovernanceMCPOAuthAttemptId } from './callback';
+import { recordMCPDefinitionInspection } from './fingerprints';
+import { toolDefinition } from './definitions';
+import { isGovernancePilotEnabled } from './mode';
 import { createSafeUser } from '~/utils/env';
 import { bindGovernanceMCPOAuthBrowser } from './browser';
 
-type InitializationResult = Pick<ToolDiscoveryResult, 'oauthRequired' | 'oauthUrl'> & {
+type InitializationResult = Omit<ToolDiscoveryResult, 'tools'> & {
+  tools?: ToolDiscoveryResult['tools'];
   success: boolean;
 };
 
@@ -85,7 +89,14 @@ export function createGovernanceMCPReinitialization(
       }
       const { success, oauthRequired, oauthUrl } = result;
       const inspected = success && !oauthRequired;
-      if (!oauthAttempt) {
+      if (isGovernancePilotEnabled() && inspected && result.tools != null) {
+        await recordMCPDefinitionInspection(
+          request,
+          config,
+          result.tools.map((tool) => toolDefinition(tool, config)),
+          result.serverInstructions,
+        );
+      } else if (!oauthAttempt) {
         await deps.queueAudit(
           request,
           'mcp.inspected',

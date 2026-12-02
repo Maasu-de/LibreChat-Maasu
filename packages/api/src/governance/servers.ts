@@ -13,6 +13,7 @@ import {
   MCPOAuthRevocationRequiredError,
   MCPOAuthSecretReentryRequiredError,
 } from '~/mcp/errors';
+import { createMCPDefinitionMutation } from './fingerprints';
 import { redactServerSecrets } from '~/mcp/utils';
 
 interface GovernanceMCPServerDependencies {
@@ -105,7 +106,7 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           'DB',
           request.user?.id,
           await deps.resolveReservedNames(request),
-          createGovernanceMCPMutation(request, 'mcp.created'),
+          createMCPDefinitionMutation(request, 'mcp.created'),
         );
       committed = true;
       res.status(201).json({
@@ -188,7 +189,12 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           input,
           'DB',
           request.user?.id,
-          createGovernanceMCPMutation(request, 'mcp.updated', closeLocalConnections(serverName)),
+          createMCPDefinitionMutation(
+            request,
+            'mcp.updated',
+            serverName,
+            closeLocalConnections(serverName),
+          ),
           ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
         );
       committed = true;

@@ -6,6 +6,7 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { Constants } from 'librechat-data-provider';
 import type { ClientSession } from 'mongoose';
 import type { IUser } from '@librechat/data-schemas';
+import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ServerRequest } from '~/types/http';
 
@@ -61,6 +62,7 @@ let actor: IUser;
 const app = express();
 app.use(express.json());
 app.use((req, _res, next) => {
+  if (req.path.startsWith('/definitions')) return next();
   Object.assign(req, { user: actor });
   void schemas.runAsSystem(async () => next());
 });
@@ -123,6 +125,14 @@ beforeAll(async () => {
     },
   });
   app.get('/servers/:serverName/inspect', requireGovernanceMCPAdministrator, inspect);
+  const { readMCPGovernanceDefinitions } = await import('../mcp');
+  const { preAuthTenantMiddleware } = await import('~/middleware/preAuthTenant');
+  app.get(
+    ['/definitions', '/definitions/:connectionId'],
+    preAuthTenantMiddleware,
+    readMCPGovernanceDefinitions,
+  );
+
   app.post('/servers/:serverName/revoke', requireGovernanceMCPAdministrator, revoke);
 }, 120000);
 
@@ -1008,6 +1018,7 @@ it('rolls back an update when enqueue fails and records the actual failed outcom
     models.MCPServer.findOne({ serverName: name }).lean(),
   );
   expect(current!.config).toEqual(previous!.config);
+  expect(current!.governanceDefinitions).toEqual(previous!.governanceDefinitions);
   expect(current!.updatedAt).toEqual(previous!.updatedAt);
   expect((await outbox().findOne())?.payload).toMatchObject({
     action: 'mcp.updated',
@@ -1386,4 +1397,155 @@ it('denies shared local cleanup to a regular user', async () => {
 
   expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBeGreaterThan(0);
   expect(mockDisconnectUserConnection).not.toHaveBeenCalled();
+});
+
+it('stores current definitions, reconciles complete refreshes, and audits only fingerprint changes', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const inspect = () => request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const read = async () =>
+    (await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions;
+  const changes = () => outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+
+  await request(app)
+    .get('/definitions')
+    .expect(200, { connectionIds: [dbId] });
+  await request(app).get(`/definitions/${dbId}`).set('X-Tenant-Id', 'other-tenant').expect(404);
+  const initial = await read();
+  expect(initial.connection).toMatchObject({
+    id: dbId,
+    available: true,
+    changedFields: [],
+    definition: { endpoint: config.url, transport: 'sse', authentication: { mode: 'api-key' } },
+  });
+  expect(initial.tools).toEqual([]);
+  expect(JSON.stringify(initial)).not.toContain(config.apiKey.key);
+  expect(mockDiscover).not.toHaveBeenCalled();
+
+  const lookup = {
+    name: 'lookup',
+    description: `Search records ${config.apiKey.key}`,
+    inputSchema: { type: 'object', properties: { b: { type: 'number' }, a: { type: 'string' } } },
+    outputSchema: { type: 'object' },
+    annotations: { readOnlyHint: true },
+    execution: { taskSupport: 'optional' },
+    _meta: { token: 'private-extension-token' },
+  };
+  const old = { name: 'old', inputSchema: { type: 'object' } };
+  const removed = { name: 'removed', inputSchema: { type: 'object' } };
+  const firstList = [lookup, old, removed];
+  mockDiscover.mockResolvedValueOnce({ tools: firstList });
+  const first = (await inspect()).body.governance as MCPGovernanceDefinitions;
+  expect(first).toEqual(await read());
+  expect(first.tools[0].definition).toMatchObject({
+    description: 'Search records [redacted]',
+    outputSchema: { type: 'object' },
+    annotations: { readOnlyHint: true },
+    execution: { taskSupport: 'optional' },
+  });
+  expect(JSON.stringify(first)).not.toMatch(/confidential-service-key|private-extension-token/);
+  mockDiscover.mockResolvedValueOnce({
+    tools: [
+      {
+        ...lookup,
+        inputSchema: {
+          properties: { a: { type: 'string' }, b: { type: 'number' } },
+          type: 'object',
+        },
+      },
+      old,
+      removed,
+    ],
+  });
+  expect((await inspect()).body.governance).toEqual(first);
+
+  // A failed tools/list is not a complete empty list.
+  mockDiscover.mockResolvedValueOnce({ tools: null });
+  expect((await inspect()).body.governance).toEqual(first);
+  expect(await changes()).toHaveLength(0);
+
+  mockReinitialize.mockResolvedValueOnce({
+    success: true,
+    oauthRequired: false,
+    tools: [
+      {
+        ...lookup,
+        inputSchema: { type: 'object', required: ['a'], properties: lookup.inputSchema.properties },
+      },
+      { ...old, name: 'renamed' },
+    ],
+  });
+  await request(app).post(`/servers/${serverName}/reinitialize`).expect(200);
+  const refreshed = await read();
+  const byName = Object.fromEntries(refreshed.tools.map((tool) => [tool.definition.name, tool]));
+  expect(byName.lookup).toMatchObject({
+    id: first.tools[0].id,
+    available: true,
+    changedFields: ['inputSchema'],
+  });
+  expect(byName.lookup.fingerprint).not.toBe(first.tools[0].fingerprint);
+  expect(byName.old).toEqual({ ...first.tools[1], available: false });
+  expect(byName.removed).toEqual({ ...first.tools[2], available: false });
+  expect(byName.renamed).toMatchObject({ available: true, changedFields: [] });
+  expect(byName.renamed.id).not.toBe(byName.old.id);
+  const audited = await changes();
+  expect(audited).toHaveLength(1);
+  expect(audited[0].payload).toMatchObject({
+    actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
+    occurred_at: expect.any(String),
+    resource: { type: 'mcp_connection', id: dbId },
+    definition_change: {
+      tool_id: byName.lookup.id,
+      previous_fingerprint: first.tools[0].fingerprint,
+      current_fingerprint: byName.lookup.fingerprint,
+      changed_fields: ['inputSchema'],
+    },
+  });
+  expect(JSON.stringify(audited)).not.toContain('properties');
+
+  await request(app).delete(`/servers/${serverName}`).expect(200);
+  await request(app).get(`/definitions/${dbId}`).expect(404);
+});
+
+it('does not fingerprint credential rotation and display edits, but audits endpoint changes', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const read = async () =>
+    (await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions;
+  const patch = (next: typeof config) =>
+    request(app).patch(`/servers/${serverName}`).send({ config: next }).expect(200);
+  const tool = { name: 'lookup', inputSchema: { type: 'object' } };
+  mockDiscover.mockResolvedValueOnce({ tools: [tool], serverInstructions: 'Use approved records' });
+  await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const first = await read();
+  expect(first.connection.definition.serverInstructions).toBe('Use approved records');
+  await outbox().deleteMany({});
+
+  const rotated = {
+    ...config,
+    title: 'Changed display title',
+    apiKey: { ...config.apiKey, key: 'rotated-service-key' },
+  };
+  await patch(rotated);
+  expect(await read()).toEqual(first);
+  expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(0);
+
+  await patch({ ...rotated, url: 'https://mcp.example/other' });
+  const next = await read();
+  expect(next.connection.id).toBe(dbId);
+  expect(next.connection.fingerprint).not.toBe(first.connection.fingerprint);
+  expect(next.connection.changedFields).toEqual(['endpoint', 'serverInstructions']);
+  expect(next.connection.definition.serverInstructions).toBeUndefined();
+  expect(next.tools).toEqual([{ ...first.tools[0], available: false }]);
+  expect(JSON.stringify(next)).not.toContain(rotated.apiKey.key);
+  expect(await outbox().findOne({ 'payload.action': 'mcp.definition.changed' })).toMatchObject({
+    payload: {
+      resource: { type: 'mcp_connection', id: dbId },
+      definition_change: {
+        previous_fingerprint: first.connection.fingerprint,
+        current_fingerprint: next.connection.fingerprint,
+        changed_fields: ['endpoint', 'serverInstructions'],
+      },
+    },
+  });
 });

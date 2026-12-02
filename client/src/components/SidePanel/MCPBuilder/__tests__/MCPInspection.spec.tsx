@@ -78,3 +78,53 @@ describe('MCP connection inspection', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 });
+
+it('identifies changed and unavailable definitions from the governance snapshot', async () => {
+  jest.mocked(dataService.inspectMCPServer).mockResolvedValue({
+    success: true,
+    tools: [],
+    governance: {
+      connection: {
+        id: 'connection',
+        available: true,
+        changedFields: ['endpoint'],
+        fingerprint: 'current',
+        definition: {
+          endpoint: 'https://mcp.example/new',
+          transport: 'streamable-http',
+          authentication: { mode: 'none' },
+        },
+      },
+      tools: [
+        {
+          id: 'current',
+          available: true,
+          changedFields: ['outputSchema'],
+          fingerprint: 'current',
+          definition: {
+            name: 'lookup',
+            inputSchema: { type: 'object' },
+            outputSchema: { type: 'object', required: ['result'] },
+          },
+        },
+        {
+          id: 'old',
+          available: false,
+          changedFields: [],
+          fingerprint: 'unchanged',
+          definition: { name: 'removed', inputSchema: { type: 'object' } },
+        },
+      ],
+    },
+  });
+  renderInspection();
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+  expect(await screen.findByText('com_ui_mcp_connection_definition_changed')).toBeInTheDocument();
+  expect(screen.getByText('com_ui_mcp_tool_definition_changed').parentElement).toHaveTextContent(
+    'lookup',
+  );
+  expect(screen.getByText('com_ui_mcp_tool_unavailable').parentElement).toHaveTextContent(
+    'removed',
+  );
+  expect(screen.getByText(/"outputSchema"/)).toHaveTextContent('result');
+});

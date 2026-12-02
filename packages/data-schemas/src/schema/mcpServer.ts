@@ -20,6 +20,7 @@ const mcpServerSchema: Schema<MCPServerDocument> = new Schema<MCPServerDocument>
       index: true,
     },
     managedByGovernance: Boolean,
+    governanceDefinitions: Schema.Types.Mixed,
     tenantId: {
       type: String,
       index: true,

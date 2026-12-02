@@ -1,5 +1,6 @@
 import { ChevronDown } from 'lucide-react';
 import { Button, Spinner } from '@librechat/client';
+import type { MCPGovernanceDefinition, MCPGovernanceToolDefinition } from 'librechat-data-provider';
 import { useInspectMCPServerMutation } from '~/data-provider/MCP';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
@@ -14,6 +15,18 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
   const failureMessage = inspection.data?.incomplete
     ? 'com_ui_mcp_inspection_incomplete'
     : connectionFailureMessage;
+
+  const connection = inspection.data?.governance?.connection;
+  const connectionChanged = Boolean(connection?.changedFields.length);
+  const tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[] =
+    inspection.data?.governance?.tools ??
+    (inspection.data?.tools ?? []).map((definition) => ({
+      id: definition.name,
+      definition,
+      fingerprint: '',
+      available: true,
+      changedFields: [],
+    }));
 
   return (
     <div className="mcp-inspection space-y-3 border-x border-b border-border-light p-3">
@@ -33,16 +46,49 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
       {(inspection.isError || inspection.data?.success === false) && (
         <p role="alert">{localize(failureMessage)}</p>
       )}
-      {inspection.data?.success && (
+      {(inspection.data?.success || connectionChanged || tools.length > 0) && (
         <div role="status" className="space-y-3">
-          <p>{localize('com_ui_mcp_inspection_success')}</p>
-          {inspection.data.tools.length === 0 && <p>{localize('com_ui_mcp_no_tools')}</p>}
-          {inspection.data.tools.map((tool) => (
-            <details key={tool.name} className="rounded border border-border-light p-3">
-              <summary className="cursor-pointer font-medium">{tool.name}</summary>
-              {tool.description && <p className="my-2 text-sm">{tool.description}</p>}
+          {inspection.data?.success && <p>{localize('com_ui_mcp_inspection_success')}</p>}
+          {connection && connectionChanged && (
+            <details className="rounded border border-border-light p-3">
+              <summary className="cursor-pointer font-medium">
+                {localize('com_ui_mcp_connection_definition_changed')}
+              </summary>
               <pre className="overflow-auto whitespace-pre-wrap text-xs">
-                {JSON.stringify(tool.inputSchema, null, 2)}
+                {JSON.stringify(connection.definition, null, 2)}
+              </pre>
+            </details>
+          )}
+          {inspection.data?.success && !tools.some((tool) => tool.available) && (
+            <p>{localize('com_ui_mcp_no_tools')}</p>
+          )}
+          {tools.map(({ id, definition, available, changedFields }) => (
+            <details key={id} className="rounded border border-border-light p-3">
+              <summary className="cursor-pointer font-medium">
+                {definition.name}
+                {!available && (
+                  <span className="ml-2 text-sm">{localize('com_ui_mcp_tool_unavailable')}</span>
+                )}
+                {changedFields.length > 0 && (
+                  <span className="ml-2 text-sm">
+                    {localize('com_ui_mcp_tool_definition_changed')}
+                  </span>
+                )}
+              </summary>
+              {definition.description && <p className="my-2 text-sm">{definition.description}</p>}
+              <pre className="overflow-auto whitespace-pre-wrap text-xs">
+                {JSON.stringify(
+                  definition.outputSchema || definition.annotations || definition.execution
+                    ? {
+                        inputSchema: definition.inputSchema,
+                        outputSchema: definition.outputSchema,
+                        annotations: definition.annotations,
+                        execution: definition.execution,
+                      }
+                    : definition.inputSchema,
+                  null,
+                  2,
+                )}
               </pre>
             </details>
           ))}

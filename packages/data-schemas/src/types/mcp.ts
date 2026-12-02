@@ -1,5 +1,5 @@
 import { Document, Types } from 'mongoose';
-import type { MCPServerDB } from 'librechat-data-provider';
+import type { MCPGovernanceDefinitions, MCPServerDB } from 'librechat-data-provider';
 
 /**
  * Mongoose document interface for MCP Server
@@ -10,5 +10,6 @@ export interface MCPServerDocument
     Document<Types.ObjectId> {
   author: Types.ObjectId; // ObjectId reference in DB (vs string in API)
   managedByGovernance?: boolean;
+  governanceDefinitions?: MCPGovernanceDefinitions;
   tenantId?: string;
 }

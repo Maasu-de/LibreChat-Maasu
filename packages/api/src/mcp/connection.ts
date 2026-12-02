@@ -22,6 +22,7 @@ import type { MCPOAuthTokens } from './oauth/types';
 import type * as t from './types';
 import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { runOutsideTracing } from '~/utils/tracing';
+import { redactMCPDefinition } from '~/governance/definitions';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
 import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
@@ -2259,6 +2260,20 @@ export class MCPConnection extends EventEmitter {
       this.emitError(error, 'Failed to fetch resources');
       return [];
     }
+  }
+
+  public governanceInspection(tools: MCPTool[]): { tools: MCPTool[]; serverInstructions?: string } {
+    const serverInstructions = this.client.getInstructions();
+    return redactMCPDefinition(
+      { tools, ...(serverInstructions != null && { serverInstructions }) },
+      [
+        this.options.apiKey?.key,
+        this.options.oauth?.client_secret,
+        this.oauthTokens?.access_token,
+        this.oauthTokens?.refresh_token,
+        this.oauthTokens?.id_token,
+      ],
+    );
   }
 
   /**

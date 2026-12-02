@@ -41,11 +41,14 @@ const mockRegistryInstance = {
   }),
 };
 let mockMCPUseAllowed = true;
+const mockRecordMCPInspection = jest.fn();
 
 jest.mock('@librechat/api', () => {
   const actual = jest.requireActual('@librechat/api');
   return {
     ...actual,
+    createGovernanceMCPHandlers: (deps) =>
+      actual.createGovernanceMCPHandlers({ ...deps, recordInspection: mockRecordMCPInspection }),
     requireGovernanceMCPAdministrator: jest.fn(actual.requireGovernanceMCPAdministrator),
     queueGovernanceMCPAudit: jest.fn().mockResolvedValue(undefined),
     storeGovernanceMCPOAuth: jest.fn().mockResolvedValue(undefined),

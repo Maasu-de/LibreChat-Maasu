@@ -258,7 +258,9 @@ async function reinitMCPServer({
       oauthRequired,
       serverName,
       oauthUrl,
-      tools,
+      ...(tools != null && connection && !oauthRequired && isGovernancePilotEnabled()
+        ? connection.governanceInspection(tools)
+        : { tools }),
     };
 
     logger.debug(`[MCP Reinitialize] Response for ${serverName}:`, {

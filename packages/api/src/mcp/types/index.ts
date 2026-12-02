@@ -270,6 +270,7 @@ export interface ToolDiscoveryOptions {
 
 export interface ToolDiscoveryResult {
   tools: Tool[] | null;
+  serverInstructions?: string;
   oauthRequired: boolean;
   oauthUrl: string | null;
 }

@@ -55,7 +55,11 @@ describe('reinitMCPServer — customUserVars gating (issue #10969)', () => {
       const fetchTools = fails
         ? jest.fn().mockRejectedValue(new Error('MCP tool discovery failed'))
         : jest.fn().mockResolvedValue([]);
-      mockGetConnection.mockResolvedValue({ fetchTools });
+      const governanceInspection = jest.fn((tools) => ({
+        tools,
+        serverInstructions: 'Use records',
+      }));
+      mockGetConnection.mockResolvedValue({ fetchTools, governanceInspection });
       try {
         const result = await reinitMCPServer({
           user,
@@ -63,8 +67,17 @@ describe('reinitMCPServer — customUserVars gating (issue #10969)', () => {
           serverConfig: { type: 'streamable-http', url: 'https://thingy.example.com/mcp' },
         });
         expect(fetchTools).toHaveBeenCalledWith(true);
-        if (fails) expect(result).toBeUndefined();
-        else expect(result).toMatchObject({ success: true, tools: [] });
+        if (fails) {
+          expect(result).toBeUndefined();
+          expect(governanceInspection).not.toHaveBeenCalled();
+        } else {
+          expect(result).toMatchObject({
+            success: true,
+            tools: [],
+            serverInstructions: 'Use records',
+          });
+          expect(governanceInspection).toHaveBeenCalledWith([]);
+        }
       } finally {
         if (previous === undefined) delete process.env.GOVERNANCE_PILOT_ENABLED;
         else process.env.GOVERNANCE_PILOT_ENABLED = previous;

@@ -200,6 +200,7 @@ export class MCPManager extends UserConnectionManager {
       }
       return {
         tools: result.tools,
+        ...(result.serverInstructions != null && { serverInstructions: result.serverInstructions }),
         oauthRequired: result.oauthRequired,
         oauthUrl: result.oauthUrl,
       };
