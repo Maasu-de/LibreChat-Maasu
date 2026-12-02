@@ -1,13 +1,18 @@
 import express from 'express';
 import request from 'supertest';
-import { AppService } from '@librechat/data-schemas';
+import mongoose from 'mongoose';
+import { AppService, createModels, mergeConfigOverrides } from '@librechat/data-schemas';
 import {
   AgentCapabilities,
+  Constants,
   createPayload,
   EModelEndpoint,
+  FileSources,
   GOVERNANCE_AGENT_MODEL_PARAMETERS,
+  PrincipalModel,
+  PrincipalType,
+  SystemRoles,
 } from 'librechat-data-provider';
-import { Constants, FileSources } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { ServerRequest } from '~/types';
 import { restrictGovernanceConfig, restrictGovernanceAppConfig } from '../config';
@@ -15,6 +20,7 @@ import { enforceGovernancePilot, createGovernanceHistoryGuard } from '../pilot';
 import { createEndpointsConfigService } from '~/endpoints/config/endpoints';
 import { createGovernanceDlpFetch } from '../dlp';
 import { GOVERNANCE_ENDPOINT } from '../mode';
+import { isMCPDomainAllowed } from '~/auth/domain';
 
 const savedEnv = { ...process.env };
 const chatPath = `/api/agents/chat/${encodeURIComponent(GOVERNANCE_ENDPOINT)}`;
@@ -544,6 +550,7 @@ describe('pilot configuration', () => {
       },
       interface: { agents: true, webSearch: true, skills: true },
       mcpServers: { external: { url: 'https://external.test' } },
+      mcpSettings: { allowedDomains: ['https://mcp.test'], allowedAddresses: ['127.0.0.1:4000'] },
       speech: { speechTab: { speechToText: true } },
     });
     const result = restrictGovernanceAppConfig(await AppService({ config }));
@@ -561,11 +568,51 @@ describe('pilot configuration', () => {
       skills: false,
       agents: { use: true, create: true, share: false, public: false },
       webSearch: false,
+      mcpServers: { use: false, create: false, share: false, public: false },
     });
     expect(result.mcpConfig).toBeNull();
+    expect(result.mcpSettings).toEqual(config.mcpSettings);
     expect(result.availableTools).toEqual({});
     expect(result.memory).toBeUndefined();
     expect(result.summarization?.enabled).toBe(false);
+  });
+
+  it('keeps the merged MCP allowlists without restoring overridden chat servers', async () => {
+    const base = restrictGovernanceAppConfig(
+      await AppService({
+        config: restrictGovernanceConfig({
+          mcpSettings: {
+            allowedDomains: ['https://base.test'],
+            allowedAddresses: ['127.0.0.1:4000'],
+          },
+        }),
+      }),
+    );
+    const { Config } = createModels(mongoose);
+    const override = new Config({
+      principalType: PrincipalType.ROLE,
+      principalId: SystemRoles.GOVERNANCE_ADMIN,
+      principalModel: PrincipalModel.ROLE,
+      priority: 1,
+      overrides: {
+        mcpSettings: { allowedDomains: ['https://admin-mcp.test'] },
+        mcpServers: { external: { url: 'https://base.test' } },
+      },
+    });
+    const merged = restrictGovernanceAppConfig(mergeConfigOverrides(base, [override]));
+    expect(merged.mcpSettings).toEqual({
+      allowedDomains: ['https://admin-mcp.test'],
+      allowedAddresses: ['127.0.0.1:4000'],
+    });
+    const { allowedDomains, allowedAddresses } = merged.mcpSettings!;
+    await expect(
+      isMCPDomainAllowed({ url: 'https://admin-mcp.test/mcp' }, allowedDomains, allowedAddresses),
+    ).resolves.toBe(true);
+    await expect(
+      isMCPDomainAllowed({ url: 'https://base.test/mcp' }, allowedDomains, allowedAddresses),
+    ).resolves.toBe(false);
+    expect(merged.mcpConfig).toBeNull();
+    expect(merged.availableTools).toEqual({});
   });
 
   it('keeps only the configured title settings on the governed endpoint', () => {

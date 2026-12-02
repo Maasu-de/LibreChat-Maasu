@@ -16,6 +16,7 @@ import {
 } from '@librechat/client';
 import {
   SystemRoles,
+  apiBaseUrl,
   Permissions,
   ResourceType,
   PermissionBits,
@@ -26,6 +27,8 @@ import { GenericGrantAccessDialog } from '~/components/Sharing';
 import { useMCPServerForm } from './hooks/useMCPServerForm';
 import { useLocalize, useCopyToClipboard } from '~/hooks';
 import MCPServerForm from './MCPServerForm';
+import { useMCPAdministration } from '../administration';
+import { cn } from '~/utils';
 
 interface MCPServerDialogProps {
   open: boolean;
@@ -43,6 +46,10 @@ export default function MCPServerDialog({
   server,
 }: MCPServerDialogProps) {
   const localize = useLocalize();
+  const administration = useMCPAdministration();
+  const dialogClassName = administration ? 'mcp-connections-dialog' : undefined;
+  const overlayClassName = administration ? 'bg-transparent backdrop-blur-none' : undefined;
+  const footerClassName = administration ? 'mcp-connections-dialog-footer' : undefined;
   const { user } = useAuthContext();
   const { showToast } = useToastContext();
 
@@ -74,7 +81,17 @@ export default function MCPServerDialog({
     },
   });
 
-  const { isEditMode, isSubmitting, isDeleting, onSubmit, handleDelete, resetForm } = formHook;
+  const {
+    isEditMode,
+    isSubmitting,
+    isDeleting,
+    onSubmit,
+    handleDelete,
+    retryUpdateLocally,
+    retryDeleteLocally,
+    clearDeleteConflict,
+    resetForm,
+  } = formHook;
 
   // Reset form when dialog opens
   useEffect(() => {
@@ -91,19 +108,20 @@ export default function MCPServerDialog({
 
   const { hasPermission, isLoading: permissionsLoading } = useResourcePermissions(
     ResourceType.MCPSERVER,
-    server?.dbId || '',
+    administration ? '' : server?.dbId || '',
   );
 
   const canShareThisServer = hasPermission(PermissionBits.SHARE);
 
   const shouldShowShareButton =
+    !administration &&
     server &&
     (user?.role === SystemRoles.ADMIN || canShareThisServer) &&
     hasAccessToShareMcpServers &&
     !permissionsLoading;
 
   const redirectUri = createdServerId
-    ? `${window.location.origin}/api/mcp/${createdServerId}/oauth/callback`
+    ? `${window.location.origin}${administration ? apiBaseUrl() : ''}/api/mcp/${encodeURIComponent(createdServerId)}/oauth/callback`
     : '';
 
   const copyLink = useCopyToClipboard({ text: redirectUri });
@@ -111,15 +129,33 @@ export default function MCPServerDialog({
   return (
     <>
       {/* Delete confirmation dialog */}
-      <OGDialog open={showDeleteConfirm} onOpenChange={(isOpen) => setShowDeleteConfirm(isOpen)}>
+      <OGDialog
+        open={showDeleteConfirm}
+        onOpenChange={(isOpen) => {
+          setShowDeleteConfirm(isOpen);
+          if (!isOpen) clearDeleteConflict();
+        }}
+      >
         <OGDialogTemplate
           title={localize('com_ui_delete_mcp_server')}
-          className="w-11/12 max-w-md"
+          className={cn('w-11/12 max-w-md', dialogClassName)}
+          overlayClassName={overlayClassName}
+          footerClassName={footerClassName}
           description={localize('com_ui_mcp_server_delete_confirm', { 0: server?.serverName })}
+          main={
+            retryDeleteLocally && (
+              <LocalDisconnectAction
+                operation="delete"
+                onConfirm={retryDeleteLocally}
+                busy={isDeleting}
+              />
+            )
+          }
           selection={
             <Button
               onClick={handleDelete}
               variant="destructive"
+              disabled={isDeleting}
               aria-live="polite"
               aria-label={isDeleting ? localize('com_ui_deleting') : localize('com_ui_delete')}
             >
@@ -140,7 +176,11 @@ export default function MCPServerDialog({
           }
         }}
       >
-        <OGDialogContent showCloseButton={false} className="w-11/12 max-w-lg">
+        <OGDialogContent
+          showCloseButton={false}
+          className={cn('w-11/12 max-w-lg', dialogClassName)}
+          overlayClassName={overlayClassName}
+        >
           <OGDialogHeader>
             <OGDialogTitle>{localize('com_ui_mcp_server_created')}</OGDialogTitle>
           </OGDialogHeader>
@@ -175,7 +215,7 @@ export default function MCPServerDialog({
                 </Button>
               </div>
             </div>
-            <OGDialogFooter>
+            <OGDialogFooter className={footerClassName}>
               <Button
                 variant="default"
                 onClick={() => {
@@ -206,9 +246,21 @@ export default function MCPServerDialog({
               : undefined
           }
           showCloseButton={false}
-          className="w-11/12 md:max-w-3xl"
-          main={<MCPServerForm formHook={formHook} />}
-          footerClassName="sm:justify-between"
+          className={cn('w-11/12 md:max-w-3xl', dialogClassName)}
+          overlayClassName={overlayClassName}
+          main={
+            <>
+              <MCPServerForm formHook={formHook} />
+              {retryUpdateLocally && (
+                <LocalDisconnectAction
+                  operation="update"
+                  onConfirm={() => void retryUpdateLocally()}
+                  busy={isSubmitting}
+                />
+              )}
+            </>
+          }
+          footerClassName={cn('sm:justify-between', footerClassName)}
           leftButtons={
             isEditMode ? (
               <div className="flex items-center gap-2">
@@ -256,5 +308,29 @@ export default function MCPServerDialog({
         />
       </OGDialog>
     </>
+  );
+}
+
+function LocalDisconnectAction({
+  operation,
+  onConfirm,
+  busy,
+}: {
+  operation: 'update' | 'delete';
+  onConfirm: () => void;
+  busy: boolean;
+}) {
+  const localize = useLocalize();
+  return (
+    <div className="space-y-2 rounded-lg border border-border-light p-3">
+      <p className="text-sm">{localize('com_ui_mcp_disconnect_all_locally_description')}</p>
+      <Button type="button" variant="destructive" onClick={onConfirm} disabled={busy}>
+        {localize(
+          operation === 'update'
+            ? 'com_ui_mcp_disconnect_all_locally_update'
+            : 'com_ui_mcp_disconnect_all_locally_delete',
+        )}
+      </Button>
+    </div>
   );
 }

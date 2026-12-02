@@ -216,9 +216,12 @@ export const updateUserPlugins = (payload: t.TUpdateUserPlugins) => {
   return request.post(endpoints.userPlugins(), payload);
 };
 
-export const reinitializeMCPServer = (serverName: string) => {
+export const reinitializeMCPServer = (serverName: string): Promise<q.MCPReinitializeResponse> => {
   return request.post(endpoints.mcpReinitialize(serverName));
 };
+
+export const getMCPOAuthStatus = (flowId: string): Promise<q.MCPOAuthStatusResponse> =>
+  request.get(endpoints.mcpOAuthStatus(flowId));
 
 export const bindMCPOAuth = (serverName: string): Promise<{ success: boolean }> => {
   return request.post(endpoints.mcpOAuthBind(serverName));
@@ -699,8 +702,12 @@ export const updateMCPServer = async (
 /**
  * Delete an MCP server
  */
-export const deleteMCPServer = async (serverName: string): Promise<{ success: boolean }> => {
-  return request.delete(endpoints.mcpServer(serverName));
+export const deleteMCPServer = async (
+  serverName: string,
+  data?: mcp.MCPLocalDisconnectParams,
+): Promise<{ success: boolean }> => {
+  const url = endpoints.mcpServer(serverName);
+  return data ? request.deleteWithOptions(url, { data }) : request.delete(url);
 };
 
 /**
@@ -1401,3 +1408,17 @@ export interface ActiveJobsResponse {
 export const getActiveJobs = (): Promise<ActiveJobsResponse> => {
   return request.get(endpoints.activeJobs());
 };
+
+export const inspectMCPServer = (serverName: string): Promise<mcp.MCPInspectionResponse> =>
+  request.get(endpoints.mcpInspect(serverName));
+export const revokeMCPOAuth = (
+  serverName: string,
+  discardPendingProviderRevocation = false,
+): Promise<q.MCPRevocationResponse> =>
+  request.post(
+    endpoints.mcpOAuthRevoke(serverName),
+    discardPendingProviderRevocation ? { discardPendingProviderRevocation: true } : undefined,
+  );
+
+export const retryMCPOAuthRevocation = (serverName: string): Promise<q.MCPRevocationResponse> =>
+  request.post(endpoints.mcpOAuthRevoke(serverName), { retryPendingProviderRevocation: true });

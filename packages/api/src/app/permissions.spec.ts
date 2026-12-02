@@ -14,6 +14,53 @@ describe('updateInterfacePermissions - permissions', () => {
     mockGetRoleByName.mockResolvedValue(null);
   });
 
+  it('preserves stored role permissions when switching into and out of governed mode', async () => {
+    const pilot = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      GOVERNANCE_PILOT_ENABLED: 'true',
+    });
+    const original = Object.fromEntries(
+      Object.entries(roleDefaults).map(([name, role]) => [
+        name,
+        { ...role.permissions[PermissionTypes.MCP_SERVERS] },
+      ]),
+    );
+    const stored = structuredClone(original);
+    mockGetRoleByName.mockImplementation(async (name: string) => ({
+      name,
+      permissions: { [PermissionTypes.MCP_SERVERS]: stored[name] },
+    }));
+    try {
+      for (const governed of [true, false]) {
+        process.env.GOVERNANCE_PILOT_ENABLED = String(governed);
+        // The governed deployment supplies a restrictive interface config. It must
+        // not replace grants that should still apply to the ordinary deployment.
+        const config = governed
+          ? {
+              interface: { mcpServers: { use: false, create: false, share: false, public: false } },
+            }
+          : {};
+        const interfaceConfig = await loadDefaultInterface({
+          config,
+          configDefaults: { interface: {} } as TConfigDefaults,
+        });
+        mockUpdateAccessPermissions.mockClear();
+        await updateInterfacePermissions({
+          appConfig: { config, interfaceConfig } as AppConfig,
+          getRoleByName: mockGetRoleByName,
+          updateAccessPermissions: mockUpdateAccessPermissions,
+        });
+        for (const [name, update] of mockUpdateAccessPermissions.mock.calls) {
+          const mcpPermissions = update[PermissionTypes.MCP_SERVERS];
+          if (mcpPermissions) stored[name] = { ...stored[name], ...mcpPermissions };
+        }
+        expect(stored).toEqual(original);
+      }
+    } finally {
+      pilot.restore();
+    }
+  });
+
   it('should call updateAccessPermissions with the correct parameters when permission types are true', async () => {
     const config = {
       interface: {

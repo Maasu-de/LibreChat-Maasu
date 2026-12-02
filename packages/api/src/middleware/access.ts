@@ -8,6 +8,7 @@ import {
 } from 'librechat-data-provider';
 import type { NextFunction, Request as ServerRequest, Response as ServerResponse } from 'express';
 import type { IRole, IUser } from '@librechat/data-schemas';
+import { getGovernanceMCPPermissions } from '~/governance/authorization';
 
 export function skipAgentCheck(req?: ServerRequest): boolean {
   if (!req || !req?.body?.endpoint) {
@@ -98,6 +99,16 @@ export const checkAccess = async ({
 
   if (!user || !user.role) {
     return false;
+  }
+
+  if (permissionType === PermissionTypes.MCP_SERVERS) {
+    const effectivePermissions = getGovernanceMCPPermissions(user);
+    if (effectivePermissions) {
+      return permissions.every(
+        (permission) =>
+          effectivePermissions[permission as keyof typeof effectivePermissions] === true,
+      );
+    }
   }
 
   const role = await getRoleByName(user.role);

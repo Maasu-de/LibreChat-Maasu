@@ -1,16 +1,32 @@
 import { Types } from 'mongoose';
+import type { ClientSession, Model } from 'mongoose';
+import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '../binding';
 import { logger, encryptV2, decryptV2, createMethods } from '@librechat/data-schemas';
 import {
   ResourceType,
+  SystemRoles,
   AccessRoleIds,
   PrincipalType,
   PermissionBits,
 } from 'librechat-data-provider';
-import type { AllMethods, MCPServerDocument } from '@librechat/data-schemas';
+import type { AllMethods, IUser, MCPServerDocument } from '@librechat/data-schemas';
+import type { RecordLocalMCPDisconnect } from '~/governance/audit';
 
 import type { IServerConfigsRepositoryInterface } from '~/mcp/registry/ServerConfigsRepositoryInterface';
 import type { ParsedServerConfig, AddServerResult } from '~/mcp/types';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
+import {
+  advanceGovernanceMCPOAuthGeneration,
+  getGovernanceMCPOAuthGrantOwners,
+  GovernanceMCPOAuthStaleError,
+} from '~/governance/oauth';
+import { MCPConnectionNotFoundError, MCPOAuthRevocationRequiredError } from '~/mcp/errors';
+import { discardPendingMCPRevocations, getPendingMCPRevocationOwners } from '~/mcp/revocationStore';
+import { MCPTokenStorage } from '~/mcp/oauth/tokens';
+import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from '~/governance/mcp';
+import { isGovernancePilotEnabled } from '~/governance/mode';
 import { AccessControlService } from '~/acl/accessControlService';
+import { isOAuthServer } from '~/mcp/utils';
 
 /**
  * Regex patterns for credential/env placeholders that should not be allowed in user-provided configs.
@@ -101,7 +117,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
   private _dbMethods: AllMethods;
   private _aclService: AccessControlService;
 
-  constructor(mongoose: typeof import('mongoose')) {
+  constructor(private readonly mongoose: typeof import('mongoose')) {
     if (!mongoose) {
       throw new Error('ServerConfigsDB requires mongoose instance');
     }
@@ -156,6 +172,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     config: ParsedServerConfig,
     userId?: string,
     reservedServerNames?: Iterable<string>,
+    session?: ClientSession,
   ): Promise<AddServerResult> {
     logger.debug(
       `[ServerConfigsDB.add] Creating DB-backed server from config title. Placeholder: ${serverName}; userId: ${userId}`,
@@ -164,6 +181,11 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       throw new Error(
         '[ServerConfigsDB.add] User ID is required to create a database-stored MCP server.',
       );
+    }
+
+    const governed = isGovernancePilotEnabled();
+    if (governed && !isGovernanceRemoteMCP(config)) {
+      throw new Error('Invalid administrative MCP connection');
     }
 
     const sanitizedConfig = sanitizeUserManagedOAuthConfig({
@@ -177,11 +199,15 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     const transformedConfig = this.transformUserApiKeyConfig(sanitizedConfig);
     /** Encrypted config before storing in database */
     const encryptedConfig = await this.encryptConfig(transformedConfig);
-    const createdServer = await this._dbMethods.createMCPServer({
-      config: encryptedConfig,
-      author: userId,
-      reservedServerNames,
-    });
+    const createdServer = await this._dbMethods.createMCPServer(
+      {
+        config: encryptedConfig,
+        author: userId,
+        ...(governed && { managedByGovernance: true }),
+        reservedServerNames,
+      },
+      session,
+    );
     await this._aclService.grantPermission({
       principalType: PrincipalType.USER,
       principalId: userId,
@@ -189,6 +215,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       resourceId: createdServer._id,
       accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
       grantedBy: userId,
+      session,
     });
     return {
       serverName: createdServer.serverName,
@@ -206,6 +233,9 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     serverName: string,
     config: ParsedServerConfig,
     userId?: string,
+    session?: ClientSession,
+    recordLocalDisconnect?: RecordLocalMCPDisconnect,
+    disconnectAllLocally = false,
   ): Promise<void> {
     if (!userId) {
       throw new Error(
@@ -213,7 +243,37 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       );
     }
 
-    const existingServer = await this._dbMethods.findMCPServerByServerName(serverName);
+    const governed = isGovernancePilotEnabled();
+    if (governed && !isGovernanceRemoteMCP(config)) {
+      throw new Error('Invalid administrative MCP connection');
+    }
+
+    const existingServer = await this._dbMethods.findMCPServerByServerName(
+      serverName,
+      session,
+      governed,
+    );
+    if (governed && (!existingServer || !isGovernanceStoredRemoteMCP(existingServer.config))) {
+      throw new MCPConnectionNotFoundError();
+    }
+
+    if (governed && existingServer) {
+      requireApiKeyReentryForRebinding(existingServer.config, config);
+      config = prepareOAuthSecretReuse(existingServer.config, config);
+      if (!isGovernanceRemoteMCP(config)) {
+        throw new Error('Invalid administrative MCP connection');
+      }
+    }
+    if (governed && config.oauth) {
+      // The update handler marks a clear with own undefined properties so
+      // neither binding check inherits the overrides. Keep them out of BSON.
+      const oauth = { ...config.oauth };
+      if (oauth.revocation_endpoint === undefined) delete oauth.revocation_endpoint;
+      if (oauth.revocation_endpoint_auth_methods_supported === undefined) {
+        delete oauth.revocation_endpoint_auth_methods_supported;
+      }
+      config = { ...config, oauth };
+    }
 
     let configToSave: ParsedServerConfig = sanitizeUserManagedOAuthConfig({
       ...config,
@@ -228,7 +288,11 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     /** Encrypted config before storing in database */
     configToSave = await this.encryptConfig(configToSave);
 
-    if (!config.oauth?.client_secret && existingServer?.config?.oauth?.client_secret) {
+    if (
+      (!governed || config.oauth) &&
+      !config.oauth?.client_secret &&
+      existingServer?.config?.oauth?.client_secret
+    ) {
       configToSave = {
         ...configToSave,
         oauth: {
@@ -255,7 +319,90 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       };
     }
 
-    await this._dbMethods.updateMCPServer(serverName, { config: configToSave });
+    const updated = await this._dbMethods.updateMCPServer(
+      serverName,
+      { config: configToSave },
+      session,
+      governed,
+    );
+    if (governed && !updated) throw new MCPConnectionNotFoundError();
+    if (governed && session && existingServer && updated) {
+      const previous = await this.mapDBServerToParsedConfig(existingServer);
+      const next = await this.mapDBServerToParsedConfig(updated);
+      const binding = getGovernanceMCPOAuthBinding(previous);
+      if (
+        binding !== getGovernanceMCPOAuthBinding(next) ||
+        (isOAuthServer(previous) && !isOAuthServer(next))
+      ) {
+        await this.clearOrRequireOAuthRevocation(
+          serverName,
+          previous.dbId!,
+          binding,
+          session,
+          recordLocalDisconnect,
+          disconnectAllLocally,
+        );
+      }
+    }
+  }
+
+  /** Invalidate grants locally without loading credentials or contacting their provider. */
+  private async clearOrRequireOAuthRevocation(
+    serverName: string,
+    connectionId: string,
+    binding: string | undefined,
+    session: ClientSession,
+    recordLocalDisconnect?: RecordLocalMCPDisconnect,
+    disconnectAllLocally = false,
+  ): Promise<void> {
+    const grants = binding
+      ? await getGovernanceMCPOAuthGrantOwners(connectionId, binding, session)
+      : [];
+    const pending = await getPendingMCPRevocationOwners(connectionId, session);
+    const owners = [...new Set([...grants, ...pending])];
+    if (!owners.length) return;
+
+    if (!recordLocalDisconnect) throw new MCPOAuthRevocationRequiredError();
+    if (!disconnectAllLocally) {
+      const users = this.mongoose.models.User as Model<IUser>;
+      const activeOwner = await users
+        .exists({ _id: { $in: owners }, provider: 'openid', role: SystemRoles.GOVERNANCE_ADMIN })
+        .session(session);
+      if (activeOwner) throw new MCPOAuthRevocationRequiredError();
+    }
+
+    for (const owner of grants) {
+      await advanceGovernanceMCPOAuthGeneration(owner, connectionId, session);
+      await MCPTokenStorage.deleteUserTokens({
+        userId: owner,
+        serverName,
+        binding,
+        deleteToken: async (filter) => {
+          await this._dbMethods.deleteTokens(filter, session);
+        },
+      });
+    }
+    await discardPendingMCPRevocations(connectionId, pending, session);
+    await recordLocalDisconnect(connectionId, owners);
+  }
+
+  /** Take a write lock so a grant cannot commit after a concurrent edit or deletion. */
+  public async lockGovernanceMCPOAuthConnection(
+    serverName: string,
+    connectionId: string,
+    binding: string,
+    session: ClientSession,
+  ): Promise<void> {
+    const server = await this.mongoose.models.MCPServer.findOneAndUpdate(
+      { _id: connectionId, serverName, managedByGovernance: true },
+      { $inc: { __v: 1 } },
+      { session, timestamps: false },
+    ).lean<MCPServerDocument>();
+    if (!server) throw new GovernanceMCPOAuthStaleError();
+    const config = await this.mapDBServerToParsedConfig(server);
+    if (!isOAuthServer(config) || getGovernanceMCPOAuthBinding(config) !== binding) {
+      throw new GovernanceMCPOAuthStaleError();
+    }
   }
 
   /**
@@ -282,14 +429,34 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @param serverName - The serverName of the server to remove
    * @param userId - User performing the deletion (for logging)
    */
-  public async remove(serverName: string, userId?: string): Promise<void> {
+  public async remove(
+    serverName: string,
+    userId?: string,
+    session?: ClientSession,
+    recordLocalDisconnect?: RecordLocalMCPDisconnect,
+    disconnectAllLocally = false,
+  ): Promise<void> {
     logger.debug(`[ServerConfigsDB.remove] removing ${serverName}. UserId: ${userId}`);
-    const deletedServer = await this._dbMethods.deleteMCPServer(serverName);
+    const governed = isGovernancePilotEnabled();
+    const deletedServer = await this._dbMethods.deleteMCPServer(serverName, session, governed);
+    if (governed && !deletedServer) throw new MCPConnectionNotFoundError();
     if (deletedServer && deletedServer._id) {
+      if (governed && session) {
+        const config = await this.mapDBServerToParsedConfig(deletedServer);
+        await this.clearOrRequireOAuthRevocation(
+          serverName,
+          deletedServer._id.toString(),
+          getGovernanceMCPOAuthBinding(config),
+          session,
+          recordLocalDisconnect,
+          disconnectAllLocally,
+        );
+      }
       logger.debug(`[ServerConfigsDB.remove] removing all permissions entries of ${serverName}.`);
       await this._aclService.removeAllPermissions({
         resourceType: ResourceType.MCPSERVER,
         resourceId: deletedServer._id!,
+        session,
       });
       return;
     }
@@ -302,9 +469,25 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @param userId - the user id provide the scope of the request. If the user Id is not provided, only publicly visible servers are returned.
    * @returns The parsed server config or undefined if not found. If accessed via agent, consumeOnly will be true.
    */
-  public async get(serverName: string, userId?: string): Promise<ParsedServerConfig | undefined> {
-    const server = await this._dbMethods.findMCPServerByServerName(serverName);
+  public async get(
+    serverName: string,
+    userId?: string,
+    session?: ClientSession,
+  ): Promise<ParsedServerConfig | undefined> {
+    const governed = isGovernancePilotEnabled();
+    const server = await this._dbMethods.findMCPServerByServerName(serverName, session, governed);
     if (!server) return undefined;
+
+    if (governed) {
+      const user = userId ? await this._dbMethods.findUser({ _id: userId }) : null;
+      if (
+        user?.provider !== 'openid' ||
+        user.role !== SystemRoles.GOVERNANCE_ADMIN ||
+        !isGovernanceStoredRemoteMCP(server.config)
+      )
+        return undefined;
+      return this.mapDBServerToParsedConfig(server);
+    }
 
     if (!userId) {
       const directlyAccessibleMCPIds = (
@@ -366,6 +549,20 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @returns record of parsed configs
    */
   public async getAll(userId?: string, role?: string): Promise<Record<string, ParsedServerConfig>> {
+    if (isGovernancePilotEnabled()) {
+      const user = userId ? await this._dbMethods.findUser({ _id: userId }) : null;
+      if (user?.provider !== 'openid' || user.role !== SystemRoles.GOVERNANCE_ADMIN) return {};
+      const servers = await this.mongoose.models.MCPServer.find({
+        managedByGovernance: true,
+      }).lean<MCPServerDocument[]>();
+      const remoteServers = servers.filter((server) => isGovernanceStoredRemoteMCP(server.config));
+      const configs = await Promise.all(
+        remoteServers.map((server) => this.mapDBServerToParsedConfig(server)),
+      );
+      return Object.fromEntries(
+        remoteServers.map((server, index) => [server.serverName, configs[index]]),
+      );
+    }
     let directlyAccessibleMCPIds: Types.ObjectId[] = [];
     let accessibleAgentIds: Types.ObjectId[] = [];
 
@@ -406,6 +603,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
         : Promise.resolve([]);
     const directResultsPromise = this._dbMethods.getListMCPServersByIds({
       ids: directlyAccessibleMCPIds,
+      governanceManaged: false,
     });
     const [agentMCPServerNames, directResults] = await Promise.all([
       agentMCPServerNamesPromise,
@@ -428,6 +626,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     if (agentOnlyServerNames.length > 0) {
       const agentServers = await this._dbMethods.getListMCPServersByNames({
         names: agentOnlyServerNames,
+        governanceManaged: false,
       });
 
       const agentData = agentServers.data || [];

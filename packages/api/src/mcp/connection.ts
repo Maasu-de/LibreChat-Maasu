@@ -22,9 +22,11 @@ import type { MCPOAuthTokens } from './oauth/types';
 import type * as t from './types';
 import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { runOutsideTracing } from '~/utils/tracing';
+import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
-import { sanitizeUrlForLogging } from './utils';
+import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
 import { withTimeout } from '~/utils/promise';
+import { MCPToolDiscoveryIncompleteError } from './errors';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
@@ -1131,6 +1133,7 @@ export class MCPConnection extends EventEmitter {
   private readonly MAX_RECONNECT_ATTEMPTS = 3;
   public readonly serverName: string;
   private shouldStopReconnecting = false;
+  private disposed = false;
   private isReconnecting = false;
   private isInitializing = false;
   private reconnectAttempts = 0;
@@ -1522,7 +1525,9 @@ export class MCPConnection extends EventEmitter {
   }
 
   private emitError(error: unknown, errorContext: string): void {
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    const errorMessage = sanitizeMCPErrorForLogging(
+      error instanceof Error ? error.message : String(error),
+    );
     logger.error(`${this.getLogPrefix()} ${errorContext}: ${errorMessage}`);
   }
 
@@ -1765,7 +1770,10 @@ export class MCPConnection extends EventEmitter {
          */
       } else if (state === 'error' && !this.isReconnecting && !this.isInitializing) {
         this.handleReconnection().catch((error) => {
-          logger.error(`${this.getLogPrefix()} Reconnection handler failed:`, error);
+          logger.error(
+            `${this.getLogPrefix()} Reconnection handler failed:`,
+            sanitizeMCPErrorForLogging(error),
+          );
         });
       }
     });
@@ -1812,7 +1820,10 @@ export class MCPConnection extends EventEmitter {
           this.reconnectAttempts = 0;
           return;
         } catch (error) {
-          logger.error(`${this.getLogPrefix()} Reconnection attempt failed:`, error);
+          logger.error(
+            `${this.getLogPrefix()} Reconnection attempt failed:`,
+            sanitizeMCPErrorForLogging(error),
+          );
 
           // Stop immediately if rate limited - retrying will only make it worse
           if (this.isRateLimitError(error)) {
@@ -1879,13 +1890,17 @@ export class MCPConnection extends EventEmitter {
           try {
             await this.client.close();
           } catch (error) {
-            logger.warn(`${this.getLogPrefix()} Error closing connection:`, error);
+            logger.warn(
+              `${this.getLogPrefix()} Error closing connection:`,
+              sanitizeMCPErrorForLogging(error),
+            );
           }
           this.transport = null;
           await this.closeAgents();
         }
 
         this.transport = await runOutsideTracing(() => this.constructTransport(this.options));
+        if (this.disposed) await this.rejectDisposedConnection();
         this.patchTransportSend();
 
         const connectTimeout = this.options.initTimeout ?? DEFAULT_INIT_TIMEOUT;
@@ -1896,6 +1911,7 @@ export class MCPConnection extends EventEmitter {
             `Connection timeout after ${connectTimeout}ms`,
           ),
         );
+        if (this.disposed) await this.rejectDisposedConnection();
 
         this.setupTransportOnMessageHandler();
         this.connectionState = 'connected';
@@ -2001,7 +2017,10 @@ export class MCPConnection extends EventEmitter {
           } catch (oauthError) {
             // OAuth failed or timed out
             this.oauthRequired = false;
-            logger.error(`${this.getLogPrefix()} OAuth handling failed:`, oauthError);
+            logger.error(
+              `${this.getLogPrefix()} OAuth handling failed:`,
+              sanitizeMCPErrorForLogging(oauthError),
+            );
             // Re-throw the original authentication error
             throw error;
           }
@@ -2058,6 +2077,7 @@ export class MCPConnection extends EventEmitter {
   }
 
   async connect(): Promise<void> {
+    if (this.disposed) throw new Error('MCP connection was disposed');
     try {
       /**
        * Persistent connections preserve cycle tracking across reconnects so the
@@ -2071,7 +2091,7 @@ export class MCPConnection extends EventEmitter {
         throw new Error('Connection not established');
       }
     } catch (error) {
-      logger.error(`${this.getLogPrefix()} Connection failed:`, error);
+      logger.error(`${this.getLogPrefix()} Connection failed:`, sanitizeMCPErrorForLogging(error));
       throw error;
     }
   }
@@ -2094,7 +2114,9 @@ export class MCPConnection extends EventEmitter {
         rawMessage.startsWith(SDK_SSE_STREAM_DISCONNECTED) ||
         rawMessage.startsWith(SDK_SSE_RECONNECT_FAILED)
       ) {
-        logger.debug(`${this.getLogPrefix()} SDK SSE stream recovery in progress: ${rawMessage}`);
+        logger.debug(
+          `${this.getLogPrefix()} SDK SSE stream recovery in progress: ${sanitizeMCPErrorForLogging(rawMessage)}`,
+        );
         return;
       }
 
@@ -2174,7 +2196,10 @@ export class MCPConnection extends EventEmitter {
         ? 'Transport error (transient, will reconnect)'
         : 'Transport error (may require manual intervention)';
 
-      logger.error(`${this.getLogPrefix()} ${errorLabel}: ${errorMessage}`, errorContext);
+      logger.error(
+        `${this.getLogPrefix()} ${errorLabel}: ${sanitizeMCPErrorForLogging(errorMessage)}`,
+        isGovernancePilotEnabled() ? { code: errorCode, isTransient } : errorContext,
+      );
 
       this.emit('connectionChange', 'error');
     };
@@ -2184,11 +2209,26 @@ export class MCPConnection extends EventEmitter {
     const logPrefix = this.getLogPrefix();
     const closing = this.agents.map((agent) =>
       agent.close().catch((err: unknown) => {
-        logger.debug(`${logPrefix} Agent close error (non-fatal):`, err);
+        logger.debug(
+          `${logPrefix} Agent close error (non-fatal):`,
+          sanitizeMCPErrorForLogging(err),
+        );
       }),
     );
     this.agents = [];
     await Promise.all(closing);
+  }
+
+  public async dispose(): Promise<void> {
+    this.disposed = true;
+    this.shouldStopReconnecting = true;
+    this.removeAllListeners();
+    await this.disconnect();
+  }
+
+  private async rejectDisposedConnection(): Promise<never> {
+    await this.disconnect();
+    throw new Error('MCP connection was disposed');
   }
 
   public async disconnect(resetCycleTracking = true): Promise<void> {
@@ -2228,10 +2268,16 @@ export class MCPConnection extends EventEmitter {
    *
    * Pagination is bounded by {@link mcpConfig.TOOLS_LIST_MAX_PAGES}, aggregate
    * tool count, approximate serialized size, elapsed time, and a repeated-cursor
-   * guard. On error, the tools already fetched are returned rather than discarded,
-   * and the method never throws.
+   * guard. Incomplete discovery returns the tools already fetched unless strict
+   * discovery is requested, in which case it throws.
    */
-  async fetchTools(): Promise<MCPListToolsResult['tools']> {
+  async fetchTools(
+    strict = false,
+    beforePage?: () => Promise<void>,
+  ): Promise<MCPListToolsResult['tools']> {
+    const capabilities = strict ? this.client.getServerCapabilities() : undefined;
+    if (capabilities != null && capabilities.tools == null) return [];
+
     const maxPages = mcpConfig.TOOLS_LIST_MAX_PAGES;
     const maxTools = mcpConfig.TOOLS_LIST_MAX_TOOLS;
     const maxBytes = mcpConfig.TOOLS_LIST_MAX_BYTES;
@@ -2240,6 +2286,11 @@ export class MCPConnection extends EventEmitter {
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     let totalBytes = 0;
+    const stopIncomplete = (budget?: string): MCPListToolsResult['tools'] => {
+      if (budget) this.warnToolsListBudgetExceeded(budget, allTools.length);
+      if (strict) throw new MCPToolDiscoveryIncompleteError();
+      return allTools;
+    };
 
     for (let page = 1; page <= maxPages; page++) {
       const exhaustedBudget = getToolsListBudgetExceededReason(
@@ -2249,32 +2300,30 @@ export class MCPConnection extends EventEmitter {
         maxBytes,
       );
       if (exhaustedBudget != null) {
-        this.warnToolsListBudgetExceeded(exhaustedBudget, allTools.length);
-        return allTools;
+        return stopIncomplete(exhaustedBudget);
       }
 
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
-        this.warnToolsListBudgetExceeded('time', allTools.length);
-        return allTools;
+        return stopIncomplete('time');
       }
 
+      if (beforePage) await beforePage();
       const result = await this.listToolsPage(cursor, remainingMs);
       if (result == null) {
+        if (strict) throw new Error('MCP tool discovery failed');
         /** Request failed mid-pagination: return the pages already fetched instead of discarding them. */
         return allTools;
       }
 
       for (const tool of result.tools) {
         if (allTools.length >= maxTools) {
-          this.warnToolsListBudgetExceeded('tool count', allTools.length);
-          return allTools;
+          return stopIncomplete('tool count');
         }
 
         const toolBytes = getApproximateToolBytes(tool);
         if (totalBytes + toolBytes > maxBytes) {
-          this.warnToolsListBudgetExceeded('size', allTools.length);
-          return allTools;
+          return stopIncomplete('size');
         }
 
         allTools.push(tool);
@@ -2293,15 +2342,14 @@ export class MCPConnection extends EventEmitter {
         maxBytes,
       );
       if (nextPageBudget != null) {
-        this.warnToolsListBudgetExceeded(nextPageBudget, allTools.length);
-        return allTools;
+        return stopIncomplete(nextPageBudget);
       }
 
       if (seenCursors.has(nextCursor)) {
         logger.warn(
           `${this.getLogPrefix()} MCP server returned a repeated tools/list cursor; stopping pagination after ${page} page(s).`,
         );
-        return allTools;
+        return stopIncomplete();
       }
 
       seenCursors.add(nextCursor);
@@ -2311,7 +2359,7 @@ export class MCPConnection extends EventEmitter {
     logger.warn(
       `${this.getLogPrefix()} Reached the tools/list pagination limit of ${maxPages} page(s); some tools may be omitted. Set MCP_TOOLS_LIST_MAX_PAGES higher if this server legitimately exposes more.`,
     );
-    return allTools;
+    return stopIncomplete();
   }
 
   private warnToolsListBudgetExceeded(reason: string, toolCount: number): void {
@@ -2346,6 +2394,11 @@ export class MCPConnection extends EventEmitter {
     }
   }
 
+  /** Return the current local state without probing the remote server. */
+  public getConnectionState(): t.ConnectionState {
+    return this.connectionState;
+  }
+
   public async isConnected(): Promise<boolean> {
     // First check if we're in a connected state
     if (this.connectionState !== 'connected') {
@@ -2374,7 +2427,7 @@ export class MCPConnection extends EventEmitter {
           (error as Error)?.message.includes('method not found'));
 
       if (!pingUnsupported) {
-        logger.error(`${this.getLogPrefix()} Ping failed:`, error);
+        logger.error(`${this.getLogPrefix()} Ping failed:`, sanitizeMCPErrorForLogging(error));
         return false;
       }
 
@@ -2406,7 +2459,10 @@ export class MCPConnection extends EventEmitter {
         }
       } catch (capabilityError) {
         // If capability check fails, the connection is likely broken
-        logger.error(`${this.getLogPrefix()} Connection verification failed:`, capabilityError);
+        logger.error(
+          `${this.getLogPrefix()} Connection verification failed:`,
+          sanitizeMCPErrorForLogging(capabilityError),
+        );
         return false;
       }
     }

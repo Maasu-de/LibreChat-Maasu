@@ -1,6 +1,8 @@
 import { Keyv } from 'keyv';
 import { createHash } from 'crypto';
 import { logger } from '@librechat/data-schemas';
+import type { ClientSession } from 'mongoose';
+import type { GovernanceMCPMutation, RecordLocalMCPDisconnect } from '~/governance/audit';
 import type { IServerConfigsRepositoryInterface } from './ServerConfigsRepositoryInterface';
 import type * as t from '~/mcp/types';
 import {
@@ -8,7 +10,14 @@ import {
   APP_CACHE_NAMESPACE,
   CONFIG_CACHE_NAMESPACE,
 } from './cache/ServerConfigsCacheFactory';
-import { MCPInspectionFailedError, isMCPDomainNotAllowedError } from '~/mcp/errors';
+import {
+  MCPConnectionNotFoundError,
+  MCPInspectionFailedError,
+  isMCPDomainNotAllowedError,
+} from '~/mcp/errors';
+import { isGovernanceRemoteMCP, preserveGovernanceMCPSecrets } from '~/governance/mcp';
+import { isGovernancePilotEnabled } from '~/governance/mode';
+import { sanitizeMCPErrorForLogging } from '~/mcp/utils';
 import { MCPServerInspector } from './MCPServerInspector';
 import { ServerConfigsDB } from './db/ServerConfigsDB';
 import { cacheConfig } from '~/cache/cacheConfig';
@@ -276,6 +285,7 @@ export class MCPServersRegistry {
     userId?: string,
     configServers?: Record<string, t.ParsedServerConfig>,
   ): Promise<t.ParsedServerConfig | undefined> {
+    if (isGovernancePilotEnabled()) return this.dbConfigsRepo.get(serverName, userId);
     const candidate = configServers?.[serverName];
 
     const cacheKey = this.getReadThroughCacheKey(serverName, userId);
@@ -298,6 +308,20 @@ export class MCPServersRegistry {
     return base ? { ...candidate, source: base.source } : candidate;
   }
 
+  public lockGovernanceMCPOAuthConnection(
+    serverName: string,
+    connectionId: string,
+    binding: string,
+    session: ClientSession,
+  ): Promise<void> {
+    return this.dbConfigsRepo.lockGovernanceMCPOAuthConnection(
+      serverName,
+      connectionId,
+      binding,
+      session,
+    );
+  }
+
   /**
    * Returns the full server config map after merging YAML cache, Config-tier overrides,
    * and User-DB entries.
@@ -315,6 +339,7 @@ export class MCPServersRegistry {
     configServers?: Record<string, t.ParsedServerConfig>,
     role?: string,
   ): Promise<Record<string, t.ParsedServerConfig>> {
+    if (isGovernancePilotEnabled()) return this.dbConfigsRepo.getAll(userId, role);
     if (configServers == null || !Object.keys(configServers).length) {
       return this.getBaseServerConfigs(userId, role);
     }
@@ -405,6 +430,7 @@ export class MCPServersRegistry {
     storageLocation: 'CACHE' | 'DB',
     userId?: string,
     reservedServerNames?: Iterable<string>,
+    mutation?: GovernanceMCPMutation,
   ): Promise<t.AddServerResult> {
     const configRepo = this.getConfigRepository(storageLocation);
     const source = (storageLocation === 'CACHE' ? 'yaml' : 'user') as t.MCPServerSource;
@@ -420,7 +446,10 @@ export class MCPServersRegistry {
         allowedAddresses,
       );
     } catch (error) {
-      logger.error(`[MCPServersRegistry] Failed to inspect server "${serverName}":`, error);
+      logger.error(
+        `[MCPServersRegistry] Failed to inspect server "${serverName}":`,
+        sanitizeMCPErrorForLogging(error),
+      );
       if (isMCPDomainNotAllowedError(error)) {
         throw error;
       }
@@ -430,16 +459,16 @@ export class MCPServersRegistry {
       ...parsedConfig,
       source,
     };
-    const result =
+    const reservedNames =
+      storageLocation === 'DB' ? await this.getOperatorManagedServerNames(reservedServerNames) : [];
+    const persist = (session?: ClientSession) =>
       storageLocation === 'DB'
-        ? await this.dbConfigsRepo.add(
-            serverName,
-            tagged,
-            userId,
-            await this.getOperatorManagedServerNames(reservedServerNames),
-          )
-        : await configRepo.add(serverName, tagged, userId);
-    await this.invalidateServerReadCaches(result.serverName, userId);
+        ? this.dbConfigsRepo.add(serverName, tagged, userId, reservedNames, session)
+        : configRepo.add(serverName, tagged, userId);
+    const result = mutation
+      ? await mutation(persist, (created) => created.config.dbId!)
+      : await persist();
+    await this.invalidateMutationCaches(result.serverName, userId, mutation);
     if (storageLocation === 'CACHE') {
       this.resetYamlServerNamesMemo();
     }
@@ -478,7 +507,10 @@ export class MCPServersRegistry {
         allowedAddresses,
       );
     } catch (error) {
-      logger.error(`[MCPServersRegistry] Reinspection failed for server "${serverName}":`, error);
+      logger.error(
+        `[MCPServersRegistry] Reinspection failed for server "${serverName}":`,
+        sanitizeMCPErrorForLogging(error),
+      );
       if (isMCPDomainNotAllowedError(error)) {
         throw error;
       }
@@ -496,20 +528,34 @@ export class MCPServersRegistry {
     config: t.MCPOptions,
     storageLocation: 'CACHE' | 'DB',
     userId?: string,
+    mutation?: GovernanceMCPMutation,
+    disconnectOAuthLocallyFor?: string,
   ): Promise<t.ParsedServerConfig> {
     const configRepo = this.getConfigRepository(storageLocation);
     const source = (storageLocation === 'CACHE' ? 'yaml' : 'user') as t.MCPServerSource;
 
-    // Merge existing admin API key if not provided in update (needed for inspection)
+    const needsStoredConfig = mutation || (config.apiKey?.source === 'admin' && !config.apiKey.key);
+    const storedConfig = needsStoredConfig ? await configRepo.get(serverName, userId) : undefined;
+    if (
+      mutation &&
+      (!storedConfig?.dbId ||
+        (disconnectOAuthLocallyFor && disconnectOAuthLocallyFor !== storedConfig.dbId))
+    ) {
+      throw new MCPConnectionNotFoundError();
+    }
     let configForInspection = { ...config };
-    if (config.apiKey?.source === 'admin' && !config.apiKey?.key) {
-      const existingConfig = await configRepo.get(serverName, userId);
-      if (existingConfig?.apiKey?.key) {
+    if (mutation) {
+      configForInspection = preserveGovernanceMCPSecrets(configForInspection, storedConfig);
+      if (!isGovernanceRemoteMCP(configForInspection)) {
+        throw new Error('Invalid administrative MCP connection');
+      }
+    } else if (config.apiKey?.source === 'admin' && !config.apiKey?.key) {
+      if (storedConfig?.apiKey?.key) {
         configForInspection = {
           ...configForInspection,
           apiKey: {
             ...configForInspection.apiKey!,
-            key: existingConfig.apiKey.key,
+            key: storedConfig.apiKey.key,
           },
         };
       }
@@ -526,15 +572,59 @@ export class MCPServersRegistry {
         allowedAddresses,
       );
     } catch (error) {
-      logger.error(`[MCPServersRegistry] Failed to inspect server "${serverName}":`, error);
+      logger.error(
+        `[MCPServersRegistry] Failed to inspect server "${serverName}":`,
+        sanitizeMCPErrorForLogging(error),
+      );
       if (isMCPDomainNotAllowedError(error)) {
         throw error;
       }
       throw new MCPInspectionFailedError(serverName, error as Error);
     }
-    await configRepo.update(serverName, parsedConfig, userId);
-    await this.invalidateServerReadCaches(serverName, userId);
-    return parsedConfig;
+    /** Retain omitted secrets from the transaction's current record, including concurrent rotations. */
+    if (
+      mutation &&
+      config.apiKey?.source === 'admin' &&
+      !config.apiKey.key &&
+      parsedConfig.apiKey
+    ) {
+      const { key: _inspectionKey, ...apiKey } = parsedConfig.apiKey;
+      parsedConfig = { ...parsedConfig, apiKey };
+    }
+    if (mutation && config.oauth && !config.oauth.client_secret && parsedConfig.oauth) {
+      const { client_secret: _inspectionSecret, ...oauth } = parsedConfig.oauth;
+      parsedConfig = { ...parsedConfig, oauth };
+    }
+    const persist = async (
+      session?: ClientSession,
+      recordLocalDisconnect?: RecordLocalMCPDisconnect,
+    ) => {
+      if (mutation) {
+        const existing = await configRepo.get(serverName, userId, session);
+        if (!existing?.dbId || existing.dbId !== storedConfig?.dbId) {
+          throw new MCPConnectionNotFoundError();
+        }
+      }
+      if (storageLocation === 'DB' && recordLocalDisconnect) {
+        await this.dbConfigsRepo.update(
+          serverName,
+          parsedConfig,
+          userId,
+          session,
+          recordLocalDisconnect,
+          Boolean(disconnectOAuthLocallyFor),
+        );
+      } else {
+        await configRepo.update(serverName, parsedConfig, userId, session);
+      }
+      if (!mutation) return parsedConfig;
+      const updated = await configRepo.get(serverName, userId, session);
+      if (!updated?.dbId) throw new MCPConnectionNotFoundError();
+      return updated;
+    };
+    const result = mutation ? await mutation(persist, (updated) => updated.dbId!) : await persist();
+    await this.invalidateMutationCaches(serverName, userId, mutation);
+    return result;
   }
 
   /**
@@ -765,10 +855,39 @@ export class MCPServersRegistry {
     serverName: string,
     storageLocation: 'CACHE' | 'DB',
     userId?: string,
+    mutation?: GovernanceMCPMutation,
+    disconnectOAuthLocallyFor?: string,
   ): Promise<void> {
     const configRepo = this.getConfigRepository(storageLocation);
-    await configRepo.remove(serverName, userId);
-    await this.invalidateServerReadCaches(serverName, userId);
+    if (mutation) {
+      await mutation(
+        async (session, recordLocalDisconnect) => {
+          const existing = await configRepo.get(serverName, userId, session);
+          if (
+            !existing?.dbId ||
+            (disconnectOAuthLocallyFor && disconnectOAuthLocallyFor !== existing.dbId)
+          ) {
+            throw new MCPConnectionNotFoundError();
+          }
+          if (storageLocation === 'DB' && recordLocalDisconnect) {
+            await this.dbConfigsRepo.remove(
+              serverName,
+              userId,
+              session,
+              recordLocalDisconnect,
+              Boolean(disconnectOAuthLocallyFor),
+            );
+          } else {
+            await configRepo.remove(serverName, userId, session);
+          }
+          return existing.dbId;
+        },
+        (id) => id,
+      );
+    } else {
+      await configRepo.remove(serverName, userId);
+    }
+    await this.invalidateMutationCaches(serverName, userId, mutation);
     if (storageLocation === 'CACHE') {
       this.resetYamlServerNamesMemo();
     }
@@ -802,6 +921,19 @@ export class MCPServersRegistry {
     }
 
     await Promise.all(deletes);
+  }
+
+  private async invalidateMutationCaches(
+    serverName: string,
+    userId?: string,
+    mutation?: GovernanceMCPMutation,
+  ): Promise<void> {
+    if (!mutation) return this.invalidateServerReadCaches(serverName, userId);
+    try {
+      await this.invalidateServerReadCaches(serverName, userId);
+    } catch {
+      logger.warn('[Governance MCP] Committed connection cache invalidation failed');
+    }
   }
 
   private async getOperatorManagedServerNames(

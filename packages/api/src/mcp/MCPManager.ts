@@ -1,4 +1,6 @@
 import pick from 'lodash/pick';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
+import { isGovernancePilotEnabled } from '~/governance/mode';
 import { logger } from '@librechat/data-schemas';
 import { Permissions, PermissionTypes } from 'librechat-data-provider';
 import { CallToolResultSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
@@ -17,6 +19,7 @@ import {
   requiresEphemeralUserConnection,
   requiresOAuthMachinery,
   requiresUserScopedConnection,
+  sanitizeMCPErrorForLogging,
 } from './utils';
 import { MCPServersInitializer } from './registry/MCPServersInitializer';
 import { OboTokenResolutionError, resolveOboToken } from '~/mcp/oauth';
@@ -125,7 +128,10 @@ export class MCPManager extends UserConnectionManager {
     const logPrefix = user?.id ? `[MCP][User: ${user.id}][${serverName}]` : `[MCP][${serverName}]`;
 
     try {
-      const existingAppConnection = await this.appConnections?.get(serverName);
+      const existingAppConnection =
+        args.throwOnError || args.serverConfig
+          ? undefined
+          : await this.appConnections?.get(serverName);
       if (existingAppConnection && (await existingAppConnection.isConnected())) {
         const tools = await existingAppConnection.fetchTools();
         return { tools, oauthRequired: false, oauthUrl: null };
@@ -134,11 +140,10 @@ export class MCPManager extends UserConnectionManager {
       logger.debug(`${logPrefix} [Discovery] App connection not available, trying discovery mode`);
     }
 
-    const serverConfig = await MCPServersRegistry.getInstance().getServerConfig(
-      serverName,
-      user?.id,
-      args.configServers,
-    );
+    const registry = MCPServersRegistry.getInstance();
+    const serverConfig =
+      args.serverConfig ??
+      (await registry.getServerConfig(serverName, user?.id, args.configServers));
 
     if (!serverConfig) {
       logger.warn(`${logPrefix} [Discovery] Server config not found`);
@@ -156,7 +161,6 @@ export class MCPManager extends UserConnectionManager {
       return { tools: null, oauthRequired: false, oauthUrl: null };
     }
 
-    const registry = MCPServersRegistry.getInstance();
     const { allowedDomains, allowedAddresses, useSSRFProtection } =
       await registry.resolveAllowlists({ userId: user?.id, role: user?.role });
     await this.assertResolvedRuntimeConfigAllowed({
@@ -188,7 +192,10 @@ export class MCPManager extends UserConnectionManager {
         try {
           await result.connection.disconnect();
         } catch (error) {
-          logger.warn(`${logPrefix} [Discovery] Failed to disconnect discovery connection`, error);
+          logger.warn(
+            `${logPrefix} [Discovery] Failed to disconnect discovery connection`,
+            sanitizeMCPErrorForLogging(error),
+          );
         }
       }
       return {
@@ -199,13 +206,17 @@ export class MCPManager extends UserConnectionManager {
     };
 
     if (!useOAuth) {
-      const result = await MCPConnectionFactory.discoverTools(basic, {
-        user: args.user,
-        customUserVars: args.customUserVars,
-        requestBody: args.requestBody,
-        graphTokenResolver: args.graphTokenResolver,
-        connectionTimeout: args.connectionTimeout,
-      });
+      const result = await MCPConnectionFactory.discoverTools(
+        basic,
+        {
+          user: args.user,
+          customUserVars: args.customUserVars,
+          requestBody: args.requestBody,
+          graphTokenResolver: args.graphTokenResolver,
+          connectionTimeout: args.connectionTimeout,
+        },
+        args.throwOnError,
+      );
       return finalizeDiscoveryResult(result);
     }
 
@@ -214,22 +225,39 @@ export class MCPManager extends UserConnectionManager {
       return { tools: null, oauthRequired: true, oauthUrl: null };
     }
 
-    const result = await MCPConnectionFactory.discoverTools(basic, {
-      user,
-      useOAuth: true,
-      flowManager: args.flowManager,
-      tokenMethods: args.tokenMethods,
-      signal: args.signal,
-      oauthStart: args.oauthStart,
-      customUserVars: args.customUserVars,
-      requestBody: args.requestBody,
-      graphTokenResolver: args.graphTokenResolver,
-      connectionTimeout: args.connectionTimeout,
-      oboTokenResolver: args.oboTokenResolver,
-      oboTrustChecker: args.oboTrustChecker,
-    });
-
-    return finalizeDiscoveryResult(result);
+    const attempt =
+      user.id && getGovernanceMCPOAuthBinding(serverConfig)
+        ? this.trackGovernanceDiscovery(user.id, serverName)
+        : undefined;
+    const signal =
+      attempt && args.signal
+        ? AbortSignal.any([attempt.signal, args.signal])
+        : (attempt?.signal ?? args.signal);
+    try {
+      const result = await MCPConnectionFactory.discoverTools(
+        basic,
+        {
+          user,
+          useOAuth: true,
+          flowManager: args.flowManager,
+          tokenMethods: args.tokenMethods,
+          signal,
+          oauthStart: args.oauthStart,
+          customUserVars: args.customUserVars,
+          requestBody: args.requestBody,
+          graphTokenResolver: args.graphTokenResolver,
+          connectionTimeout: args.connectionTimeout,
+          oboTokenResolver: args.oboTokenResolver,
+          oboTrustChecker: args.oboTrustChecker,
+        },
+        args.throwOnError,
+      );
+      const discovery = await finalizeDiscoveryResult(result);
+      if (attempt) signal?.throwIfAborted();
+      return discovery;
+    } finally {
+      attempt?.release();
+    }
   }
 
   /** Returns all available tool functions from app-level connections */
@@ -377,6 +405,8 @@ Please follow these instructions when using tools from the respective MCP server
     oboTokenResolver?: OboTokenResolver;
     oboTrustChecker?: OboTrustChecker;
   }): Promise<t.FormattedToolResponse> {
+    if (isGovernancePilotEnabled())
+      throw new Error('MCP tool execution requires an active governance policy');
     /** User-specific connection */
     let connection: MCPConnection | undefined;
     let cleanupRequestOAuthHandler: (() => void) | undefined;

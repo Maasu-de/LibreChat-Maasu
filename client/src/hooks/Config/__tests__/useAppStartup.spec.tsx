@@ -2,7 +2,7 @@ import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { renderHook } from '@testing-library/react';
 import { PermissionTypes, Permissions } from 'librechat-data-provider';
-import type { TUser } from 'librechat-data-provider';
+import type { TStartupConfig, TUser } from 'librechat-data-provider';
 
 type CloudFrontRetryOptions = { getAuthorizationHeader: () => string | undefined };
 
@@ -70,6 +70,7 @@ const mockUser = {
 const wrapper: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <RecoilRoot>{children}</RecoilRoot>
 );
+const standaloneConfig = { governancePilotEnabled: false } as TStartupConfig;
 
 describe('useAppStartup — MCP permission gating', () => {
   beforeEach(() => {
@@ -81,7 +82,9 @@ describe('useAppStartup — MCP permission gating', () => {
   it('checks the MCP_SERVERS.USE permission via useHasAccess', () => {
     mockUseHasAccess.mockReturnValue(false);
 
-    renderHook(() => useAppStartup({ startupConfig: undefined, user: mockUser }), { wrapper });
+    renderHook(() => useAppStartup({ startupConfig: standaloneConfig, user: mockUser }), {
+      wrapper,
+    });
 
     expect(mockUseHasAccess).toHaveBeenCalledWith({
       permissionType: PermissionTypes.MCP_SERVERS,
@@ -105,11 +108,32 @@ describe('useAppStartup — MCP permission gating', () => {
       isLoading: false,
     });
 
-    renderHook(() => useAppStartup({ startupConfig: undefined, user: mockUser }), { wrapper });
+    renderHook(() => useAppStartup({ startupConfig: standaloneConfig, user: mockUser }), {
+      wrapper,
+    });
 
     expect(mockUseMCPServersQuery).toHaveBeenCalledWith({ enabled: true });
     expect(mockUseMCPToolsQuery).toHaveBeenCalledWith({ enabled: true });
   });
+
+  it.each([undefined, { governancePilotEnabled: true } as TStartupConfig])(
+    'keeps chat startup from querying MCP with unknown or governed config %p',
+    (startupConfig) => {
+      mockUseHasAccess.mockReturnValue(true);
+      mockUseMCPServersQuery.mockReturnValue({
+        data: { 'test-server': { url: 'https://mcp.example' } },
+        isLoading: false,
+      });
+
+      renderHook(
+        () => useAppStartup({ startupConfig, user: { ...mockUser, role: 'GOVERNANCE_ADMIN' } }),
+        { wrapper },
+      );
+
+      expect(mockUseMCPServersQuery).toHaveBeenCalledWith({ enabled: false });
+      expect(mockUseMCPToolsQuery).toHaveBeenCalledWith({ enabled: false });
+    },
+  );
 
   it('suppresses tools query when permission granted but user prop is undefined', () => {
     mockUseHasAccess.mockReturnValue(true);
@@ -118,7 +142,9 @@ describe('useAppStartup — MCP permission gating', () => {
       isLoading: false,
     });
 
-    renderHook(() => useAppStartup({ startupConfig: undefined, user: undefined }), { wrapper });
+    renderHook(() => useAppStartup({ startupConfig: standaloneConfig, user: undefined }), {
+      wrapper,
+    });
 
     expect(mockUseMCPServersQuery).toHaveBeenCalledWith({ enabled: true });
     expect(mockUseMCPToolsQuery).toHaveBeenCalledWith({ enabled: false });
@@ -128,7 +154,9 @@ describe('useAppStartup — MCP permission gating', () => {
     mockUseHasAccess.mockReturnValue(true);
     mockUseMCPServersQuery.mockReturnValue({ data: {}, isLoading: false });
 
-    renderHook(() => useAppStartup({ startupConfig: undefined, user: mockUser }), { wrapper });
+    renderHook(() => useAppStartup({ startupConfig: standaloneConfig, user: mockUser }), {
+      wrapper,
+    });
 
     expect(mockUseMCPServersQuery).toHaveBeenCalledWith({ enabled: true });
     expect(mockUseMCPToolsQuery).toHaveBeenCalledWith({ enabled: false });
@@ -138,7 +166,9 @@ describe('useAppStartup — MCP permission gating', () => {
     mockUseHasAccess.mockReturnValue(true);
     mockUseMCPServersQuery.mockReturnValue({ data: undefined, isLoading: true });
 
-    renderHook(() => useAppStartup({ startupConfig: undefined, user: mockUser }), { wrapper });
+    renderHook(() => useAppStartup({ startupConfig: standaloneConfig, user: mockUser }), {
+      wrapper,
+    });
 
     expect(mockUseMCPToolsQuery).toHaveBeenCalledWith({ enabled: false });
   });

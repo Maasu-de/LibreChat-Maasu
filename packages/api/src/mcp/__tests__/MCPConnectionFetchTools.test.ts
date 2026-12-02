@@ -10,6 +10,7 @@
 
 import { logger } from '@librechat/data-schemas';
 import { MCPConnection } from '~/mcp/connection';
+import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { mcpConfig } from '~/mcp/mcpConfig';
 
 jest.mock('@librechat/data-schemas', () => ({
@@ -54,7 +55,10 @@ function createConnectionWithListTools(listTools: jest.Mock): MCPConnection {
     serverConfig: { type: 'streamable-http', url: 'http://localhost/mcp' },
     useSSRFProtection: false,
   });
-  conn.client = { listTools } as unknown as MCPConnection['client'];
+  conn.client = {
+    listTools,
+    getServerCapabilities: () => ({ tools: {} }),
+  } as unknown as MCPConnection['client'];
   return conn;
 }
 
@@ -295,4 +299,70 @@ describe('MCPConnection.fetchTools pagination', () => {
     expect(listTools).toHaveBeenCalledTimes(1);
     expect(mockLogger.error).toHaveBeenCalledWith(expect.stringContaining('Failed to fetch tools'));
   });
+
+  it('rejects strict discovery when the first tool exceeds the size budget', async () => {
+    mcpConfig.TOOLS_LIST_MAX_BYTES = 1;
+    const listTools = jest.fn().mockResolvedValue({ tools: [makeTool('too-large')] });
+
+    await expect(createConnectionWithListTools(listTools).fetchTools(true)).rejects.toBeInstanceOf(
+      MCPToolDiscoveryIncompleteError,
+    );
+  });
+
+  it('rejects strict discovery when the tool-count budget leaves another page', async () => {
+    mcpConfig.TOOLS_LIST_MAX_TOOLS = 1;
+    const listTools = jest.fn().mockResolvedValue({ tools: [makeTool('a')], nextCursor: 'c1' });
+
+    await expect(createConnectionWithListTools(listTools).fetchTools(true)).rejects.toBeInstanceOf(
+      MCPToolDiscoveryIncompleteError,
+    );
+    expect(listTools).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a complete strict listing at the tool-count limit', async () => {
+    mcpConfig.TOOLS_LIST_MAX_TOOLS = 1;
+    const tool = makeTool('a');
+    const listTools = jest.fn().mockResolvedValue({ tools: [tool] });
+
+    await expect(createConnectionWithListTools(listTools).fetchTools(true)).resolves.toEqual([
+      tool,
+    ]);
+  });
+
+  it('rejects strict discovery at the elapsed-time budget', async () => {
+    mcpConfig.TOOLS_LIST_TIMEOUT_MS = 1;
+    const listTools = jest.fn().mockResolvedValue({ tools: [makeTool('a')], nextCursor: 'c1' });
+    const connection = createConnectionWithListTools(listTools);
+    const dateNow = jest
+      .spyOn(Date, 'now')
+      .mockReturnValueOnce(1000)
+      .mockReturnValueOnce(1000)
+      .mockReturnValueOnce(1001);
+
+    try {
+      await expect(connection.fetchTools(true)).rejects.toBeInstanceOf(
+        MCPToolDiscoveryIncompleteError,
+      );
+      expect(listTools).toHaveBeenCalledTimes(1);
+    } finally {
+      dateNow.mockRestore();
+    }
+  });
+
+  it.each(['page limit', 'repeated cursor'])(
+    'rejects strict discovery stopped by the %s',
+    async (stop) => {
+      let page = 0;
+      const listTools = jest.fn(async () => {
+        page++;
+        return {
+          tools: [makeTool('a')],
+          nextCursor: stop === 'page limit' ? `page-${page}` : 'same',
+        };
+      });
+      await expect(
+        createConnectionWithListTools(listTools).fetchTools(true),
+      ).rejects.toBeInstanceOf(MCPToolDiscoveryIncompleteError);
+    },
+  );
 });

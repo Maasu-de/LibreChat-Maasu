@@ -1,0 +1,110 @@
+import { logger } from '@librechat/data-schemas';
+import type { MCPOAuthAttempt } from 'librechat-data-provider';
+import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import type { ParsedServerConfig, ToolDiscoveryResult } from '~/mcp/types';
+import type { MCPManager } from '~/mcp/MCPManager';
+import type { RequestHandler } from 'express';
+import type { ServerRequest } from '~/types/http';
+import type { queueGovernanceMCPAudit } from './audit';
+import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from './mcp';
+import { getGovernanceMCPOAuthAttemptId } from './callback';
+import { createSafeUser } from '~/utils/env';
+import { bindGovernanceMCPOAuthBrowser } from './browser';
+
+type InitializationResult = Pick<ToolDiscoveryResult, 'oauthRequired' | 'oauthUrl'> & {
+  success: boolean;
+};
+
+interface GovernanceMCPReinitializationDependencies {
+  getRegistry: () => Pick<MCPServersRegistry, 'getServerConfig'>;
+  getManager: () => Pick<MCPManager, 'disconnectUserConnection'>;
+  reinitialize: (params: {
+    user: ReturnType<typeof createSafeUser>;
+    serverName: string;
+    serverConfig: ParsedServerConfig;
+    configServers?: undefined;
+    userMCPAuthMap?: undefined;
+  }) => Promise<InitializationResult | undefined>;
+  getFlowId: (userId: string, serverName: string) => Promise<string>;
+  queueAudit: typeof queueGovernanceMCPAudit;
+}
+
+export function createGovernanceMCPReinitialization(
+  deps: GovernanceMCPReinitializationDependencies,
+): RequestHandler<{ serverName: string }> {
+  return async (req, res) => {
+    const request = req as ServerRequest;
+    const { serverName } = req.params;
+    const user = createSafeUser(request.user);
+    if (!user.id) {
+      res.status(401).json({ error: 'User not authenticated' });
+      return;
+    }
+    try {
+      const config = await deps.getRegistry().getServerConfig(serverName, user.id);
+      if (!config?.dbId || !isGovernanceStoredRemoteMCP(config)) {
+        res.status(404).json({ error: `MCP server '${serverName}' not found in configuration` });
+        return;
+      }
+      const connectionId = config.dbId;
+      if (!isGovernanceRemoteMCP(config)) {
+        await deps.queueAudit(request, 'mcp.inspected', connectionId, 'failure');
+        res.status(400).json({ success: false, error: 'MCP routing is not allowed' });
+        return;
+      }
+      let result: InitializationResult | undefined;
+      let oauthAttempt: MCPOAuthAttempt | undefined;
+      try {
+        await deps.getManager().disconnectUserConnection(user.id, serverName);
+        result = await deps.reinitialize({
+          user,
+          serverName,
+          serverConfig: config,
+          configServers: undefined,
+          userMCPAuthMap: undefined,
+        });
+        if (result?.success && result.oauthRequired && result.oauthUrl) {
+          const authorizationUrl = new URL(result.oauthUrl);
+          if (!['http:', 'https:'].includes(authorizationUrl.protocol)) {
+            throw new Error('Invalid MCP authorization URL');
+          }
+          const id = getGovernanceMCPOAuthAttemptId(authorizationUrl.searchParams.get('state'));
+          if (!id) throw new Error('MCP OAuth attempt is missing state');
+          const flowId = await deps.getFlowId(user.id, serverName);
+          bindGovernanceMCPOAuthBrowser(req, res, flowId);
+          oauthAttempt = { flowId, id };
+        }
+      } catch (error) {
+        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        throw error;
+      }
+      if (!result) {
+        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        res.status(500).json({ error: 'Failed to reinitialize MCP server for user' });
+        return;
+      }
+      const { success, oauthRequired, oauthUrl } = result;
+      const inspected = success && !oauthRequired;
+      if (!oauthAttempt) {
+        await deps.queueAudit(
+          request,
+          'mcp.inspected',
+          config.dbId,
+          inspected ? 'success' : 'failure',
+        );
+      }
+      const inspectionMessage = inspected ? 'Connection inspected' : 'Connection inspection failed';
+      res.json({
+        success: inspected || oauthAttempt != null,
+        message: oauthAttempt ? 'OAuth authorization required' : inspectionMessage,
+        oauthUrl,
+        serverName,
+        oauthRequired,
+        ...(oauthAttempt && { oauthAttempt }),
+      });
+    } catch {
+      logger.error('[MCP Reinitialize] Unexpected error', 'MCP operation failed');
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  };
+}
