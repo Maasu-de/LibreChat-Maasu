@@ -4,6 +4,7 @@ import * as http from 'http';
 import { randomUUID, createHash } from 'crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { TokenMethods } from '@librechat/data-schemas';
 import type { Socket } from 'net';
 import type { FlowState } from '~/flow/types';
@@ -70,6 +71,8 @@ export interface OAuthTestServerOptions {
   scopesSupported?: string[];
   /** When true, /authorize and /token reject requests that omit the MCP resource parameter. */
   requireResourceParameter?: boolean;
+  beforeInitialize?: () => Promise<void>;
+  beforeListTools?: () => Promise<void>;
 }
 
 export interface OAuthTokenRequestRecord {
@@ -136,6 +139,8 @@ export async function createOAuthMCPServer(
     requiredScopes = [],
     scopesSupported = [...new Set([...tokenScopes, ...requiredScopes])],
     requireResourceParameter = false,
+    beforeInitialize,
+    beforeListTools,
   } = options;
 
   const sessions = new Map<string, StreamableHTTPServerTransport>();
@@ -478,7 +483,18 @@ export async function createOAuthMCPServer(
       mcp.tool('echo', { message: z.string() }, async (args) => ({
         content: [{ type: 'text' as const, text: `echo: ${args.message}` }],
       }));
+      if (beforeListTools) {
+        mcp.server.setRequestHandler(ListToolsRequestSchema, async () => {
+          await beforeListTools();
+          return { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] };
+        });
+      }
       await mcp.connect(transport);
+      if (beforeInitialize && req.method === 'POST') await beforeInitialize();
+      if (res.destroyed) {
+        await mcp.close();
+        return;
+      }
     }
 
     await transport.handleRequest(req, res);

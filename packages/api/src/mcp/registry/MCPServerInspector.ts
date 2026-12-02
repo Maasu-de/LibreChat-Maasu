@@ -11,6 +11,7 @@ import {
 } from '~/mcp/utils';
 import { isMCPDomainAllowed, extractMCPServerDomain } from '~/auth/domain';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
+import { isGovernancePilotEnabled } from '~/governance/mode';
 import { MCPDomainNotAllowedError } from '~/mcp/errors';
 import { detectOAuthRequirement } from '~/mcp/oauth';
 import { isEnabled } from '~/utils';
@@ -92,13 +93,15 @@ export class MCPServerInspector {
         });
       }
 
-      await Promise.allSettled([
-        this.fetchServerInstructions(),
-        this.fetchServerCapabilities(),
-        this.fetchToolFunctions(),
-      ]);
-
-      if (tempConnection) await this.connection.disconnect();
+      try {
+        await Promise.allSettled([
+          this.fetchServerInstructions(),
+          this.fetchServerCapabilities(),
+          this.fetchToolFunctions(),
+        ]);
+      } finally {
+        if (tempConnection) await this.connection.dispose();
+      }
     }
   }
 
@@ -129,6 +132,11 @@ export class MCPServerInspector {
     // Admin-provided API key means no OAuth flow is needed
     if (this.config.apiKey?.source === 'admin') {
       this.config.requiresOAuth = false;
+      return;
+    }
+
+    if (isGovernancePilotEnabled() && isUserSourced(this.config) && this.config.oauth) {
+      this.config.requiresOAuth = true;
       return;
     }
 

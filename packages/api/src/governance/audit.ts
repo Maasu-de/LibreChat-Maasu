@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
 import type { IGroup } from '@librechat/data-schemas';
+import type { MCPProviderRevocation } from 'librechat-data-provider';
 import type { ServerRequest } from '~/types/http';
 import { isGovernancePilotEnabled } from './mode';
 
@@ -12,6 +13,17 @@ export type GroupMutationAction =
   | 'group.deleted'
   | 'membership.added'
   | 'membership.removed';
+
+export type MCPAuditAction =
+  | 'mcp.created'
+  | 'mcp.updated'
+  | 'mcp.deleted'
+  | 'mcp.inspected'
+  | 'mcp.oauth.authorized'
+  | 'mcp.oauth.cancelled'
+  | 'mcp.oauth.revoked'
+  | 'mcp.oauth.disconnected_locally'
+  | 'mcp.oauth.provider_revocation';
 
 interface AuditDeliveryState {
   _id: string;
@@ -30,10 +42,14 @@ interface GroupAuditDelivery extends AuditDeliveryState {
   payload: {
     mutation_id: string;
     occurred_at: string;
-    action: GroupMutationAction;
-    outcome: 'success';
+    action: GroupMutationAction | MCPAuditAction;
+    outcome: 'success' | 'failure';
+    reason?: MCPProviderRevocation['reason'];
+    http_status?: number;
     actor: { issuer: string; user_id: string };
-    resource: { type: 'group'; id: string; affected_user_id?: string };
+    resource:
+      | { type: 'group'; id: string; affected_user_id?: string }
+      | { type: 'mcp_connection'; id: string };
   };
 }
 
@@ -60,10 +76,16 @@ function outbox(kind: AuditKind) {
   return mongoose.connection.db.collection<AuditDelivery>(`governance_${kind}_audit_outbox`);
 }
 
-function getGovernanceAuditUrl(kind: AuditKind = 'group'): string | undefined {
+const auditUrlEnv = {
+  group: 'GOVERNANCE_AUDIT_URL',
+  mcp: 'GOVERNANCE_MCP_AUDIT_URL',
+  chat_deletion: 'GOVERNANCE_CHAT_DELETION_AUDIT_URL',
+} as const;
+
+function getGovernanceAuditUrl(kind: AuditKind | 'mcp' = 'group'): string | undefined {
   const chatDeletion = kind === 'chat_deletion';
-  const groupUrl = process.env.GOVERNANCE_AUDIT_URL?.trim();
-  const explicit = chatDeletion ? process.env.GOVERNANCE_CHAT_DELETION_AUDIT_URL?.trim() : groupUrl;
+  const explicit = process.env[auditUrlEnv[kind]]?.trim();
+  const groupUrl = chatDeletion ? process.env.GOVERNANCE_AUDIT_URL?.trim() : undefined;
   const configured = explicit || groupUrl || process.env.GOVERNANCE_API_BASE_URL?.trim();
   if (!configured) return;
   try {
@@ -81,7 +103,7 @@ function getGovernanceAuditUrl(kind: AuditKind = 'group'): string | undefined {
     const path = url.pathname.replace(/\/+$/, '');
     const suffix = groupUrl ? /\/group-audit$/ : /\/v1$/;
     if (!suffix.test(path)) return;
-    const route = chatDeletion ? 'chat-deletion-audit' : 'group-audit';
+    const route = chatDeletion ? 'chat-deletion-audit' : `${kind}-audit`;
     url.pathname = path.replace(suffix, groupUrl ? `/${route}` : `/api/v1/internal/${route}`);
     return url.href;
   } catch {
@@ -99,6 +121,169 @@ export function isGovernanceGroupAuditConfigured(req: ServerRequest): boolean {
         req.user.openidId,
     )
   );
+}
+
+export function isGovernanceMCPAuditConfigured(req: ServerRequest): boolean {
+  return (
+    !isGovernancePilotEnabled() ||
+    Boolean(
+      getGovernanceAuditUrl('mcp') &&
+        process.env.LIBRECHAT_SERVICE_CREDENTIAL &&
+        req.user?.openidIssuer &&
+        req.user.openidId,
+    )
+  );
+}
+
+export async function queueGovernanceMCPAudit(
+  req: ServerRequest,
+  action: MCPAuditAction,
+  connectionId: string,
+  outcome: 'success' | 'failure' = 'success',
+  session?: ClientSession,
+  provider?: MCPProviderRevocation,
+): Promise<void> {
+  if (!isGovernancePilotEnabled()) return;
+  const actor = req.user;
+  if (!isGovernanceMCPAuditConfigured(req) || !actor?.openidIssuer || !actor.openidId) {
+    throw new Error('Governance MCP audit is not configured');
+  }
+  if (!/^[a-fA-F0-9]{24}$/.test(connectionId)) {
+    throw new Error('Invalid MCP connection identifier');
+  }
+  const occurredAt = new Date();
+  const id = randomUUID();
+  await outbox('group').insertOne(
+    {
+      _id: id,
+      createdAt: occurredAt,
+      status: 'pending',
+      retryCount: 0,
+      nextAttemptAt: occurredAt,
+      payload: {
+        mutation_id: id,
+        occurred_at: occurredAt.toISOString(),
+        action,
+        outcome,
+        ...(provider?.reason && { reason: provider.reason }),
+        ...(provider?.http_status && { http_status: provider.http_status }),
+        actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
+        resource: { type: 'mcp_connection', id: connectionId },
+      },
+    },
+    { session },
+  );
+}
+
+export type RecordLocalMCPDisconnect = (connectionId: string, owners: string[]) => Promise<void>;
+
+type CloseLocalMCPConnections = (owners: string[]) => Promise<void>;
+
+type GovernedMCPWrite<T> = (
+  session?: ClientSession,
+  recordLocalDisconnect?: RecordLocalMCPDisconnect,
+) => Promise<T>;
+
+export type GovernanceMCPMutation = <T>(
+  operation: GovernedMCPWrite<T>,
+  connectionId: string | ((result: T) => string),
+) => Promise<T>;
+
+/** Commit connection state and its durable audit delivery in the same transaction. */
+export async function mutateGovernanceMCP<T>(
+  req: ServerRequest,
+  action: MCPAuditAction,
+  operation: GovernedMCPWrite<T>,
+  connectionId: string | ((result: T) => string),
+  closeLocalConnections?: CloseLocalMCPConnections,
+): Promise<T> {
+  if (!isGovernancePilotEnabled()) return operation();
+  if (!isGovernanceMCPAuditConfigured(req)) {
+    throw new Error('Governance MCP audit is not configured');
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const session = await mongoose.startSession();
+    try {
+      const committed = await session.withTransaction(
+        async () => {
+          let disconnectedOwners: string[] = [];
+          const result = await operation(session, async (id, owners) => {
+            disconnectedOwners = owners;
+            await queueGovernanceMCPAudit(
+              req,
+              'mcp.oauth.disconnected_locally',
+              id,
+              'success',
+              session,
+            );
+            await queueGovernanceMCPAudit(
+              req,
+              'mcp.oauth.provider_revocation',
+              id,
+              'failure',
+              session,
+              {
+                outcome: 'failure',
+                reason: 'not_attempted',
+              },
+            );
+          });
+          const id = typeof connectionId === 'function' ? connectionId(result) : connectionId;
+          await queueGovernanceMCPAudit(req, action, id, 'success', session);
+          return { result, disconnectedOwners };
+        },
+        { writeConcern: { w: 'majority' } },
+      );
+      if (committed.disconnectedOwners.length && closeLocalConnections) {
+        try {
+          await closeLocalConnections(committed.disconnectedOwners);
+        } catch {
+          logger.warn('[Governance MCP] Committed connection cleanup could not close all sessions');
+        }
+      }
+      return committed.result;
+    } catch (error) {
+      if (
+        action !== 'mcp.created' ||
+        !(error instanceof mongoose.mongo.MongoServerError) ||
+        error.code !== 11000 ||
+        error.keyPattern?.serverName !== 1 ||
+        attempt === 4
+      )
+        throw error;
+    } finally {
+      await session.endSession();
+    }
+  }
+  throw new Error('MCP connection creation could not be completed');
+}
+
+export function createGovernanceMCPMutation(
+  req: ServerRequest,
+  action: MCPAuditAction,
+  closeLocalConnections?: CloseLocalMCPConnections,
+): GovernanceMCPMutation | undefined {
+  if (!isGovernancePilotEnabled()) return;
+  return (operation, connectionId) =>
+    mutateGovernanceMCP(req, action, operation, connectionId, closeLocalConnections);
+}
+
+/** Failed creations use an opaque attempt reference because no connection was persisted. */
+export async function recordGovernanceMCPFailure(
+  req: ServerRequest,
+  action: MCPAuditAction,
+  connectionId?: string,
+): Promise<void> {
+  if (!isGovernancePilotEnabled()) return;
+  try {
+    const reference =
+      connectionId ??
+      (action === 'mcp.created' ? new mongoose.Types.ObjectId().toHexString() : undefined);
+    if (!reference) return;
+    await queueGovernanceMCPAudit(req, action, reference, 'failure');
+  } catch {
+    logger.warn('[Governance MCP] Failed operation could not be recorded');
+  }
 }
 
 export function groupSessionArgs(session?: ClientSession): [] | [ClientSession] {
@@ -235,7 +420,8 @@ const lastQuarantineAlert: Record<AuditKind, number> = { group: 0, chat_deletion
 async function deliverPendingAudit(kind: AuditKind): Promise<void> {
   const endpoint = getGovernanceAuditUrl(kind);
   const credential = process.env.LIBRECHAT_SERVICE_CREDENTIAL;
-  if (!endpoint || !credential || mongoose.connection.readyState !== 1) return;
+  const mcpEndpoint = kind === 'group' ? getGovernanceAuditUrl('mcp') : undefined;
+  if ((!endpoint && !mcpEndpoint) || !credential || mongoose.connection.readyState !== 1) return;
   const collection = outbox(kind);
   for (let i = 0; i < 100; i++) {
     const now = new Date();
@@ -255,7 +441,10 @@ async function deliverPendingAudit(kind: AuditKind): Promise<void> {
     const filter = { _id: record._id, leaseId };
     let status: number | undefined;
     try {
-      const response = await fetch(endpoint, {
+      const destination =
+        record.payload.resource.type === 'mcp_connection' ? mcpEndpoint : endpoint;
+      if (!destination) throw new Error('Governance audit endpoint unavailable');
+      const response = await fetch(destination, {
         method: 'POST',
         redirect: kind === 'chat_deletion' ? 'manual' : 'follow',
         signal: AbortSignal.timeout(5000),

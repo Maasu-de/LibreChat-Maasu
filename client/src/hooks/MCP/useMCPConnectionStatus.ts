@@ -1,11 +1,31 @@
+import type { MCPConnectionStatusResponse } from 'librechat-data-provider';
 import { useMCPConnectionStatusQuery } from '~/data-provider/Tools/queries';
 
-export function useMCPConnectionStatus({ enabled }: { enabled?: boolean } = {}) {
-  const { data } = useMCPConnectionStatusQuery({
+function pendingOAuthInterval(data?: MCPConnectionStatusResponse): number | false {
+  const statuses = Object.values(data?.connectionStatus ?? {});
+  return statuses.some(
+    ({ requiresOAuth, connectionState }) => requiresOAuth && connectionState === 'connecting',
+  )
+    ? 5000
+    : false;
+}
+
+export function useMCPConnectionStatus({
+  enabled,
+  recoverPendingOAuth = false,
+}: { enabled?: boolean; recoverPendingOAuth?: boolean } = {}) {
+  const { data, isError, isFetching, refetch } = useMCPConnectionStatusQuery({
     enabled,
+    ...(recoverPendingOAuth && {
+      refetchOnMount: 'always',
+      refetchInterval: pendingOAuthInterval,
+    }),
   });
 
   return {
     connectionStatus: data?.connectionStatus,
+    isConnectionStatusError: isError,
+    isFetchingConnectionStatus: isFetching,
+    refetchConnectionStatus: refetch,
   };
 }

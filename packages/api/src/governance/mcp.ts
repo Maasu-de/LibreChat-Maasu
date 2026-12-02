@@ -1,0 +1,548 @@
+import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
+import { Constants, SystemRoles } from 'librechat-data-provider';
+import mongoose from 'mongoose';
+import type { MCPManager } from '~/mcp/MCPManager';
+import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import type { AllMethods } from '@librechat/data-schemas';
+import type { createMCPOAuthDisconnect } from '~/mcp/disconnect';
+import type { MCPOAuthTokens } from '~/mcp/oauth';
+import type { FlowStateManager } from '~/flow/manager';
+import type { ZodIssue } from 'zod';
+import type { ParsedServerConfig, ToolDiscoveryResult } from '~/mcp/types';
+import type { RequestHandler, Response } from 'express';
+import type { ClientSession } from 'mongoose';
+import type { ServerRequest } from '~/types/http';
+import type {
+  MCPProviderRevocation,
+  MCPOptions,
+  MCPServerUserInput,
+} from 'librechat-data-provider';
+import { isGovernancePilotEnabled } from './mode';
+import {
+  isGovernanceMCPAuditConfigured,
+  queueGovernanceMCPAudit,
+  mutateGovernanceMCP,
+  recordGovernanceMCPFailure,
+} from './audit';
+import { createSafeUser } from '~/utils/env';
+import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
+import { MCPOAuthHandler, MCPTokenStorage } from '~/mcp/oauth';
+import { validateGovernanceMCPOAuthBrowser } from './browser';
+import { PENDING_STALE_MS } from '~/flow/manager';
+import { getBasePath } from '~/utils/path';
+import {
+  getGovernanceMCPOAuthGeneration,
+  claimGovernanceMCPOAuthGeneration,
+  advanceGovernanceMCPOAuthGeneration,
+} from './oauth';
+
+import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '~/mcp/registry/binding';
+import { isOAuthServer } from '~/mcp/utils';
+import { mcpRevocationStore } from '~/mcp/revocationStore';
+
+const routingQueryParameters = new Set(['tenant', 'api-version', 'toolset']);
+
+function isNonSecretRoutingParameter(name: string): boolean {
+  if (!/^[a-z][a-z0-9_.-]*$/i.test(name)) return false;
+  const normalized = name.toLowerCase().replace(/[_.-]/g, '');
+  return (
+    !/auth|token|secret|passw|credential|signature|session|cookie|apikey|bearer/.test(normalized) &&
+    !/^(key|code|sig|pw|pwd)$/.test(normalized)
+  );
+}
+
+function allowedRoutingQueryParameters(): Set<string> {
+  const allowed = new Set(routingQueryParameters);
+  for (const entry of (process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS ?? '').split(',')) {
+    const name = entry.trim();
+    if (isNonSecretRoutingParameter(name)) allowed.add(name);
+  }
+  return allowed;
+}
+
+function isGovernanceMCPUrl(
+  value: string,
+  acceptsQueryParameter?: (name: string) => boolean,
+): boolean {
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash)
+      return false;
+    if (!url.search) return true;
+    return (
+      acceptsQueryParameter != null &&
+      Array.from(url.searchParams.keys()).every(acceptsQueryParameter)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isGovernanceMCPRoutingUrl(value: string): boolean {
+  const allowed = allowedRoutingQueryParameters();
+  return isGovernanceMCPUrl(value, (name) => allowed.has(name));
+}
+
+/** The administrative surface cannot expose execution, sharing, or token retrieval. */
+export function isGovernanceMCPApi(method: string, path: string): boolean {
+  const normalized = path.replace(/\/+$/, '');
+  if (method === 'GET') {
+    return (
+      /^\/mcp\/servers(?:\/[^/]+(?:\/inspect)?)?$/.test(normalized) ||
+      /^\/mcp\/connection\/status(?:\/[^/]+)?$/.test(normalized) ||
+      /^\/mcp\/[^/]+\/oauth\/callback$/.test(normalized) ||
+      /^\/mcp\/oauth\/status\/[^/]+$/.test(normalized)
+    );
+  }
+  if (method === 'POST') {
+    return (
+      normalized === '/mcp/servers' ||
+      /^\/mcp\/[^/]+\/(reinitialize|oauth\/(callback|revoke))$/.test(normalized) ||
+      /^\/mcp\/oauth\/cancel\/[^/]+$/.test(normalized)
+    );
+  }
+  return ['PATCH', 'DELETE'].includes(method) && /^\/mcp\/servers\/[^/]+$/.test(normalized);
+}
+
+function isGovernanceRemoteConfig(
+  config: MCPOptions | MCPServerUserInput,
+  acceptsRoutingUrl: (value: string) => boolean,
+): config is MCPOptions {
+  const candidate = config as MCPOptions;
+  if (candidate.type !== 'streamable-http' && candidate.type !== 'http' && candidate.type !== 'sse')
+    return false;
+  if (!candidate.url) return false;
+  if (candidate.obo || candidate.apiKey?.source === 'user' || candidate.customUserVars)
+    return false;
+  if ('headers' in candidate && Object.keys(candidate.headers ?? {}).length) return false;
+  if ('oauth_headers' in candidate && Object.keys(candidate.oauth_headers ?? {}).length)
+    return false;
+  if (!acceptsRoutingUrl(candidate.url)) return false;
+  const oauth = candidate.oauth;
+  if (oauth?.redirect_uri && !isGovernanceMCPUrl(oauth.redirect_uri)) return false;
+  return [oauth?.authorization_url, oauth?.token_url, oauth?.revocation_endpoint].every(
+    (value) => !value || acceptsRoutingUrl(value),
+  );
+}
+
+export function isGovernanceRemoteMCP(
+  config: MCPOptions | MCPServerUserInput,
+): config is MCPOptions {
+  return isGovernanceRemoteConfig(config, isGovernanceMCPRoutingUrl);
+}
+
+/** Keep previously saved remote connections visible for repair and removal when routing rules change. */
+export function isGovernanceStoredRemoteMCP(
+  config: MCPOptions | MCPServerUserInput,
+): config is MCPOptions {
+  return isGovernanceRemoteConfig(config, (value) =>
+    isGovernanceMCPUrl(value, isNonSecretRoutingParameter),
+  );
+}
+
+export function preserveGovernanceMCPSecrets(
+  config: ParsedServerConfig,
+  existing?: ParsedServerConfig,
+): ParsedServerConfig {
+  if (!isGovernancePilotEnabled()) return config;
+  if (existing) {
+    requireApiKeyReentryForRebinding(existing, config);
+    config = prepareOAuthSecretReuse(existing, config);
+  }
+  return {
+    ...config,
+    ...(config.apiKey?.source === 'admin' &&
+    !config.apiKey.key &&
+    existing?.apiKey?.source === 'admin' &&
+    existing.apiKey.key
+      ? { apiKey: { ...config.apiKey, key: existing.apiKey.key } }
+      : {}),
+    ...(config.oauth && !config.oauth.client_secret && existing?.oauth?.client_secret
+      ? { oauth: { ...config.oauth, client_secret: existing.oauth.client_secret } }
+      : {}),
+  };
+}
+
+export const requireGovernanceMCPAdministrator: RequestHandler = (req, res, next) => {
+  if (!isGovernancePilotEnabled()) return next();
+  const request = req as ServerRequest;
+  if (request.user?.provider !== 'openid' || request.user.role !== SystemRoles.GOVERNANCE_ADMIN) {
+    res.status(403).json({ message: 'OIDC administrator entitlement required' });
+    return;
+  }
+  if (!isGovernanceMCPAuditConfigured(request)) {
+    res.status(503).json({ message: 'MCP administration audit is unavailable' });
+    return;
+  }
+  next();
+};
+
+export async function storeGovernanceMCPOAuth(
+  req: ServerRequest,
+  connectionId: string,
+  {
+    lockConnection,
+    ...params
+  }: Parameters<typeof MCPTokenStorage.storeTokens>[0] & {
+    lockConnection?: (session: ClientSession) => Promise<void>;
+  },
+  generation: number,
+  attemptId?: string,
+): Promise<void> {
+  await mutateGovernanceMCP(
+    req,
+    'mcp.oauth.authorized',
+    async (session) => {
+      if (session) {
+        await lockConnection?.(session);
+        await claimGovernanceMCPOAuthGeneration(
+          params.userId,
+          connectionId,
+          generation,
+          session,
+          params.binding,
+          attemptId,
+        );
+      }
+      await MCPTokenStorage.storeTokens({
+        ...params,
+        ...(session && {
+          createToken: (token) => params.createToken(token, session),
+          updateToken: params.updateToken
+            ? (query, token) => params.updateToken!(query, token, session)
+            : undefined,
+          findToken: params.findToken
+            ? (query, options) => params.findToken!(query, { ...options, session })
+            : undefined,
+        }),
+      });
+    },
+    connectionId,
+  );
+}
+
+interface GovernanceMCPDependencies {
+  getRegistry: () => Pick<MCPServersRegistry, 'getServerConfig'>;
+  getManager: () => Pick<MCPManager, 'disconnectUserConnection'>;
+  discover: (params: {
+    user: ReturnType<typeof createSafeUser>;
+    serverName: string;
+    serverConfig: ParsedServerConfig;
+  }) => Promise<ToolDiscoveryResult>;
+  revoke: ReturnType<typeof createMCPOAuthDisconnect>;
+}
+
+export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
+  inspect: RequestHandler<{ serverName: string }>;
+  revoke: RequestHandler<{ serverName: string }>;
+} {
+  const inspect: RequestHandler<{ serverName: string }> = async (req, res) => {
+    const request = req as ServerRequest;
+    const { serverName } = req.params;
+    let config: ParsedServerConfig | undefined;
+    res.set('Cache-Control', 'no-store');
+    try {
+      config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
+      if (!config?.dbId || !isGovernanceStoredRemoteMCP(config)) {
+        res.status(404).json({ message: 'MCP connection not found' });
+        return;
+      }
+      const connectionId = config.dbId;
+      if (!isGovernanceRemoteMCP(config)) {
+        await recordGovernanceMCPFailure(request, 'mcp.inspected', connectionId);
+        res.status(400).json({ success: false, tools: [], message: 'MCP routing is not allowed' });
+        return;
+      }
+      const result = await deps.discover({
+        user: createSafeUser(request.user),
+        serverName,
+        serverConfig: config,
+      });
+      const tools = result.oauthRequired ? null : result.tools;
+      const success = tools != null;
+      await queueGovernanceMCPAudit(
+        request,
+        'mcp.inspected',
+        config.dbId,
+        success ? 'success' : 'failure',
+      );
+      res.json({
+        success,
+        ...(result.oauthRequired && isOAuthServer(config) && { oauthRequired: true }),
+        tools: (tools ?? []).map(({ name, description, inputSchema }) => ({
+          name,
+          description,
+          inputSchema,
+        })),
+      });
+    } catch (error) {
+      await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
+      if (error instanceof MCPToolDiscoveryIncompleteError) {
+        res.json({ success: false, incomplete: true, tools: [] });
+        return;
+      }
+      res
+        .status(500)
+        .json({ success: false, tools: [], message: 'MCP connection inspection failed' });
+    }
+  };
+  const revoke: RequestHandler<{ serverName: string }> = async (req, res) => {
+    const request = req as ServerRequest;
+    const { serverName } = req.params;
+    const discardPending =
+      isGovernancePilotEnabled() && req.body?.discardPendingProviderRevocation === true;
+    const retryPending =
+      isGovernancePilotEnabled() && req.body?.retryPendingProviderRevocation === true;
+    if (discardPending && retryPending) {
+      res.status(400).json({ message: 'Choose either retry or discard for pending revocation' });
+      return;
+    }
+    let config: ParsedServerConfig | undefined;
+    let revocationCommitted = false;
+    let provider: MCPProviderRevocation = { outcome: 'failure', reason: 'not_attempted' };
+    try {
+      config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
+      if (!config?.dbId || !request.user?.id) {
+        res.status(404).json({ message: 'MCP connection not found' });
+        return;
+      }
+      const userId = request.user.id;
+      const connectionId = config.dbId;
+      if (discardPending) {
+        // Drop only this administrator's retry credentials. Do not read the
+        // tokens, contact the provider, or change any active authorization.
+        const session = await mongoose.startSession();
+        let discarded: boolean;
+        try {
+          discarded = await session.withTransaction(
+            async () => {
+              if (!(await mcpRevocationStore(userId, connectionId).discardPending(session))) {
+                return false;
+              }
+              await queueGovernanceMCPAudit(
+                request,
+                'mcp.oauth.provider_revocation',
+                connectionId,
+                'failure',
+                session,
+                provider,
+              );
+              return true;
+            },
+            { writeConcern: { w: 'majority' } },
+          );
+        } finally {
+          await session.endSession();
+        }
+        if (!discarded) {
+          res.status(409).json({ message: 'No pending provider revocation for this account' });
+          return;
+        }
+        res.json({
+          success: false,
+          provider_revocation: provider,
+          provider_retry_discarded: true,
+        });
+        return;
+      }
+      if (isGovernancePilotEnabled()) {
+        const recordProviderOutcome = async (
+          outcome: MCPProviderRevocation,
+          session?: ClientSession,
+        ) => {
+          provider = outcome;
+          await queueGovernanceMCPAudit(
+            request,
+            'mcp.oauth.provider_revocation',
+            connectionId,
+            outcome.outcome,
+            session,
+            outcome,
+          );
+        };
+        if (retryPending) {
+          const result = await deps.revoke(
+            userId,
+            `${Constants.mcp_prefix}${serverName}`,
+            undefined,
+            undefined,
+            recordProviderOutcome,
+            connectionId,
+          );
+          if (!result) {
+            res.status(409).json({ message: 'No pending provider revocation for this account' });
+            return;
+          }
+          res.json({ success: result.outcome === 'success', provider_revocation: result });
+          return;
+        }
+
+        await getGovernanceMCPOAuthGeneration(userId, connectionId);
+        provider =
+          (await deps.revoke(
+            userId,
+            `${Constants.mcp_prefix}${serverName}`,
+            undefined,
+            async (operation) => {
+              await mutateGovernanceMCP(
+                request,
+                'mcp.oauth.disconnected_locally',
+                async (session) => {
+                  if (!session) throw new Error('MCP OAuth revocation requires a transaction');
+                  await advanceGovernanceMCPOAuthGeneration(userId, connectionId, session);
+                  await deps.getManager().disconnectUserConnection(userId, serverName);
+                  await operation(session);
+                },
+                connectionId,
+              );
+              revocationCommitted = true;
+            },
+            recordProviderOutcome,
+          )) ?? provider;
+      } else {
+        await deps.revoke(userId, `${Constants.mcp_prefix}${serverName}`, request.config);
+        await deps.getManager().disconnectUserConnection(userId, serverName);
+      }
+      res.json({
+        success: !isGovernancePilotEnabled() || provider.outcome === 'success',
+        ...(isGovernancePilotEnabled()
+          ? {
+              local_disconnection: { outcome: 'success' },
+              provider_revocation: provider,
+            }
+          : {}),
+      });
+    } catch {
+      if (discardPending || retryPending) {
+        await recordGovernanceMCPFailure(request, 'mcp.oauth.provider_revocation', config?.dbId);
+        res.status(503).json({
+          message: retryPending
+            ? 'Could not retry the pending provider revocation'
+            : 'Could not discard the pending provider revocation',
+        });
+        return;
+      }
+      if (revocationCommitted) {
+        logger.warn('[Governance MCP] Provider revocation cleanup remains pending');
+        res.status(503).json({
+          success: false,
+          local_disconnection: { outcome: 'success' },
+          provider_revocation: provider,
+          message: 'Provider revocation audit could not be recorded',
+        });
+        return;
+      }
+      await recordGovernanceMCPFailure(request, 'mcp.oauth.disconnected_locally', config?.dbId);
+      res.status(500).json({
+        message: 'MCP OAuth revocation failed',
+        ...(isGovernancePilotEnabled()
+          ? {
+              success: false,
+              local_disconnection: { outcome: 'failure' },
+              provider_revocation: provider,
+            }
+          : {}),
+      });
+    }
+  };
+  return { inspect, revoke };
+}
+
+interface GovernanceMCPOAuthFailureDependencies {
+  getFlowManager: () => FlowStateManager<MCPOAuthTokens | null>;
+  findUser: AllMethods['findUser'];
+  getServerConfig: MCPServersRegistry['getServerConfig'];
+}
+
+/** Only a browser-bound, pending administrator flow may produce a failed authorization event. */
+export function createGovernanceMCPOAuthFailureHandler(
+  deps: GovernanceMCPOAuthFailureDependencies,
+): RequestHandler<{ serverName: string }> {
+  return async (req, res) => {
+    const redirect = `${getBasePath()}/oauth/error?error=`;
+    const { state, error } = req.body ?? {};
+    const { serverName } = req.params;
+    try {
+      if (typeof state !== 'string' || !state || typeof error !== 'string' || !error) {
+        res.redirect(`${redirect}authorization_failed`);
+        return;
+      }
+      const manager = deps.getFlowManager();
+      const flowId = await MCPOAuthHandler.resolveStateToFlowId(state, manager);
+      const parsed = flowId ? MCPOAuthHandler.parseFlowId(flowId) : null;
+      if (!flowId || !parsed || parsed.userId === 'system' || parsed.serverName !== serverName) {
+        res.redirect(`${redirect}authorization_failed`);
+        return;
+      }
+      const flow = await manager.getFlowState(flowId, 'mcp_oauth');
+      const age = flow ? Date.now() - flow.createdAt : Infinity;
+      const tenantId = getTenantId();
+      if (
+        !flow ||
+        flow.type !== 'mcp_oauth' ||
+        flow.status !== 'PENDING' ||
+        !Number.isFinite(age) ||
+        age < 0 ||
+        age >= PENDING_STALE_MS ||
+        flow.metadata.state !== state ||
+        flow.metadata.userId !== parsed.userId ||
+        flow.metadata.serverName !== serverName ||
+        flow.metadata.tenantId !== parsed.tenantId ||
+        (tenantId && tenantId !== parsed.tenantId)
+      ) {
+        res.redirect(`${redirect}authorization_failed`);
+        return;
+      }
+      if (
+        (req as ServerRequest).user?.id !== parsed.userId ||
+        !validateGovernanceMCPOAuthBrowser(req, res, flowId)
+      ) {
+        res.redirect(`${redirect}authorization_failed`);
+        return;
+      }
+      const fail = async () => {
+        const actor = await deps.findUser({ _id: parsed.userId });
+        const connection = await deps.getServerConfig(serverName, parsed.userId);
+        if (
+          actor?.provider !== 'openid' ||
+          actor.role !== SystemRoles.GOVERNANCE_ADMIN ||
+          !connection?.dbId ||
+          !isGovernanceStoredRemoteMCP(connection)
+        )
+          return;
+        await queueGovernanceMCPAudit(
+          { user: actor } as ServerRequest,
+          'mcp.oauth.authorized',
+          connection.dbId,
+          'failure',
+        );
+        await manager.failFlow(flowId, 'mcp_oauth', 'authorization_failed');
+      };
+      if (parsed.tenantId && !tenantId)
+        await tenantStorage.run({ tenantId: parsed.tenantId }, fail);
+      else await fail();
+      res.redirect(`${redirect}authorization_failed`);
+    } catch {
+      logger.warn('[Governance MCP] Failed authorization could not be recorded');
+      res.redirect(`${redirect}callback_failed`);
+    }
+  };
+}
+
+export async function rejectGovernanceMCPUpdate(
+  req: ServerRequest,
+  res: Response,
+  error: { error?: string; message: string; errors?: ZodIssue[] },
+  connectionId?: string,
+): Promise<void> {
+  if (isGovernancePilotEnabled() && connectionId) {
+    try {
+      await queueGovernanceMCPAudit(req, 'mcp.updated', connectionId, 'failure');
+    } catch {
+      logger.warn('[Governance MCP] Rejected update could not be recorded');
+      res.status(503).json({ message: 'MCP administration audit is unavailable' });
+      return;
+    }
+  }
+  res.status(400).json(error);
+}

@@ -191,8 +191,8 @@ export function restrictGovernanceAppConfig(app: AppConfig): AppConfig {
     speech: config.speech,
     availableTools: {},
     includedTools: [],
+    // Keep the backend allowlists in app.mcpSettings for MCP administration, not chat tools.
     mcpConfig: null,
-    mcpSettings: null,
     actions: undefined,
     memory: undefined,
     ocr: undefined,

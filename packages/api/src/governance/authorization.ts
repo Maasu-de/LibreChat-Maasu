@@ -1,7 +1,12 @@
+import { createHash } from 'node:crypto';
 import { SystemCapabilities } from '@librechat/data-schemas';
+import { Permissions } from 'librechat-data-provider';
+import type { IUser, SystemCapability } from '@librechat/data-schemas';
+import type { TMcpServersPermissions } from 'librechat-data-provider';
 import type { CapabilityUser, HasCapabilityFn } from '../middleware/capabilities';
-import type { SystemCapability } from '@librechat/data-schemas';
+import type { ParsedServerConfig } from '~/mcp/types';
 import { GOVERNANCE_ADMIN_ROLE } from '../auth/administrator';
+import { isGovernancePilotEnabled } from './mode';
 
 export function governanceGroupCapabilities(): SystemCapability[] {
   return [
@@ -26,6 +31,23 @@ export function isGovernanceAdministrator(role?: string | null): boolean {
   return role === GOVERNANCE_ADMIN_ROLE;
 }
 
+/** Effective permissions for this session, never written to the stored role. */
+export function getGovernanceMCPPermissions(
+  user?: Pick<IUser, 'provider' | 'role'>,
+  roleName: string | undefined = user?.role,
+): TMcpServersPermissions | undefined {
+  if (!isGovernancePilotEnabled()) return;
+  const administrator =
+    user?.provider === 'openid' && user.role === roleName && isGovernanceAdministrator(roleName);
+  return {
+    [Permissions.USE]: administrator,
+    [Permissions.CREATE]: administrator,
+    [Permissions.SHARE]: false,
+    [Permissions.SHARE_PUBLIC]: false,
+    [Permissions.CONFIGURE_OBO]: false,
+  };
+}
+
 /** Includes only the session and lookup APIs required by the group editor. */
 export function isGovernanceGroupApi(method: string, originalUrl: string): boolean {
   let path: string;
@@ -41,4 +63,15 @@ export function isGovernanceGroupApi(method: string, originalUrl: string): boole
     return true;
   if (/^\/api\/admin\/groups(?:\/|$)/.test(path)) return true;
   return method === 'GET' && path === '/api/admin/verify';
+}
+
+/** Keep personal grants scoped to one managed connection and its authorization target. */
+export function getGovernanceMCPOAuthBinding(config?: ParsedServerConfig): string | undefined {
+  if (!isGovernancePilotEnabled() || !config?.dbId || !config.url) return;
+  const oauth = Object.entries(config.oauth ?? {}).sort(([left], [right]) =>
+    left.localeCompare(right),
+  );
+  return createHash('sha256')
+    .update(JSON.stringify([config.dbId, config.type, new URL(config.url).href, oauth]))
+    .digest('hex');
 }

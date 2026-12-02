@@ -9,19 +9,15 @@ const mockGetFlowStateManager = jest.fn();
 const mockGetMCPServersRegistry = jest.fn();
 
 jest.mock('@librechat/data-schemas', () => ({
+  ...jest.requireActual('@librechat/data-schemas'),
   logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn() },
   getTenantId: jest.fn(),
   webSearchKeys: [],
 }));
 
-jest.mock('librechat-data-provider', () => ({
-  Tools: {},
-  CacheKeys: { FLOWS: 'flows' },
-  Constants: { mcp_delimiter: '_mcp_', mcp_prefix: 'mcp_' },
-  FileSources: {},
-}));
-
 jest.mock('@librechat/api', () => ({
+  createMCPOAuthDisconnect: jest.requireActual('@librechat/api').createMCPOAuthDisconnect,
+  mergeMCPRevocationFailure: jest.fn(() => ({ outcome: 'failure', reason: 'provider_error' })),
   MCPOAuthHandler: {
     generateFlowId: jest.fn((userId, serverName, tenantId) => {
       const flowId = `${userId}:${serverName}`;
@@ -38,6 +34,10 @@ jest.mock('@librechat/api', () => ({
     getTokens: jest.fn(),
     deleteUserTokens: jest.fn().mockResolvedValue(undefined),
   },
+  isGovernancePilotEnabled: () => process.env.GOVERNANCE_PILOT_ENABLED === 'true',
+  getGovernanceMCPOAuthBinding: () => undefined,
+  sanitizeMCPErrorForLogging: (error) =>
+    process.env.GOVERNANCE_PILOT_ENABLED === 'true' ? 'MCP operation failed' : error,
   normalizeHttpError: jest.fn((error) => error),
   extractWebSearchEnvVars: jest.fn((params) => params.keys),
   needsRefresh: jest.fn(),

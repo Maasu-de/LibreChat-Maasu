@@ -28,15 +28,17 @@ export default function useAppStartup({
     permissionType: PermissionTypes.MCP_SERVERS,
     permission: Permissions.USE,
   });
+  const canLoadChatMcp =
+    canUseMcp && startupConfig != null && !startupConfig.governancePilotEnabled;
 
   useSpeechSettingsInit(!!user);
   const { data: loadedServers, isLoading: serversLoading } = useMCPServersQuery({
-    enabled: canUseMcp,
+    enabled: canLoadChatMcp,
   });
 
   useMCPToolsQuery({
     enabled:
-      canUseMcp &&
+      canLoadChatMcp &&
       !serversLoading &&
       !!loadedServers &&
       Object.keys(loadedServers).length > 0 &&

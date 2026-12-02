@@ -100,6 +100,47 @@ describe('deleteUserMcpServers', () => {
     expect(aclEntries).toHaveLength(0);
   });
 
+  test('preserves governed connections with or without a creator ACL', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const [governed, governedWithoutAcl, personal] = await MCPServer.create([
+      {
+        serverName: 'governed-with-acl',
+        config: { title: 'Governed with ACL' },
+        author: userId,
+        managedByGovernance: true,
+      },
+      {
+        serverName: 'governed-without-acl',
+        config: { title: 'Governed without ACL' },
+        author: userId,
+        managedByGovernance: true,
+      },
+      {
+        serverName: 'personal',
+        config: { title: 'Personal' },
+        author: userId,
+      },
+    ]);
+    await permissionService.grantPermission({
+      principalType: PrincipalType.USER,
+      principalId: userId,
+      resourceType: ResourceType.MCPSERVER,
+      resourceId: governed._id,
+      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
+      grantedBy: userId,
+    });
+    const disconnect = jest.fn().mockResolvedValue(undefined);
+    mockGetMCPManager.mockReturnValue({ disconnectUserConnection: disconnect });
+
+    await deleteUserMcpServers(userId.toString());
+
+    expect(await MCPServer.findById(governed._id)).not.toBeNull();
+    expect(await MCPServer.findById(governedWithoutAcl._id)).not.toBeNull();
+    expect(await AclEntry.countDocuments({ resourceId: governed._id })).toBe(1);
+    expect(await MCPServer.findById(personal._id)).toBeNull();
+    expect(disconnect.mock.calls).toEqual([[userId.toString(), personal.serverName]]);
+  });
+
   test('should disconnect MCP sessions and invalidate tool cache before deletion', async () => {
     const userId = new mongoose.Types.ObjectId();
     const mockDisconnect = jest.fn().mockResolvedValue(undefined);

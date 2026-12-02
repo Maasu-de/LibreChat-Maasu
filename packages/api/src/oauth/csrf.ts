@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { isEnabled } from '~/utils/common';
+import { getBasePath } from '~/utils/path';
 
 export const OAUTH_CSRF_COOKIE = 'oauth_csrf';
 export const OAUTH_CSRF_MAX_AGE: number = 10 * 60 * 1000;
@@ -57,13 +58,18 @@ export function generateOAuthCsrfToken(flowId: string, secret?: string): string 
 }
 
 /** Sets a SameSite=Lax CSRF cookie bound to a specific OAuth flow */
-export function setOAuthCsrfCookie(res: Response, flowId: string, cookiePath: string): void {
-  res.cookie(OAUTH_CSRF_COOKIE, generateOAuthCsrfToken(flowId), {
+export function setOAuthCsrfCookie(
+  res: Response,
+  flowId: string,
+  cookiePath: string,
+  cookieName: string = OAUTH_CSRF_COOKIE,
+): void {
+  res.cookie(cookieName, generateOAuthCsrfToken(flowId), {
     httpOnly: true,
     secure: shouldUseSecureCookie(),
     sameSite: 'lax',
     maxAge: OAUTH_CSRF_MAX_AGE,
-    path: cookiePath,
+    path: `${getBasePath()}${cookiePath}`,
   });
 }
 
@@ -76,9 +82,10 @@ export function validateOAuthCsrf(
   res: Response,
   flowId: string,
   cookiePath: string,
+  cookieName: string = OAUTH_CSRF_COOKIE,
 ): boolean {
-  const cookie = (req.cookies as Record<string, string> | undefined)?.[OAUTH_CSRF_COOKIE];
-  res.clearCookie(OAUTH_CSRF_COOKIE, { path: cookiePath });
+  const cookie = (req.cookies as Record<string, string> | undefined)?.[cookieName];
+  res.clearCookie(cookieName, { path: `${getBasePath()}${cookiePath}` });
   if (!cookie) {
     return false;
   }
@@ -108,7 +115,7 @@ export function setOAuthSessionCookie(res: Response, userId: string): void {
     secure: shouldUseSecureCookie(),
     sameSite: 'lax',
     maxAge: OAUTH_SESSION_MAX_AGE,
-    path: OAUTH_SESSION_COOKIE_PATH,
+    path: `${getBasePath()}${OAUTH_SESSION_COOKIE_PATH}`,
   });
 }
 

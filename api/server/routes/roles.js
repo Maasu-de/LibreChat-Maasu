@@ -1,4 +1,5 @@
 const express = require('express');
+const { getGovernanceMCPPermissions } = require('@librechat/api');
 const { logger, SystemCapabilities } = require('@librechat/data-schemas');
 const {
   SystemRoles,
@@ -134,6 +135,14 @@ router.get('/:roleName', async (req, res) => {
       return res.status(404).send({ message: 'Role not found' });
     }
 
+    const mcpPermissions = getGovernanceMCPPermissions(req.user, roleName);
+    if (mcpPermissions) {
+      const storedRole = role.toObject?.() ?? role;
+      return res.status(200).send({
+        ...storedRole,
+        permissions: { ...storedRole.permissions, [PermissionTypes.MCP_SERVERS]: mcpPermissions },
+      });
+    }
     res.status(200).send(role);
   } catch (error) {
     logger.error('[GET /roles/:roleName] Error:', error);

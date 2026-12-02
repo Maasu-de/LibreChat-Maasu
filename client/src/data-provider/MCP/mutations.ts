@@ -1,11 +1,13 @@
 import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
 import { useMutation, useQueryClient, UseMutationResult } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
+import { saveMCPServer } from './saveError';
 
 /**
  * Hook for creating a new MCP server
  */
 export const useCreateMCPServerMutation = (options?: {
+  administration?: boolean;
   onMutate?: (variables: t.MCPServerCreateParams) => void;
   onSuccess?: (
     data: t.MCPServerDBObjectResponse,
@@ -15,8 +17,10 @@ export const useCreateMCPServerMutation = (options?: {
   onError?: (error: Error, variables: t.MCPServerCreateParams, context: unknown) => void;
 }): UseMutationResult<t.MCPServerDBObjectResponse, Error, t.MCPServerCreateParams> => {
   const queryClient = useQueryClient();
+  const save = (data: t.MCPServerCreateParams) =>
+    saveMCPServer(() => dataService.createMCPServer(data), options?.administration);
 
-  return useMutation((data: t.MCPServerCreateParams) => dataService.createMCPServer(data), {
+  return useMutation(save, {
     onMutate: (variables) => options?.onMutate?.(variables),
     onError: (error, variables, context) => options?.onError?.(error, variables, context),
     onSuccess: (newServer, variables, context) => {
@@ -47,6 +51,7 @@ export const useCreateMCPServerMutation = (options?: {
  * Hook for updating an existing MCP server
  */
 export const useUpdateMCPServerMutation = (options?: {
+  administration?: boolean;
   onMutate?: (variables: { serverName: string; data: t.MCPServerUpdateParams }) => void;
   onSuccess?: (
     data: t.MCPServerDBObjectResponse,
@@ -67,7 +72,7 @@ export const useUpdateMCPServerMutation = (options?: {
 
   return useMutation(
     ({ serverName, data }: { serverName: string; data: t.MCPServerUpdateParams }) =>
-      dataService.updateMCPServer(serverName, data),
+      saveMCPServer(() => dataService.updateMCPServer(serverName, data), options?.administration),
     {
       onMutate: (variables: { serverName: string; data: t.MCPServerUpdateParams }) =>
         options?.onMutate?.(variables),
@@ -111,34 +116,83 @@ export const useUpdateMCPServerMutation = (options?: {
 /**
  * Hook for deleting an MCP server
  */
+type MCPServerDelete = string | ({ serverName: string } & t.MCPLocalDisconnectParams);
+
+const getDeleteServerName = (variables: MCPServerDelete): string =>
+  typeof variables === 'string' ? variables : variables.serverName;
+
 export const useDeleteMCPServerMutation = (options?: {
   onMutate?: (variables: string) => void;
   onSuccess?: (_data: { success: boolean }, variables: string, context: unknown) => void;
   onError?: (error: Error, variables: string, context: unknown) => void;
-}): UseMutationResult<{ success: boolean }, Error, string> => {
+}): UseMutationResult<{ success: boolean }, Error, MCPServerDelete> => {
   const queryClient = useQueryClient();
 
-  return useMutation((serverName: string) => dataService.deleteMCPServer(serverName), {
-    onMutate: (variables) => options?.onMutate?.(variables),
-    onError: (error, variables, context) => options?.onError?.(error, variables, context),
-    onSuccess: (_data, serverName, context) => {
-      // Update list cache by removing the deleted server (immutable update)
-      const listRes = queryClient.getQueryData<t.MCPServersListResponse>([QueryKeys.mcpServers]);
-      if (listRes) {
-        const { [serverName]: _removed, ...remaining } = listRes;
-        queryClient.setQueryData<t.MCPServersListResponse>([QueryKeys.mcpServers], remaining);
-      }
+  return useMutation(
+    (variables: MCPServerDelete) => {
+      if (typeof variables === 'string') return dataService.deleteMCPServer(variables);
+      const { serverName, ...data } = variables;
+      return dataService.deleteMCPServer(serverName, data);
+    },
+    {
+      onMutate: (variables) => options?.onMutate?.(getDeleteServerName(variables)),
+      onError: (error, variables, context) =>
+        options?.onError?.(error, getDeleteServerName(variables), context),
+      onSuccess: (_data, variables, context) => {
+        const serverName = getDeleteServerName(variables);
+        // Update list cache by removing the deleted server (immutable update)
+        const listRes = queryClient.getQueryData<t.MCPServersListResponse>([QueryKeys.mcpServers]);
+        if (listRes) {
+          const { [serverName]: _removed, ...remaining } = listRes;
+          queryClient.setQueryData<t.MCPServersListResponse>([QueryKeys.mcpServers], remaining);
+        }
 
-      // Remove from specific server query cache
-      queryClient.removeQueries([QueryKeys.mcpServer, serverName]);
+        // Remove from specific server query cache
+        queryClient.removeQueries([QueryKeys.mcpServer, serverName]);
 
-      // Invalidate list query to ensure consistency
-      queryClient.invalidateQueries([QueryKeys.mcpServers]);
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
-      queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
+        // Invalidate list query to ensure consistency
+        queryClient.invalidateQueries([QueryKeys.mcpServers]);
+        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
+        queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+
+        return options?.onSuccess?.(_data, serverName, context);
+      },
+    },
+  );
+};
+
+export const useInspectMCPServerMutation = (): UseMutationResult<
+  t.MCPInspectionResponse,
+  Error,
+  string
+> => {
+  const queryClient = useQueryClient();
+  return useMutation((serverName: string) => dataService.inspectMCPServer(serverName), {
+    onSuccess: () => {
       queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-
-      return options?.onSuccess?.(_data, serverName, context);
     },
   });
+};
+
+export const useRevokeMCPAuthorizationMutation = (): UseMutationResult<
+  t.MCPRevocationResponse,
+  Error,
+  {
+    serverName: string;
+    pendingProviderRevocation?: 'retry' | 'discard';
+  }
+> => {
+  const queryClient = useQueryClient();
+  return useMutation(
+    ({ serverName, pendingProviderRevocation }) => {
+      if (pendingProviderRevocation === 'retry') {
+        return dataService.retryMCPOAuthRevocation(serverName);
+      }
+      return pendingProviderRevocation === 'discard'
+        ? dataService.revokeMCPOAuth(serverName, true)
+        : dataService.revokeMCPOAuth(serverName);
+    },
+    { onSettled: () => queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]) },
+  );
 };

@@ -19,6 +19,7 @@ const mcpServerSchema: Schema<MCPServerDocument> = new Schema<MCPServerDocument>
       required: true,
       index: true,
     },
+    managedByGovernance: Boolean,
     tenantId: {
       type: String,
       index: true,

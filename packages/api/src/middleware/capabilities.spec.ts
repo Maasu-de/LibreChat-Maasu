@@ -43,6 +43,21 @@ describe('generateCapabilityCheck', () => {
   });
 
   describe('hasCapability', () => {
+    it.each([true, false])('gates the governance MCP bypass in pilot mode %s', async (enabled) => {
+      const previous = process.env.GOVERNANCE_PILOT_ENABLED;
+      process.env.GOVERNANCE_PILOT_ENABLED = String(enabled);
+      try {
+        expect(
+          await hasCapability(
+            { id: 'governance-admin', role: 'GOVERNANCE_ADMIN' },
+            SystemCapabilities.MANAGE_MCP_SERVERS,
+          ),
+        ).toBe(enabled);
+      } finally {
+        if (previous === undefined) delete process.env.GOVERNANCE_PILOT_ENABLED;
+        else process.env.GOVERNANCE_PILOT_ENABLED = previous;
+      }
+    });
     it('returns true for a user with the capability', async () => {
       mockGetUserPrincipals.mockResolvedValue(adminPrincipals);
       mockHasCapabilityForPrincipals.mockResolvedValue(true);
