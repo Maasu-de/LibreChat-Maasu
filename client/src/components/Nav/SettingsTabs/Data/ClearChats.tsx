@@ -34,6 +34,13 @@ export const ClearChats = () => {
           clearAllConversationStorage();
           newConversation();
         },
+        onError: () => {
+          showToast({
+            message: localize('com_ui_convo_delete_error'),
+            severity: NotificationSeverity.ERROR,
+            showIcon: true,
+          });
+        },
       },
     );
   };
