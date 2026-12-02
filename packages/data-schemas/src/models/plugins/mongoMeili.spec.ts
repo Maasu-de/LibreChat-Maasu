@@ -4,6 +4,8 @@ import { MeiliSearch } from 'meilisearch';
 import { EModelEndpoint } from 'librechat-data-provider';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import type { DocumentWithMeiliIndex, SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import { createConversationMethods } from '~/methods/conversation';
+import { createMessageMethods } from '~/methods/message';
 import mongoMeili from '~/models/plugins/mongoMeili';
 import { createConversationModel } from '~/models/convo';
 import { createMessageModel } from '~/models/message';
@@ -450,6 +452,32 @@ describe('Meilisearch Mongoose plugin', () => {
     await conversationModel.deleteFromMeili([conversationId]);
     await messageModel.deleteFromMeili([messageId]);
     expect(mockDeleteDocuments.mock.calls).toEqual([[[conversationId]], [[messageId]]]);
+  });
+
+  test('bulk deletion removes ordinary and legacy conversations using their indexed keys', async () => {
+    const Conversation = createConversationModel(mongoose);
+    createMessageModel(mongoose);
+    const db = createConversationMethods(mongoose, createMessageMethods(mongoose));
+    const user = new mongoose.Types.ObjectId().toString();
+    const conversationIds = ['ordinary-chat', 'legacy|chat|id'];
+    const indexedKeys = ['ordinary-chat', 'legacy--chat--id'];
+    for (const conversationId of conversationIds) {
+      await Conversation.create({ conversationId, user, endpoint: EModelEndpoint.openAI });
+    }
+    expect(mockAddDocuments.mock.calls.map(([docs]) => docs[0].conversationId)).toEqual(
+      indexedKeys,
+    );
+
+    const result = await mongoose.connection.transaction((session) =>
+      db.deleteConvos(user, {}, session),
+    );
+
+    expect(result.deletedCount).toBe(2);
+    expect(result.conversationIds).toEqual(expect.arrayContaining(conversationIds));
+    expect(mockDeleteDocuments).not.toHaveBeenCalled();
+    await result.cleanupSearch();
+    expect(mockDeleteDocuments).toHaveBeenCalledTimes(1);
+    expect(mockDeleteDocuments).toHaveBeenCalledWith(expect.arrayContaining(indexedKeys));
   });
 
   test('sync w/ meili excludes legacy temporary conversations without isTemporary', async () => {

@@ -18,6 +18,9 @@ import { buildRetentionVisibilityFilter, legacyPermanentExpirationFilter } from 
 const COMPENSATING_DELETE_ATTEMPTS = 3;
 const MEILI_DELETE_TIMEOUT_MS = 10_000;
 
+const normalizeConversationIndexKey = (conversationId: string): string =>
+  conversationId.replace(/\|/g, '--');
+
 interface MongoMeiliOptions {
   host: string;
   apiKey: string;
@@ -453,12 +456,8 @@ const createMeiliMongooseModel = ({
         k.startsWith('$'),
       );
 
-      if (
-        object.conversationId &&
-        typeof object.conversationId === 'string' &&
-        object.conversationId.includes('|')
-      ) {
-        object.conversationId = object.conversationId.replace(/\|/g, '--');
+      if (typeof object.conversationId === 'string') {
+        object.conversationId = normalizeConversationIndexKey(object.conversationId);
       }
 
       if (object.content && Array.isArray(object.content)) {
@@ -729,7 +728,8 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
 
   if (meiliEnabled) {
     async function deleteFromMeili(ids: string[], attempts = 1): Promise<void> {
-      await processBatch(ids, syncOptions.batchSize, syncOptions.delayMs, async (batch) => {
+      const keys = primaryKey === 'conversationId' ? ids.map(normalizeConversationIndexKey) : ids;
+      await processBatch(keys, syncOptions.batchSize, syncOptions.delayMs, async (batch) => {
         for (let attempt = 1; ; attempt++) {
           try {
             const cleanupClient = new MeiliSearch({
