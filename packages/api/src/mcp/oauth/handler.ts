@@ -146,10 +146,11 @@ export class MCPOAuthHandler {
       allowedDomains,
       allowedAddresses,
     );
-    const scopes = resourceMetadata?.scopes_supported?.length
-      ? resourceMetadata.scopes_supported
-      : metadata.scopes_supported;
-    return scopes ?? (resourceMetadata || discovered ? [] : undefined);
+    const resourceScopes = resourceMetadata?.scopes_supported;
+    if (resourceScopes?.length) return resourceScopes;
+    // An empty resource list falls back to the authorization server. When that
+    // lookup did not succeed, leave the last observed scope unchanged.
+    return metadata.scopes_supported ?? (discovered ? resourceScopes : undefined);
   }
 
   /**
