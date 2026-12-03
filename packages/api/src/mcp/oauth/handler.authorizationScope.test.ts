@@ -2,6 +2,7 @@ import {
   discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
 } from '@modelcontextprotocol/sdk/client/auth.js';
+import * as hardenedFetch from './hardenedFetch';
 import { MCPOAuthHandler } from './handler';
 
 jest.mock('@modelcontextprotocol/sdk/client/auth.js', () => ({
@@ -46,16 +47,46 @@ describe('MCPOAuthHandler.discoverAuthorizationScope', () => {
     ).resolves.toEqual(['resource:read']);
   });
 
-  it('reports a confirmed empty resource list when the authorization server advertises no fallback', async () => {
-    jest.mocked(discoverOAuthProtectedResourceMetadata).mockResolvedValueOnce({
-      resource: serverUrl,
-      scopes_supported: [],
-    });
-    jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce(authorizationMetadata);
-    await expect(
-      MCPOAuthHandler.discoverAuthorizationScope(serverUrl, ['mcp.example']),
-    ).resolves.toEqual([]);
-  });
+  it.each([[[]], [undefined]])(
+    'reports no scopes when resource scopes are %j and the authorization server advertises no fallback',
+    async (scopes_supported) => {
+      jest.mocked(discoverOAuthProtectedResourceMetadata).mockResolvedValueOnce({
+        resource: serverUrl,
+        scopes_supported,
+      });
+      jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce(authorizationMetadata);
+      await expect(
+        MCPOAuthHandler.discoverAuthorizationScope(serverUrl, ['mcp.example']),
+      ).resolves.toEqual([]);
+    },
+  );
+
+  it.each([
+    [404, undefined, []],
+    [404, ['server:read'], ['server:read']],
+    [503, undefined, undefined],
+    [503, ['server:read'], undefined],
+  ])(
+    'distinguishes resource metadata HTTP %i from a confirmed absence with fallback scopes %j',
+    async (status, scopes, expected) => {
+      const sdk = jest.requireActual<typeof import('@modelcontextprotocol/sdk/client/auth.js')>(
+        '@modelcontextprotocol/sdk/client/auth.js',
+      );
+      jest
+        .mocked(discoverOAuthProtectedResourceMetadata)
+        .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata);
+      jest
+        .spyOn(hardenedFetch, 'createHardenedOAuthFetch')
+        .mockReturnValue(async () => new Response(null, { status }));
+      jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce({
+        ...authorizationMetadata,
+        scopes_supported: scopes,
+      });
+      await expect(
+        MCPOAuthHandler.discoverAuthorizationScope(serverUrl, ['mcp.example']),
+      ).resolves.toEqual(expected);
+    },
+  );
 
   it.each([[['server:read']], [[]]])(
     'uses authorization server scopes %j when the resource scopes are empty',

@@ -8,6 +8,7 @@ import type {
   MCPGovernanceToolDefinition,
   MCPOptions,
 } from 'librechat-data-provider';
+import { getForcedTokenEndpointAuthMethod } from '~/mcp/oauth/methods';
 import { isOAuthServer } from '~/mcp/utils';
 
 export interface MCPDefinitionChange {
@@ -96,7 +97,7 @@ function orderedSet<T>(values: readonly T[]): T[] {
 }
 
 const schemaMaps = new Set(['properties', 'patternProperties', '$defs', 'definitions']);
-const schemaArrays = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+const unorderedSchemaArrays = new Set(['allOf', 'anyOf', 'oneOf']);
 const nestedSchemas = new Set([
   'additionalItems',
   'additionalProperties',
@@ -105,6 +106,7 @@ const nestedSchemas = new Set([
   'if',
   'items',
   'not',
+  'prefixItems',
   'propertyNames',
   'then',
   'unevaluatedItems',
@@ -293,16 +295,43 @@ function redactSchemaLiteral(
   );
 }
 
-/** Sort only arrays with set semantics at actual schema keyword positions. */
+/** Reordering a branch must not change the target of a JSON Pointer. */
+function hasIndexedBranchReference(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasIndexedBranchReference);
+  const object = asObject(value);
+  if (!object) return false;
+  return Object.entries(object).some(([key, child]) => {
+    if (
+      (key === '$ref' || key === '$dynamicRef' || key === '$recursiveRef') &&
+      typeof child === 'string'
+    ) {
+      const fragment = child.indexOf('#');
+      if (fragment === -1) return false;
+      try {
+        return /\/(?:allOf|anyOf|oneOf)\/(?:0|[1-9]\d*)(?:\/|$)/.test(
+          decodeURIComponent(child.slice(fragment + 1)),
+        );
+      } catch {
+        return false;
+      }
+    }
+    return hasIndexedBranchReference(child);
+  });
+}
+
+/** Sort only unordered arrays at actual schema keyword positions. */
 function schemaDefinition(
   value: unknown,
   redact: (text: string) => string,
   credential = false,
   root: unknown = value,
   withinWriteOnly = false,
+  sortBranches = !hasIndexedBranchReference(value),
 ): unknown {
   if (Array.isArray(value))
-    return value.map((entry) => schemaDefinition(entry, redact, credential, root, withinWriteOnly));
+    return value.map((entry) =>
+      schemaDefinition(entry, redact, credential, root, withinWriteOnly, sortBranches),
+    );
   const schema = asObject(value);
   if (!schema) return redactData(value, redact);
   if (typeof schema.$id === 'string') root = schema;
@@ -360,14 +389,35 @@ function schemaDefinition(
                       nestedCredential || isCredentialProperty(name),
                       root,
                       nestedWriteOnly,
+                      sortBranches,
                     ),
               ]),
             ),
           ],
         ];
       }
-      if (schemaArrays.has(key) || nestedSchemas.has(key))
-        return [[key, schemaDefinition(entry, redact, nestedCredential, root, nestedWriteOnly)]];
+      if (unorderedSchemaArrays.has(key) || nestedSchemas.has(key)) {
+        const projected = schemaDefinition(
+          entry,
+          redact,
+          nestedCredential,
+          root,
+          nestedWriteOnly,
+          sortBranches,
+        );
+        if (sortBranches && unorderedSchemaArrays.has(key) && Array.isArray(projected)) {
+          // Preserve multiplicity: two identical oneOf branches are not the same as one.
+          const sorted = projected
+            .map((value) => ({ value, order: canonical(value)! }))
+            .sort((a, b) => {
+              if (a.order === b.order) return 0;
+              return a.order < b.order ? -1 : 1;
+            })
+            .map(({ value }) => value);
+          return [[key, sorted]];
+        }
+        return [[key, projected]];
+      }
       return [[redact(key), redactData(entry, redact)]];
     }),
   );
@@ -384,14 +434,14 @@ function connectionConfig(
   const oauthMode = isOAuthServer(config);
   const oauth = oauthMode ? config.oauth : undefined;
   const apiKey = config.apiKey;
+  const pinnedOAuthClient = oauth?.authorization_url && oauth.token_url && oauth.client_id;
   let authorizationScope: string[] | undefined;
   if (!apiKey && oauthMode) {
     const configuredScope = oauth?.scope?.trim();
-    const pinned = oauth?.authorization_url && oauth.token_url && oauth.client_id;
     const advertised = config.oauthMetadata?.scopes_supported;
     if (configuredScope) {
       authorizationScope = configuredScope.split(/\s+/);
-    } else if (!pinned) {
+    } else if (!pinnedOAuthClient) {
       authorizationScope = observedScope;
       if (authorizationScope === undefined && Array.isArray(advertised)) {
         authorizationScope = advertised.filter(
@@ -401,7 +451,7 @@ function connectionConfig(
     }
   }
   const url = (value?: string) => (value ? redact(new URL(value).href) : undefined);
-  const list = (values?: string[]) => values?.map(redact);
+  const list = (values?: string[]) => values && orderedSet(values.map(redact));
   // Project only configuration fields used by governance, never whole config or OAuth objects.
   return {
     endpoint: url(config.url)!,
@@ -421,6 +471,13 @@ function connectionConfig(
     ...(oauth && {
       oauth: {
         ...(oauth.client_id && { clientIdFingerprint: hash(oauth.client_id) }),
+        ...(!apiKey &&
+          pinnedOAuthClient && {
+            tokenEndpointAuthMethod: oauth.client_secret
+              ? (getForcedTokenEndpointAuthMethod(oauth.token_exchange_method) ??
+                'client_secret_basic')
+              : ('none' as const),
+          }),
         authorization_url: url(oauth.authorization_url),
         token_url: url(oauth.token_url),
         redirect_uri: url(oauth.redirect_uri),
@@ -481,8 +538,8 @@ export function projectMCPConnectionDefinition(
   if (previous && previousConfig && comparison) {
     const raw = connectionConfig(config, (value) => value, observation?.authorizationScope);
     const prior = connectionConfig(previousConfig, (value) => value);
-    // Retain the last observed scope across an unsuccessful metadata lookup or a
-    // display edit. A new OAuth binding or an observed empty list replaces it.
+    // Retain the last observed scope across an unsuccessful lookup or a display edit.
+    // If it was cleared, do not restore it from unchanged cached OAuth metadata.
     const routing = ({
       authorizationScope: _scope,
       ...fields
@@ -494,12 +551,15 @@ export function projectMCPConnectionDefinition(
       (raw.authorizationScope === undefined ||
         canonical(raw.authorizationScope) === canonical(prior.authorizationScope)) &&
       previous.authentication.mode === 'oauth' &&
-      previous.authorizationScope &&
       canonical(routing(raw)) === canonical(routing(prior))
     ) {
-      comparison.authorizationScope = definition.authorizationScope = orderedSet(
-        previous.authorizationScope.map(redact),
-      );
+      if (previous.authorizationScope) {
+        comparison.authorizationScope = definition.authorizationScope = orderedSet(
+          previous.authorizationScope.map(redact),
+        );
+      } else {
+        delete definition.authorizationScope;
+      }
     }
     const preserve = <K extends keyof MCPGovernanceConnectionDefinition>(key: K) => {
       if (

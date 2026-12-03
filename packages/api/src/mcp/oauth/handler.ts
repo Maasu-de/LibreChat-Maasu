@@ -140,17 +140,13 @@ export class MCPOAuthHandler {
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
   ): Promise<string[] | undefined> {
-    const { metadata, resourceMetadata, discovered } = await this.discoverMetadata(
-      serverUrl,
-      {},
-      allowedDomains,
-      allowedAddresses,
-    );
+    const { metadata, resourceMetadata, discovered, resourceDiscoveryComplete } =
+      await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses);
     const resourceScopes = resourceMetadata?.scopes_supported;
     if (resourceScopes?.length) return resourceScopes;
-    // An empty resource list falls back to the authorization server. When that
-    // lookup did not succeed, leave the last observed scope unchanged.
-    return metadata.scopes_supported ?? (discovered ? resourceScopes : undefined);
+    // A failed lookup is not evidence that an advertised scope was removed.
+    if (!resourceDiscoveryComplete || !discovered) return undefined;
+    return metadata.scopes_supported ?? [];
   }
 
   /**
@@ -166,6 +162,7 @@ export class MCPOAuthHandler {
     resourceMetadata?: OAuthProtectedResourceMetadata;
     authServerUrl: URL;
     discovered: boolean;
+    resourceDiscoveryComplete: boolean;
   }> {
     logger.debug(
       `[MCPOAuth] discoverMetadata called with serverUrl: ${sanitizeUrlForLogging(serverUrl)}`,
@@ -221,6 +218,8 @@ export class MCPOAuthHandler {
       }
     }
 
+    let resourceDiscoveryComplete = true;
+    let resourceStatus: number | undefined;
     try {
       logger.debug(
         `[MCPOAuth] Attempting to discover protected resource metadata from ${sanitizeUrlForLogging(serverUrl)}`,
@@ -228,9 +227,16 @@ export class MCPOAuthHandler {
       resourceMetadata = await discoverOAuthProtectedResourceMetadata(
         serverUrl,
         { resourceMetadataUrl: hintUrl },
-        fetchFn,
+        async (url, init) => {
+          resourceStatus = undefined;
+          const response = await fetchFn(url, init);
+          resourceStatus = response.status;
+          return response;
+        },
       );
     } catch (error) {
+      // The SDK throws for an absent document as well as for request failures.
+      resourceDiscoveryComplete = resourceStatus === 404;
       logger.debug('[MCPOAuth] Resource metadata discovery failed, continuing with server URL', {
         error: sanitizeMCPErrorForLogging(error),
       });
@@ -303,6 +309,7 @@ export class MCPOAuthHandler {
         resourceMetadata,
         authServerUrl,
         discovered: false,
+        resourceDiscoveryComplete,
       };
     }
 
@@ -340,6 +347,7 @@ export class MCPOAuthHandler {
       resourceMetadata,
       authServerUrl,
       discovered: true,
+      resourceDiscoveryComplete,
     };
   }
 

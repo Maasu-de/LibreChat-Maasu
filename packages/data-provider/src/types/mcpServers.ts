@@ -68,7 +68,10 @@ export interface MCPGovernanceConnectionDefinition {
   oauth?: Omit<
     NonNullable<MCPOptions['oauth']>,
     'client_id' | 'client_secret' | 'scope' | 'audience' | 'forward_audience_on_refresh'
-  > & { clientIdFingerprint?: string };
+  > & {
+    clientIdFingerprint?: string;
+    tokenEndpointAuthMethod?: 'none' | 'client_secret_basic' | 'client_secret_post';
+  };
   serverInstructions?: string | true;
 }
 

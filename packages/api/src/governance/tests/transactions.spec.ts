@@ -1557,6 +1557,54 @@ it('does not fingerprint credential rotation and display edits, but audits endpo
   expect((await read()).tools).toEqual([{ ...first.tools[0], available: false }]);
 });
 
+it('audits a public-to-confidential OAuth transition without auditing secret rotation', async () => {
+  const publicConfig = {
+    type: 'sse',
+    url: 'https://mcp.example/oauth-client',
+    title: 'Pinned OAuth client',
+    oauth: {
+      client_id: 'pinned-client',
+      authorization_url: 'https://identity.example/authorize',
+      token_url: 'https://identity.example/token',
+    },
+  };
+  const { dbId, serverName } = (
+    await request(app).post('/servers').send({ config: publicConfig }).expect(201)
+  ).body;
+  const read = async () =>
+    ((await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions)
+      .connection;
+  const setSecret = (client_secret: string) =>
+    request(app)
+      .patch(`/servers/${serverName}`)
+      .send({ config: { ...publicConfig, oauth: { ...publicConfig.oauth, client_secret } } })
+      .expect(200);
+  const changes = () =>
+    outbox()
+      .find({ 'payload.resource.id': dbId, 'payload.action': 'mcp.definition.changed' })
+      .toArray();
+
+  const before = await read();
+  expect(before.definition.oauth?.tokenEndpointAuthMethod).toBe('none');
+  await setSecret('synthetic-initial-oauth-secret');
+  const after = await read();
+  expect(after.definition.oauth?.tokenEndpointAuthMethod).toBe('client_secret_basic');
+  await setSecret('synthetic-rotated-oauth-secret');
+  expect(await read()).toEqual(after);
+  expect(await changes()).toEqual([
+    expect.objectContaining({
+      payload: expect.objectContaining({
+        definition_change: {
+          previous_fingerprint: before.fingerprint,
+          current_fingerprint: after.fingerprint,
+          changed_fields: ['oauth'],
+        },
+      }),
+    }),
+  ]);
+  expect(JSON.stringify(after)).not.toContain('synthetic-initial-oauth-secret');
+});
+
 it.each([
   ['route-marker', 'different-key'],
   ['different-key', 'route-marker'],
@@ -1898,7 +1946,24 @@ it('audits discovered scope changes and keeps the last scope when metadata was n
       },
     },
   });
-  expect((await inspect([])).definition.authorizationScope).toBeUndefined();
+  const cleared = await inspect([]);
+  expect(cleared.definition.authorizationScope).toBeUndefined();
+  expect(await inspect()).toEqual(cleared);
+  expect(
+    await outbox().findOne({
+      'payload.resource.id': dbId,
+      'payload.action': 'mcp.definition.changed',
+      'payload.definition_change.previous_fingerprint': changed.fingerprint,
+    }),
+  ).toMatchObject({
+    payload: {
+      definition_change: {
+        previous_fingerprint: changed.fingerprint,
+        current_fingerprint: cleared.fingerprint,
+        changed_fields: ['authorizationScope'],
+      },
+    },
+  });
 });
 
 it('rolls back a tool definition when its fingerprint audit cannot be written', async () => {
