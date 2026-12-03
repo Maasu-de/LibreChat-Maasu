@@ -128,7 +128,10 @@ const nestedSchemas = new Set([
   'contentSchema',
 ]);
 const schemaTypes = new Set(['null', 'boolean', 'object', 'array', 'number', 'string', 'integer']);
-const sensitiveSchemaText = new Set(['pattern', 'description', 'title', '$comment']);
+const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
+// Allow generic regex rules, not patterns that can contain literal credential text.
+const genericCredentialPattern =
+  /^(?:\(\?[:=!]|[.^$*+?()|]|\\[dDsSwW]|\[\^?(?:A-Z|a-z|0-9|\\[dDsSwW])+\]|\{\d+(?:,\d*)?\})+$/;
 const schemaValues = new Set([
   'format',
   '$schema',
@@ -443,6 +446,13 @@ function schemaDefinition(
           : [[key, key === 'examples' && Array.isArray(entry) ? entry.map(sample) : sample(entry)]];
       }
       if (key === 'const') return [[key, literal(entry)]];
+      if (sensitive && key === 'pattern') {
+        const pattern =
+          typeof entry === 'string' && genericCredentialPattern.test(entry)
+            ? redact(entry)
+            : REDACTED;
+        return [[key, pattern]];
+      }
       if (sensitive && sensitiveSchemaText.has(key)) return [[key, REDACTED]];
       if (key === 'type') {
         const type = (value: unknown) =>

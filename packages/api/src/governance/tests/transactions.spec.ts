@@ -1511,6 +1511,47 @@ it('stores current definitions, reconciles complete refreshes, and audits only f
   await request(app).get(`/definitions/${dbId}`).expect(404);
 });
 
+it('audits a change to a non-secret password validation pattern', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const inspect = async (pattern: string) => {
+    mockDiscover.mockResolvedValueOnce({
+      tools: [
+        {
+          name: 'create_account',
+          inputSchema: {
+            type: 'object',
+            properties: { password: { type: 'string', format: 'password', pattern } },
+          },
+        },
+      ],
+    });
+    const response = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    return (response.body.governance as MCPGovernanceDefinitions).tools[0];
+  };
+
+  const before = await inspect('^.{8,}$');
+  const after = await inspect('^.{12,}$');
+  expect(after.id).toBe(before.id);
+  expect(after.fingerprint).not.toBe(before.fingerprint);
+  expect(after.changedFields).toEqual(['inputSchema']);
+  expect(after.definition.inputSchema).toMatchObject({
+    properties: { password: { pattern: '^.{12,}$' } },
+  });
+  const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+  expect(saved.body.tools).toEqual([after]);
+  expect(await inspect('^.{12,}$')).toEqual(after);
+
+  const changes = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+  expect(changes).toHaveLength(1);
+  expect(changes[0].payload.definition_change).toEqual({
+    tool_id: before.id,
+    previous_fingerprint: before.fingerprint,
+    current_fingerprint: after.fingerprint,
+    changed_fields: ['inputSchema'],
+  });
+});
+
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;

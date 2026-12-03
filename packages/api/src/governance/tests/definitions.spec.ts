@@ -277,6 +277,25 @@ it('removes credential literals from input and output schemas without removing s
   });
 });
 
+it.each([
+  ['^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$', '^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$'],
+  ['^[0-9]{6}$', '^[0-9]{6}$'],
+  ['^123456$', '[redacted]'],
+  ['^[1][2][3][4][5][6]$', '[redacted]'],
+])(
+  'keeps generic credential validation rules and masks literal patterns (%s)',
+  (pattern, expected) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { password: { type: 'string', format: 'password', pattern } },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      properties: { password: { pattern: expected } },
+    });
+  },
+);
+
 it('fingerprints the same current routing on fresh creation and after credential rotation', () => {
   jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
   const initial = {
