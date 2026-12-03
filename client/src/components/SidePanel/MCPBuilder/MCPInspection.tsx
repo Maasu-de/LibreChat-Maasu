@@ -1,7 +1,7 @@
 import { ChevronDown } from 'lucide-react';
 import { Button, Spinner } from '@librechat/client';
 import type { MCPGovernanceDefinition, MCPGovernanceToolDefinition } from 'librechat-data-provider';
-import { useInspectMCPServerMutation } from '~/data-provider/MCP';
+import { useInspectMCPServerMutation, useMCPServerDefinitionsQuery } from '~/data-provider/MCP';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 
@@ -16,11 +16,14 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     ? 'com_ui_mcp_inspection_incomplete'
     : connectionFailureMessage;
 
-  const saved = inspection.data?.success === false && inspection.data.governance != null;
-  const connection = inspection.data?.governance?.connection;
+  const observed = inspection.data?.governance;
+  const { data: current } = useMCPServerDefinitionsQuery(serverName, observed != null);
+  const governance = observed && (current ?? observed);
+  const saved = inspection.data?.success === false && governance != null;
+  const connection = governance?.connection;
   const connectionChanged = Boolean(connection?.changedFields.length);
   const tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[] =
-    inspection.data?.governance?.tools ??
+    governance?.tools ??
     (inspection.data?.tools ?? []).map((definition) => ({
       id: definition.name,
       definition,

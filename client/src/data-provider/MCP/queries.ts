@@ -2,6 +2,16 @@ import { useQuery, UseQueryOptions, QueryObserverResult } from '@tanstack/react-
 import { QueryKeys, dataService } from 'librechat-data-provider';
 import type * as t from 'librechat-data-provider';
 
+export const mcpServerDefinitionsKey = (serverName: string) =>
+  ['mcpServerDefinitions', serverName] as const;
+
+export const useMCPServerDefinitionsQuery = (serverName: string, enabled: boolean) =>
+  useQuery(mcpServerDefinitionsKey(serverName), () => dataService.getMCPServerDefinitions(serverName), {
+    enabled,
+    staleTime: Infinity,
+    retry: false,
+  });
+
 /**
  * Hook for fetching all accessible MCP servers with permission metadata
  */

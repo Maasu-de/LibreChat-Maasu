@@ -1,7 +1,9 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { dataService } from 'librechat-data-provider';
+import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
+import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
 import MCPInspection from '../MCPInspection';
 
 jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
@@ -17,8 +19,9 @@ jest.mock('librechat-data-provider', () => {
   };
 });
 
-function renderInspection() {
-  const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+function renderInspection(
+  client = new QueryClient({ defaultOptions: { mutations: { retry: false } } }),
+) {
   return render(
     <QueryClientProvider client={client}>
       <MCPInspection serverName="remote" />
@@ -166,4 +169,50 @@ it('keeps the failure visible while showing the saved unavailable tools', async 
   );
   expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
   expect(dataService.getMCPServerDefinitions).toHaveBeenCalledWith('remote');
+});
+
+it('shows refreshed availability in the open panel without inspecting again', async () => {
+  const snapshot: MCPGovernanceDefinitions = {
+    connection: {
+      id: 'connection',
+      available: true,
+      changedFields: [],
+      fingerprint: 'current',
+      definition: {
+        endpoint: 'https://mcp.example/remote',
+        transport: 'sse',
+        authentication: { mode: 'none' },
+      },
+    },
+    tools: [
+      {
+        id: 'lookup',
+        available: true,
+        changedFields: [],
+        fingerprint: 'current',
+        definition: { name: 'lookup', inputSchema: { type: 'object' } },
+      },
+    ],
+  };
+  jest.mocked(dataService.inspectMCPServer).mockResolvedValueOnce({
+    success: true,
+    tools: [],
+    governance: snapshot,
+  });
+  jest.mocked(dataService.getMCPServerDefinitions).mockResolvedValueOnce({
+    ...snapshot,
+    tools: [{ ...snapshot.tools[0], available: false }],
+  });
+  const client = new QueryClient();
+  renderInspection(client);
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+  expect(await screen.findByText('lookup')).toBeInTheDocument();
+  expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
+  const inspectCalls = jest.mocked(dataService.inspectMCPServer).mock.calls.length;
+
+  await act(async () => {
+    await client.invalidateQueries(mcpServerDefinitionsKey('remote'));
+  });
+  expect(await screen.findByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+  expect(dataService.inspectMCPServer).toHaveBeenCalledTimes(inspectCalls);
 });

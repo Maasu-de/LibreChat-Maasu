@@ -134,16 +134,11 @@ export class MCPServerInspector {
     observe: (observation: MCPDefinitionObservation) => void,
   ): Promise<void> {
     this.config.capabilities = JSON.stringify(connection.client.getServerCapabilities());
+    await this.fetchServerInstructions();
     const tools = await connection.fetchTools(true);
-    const {
-      tools: safeTools,
-      governanceObservation,
-      serverInstructions,
-    } = connection.governanceInspection(tools);
-    this.config.tools = safeTools.map(({ name }) => name).join(', ');
-    this.config.toolFunctions = MCPServerInspector.toToolFunctions(this.serverName, safeTools);
-    if (isEnabled(this.config.serverInstructions))
-      this.config.serverInstructions = serverInstructions;
+    const { governanceObservation } = connection.governanceInspection(tools);
+    this.config.tools = tools.map(({ name }) => name).join(', ');
+    this.config.toolFunctions = MCPServerInspector.toToolFunctions(this.serverName, tools);
     observe(governanceObservation);
   }
 

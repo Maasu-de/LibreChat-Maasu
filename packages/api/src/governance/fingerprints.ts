@@ -8,7 +8,11 @@ import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import type { MCPDefinitionObservation } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
-import { connectionDefinition, reconcileMCPDefinitions } from './definitions';
+import {
+  connectionDefinition,
+  projectMCPConnectionDefinition,
+  reconcileMCPDefinitions,
+} from './definitions';
 import { mutateGovernanceMCP, queueGovernanceMCPAudit } from './audit';
 import { isGovernancePilotEnabled } from './mode';
 
@@ -65,18 +69,19 @@ async function persist(
   observation: MCPDefinitionObservation | undefined,
   previous: MCPGovernanceDefinitions | undefined,
   appliedSeq: number,
+  previousConfig: MCPOptions | undefined,
 ): Promise<MCPGovernanceDefinitions> {
-  const definition = connectionDefinition(
-    config,
-    observation
-      ? { instructions: observation.serverInstructions }
-      : { previous: previous?.connection.definition },
-  );
+  const { definition, comparison } = projectMCPConnectionDefinition(config, {
+    previous: previous?.connection.definition,
+    previousConfig,
+    ...(observation && { instructions: observation.serverInstructions }),
+  });
   const { definitions, changes } = reconcileMCPDefinitions(
     id,
     definition,
     observation?.tools ?? null,
     previous,
+    comparison,
   );
   await servers().updateOne(
     managedConnection(id),
@@ -124,6 +129,7 @@ export function createMCPDefinitionMutation(
           metadata.observation,
           previous ? await snapshot(previous).catch(() => undefined) : undefined,
           server.governanceInspectionSeq ?? 0,
+          previous?.config,
         );
         return result;
       },
@@ -168,7 +174,7 @@ export async function recordMCPDefinitionInspection(
         const previous = await snapshot(server, config);
         const current =
           observation && seq > (server.governanceAppliedInspectionSeq ?? 0)
-            ? await persist(req, String(server._id), config, session, observation, previous, seq)
+            ? await persist(req, String(server._id), config, session, observation, previous, seq, config)
             : previous;
         await queueGovernanceMCPAudit(
           req,

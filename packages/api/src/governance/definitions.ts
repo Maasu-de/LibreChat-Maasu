@@ -69,7 +69,7 @@ function redactStrings(secrets: readonly (string | undefined)[]): (text: string)
     .sort((a, b) => b.length - a.length)
     .map((entry) => entry.pattern)
     .join('|');
-  const matches = new RegExp(pattern, 'g');
+  const matches = new RegExp(pattern + '|\\[redacted\\]', 'g');
   return (text) => text.replace(matches, '[redacted]');
 }
 
@@ -187,9 +187,9 @@ function schemaDefinition(value: unknown, redact: (text: string) => string): unk
   );
 }
 
-export function connectionDefinition(
+function connectionConfig(
   config: MCPOptions,
-  observation?: { instructions?: string; previous?: MCPGovernanceConnectionDefinition },
+  redact: (value: string) => string,
 ): MCPGovernanceConnectionDefinition {
   if (config.type !== 'sse' && config.type !== 'streamable-http' && config.type !== 'http') {
     throw new Error('Expected a remote MCP connection');
@@ -198,11 +198,10 @@ export function connectionDefinition(
   const oauth = oauthMode ? config.oauth : undefined;
   const apiKey = config.apiKey;
   const authorizationScope = oauth?.scope?.trim().split(/\s+/).filter(Boolean);
-  const redact = redactStrings([apiKey?.key, config.oauth?.client_secret]);
   const url = (value?: string) => (value ? redact(new URL(value).href) : undefined);
   const list = (values?: string[]) => values?.map(redact);
   // Project only configuration fields used by governance, never whole config or OAuth objects.
-  const definition: MCPGovernanceConnectionDefinition = {
+  return {
     endpoint: url(config.url)!,
     transport: config.type === 'sse' ? 'sse' : 'streamable-http',
     authentication: apiKey
@@ -236,10 +235,77 @@ export function connectionDefinition(
       },
     }),
   };
+}
+
+/** Keep already-masked parts masked when the underlying configured value has not changed. */
+function preserveRedaction<T>(
+  raw: T,
+  projected: T,
+  previous: T,
+  redact: (value: string) => string,
+): T {
+  if (canonical(raw) === canonical(projected)) return previous;
+  if (typeof previous === 'string') return redact(previous) as T;
+  if (Array.isArray(previous)) return orderedSet(previous.map((value) => redact(value))) as T;
+  if (raw && projected && previous && typeof previous === 'object') {
+    return Object.fromEntries(
+      Object.entries(previous).map(([key, value]) => [
+        key,
+        preserveRedaction(raw[key as keyof T], projected[key as keyof T], value, redact),
+      ]),
+    ) as T;
+  }
+  return projected;
+}
+
+interface ConnectionObservation {
+  instructions?: string;
+  previous?: MCPGovernanceConnectionDefinition;
+  previousConfig?: MCPOptions;
+}
+
+export function projectMCPConnectionDefinition(
+  config: MCPOptions,
+  observation?: ConnectionObservation,
+): {
+  definition: MCPGovernanceConnectionDefinition;
+  comparison?: MCPGovernanceConnectionDefinition;
+} {
+  const redact = redactStrings([config.apiKey?.key, config.oauth?.client_secret]);
+  const definition = connectionConfig(config, redact);
+  const { previous, previousConfig } = observation ?? {};
+  const comparison = previous && { ...previous };
+  if (previous && previousConfig && comparison) {
+    const raw = connectionConfig(config, (value) => value);
+    const prior = connectionConfig(previousConfig, (value) => value);
+    const preserve = <K extends keyof MCPGovernanceConnectionDefinition>(key: K) => {
+      if (
+        key !== 'serverInstructions' &&
+        previous[key] !== undefined &&
+        canonical(raw[key]) === canonical(prior[key])
+      ) {
+        const safe = preserveRedaction(raw[key], definition[key], previous[key], redact);
+        // Newly masked text is not a configuration change. Retain the fingerprint
+        // unless another non-secret part of the definition actually changed.
+        comparison[key] = definition[key] = safe;
+      }
+    };
+    (Object.keys(definition) as (keyof MCPGovernanceConnectionDefinition)[]).forEach(preserve);
+  }
+
   let instructions: string | true | undefined = observation?.instructions;
-  if (observation?.previous) {
-    const { serverInstructions, ...previousConfig } = observation.previous;
-    if (canonical(previousConfig) === canonical(definition)) instructions = serverInstructions;
+  if (comparison) {
+    const { serverInstructions, ...prior } = comparison;
+    if (typeof serverInstructions === 'string') {
+      comparison.serverInstructions = redact(serverInstructions);
+    }
+    if (
+      observation &&
+      !('instructions' in observation) &&
+      canonical(prior) === canonical(definition)
+    ) {
+      instructions = comparison.serverInstructions;
+    }
   }
   const configured = config.serverInstructions;
   if (configured !== false) {
@@ -249,7 +315,14 @@ export function connectionDefinition(
       definition.serverInstructions = serverInstructions;
     }
   }
-  return definition;
+  return { definition, comparison };
+}
+
+export function connectionDefinition(
+  config: MCPOptions,
+  observation?: ConnectionObservation,
+): MCPGovernanceConnectionDefinition {
+  return projectMCPConnectionDefinition(config, observation).definition;
 }
 
 export function observeMCPDefinitions(
@@ -302,15 +375,19 @@ function current<T extends object>(
   previous: MCPGovernanceDefinition<T> | undefined,
   changes: MCPDefinitionChange[],
   tool = false,
+  comparison = previous?.definition,
 ): MCPGovernanceDefinition<T> {
   const serialized = canonical(definition)!;
   const fingerprint = createHash('sha256').update(serialized).digest('hex');
   definition = JSON.parse(serialized) as T;
   if (!previous) return { id, definition, fingerprint, available: true, changedFields: [] };
-  if (previous.fingerprint === fingerprint) return { ...previous, available: true };
-  const fields = new Set([...Object.keys(previous.definition), ...Object.keys(definition)]);
+  if (previous.fingerprint === fingerprint || canonical(comparison) === serialized) {
+    return { ...previous, definition, available: true };
+  }
+  const baseline = comparison ?? previous.definition;
+  const fields = new Set([...Object.keys(baseline), ...Object.keys(definition)]);
   const changedFields = (Array.from(fields).sort() as (keyof T)[]).filter(
-    (field) => canonical(previous.definition[field]) !== canonical(definition[field]),
+    (field) => canonical(baseline[field]) !== canonical(definition[field]),
   );
   changes.push({
     ...(tool && { tool_id: id }),
@@ -326,11 +403,12 @@ export function reconcileMCPDefinitions(
   definition: MCPGovernanceConnectionDefinition,
   discovered: readonly MCPObservedTool[] | null,
   previous?: MCPGovernanceDefinitions,
+  comparison?: MCPGovernanceConnectionDefinition,
 ): { definitions: MCPGovernanceDefinitions; changes: MCPDefinitionChange[] } {
   const changes: MCPDefinitionChange[] = [];
-  const connection = current(id, definition, previous?.connection, changes);
+  const connection = current(id, definition, previous?.connection, changes, false, comparison);
   const tools = new Map(previous?.tools.map((tool) => [tool.id, tool]));
-  if (discovered != null || changes.length) {
+  if (discovered != null) {
     for (const [id, tool] of tools) tools.set(id, { ...tool, available: false });
   }
   for (const { definition, idForConnection } of discovered ?? []) {

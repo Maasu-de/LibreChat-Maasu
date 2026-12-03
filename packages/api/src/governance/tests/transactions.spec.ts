@@ -8,6 +8,7 @@ import type { ClientSession } from 'mongoose';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 
 let mockRegistry: MCPServersRegistry;
@@ -1537,7 +1538,7 @@ it('does not fingerprint credential rotation and display edits, but audits endpo
   expect(next.connection.fingerprint).not.toBe(first.connection.fingerprint);
   expect(next.connection.changedFields).toEqual(['endpoint', 'serverInstructions']);
   expect(next.connection.definition.serverInstructions).toBeUndefined();
-  expect(next.tools).toEqual([{ ...first.tools[0], available: false }]);
+  expect(next.tools).toEqual(first.tools);
   expect(JSON.stringify(next)).not.toContain(rotated.apiKey.key);
   expect(await outbox().findOne({ 'payload.action': 'mcp.definition.changed' })).toMatchObject({
     payload: {
@@ -1549,6 +1550,36 @@ it('does not fingerprint credential rotation and display edits, but audits endpo
       },
     },
   });
+  mockDiscover.mockResolvedValueOnce({ tools: [] });
+  await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  expect((await read()).tools).toEqual([{ ...first.tools[0], available: false }]);
+});
+
+it.each([
+  ['route-marker', 'different-key'],
+  ['different-key', 'route-marker'],
+])('keeps an unchanged endpoint fingerprint through overlapping credential rotation (%s)', async (key, rotatedKey) => {
+  const url = 'https://mcp.example/search/route-marker';
+  const connectionConfig = { ...config, url, apiKey: { ...config.apiKey, key } };
+  const { dbId, serverName } = (
+    await request(app).post('/servers').send({ config: connectionConfig }).expect(201)
+  ).body;
+  const path = `/servers/${serverName}`;
+  const read = async () =>
+    (await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions;
+  const fingerprint = (await read()).connection.fingerprint;
+  await request(app)
+    .patch(path)
+    .send({ config: { ...connectionConfig, apiKey: { ...config.apiKey, key: rotatedKey } } })
+    .expect(200);
+  mockDiscover.mockResolvedValueOnce({ tools: [] });
+  await request(app).get(path + '/inspect').expect(200);
+  expect((await read()).connection).toMatchObject({
+    fingerprint,
+    changedFields: [],
+    definition: { endpoint: 'https://mcp.example/search/[redacted]' },
+  });
+  expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(0);
 });
 
 it('returns the newer definition when an older inspection finishes late and does not audit a reversal', async () => {
@@ -1605,7 +1636,14 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
   const { MCPConnection } = await import('~/mcp/connection');
   const { MCPToolDiscoveryIncompleteError } = await import('~/mcp/errors');
   jest.mocked(MCPServerInspector.inspect).mockRestore();
-  const initial = { name: 'lookup', inputSchema: { type: 'object' as const }, description: 'old' };
+  const initial = {
+    name: `lookup_${config.apiKey.key}`,
+    inputSchema: {
+      type: 'object' as const,
+      properties: { [config.apiKey.key]: { type: 'string' } },
+    },
+    description: 'old',
+  };
   const fetchTools = jest
     .fn()
     .mockResolvedValueOnce([initial])
@@ -1621,7 +1659,9 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
       jest.spyOn(connection, 'dispose').mockResolvedValue(undefined);
       return connection;
     });
-  const { serverName } = (await request(app).post('/servers').send({ config }).expect(201)).body;
+  const { dbId, serverName } = (
+    await request(app).post('/servers').send({ config }).expect(201)
+  ).body;
   const path = '/servers/' + serverName;
   const read = async () =>
     (
@@ -1632,8 +1672,22 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
     ).body;
   const first = await read();
   expect(first.tools).toEqual([
-    expect.objectContaining({ available: true, definition: expect.objectContaining(initial) }),
+    expect.objectContaining({
+      available: true,
+      definition: {
+        ...initial,
+        name: 'lookup_[redacted]',
+        inputSchema: { type: 'object', properties: { '[redacted]': { type: 'string' } } },
+      },
+    }),
   ]);
+  const stored = await schemas.runAsSystem(() => models.MCPServer.findById(dbId));
+  const savedConfig = stored?.config as ParsedServerConfig | undefined;
+  expect(savedConfig?.tools).toBe(initial.name);
+  expect(Object.values(savedConfig?.toolFunctions ?? {})[0]?.function).toMatchObject({
+    name: expect.stringContaining(initial.name),
+    parameters: initial.inputSchema,
+  });
   await request(app)
     .patch(path)
     .send({ config: { ...config, title: 'Updated display name' } })

@@ -6,6 +6,7 @@ import { PermissionBits, QueryKeys } from 'librechat-data-provider';
 import type { MCPServersListResponse } from 'librechat-data-provider';
 import { useMCPSelect } from '~/hooks';
 import { useMCPServersQuery } from '~/data-provider';
+import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
 import { MCPAdministrationContext } from '~/components/SidePanel/MCPBuilder/administration';
 import { useMCPServerManager } from '../useMCPServerManager';
 
@@ -104,6 +105,18 @@ describe('governed MCP management isolation', () => {
       'remote',
     ]);
     expect(useMCPSelect).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
+  });
+
+  it('invalidates the saved governance definitions after a successful reinitialization', async () => {
+    mockReinitialize.mockResolvedValueOnce({ success: true, oauthRequired: false });
+    const client = new QueryClient();
+    const invalidate = jest.spyOn(client, 'invalidateQueries');
+    const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(true, client) });
+
+    await act(async () => {
+      await result.current.initializeServer('remote');
+    });
+    expect(invalidate).toHaveBeenCalledWith(mcpServerDefinitionsKey('remote'));
   });
 
   it.each([true, false])(
