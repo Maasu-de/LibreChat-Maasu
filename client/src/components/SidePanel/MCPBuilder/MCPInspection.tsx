@@ -16,6 +16,7 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     ? 'com_ui_mcp_inspection_incomplete'
     : connectionFailureMessage;
 
+  const saved = inspection.data?.success === false && inspection.data.governance != null;
   const connection = inspection.data?.governance?.connection;
   const connectionChanged = Boolean(connection?.changedFields.length);
   const tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[] =
@@ -46,9 +47,10 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
       {(inspection.isError || inspection.data?.success === false) && (
         <p role="alert">{localize(failureMessage)}</p>
       )}
-      {(inspection.data?.success || connectionChanged || tools.length > 0) && (
+      {(inspection.data?.success || saved) && (
         <div role="status" className="space-y-3">
           {inspection.data?.success && <p>{localize('com_ui_mcp_inspection_success')}</p>}
+          {saved && <p>{localize('com_ui_mcp_inspection_saved')}</p>}
           {connection && connectionChanged && (
             <details className="rounded border border-border-light p-3">
               <summary className="cursor-pointer font-medium">

@@ -1,4 +1,5 @@
 import { logger, getTenantId, tenantStorage } from '@librechat/data-schemas';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { OAuthClientInformation } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { TokenMethods, TenantContext } from '@librechat/data-schemas';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -42,6 +43,7 @@ import { mcpConfig } from './mcpConfig';
 export interface ToolDiscoveryResult {
   tools: Tool[] | null;
   serverInstructions?: string;
+  governanceObservation?: MCPDefinitionObservation;
   connection: MCPConnection | null;
   oauthRequired: boolean;
   oauthUrl: string | null;

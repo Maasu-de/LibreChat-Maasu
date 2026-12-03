@@ -533,5 +533,7 @@ export const graphToken = (scopes: string) =>
 
 export const mcpInspect = (serverName: string) =>
   `${BASE_URL}/api/mcp/servers/${encodeURIComponent(serverName)}/inspect`;
+export const mcpDefinitions = (serverName: string) =>
+  `${BASE_URL}/api/mcp/servers/${encodeURIComponent(serverName)}/definitions`;
 export const mcpOAuthRevoke = (serverName: string) =>
   `${BASE_URL}/api/mcp/${encodeURIComponent(serverName)}/oauth/revoke`;

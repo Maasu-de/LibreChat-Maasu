@@ -11,6 +11,7 @@ import {
   StdioClientTransport,
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type {
   RequestInit as UndiciRequestInit,
   RequestInfo as UndiciRequestInfo,
@@ -22,7 +23,7 @@ import type { MCPOAuthTokens } from './oauth/types';
 import type * as t from './types';
 import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { runOutsideTracing } from '~/utils/tracing';
-import { redactMCPDefinition } from '~/governance/definitions';
+import { observeMCPDefinitions } from '~/governance/definitions';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
 import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
@@ -2262,18 +2263,22 @@ export class MCPConnection extends EventEmitter {
     }
   }
 
-  public governanceInspection(tools: MCPTool[]): { tools: MCPTool[]; serverInstructions?: string } {
-    const serverInstructions = this.client.getInstructions();
-    return redactMCPDefinition(
-      { tools, ...(serverInstructions != null && { serverInstructions }) },
-      [
-        this.options.apiKey?.key,
-        this.options.oauth?.client_secret,
-        this.oauthTokens?.access_token,
-        this.oauthTokens?.refresh_token,
-        this.oauthTokens?.id_token,
-      ],
+  public governanceInspection(tools: MCPTool[]): {
+    tools: MCPTool[];
+    serverInstructions?: string;
+    governanceObservation: MCPDefinitionObservation;
+  } {
+    const governanceObservation = observeMCPDefinitions(
+      tools,
+      this.options,
+      this.client.getInstructions(),
+      [this.oauthTokens?.access_token, this.oauthTokens?.refresh_token, this.oauthTokens?.id_token],
     );
+    return {
+      tools: governanceObservation.tools.map(({ definition }) => definition),
+      serverInstructions: governanceObservation.serverInstructions,
+      governanceObservation,
+    };
   }
 
   /**

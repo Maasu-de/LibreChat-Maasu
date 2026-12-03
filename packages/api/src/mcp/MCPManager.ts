@@ -201,6 +201,9 @@ export class MCPManager extends UserConnectionManager {
       return {
         tools: result.tools,
         ...(result.serverInstructions != null && { serverInstructions: result.serverInstructions }),
+        ...(result.governanceObservation && {
+          governanceObservation: result.governanceObservation,
+        }),
         oauthRequired: result.oauthRequired,
         oauthUrl: result.oauthUrl,
       };

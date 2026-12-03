@@ -65,6 +65,7 @@ describe('reinitMCPServer — customUserVars gating (issue #10969)', () => {
           user,
           serverName,
           serverConfig: { type: 'streamable-http', url: 'https://thingy.example.com/mcp' },
+          observeGovernance: true,
         });
         expect(fetchTools).toHaveBeenCalledWith(true);
         if (fails) {

@@ -9,7 +9,11 @@ jest.mock('librechat-data-provider', () => {
   const original = jest.requireActual('librechat-data-provider');
   return {
     ...original,
-    dataService: { ...original.dataService, inspectMCPServer: jest.fn() },
+    dataService: {
+      ...original.dataService,
+      inspectMCPServer: jest.fn(),
+      getMCPServerDefinitions: jest.fn().mockResolvedValue(undefined),
+    },
   };
 });
 
@@ -127,4 +131,39 @@ it('identifies changed and unavailable definitions from the governance snapshot'
     'removed',
   );
   expect(screen.getByText(/"outputSchema"/)).toHaveTextContent('result');
+});
+
+it('keeps the failure visible while showing the saved unavailable tools', async () => {
+  jest.mocked(dataService.inspectMCPServer).mockRejectedValueOnce(new Error('Remote unreachable'));
+  jest.mocked(dataService.getMCPServerDefinitions).mockResolvedValueOnce({
+    connection: {
+      id: 'connection',
+      available: true,
+      changedFields: ['endpoint'],
+      fingerprint: 'current',
+      definition: {
+        endpoint: 'https://mcp.example/remote',
+        transport: 'sse',
+        authentication: { mode: 'none' },
+      },
+    },
+    tools: [
+      {
+        id: 'previous',
+        available: false,
+        changedFields: [],
+        fingerprint: 'unchanged',
+        definition: { name: 'removed', inputSchema: { type: 'object' } },
+      },
+    ],
+  });
+  renderInspection();
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('com_ui_mcp_server_connection_failed');
+  expect(screen.getByText('com_ui_mcp_inspection_saved')).toBeInTheDocument();
+  expect(screen.getByText('com_ui_mcp_tool_unavailable').parentElement).toHaveTextContent(
+    'removed',
+  );
+  expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
+  expect(dataService.getMCPServerDefinitions).toHaveBeenCalledWith('remote');
 });

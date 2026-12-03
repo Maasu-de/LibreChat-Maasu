@@ -8,6 +8,7 @@ import {
   WebSocketOptionsSchema,
   StreamableHTTPOptionsSchema,
 } from 'librechat-data-provider';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type {
   EmbeddedResource,
   ListToolsResult,
@@ -271,6 +272,7 @@ export interface ToolDiscoveryOptions {
 export interface ToolDiscoveryResult {
   tools: Tool[] | null;
   serverInstructions?: string;
+  governanceObservation?: MCPDefinitionObservation;
   oauthRequired: boolean;
   oauthUrl: string | null;
 }

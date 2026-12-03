@@ -4,7 +4,8 @@ import { logger } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
 import type { IGroup } from '@librechat/data-schemas';
 import type { MCPProviderRevocation } from 'librechat-data-provider';
-import type { MCPDefinitionChange } from './definitions';
+import type { MCPDefinitionChange, MCPDefinitionObservation } from './definitions';
+import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import { isGovernancePilotEnabled } from './mode';
 
@@ -162,6 +163,10 @@ type GovernedMCPWrite<T> = (
 export type GovernanceMCPMutation = <T>(
   operation: GovernedMCPWrite<T>,
   connectionId: string | ((result: T) => string),
+  definitionMetadata?: (result: T) => {
+    config: ParsedServerConfig;
+    observation?: MCPDefinitionObservation;
+  },
 ) => Promise<T>;
 
 /** Commit connection state and its durable audit delivery in the same transaction. */

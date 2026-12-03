@@ -1,5 +1,10 @@
 import type { MCPOptions } from 'librechat-data-provider';
-import { connectionDefinition, reconcileMCPDefinitions } from '../definitions';
+import {
+  connectionDefinition,
+  observeMCPDefinitions,
+  reconcileMCPDefinitions,
+} from '../definitions';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 
 it('normalizes authorization scopes and excludes OAuth credentials from the connection definition', () => {
   const config = {
@@ -35,6 +40,18 @@ it('normalizes authorization scopes and excludes OAuth credentials from the conn
     changes: [],
   });
   expect(JSON.stringify(first)).not.toContain('test-client');
+  const differentRegistration = {
+    ...config,
+    oauth: { ...config.oauth, client_id: 'other-client' },
+  };
+  const rebind = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(differentRegistration),
+    null,
+    first,
+  );
+  expect(rebind.changes).toEqual([expect.objectContaining({ changed_fields: ['oauth'] })]);
+  expect(JSON.stringify(rebind)).not.toContain('other-client');
   const scoped = { ...config, oauth: { ...config.oauth, scope: 'read' } };
   const updated = reconcileMCPDefinitions('connection', connectionDefinition(scoped), null, first);
   expect(updated.definitions.connection.definition.authorizationScope).toEqual(['read']);
@@ -53,4 +70,96 @@ it('normalizes authorization scopes and excludes OAuth credentials from the conn
       first,
     ).changes[0].changed_fields,
   ).toEqual(['authentication', 'authorizationScope', 'oauth']);
+});
+
+const remote = { type: 'sse', url: 'https://mcp.example/server' } satisfies MCPOptions;
+const apiKeyConfig = (key: string): MCPOptions => ({
+  ...remote,
+  apiKey: { source: 'admin', authorization_type: 'bearer', key },
+});
+const lookup = { name: 'lookup', inputSchema: { type: 'object' as const } };
+
+it('redacts short and URL-encoded credentials without altering the definition contract', () => {
+  const key = 's+ x';
+  const config = { ...apiKeyConfig(key), url: 'https://mcp.example/s%2b+x' } as MCPOptions;
+  const observed = observeMCPDefinitions(
+    [
+      {
+        ...lookup,
+        description: 'Echoed s+ x in server text',
+        inputSchema: {
+          type: 'object',
+          properties: { 's+ x': { type: 'string', format: 'format s+ x' } },
+          required: ['s+ x'],
+        },
+        annotations: { title: 's+ x title' },
+      },
+    ],
+    config,
+    'Instructions contain s+ x',
+  );
+  const definition = connectionDefinition(config, { instructions: observed.serverInstructions });
+  const result = reconcileMCPDefinitions('connection', definition, observed.tools).definitions;
+  expect(JSON.stringify(result)).not.toMatch(/s\+ x|s%2b\+x/i);
+  expect(result.tools[0].definition.inputSchema).toMatchObject({
+    type: 'object',
+    properties: { '[redacted]': { type: 'string', format: 'format [redacted]' } },
+    required: ['[redacted]'],
+  });
+});
+
+it('keeps tool identity independent of the credential used to inspect it', () => {
+  const tool = { ...lookup, name: 'lookup_workspace' };
+  const firstConfig = apiKeyConfig('workspace');
+  const first = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(firstConfig),
+    observeMCPDefinitions([tool], firstConfig).tools,
+  ).definitions;
+  const nextConfig = apiKeyConfig('changed-key');
+  const next = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(nextConfig),
+    observeMCPDefinitions([tool], nextConfig).tools,
+    first,
+  ).definitions;
+  expect(first.tools[0].definition.name).toBe('lookup_[redacted]');
+  expect(next.tools).toEqual([expect.objectContaining({ id: first.tools[0].id, available: true })]);
+});
+
+it('canonicalizes set-like schema keywords but preserves the order of positional data', () => {
+  const tool = (required: string[], order: string[]): Tool => ({
+    ...lookup,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        required: { type: 'string', enum: required },
+        nested: { type: 'object', required },
+        positional: { items: order.map((description) => ({ description })) },
+      },
+    },
+    outputSchema: { type: 'object', required },
+  });
+  const definition = connectionDefinition(remote);
+  const initial = reconcileMCPDefinitions(
+    'connection',
+    definition,
+    observeMCPDefinitions([tool(['x', 'y'], ['a', 'b'])], remote).tools,
+  ).definitions;
+  expect(
+    reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool(['y', 'x'], ['a', 'b'])], remote).tools,
+      initial,
+    ).changes,
+  ).toEqual([]);
+  expect(
+    reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool(['y', 'x'], ['b', 'a'])], remote).tools,
+      initial,
+    ).changes,
+  ).toEqual([expect.objectContaining({ changed_fields: ['inputSchema'] })]);
 });

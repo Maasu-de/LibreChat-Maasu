@@ -168,11 +168,24 @@ export const useInspectMCPServerMutation = (): UseMutationResult<
   string
 > => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.inspectMCPServer(serverName), {
-    onSuccess: () => {
-      queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+  return useMutation(
+    async (serverName: string) => {
+      try {
+        return await dataService.inspectMCPServer(serverName);
+      } catch (error) {
+        const governance = await dataService
+          .getMCPServerDefinitions(serverName)
+          .catch(() => undefined);
+        if (!governance) throw error;
+        return { success: false, tools: [], governance };
+      }
     },
-  });
+    {
+      onSuccess: () => {
+        queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+      },
+    },
+  );
 };
 
 export const useRevokeMCPAuthorizationMutation = (): UseMutationResult<

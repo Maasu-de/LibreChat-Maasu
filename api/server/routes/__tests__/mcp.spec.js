@@ -48,7 +48,13 @@ jest.mock('@librechat/api', () => {
   return {
     ...actual,
     createGovernanceMCPHandlers: (deps) =>
-      actual.createGovernanceMCPHandlers({ ...deps, recordInspection: mockRecordMCPInspection }),
+      actual.createGovernanceMCPHandlers({
+        ...deps,
+        beginInspection: async () => 1,
+        recordInspection: mockRecordMCPInspection,
+      }),
+    createGovernanceMCPReinitialization: (deps) =>
+      actual.createGovernanceMCPReinitialization({ ...deps, beginInspection: async () => 1 }),
     requireGovernanceMCPAdministrator: jest.fn(actual.requireGovernanceMCPAdministrator),
     queueGovernanceMCPAudit: jest.fn().mockResolvedValue(undefined),
     storeGovernanceMCPOAuth: jest.fn().mockResolvedValue(undefined),
@@ -320,6 +326,7 @@ describe('MCP Routes', () => {
 
     it.each([
       ['get', '/api/mcp/servers/remote/inspect'],
+      ['get', '/api/mcp/servers/remote/definitions'],
       ['post', '/api/mcp/remote/oauth/revoke'],
     ])('checks JWT and administrator entitlement once for %s %s', async (method, path) => {
       const { requireJwtAuth } = require('~/server/middleware');

@@ -116,7 +116,7 @@ beforeAll(async () => {
     queueAudit: (await import('../audit')).queueGovernanceMCPAudit,
   });
   app.post('/servers/:serverName/reinitialize', requireGovernanceMCPAdministrator, reinitialize);
-  const { inspect, revoke } = createGovernanceMCPHandlers({
+  const { inspect, definitions, revoke } = createGovernanceMCPHandlers({
     getRegistry: () => mockRegistry,
     getManager: () => ({ disconnectUserConnection: async () => {} }),
     discover: mockDiscover,
@@ -125,6 +125,7 @@ beforeAll(async () => {
     },
   });
   app.get('/servers/:serverName/inspect', requireGovernanceMCPAdministrator, inspect);
+  app.get('/servers/:serverName/definitions', requireGovernanceMCPAdministrator, definitions);
   const { readMCPGovernanceDefinitions } = await import('../mcp');
   const { preAuthTenantMiddleware } = await import('~/middleware/preAuthTenant');
   app.get(
@@ -1548,4 +1549,134 @@ it('does not fingerprint credential rotation and display edits, but audits endpo
       },
     },
   });
+});
+
+it('returns the newer definition when an older inspection finishes late and does not audit a reversal', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const path = '/servers/' + serverName + '/inspect';
+  const tool = (description: string) => ({
+    name: 'lookup',
+    description,
+    inputSchema: { type: 'object' },
+  });
+  mockDiscover.mockResolvedValueOnce({ tools: [tool('initial')] });
+  await request(app).get(path).expect(200);
+
+  let release!: (value: { tools: ReturnType<typeof tool>[] }) => void;
+  let start!: () => void;
+  const started = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const oldObservation = new Promise<{ tools: ReturnType<typeof tool>[] }>((resolve) => {
+    release = resolve;
+  });
+  mockDiscover.mockImplementationOnce(() => {
+    start();
+    return oldObservation;
+  });
+  const slow = request(app)
+    .get(path)
+    .expect(200)
+    .then((response) => response.body);
+  await started;
+  mockReinitialize.mockResolvedValueOnce({ success: true, tools: [tool('new')] });
+  try {
+    await request(app)
+      .post('/servers/' + serverName + '/reinitialize')
+      .expect(200);
+  } finally {
+    release({ tools: [tool('old')] });
+    await slow;
+  }
+  expect((await slow).tools[0].description).toBe('new');
+  const snapshot = (
+    await request(app)
+      .get('/definitions/' + dbId)
+      .expect(200)
+  ).body;
+  expect(snapshot.tools[0].definition.description).toBe('new');
+  expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(1);
+});
+
+it('reuses a complete save-time discovery and preserves the snapshot on incomplete discovery', async () => {
+  const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
+  const { MCPConnectionFactory } = await import('~/mcp/MCPConnectionFactory');
+  const { MCPConnection } = await import('~/mcp/connection');
+  const { MCPToolDiscoveryIncompleteError } = await import('~/mcp/errors');
+  jest.mocked(MCPServerInspector.inspect).mockRestore();
+  const initial = { name: 'lookup', inputSchema: { type: 'object' as const }, description: 'old' };
+  const fetchTools = jest
+    .fn()
+    .mockResolvedValueOnce([initial])
+    .mockRejectedValueOnce(new MCPToolDiscoveryIncompleteError())
+    .mockResolvedValueOnce([{ ...initial, description: 'new' }]);
+  jest
+    .spyOn(MCPConnectionFactory, 'create')
+    .mockImplementation(async ({ serverConfig, serverName }) => {
+      const connection = new MCPConnection({ serverName, serverConfig });
+      jest.spyOn(connection, 'fetchTools').mockImplementation(fetchTools);
+      jest.spyOn(connection.client, 'getServerCapabilities').mockReturnValue({ tools: {} });
+      jest.spyOn(connection.client, 'getInstructions').mockReturnValue('Instructions');
+      jest.spyOn(connection, 'dispose').mockResolvedValue(undefined);
+      return connection;
+    });
+  const { serverName } = (await request(app).post('/servers').send({ config }).expect(201)).body;
+  const path = '/servers/' + serverName;
+  const read = async () =>
+    (
+      await request(app)
+        .get(path + '/definitions')
+        .expect(200)
+        .expect('Cache-Control', 'no-store')
+    ).body;
+  const first = await read();
+  expect(first.tools).toEqual([
+    expect.objectContaining({ available: true, definition: expect.objectContaining(initial) }),
+  ]);
+  await request(app)
+    .patch(path)
+    .send({ config: { ...config, title: 'Updated display name' } })
+    .expect(200);
+  expect(await read()).toEqual(first);
+  await request(app)
+    .patch(path)
+    .send({ config: { ...config, title: 'Other display name' } })
+    .expect(200);
+  expect((await read()).tools[0]).toMatchObject({
+    changedFields: ['description'],
+    definition: { description: 'new' },
+  });
+  expect(fetchTools.mock.calls).toEqual([[true], [true], [true]]);
+  expect(mockDiscover).not.toHaveBeenCalled();
+});
+
+it('reads saved definitions for administrators even if a live inspection fails', async () => {
+  const { serverName } = (await request(app).post('/servers').send({ config }).expect(201)).body;
+  const path = '/servers/' + serverName;
+  mockDiscover.mockResolvedValueOnce({
+    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+  });
+  await request(app)
+    .get(path + '/inspect')
+    .expect(200);
+  mockDiscover.mockResolvedValueOnce({ tools: [] });
+  await request(app)
+    .get(path + '/inspect')
+    .expect(200);
+  mockDiscover.mockRejectedValueOnce(new Error('Remote unavailable'));
+  await request(app)
+    .get(path + '/inspect')
+    .expect(500);
+  const saved = (
+    await request(app)
+      .get(path + '/definitions')
+      .expect(200)
+  ).body;
+  expect(saved.tools[0]).toMatchObject({ available: false, definition: { name: 'lookup' } });
+  expect(mockDiscover).toHaveBeenCalledTimes(3);
+  actor.role = 'USER';
+  await request(app)
+    .get(path + '/definitions')
+    .expect(403);
 });

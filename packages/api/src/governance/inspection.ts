@@ -8,8 +8,8 @@ import type { ServerRequest } from '~/types/http';
 import type { queueGovernanceMCPAudit } from './audit';
 import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from './mcp';
 import { getGovernanceMCPOAuthAttemptId } from './callback';
-import { recordMCPDefinitionInspection } from './fingerprints';
-import { toolDefinition } from './definitions';
+import { beginMCPDefinitionInspection, recordMCPDefinitionInspection } from './fingerprints';
+import { observeMCPDefinitions } from './definitions';
 import { isGovernancePilotEnabled } from './mode';
 import { createSafeUser } from '~/utils/env';
 import { bindGovernanceMCPOAuthBrowser } from './browser';
@@ -28,9 +28,11 @@ interface GovernanceMCPReinitializationDependencies {
     serverConfig: ParsedServerConfig;
     configServers?: undefined;
     userMCPAuthMap?: undefined;
+    observeGovernance: true;
   }) => Promise<InitializationResult | undefined>;
   getFlowId: (userId: string, serverName: string) => Promise<string>;
   queueAudit: typeof queueGovernanceMCPAudit;
+  beginInspection?: typeof beginMCPDefinitionInspection;
 }
 
 export function createGovernanceMCPReinitialization(
@@ -56,9 +58,13 @@ export function createGovernanceMCPReinitialization(
         res.status(400).json({ success: false, error: 'MCP routing is not allowed' });
         return;
       }
+      let sequence: number | undefined;
       let result: InitializationResult | undefined;
       let oauthAttempt: MCPOAuthAttempt | undefined;
       try {
+        if (isGovernancePilotEnabled()) {
+          sequence = await (deps.beginInspection ?? beginMCPDefinitionInspection)(config);
+        }
         await deps.getManager().disconnectUserConnection(user.id, serverName);
         result = await deps.reinitialize({
           user,
@@ -66,6 +72,7 @@ export function createGovernanceMCPReinitialization(
           serverConfig: config,
           configServers: undefined,
           userMCPAuthMap: undefined,
+          observeGovernance: true,
         });
         if (result?.success && result.oauthRequired && result.oauthUrl) {
           const authorizationUrl = new URL(result.oauthUrl);
@@ -89,12 +96,13 @@ export function createGovernanceMCPReinitialization(
       }
       const { success, oauthRequired, oauthUrl } = result;
       const inspected = success && !oauthRequired;
-      if (isGovernancePilotEnabled() && inspected && result.tools != null) {
+      if (sequence != null && inspected && result.tools != null) {
         await recordMCPDefinitionInspection(
           request,
           config,
-          result.tools.map((tool) => toolDefinition(tool, config)),
-          result.serverInstructions,
+          sequence,
+          result.governanceObservation ??
+            observeMCPDefinitions(result.tools, config, result.serverInstructions),
         );
       } else if (!oauthAttempt) {
         await deps.queueAudit(

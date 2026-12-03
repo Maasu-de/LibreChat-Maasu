@@ -11,5 +11,7 @@ export interface MCPServerDocument
   author: Types.ObjectId; // ObjectId reference in DB (vs string in API)
   managedByGovernance?: boolean;
   governanceDefinitions?: MCPGovernanceDefinitions;
+  governanceInspectionSeq?: number;
+  governanceAppliedInspectionSeq?: number;
   tenantId?: string;
 }

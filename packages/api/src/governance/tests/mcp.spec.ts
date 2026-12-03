@@ -108,6 +108,11 @@ describe('governed MCP administration boundary', () => {
     await request(app()).get('/api/mcp/servers').expect(503);
   });
 
+  it('permits only reads of saved definitions on the administration surface', () => {
+    expect(isGovernanceMCPApi('GET', '/mcp/servers/remote/definitions')).toBe(true);
+    expect(isGovernanceMCPApi('POST', '/mcp/servers/remote/definitions')).toBe(false);
+  });
+
   it('allows only the OAuth callback in the unauthenticated callback route family', () => {
     expect(isGovernanceMCPApi('GET', '/mcp/remote/oauth/callback')).toBe(true);
     expect(isGovernanceMCPApi('POST', '/mcp/remote/oauth/callback')).toBe(true);
