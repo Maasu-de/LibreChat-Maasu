@@ -35,6 +35,7 @@ type StoredConnection = Pick<
   | '_id'
   | 'config'
   | 'governanceConnectionDefinition'
+  | 'governanceConnectionFingerprintParts'
   | 'governanceInstructionComparisonTag'
   | 'updatedAt'
   | 'governanceInspectionSeq'
@@ -72,10 +73,13 @@ async function snapshot(
   session: ClientSession,
   decrypted?: ParsedServerConfig,
 ): Promise<MCPGovernanceDefinitions> {
-  return safeMCPDefinitionSnapshot({
-    connection: await connectionSnapshot(server, decrypted),
-    tools: (await storedTools(server._id, session)).map(({ tool }) => tool),
-  });
+  return safeMCPDefinitionSnapshot(
+    {
+      connection: await connectionSnapshot(server, decrypted),
+      tools: (await storedTools(server._id, session)).map(({ tool }) => tool),
+    },
+    server.governanceConnectionFingerprintParts,
+  );
 }
 
 function managedScope() {
@@ -100,6 +104,7 @@ async function persist(
   appliedSeq: number,
   previousConfig: ParsedServerConfig | undefined,
   previousInstructionTag: string | undefined,
+  previousConnectionParts: StoredConnection['governanceConnectionFingerprintParts'],
 ): Promise<MCPGovernanceDefinitions> {
   const connectionId = new mongoose.Types.ObjectId(id);
   const rows = previousConnection ? await storedTools(connectionId, session, true) : [];
@@ -115,19 +120,25 @@ async function persist(
       ),
     ),
   };
+  const unchangedConnectionFields = new Set<
+    keyof MCPGovernanceDefinitions['connection']['definition']
+  >();
   const definition = connectionDefinition(config, {
     previous: previous?.connection.definition,
     previousConfig,
     ...(observation && { instructions: observation.serverInstructions }),
     authorizationScope: observation?.authorizationScope,
+    unchangedFields: unchangedConnectionFields,
   });
-  const { definitions, changes, comparisonTags } = reconcileMCPDefinitions(
+  const { definitions, changes, comparisonTags, connectionParts } = reconcileMCPDefinitions(
     id,
     definition,
     observation?.tools ?? null,
     previous,
     {
       previousTags,
+      previousConnectionParts,
+      unchangedConnectionFields,
       config,
       instructions:
         config.serverInstructions !== false && typeof config.serverInstructions !== 'string'
@@ -141,13 +152,14 @@ async function persist(
       $set: {
         governanceConnectionDefinition: definitions.connection,
         governanceAppliedInspectionSeq: appliedSeq,
+        ...(connectionParts && { governanceConnectionFingerprintParts: connectionParts }),
         ...(comparisonTags?.serverInstructions && {
           governanceInstructionComparisonTag: comparisonTags.serverInstructions,
         }),
       },
       $unset: {
         ...(!comparisonTags?.serverInstructions && { governanceInstructionComparisonTag: 1 }),
-        governanceConnectionFingerprintParts: 1,
+        ...(!connectionParts && { governanceConnectionFingerprintParts: 1 }),
       },
     },
     { session, timestamps: false },
@@ -196,7 +208,7 @@ export function createMCPDefinitionMutation(
         const previous = previousConnectionId
           ? await servers()
               .findOne(managedConnection(previousConnectionId))
-              .select('+governanceInstructionComparisonTag')
+              .select('+governanceInstructionComparisonTag +governanceConnectionFingerprintParts')
               .session(session)
               .lean<StoredConnection>()
           : null;
@@ -221,6 +233,7 @@ export function createMCPDefinitionMutation(
           server.governanceInspectionSeq ?? 0,
           previous?.config,
           previous?.governanceInstructionComparisonTag,
+          previous?.governanceConnectionFingerprintParts,
         );
         return result;
       },
@@ -257,7 +270,7 @@ export async function recordMCPDefinitionInspection(
       async () => {
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
-          .select('+governanceInstructionComparisonTag')
+          .select('+governanceInstructionComparisonTag +governanceConnectionFingerprintParts')
           .session(session)
           .lean<StoredConnection>();
         if (!server || server.updatedAt?.getTime() !== config.updatedAt) {
@@ -276,6 +289,7 @@ export async function recordMCPDefinitionInspection(
                 seq,
                 config,
                 server.governanceInstructionComparisonTag,
+                server.governanceConnectionFingerprintParts,
               )
             : await snapshot(server, session, config);
         await queueGovernanceMCPAudit(
@@ -323,7 +337,11 @@ async function readSnapshot(
   try {
     return await session.withTransaction(
       async () => {
-        const server = await servers().findOne(filter).session(session).lean<StoredConnection>();
+        const server = await servers()
+          .findOne(filter)
+          .select('+governanceConnectionFingerprintParts')
+          .session(session)
+          .lean<StoredConnection>();
         if (server && (!isStoredRemote || isStoredRemote(server.config))) {
           return snapshot(server, session);
         }

@@ -1665,11 +1665,11 @@ it('audits a public-to-confidential OAuth transition without auditing secret rot
 });
 
 it.each([
-  ['route-marker', 'different-key', false],
-  ['different-key', 'route-marker', true],
+  ['route-marker', 'different-key'],
+  ['different-key', 'route-marker'],
 ] as const)(
-  'keeps the endpoint masked and audits only a change to the safe endpoint (%s → %s)',
-  async (key, rotatedKey, newlyMasked) => {
+  'keeps the endpoint masked without fingerprinting credential rotation (%s → %s)',
+  async (key, rotatedKey) => {
     const url = 'https://mcp.example/search/route-marker';
     const connectionConfig = { ...config, url, apiKey: { ...config.apiKey, key } };
     const { dbId, serverName } = (
@@ -1689,22 +1689,32 @@ it.each([
       .expect(200);
     const after = (await read()).connection;
     expect(after).toMatchObject({
-      changedFields: newlyMasked ? ['endpoint'] : [],
+      changedFields: [],
       definition: { endpoint: 'https://mcp.example/search/[redacted]' },
     });
-    expect(after.fingerprint === before.fingerprint).toBe(!newlyMasked);
-    const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
-    expect(events.map(({ payload }) => payload.definition_change)).toEqual(
-      newlyMasked
-        ? [
-            {
-              previous_fingerprint: before.fingerprint,
-              current_fingerprint: after.fingerprint,
-              changed_fields: ['endpoint'],
-            },
-          ]
-        : [],
-    );
+    expect(after.fingerprint).toBe(before.fingerprint);
+    const changes = () => outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+    expect(await changes()).toEqual([]);
+
+    await request(app)
+      .patch(path)
+      .send({
+        config: {
+          ...connectionConfig,
+          url: 'https://mcp.example/search/new-route',
+          apiKey: { ...config.apiKey, key: rotatedKey },
+        },
+      })
+      .expect(200);
+    const edited = (await read()).connection;
+    expect(edited.fingerprint).not.toBe(before.fingerprint);
+    expect((await changes()).map(({ payload }) => payload.definition_change)).toEqual([
+      {
+        previous_fingerprint: before.fingerprint,
+        current_fingerprint: edited.fingerprint,
+        changed_fields: ['endpoint'],
+      },
+    ]);
   },
 );
 
@@ -1759,9 +1769,9 @@ it.each([
     const rotated = await read();
     expect(rotated.connection).toMatchObject({
       definition: { serverInstructions: 'Use [redacted] records' },
-      changedFields: newlyMasked ? ['serverInstructions'] : initial.connection.changedFields,
+      changedFields: initial.connection.changedFields,
     });
-    expect(rotated.connection.fingerprint === initial.connection.fingerprint).toBe(!newlyMasked);
+    expect(rotated.connection.fingerprint).toBe(initial.connection.fingerprint);
     const toolChangedFields = ['description', 'inputSchema', 'name'];
     expect(rotated.tools[0]).toMatchObject({
       id: initial.tools[0].id,
@@ -1789,11 +1799,6 @@ it.each([
       outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
     const rotationEvents = newlyMasked
       ? [
-          {
-            changed_fields: ['serverInstructions'],
-            previous_fingerprint: initial.connection.fingerprint,
-            current_fingerprint: rotated.connection.fingerprint,
-          },
           {
             tool_id: rotated.tools[0].id,
             changed_fields: toolChangedFields,

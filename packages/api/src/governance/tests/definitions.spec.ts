@@ -75,10 +75,11 @@ it('normalizes authorization scopes and excludes OAuth credentials from the conn
 });
 
 const remote = { type: 'sse', url: 'https://mcp.example/server' } satisfies MCPOptions;
-const apiKeyConfig = (key: string): MCPOptions => ({
-  ...remote,
-  apiKey: { source: 'admin', authorization_type: 'bearer', key },
-});
+const apiKeyConfig = (key: string) =>
+  ({
+    ...remote,
+    apiKey: { source: 'admin', authorization_type: 'bearer', key },
+  }) satisfies MCPOptions;
 const lookup = { name: 'lookup', inputSchema: { type: 'object' as const } };
 
 it('treats configured OAuth capabilities as sets but fingerprints removed capabilities', () => {
@@ -173,7 +174,7 @@ it.each([
 
 it('redacts short and URL-encoded credentials without altering the definition contract', () => {
   const key = 's+ x';
-  const config = { ...apiKeyConfig(key), url: 'https://mcp.example/s%2b+x' } as MCPOptions;
+  const config = { ...apiKeyConfig(key), url: 'https://mcp.example/s%2b+x' };
   const observed = observeMCPDefinitions(
     [
       {
@@ -276,7 +277,7 @@ it('removes credential literals from input and output schemas without removing s
   });
 });
 
-it('fingerprints the same safe snapshot the same way after a rotation or first inspection', () => {
+it('keeps the connection fingerprint stable when rotation newly masks unchanged routing', () => {
   const initial = {
     ...apiKeyConfig('initial-test-key'),
     url: 'https://mcp.example/workspace',
@@ -293,16 +294,18 @@ it('fingerprints the same safe snapshot the same way after a rotation or first i
     undefined,
     { config: initial },
   );
+  const unchangedConnectionFields = new Set<keyof typeof first.definitions.connection.definition>();
   const projected = connectionDefinition(rotated, {
     previous: first.definitions.connection.definition,
     previousConfig: initial,
+    unchangedFields: unchangedConnectionFields,
   });
   const afterRotation = reconcileMCPDefinitions(
     'connection',
     projected,
     observeMCPDefinitions([tool], rotated).tools,
     first.definitions,
-    { config: rotated, previousTags: first.comparisonTags },
+    { config: rotated, previousTags: first.comparisonTags, unchangedConnectionFields },
   );
   const fresh = reconcileMCPDefinitions(
     'connection',
@@ -315,8 +318,12 @@ it('fingerprints the same safe snapshot the same way after a rotation or first i
     fresh.definitions.connection.definition,
   );
   expect(afterRotation.definitions.connection.fingerprint).toBe(
-    fresh.definitions.connection.fingerprint,
+    first.definitions.connection.fingerprint,
   );
+  expect(afterRotation.changes.filter(({ tool_id }) => !tool_id)).toEqual([]);
+  expect(
+    safeMCPDefinitionSnapshot(afterRotation.definitions, afterRotation.connectionParts),
+  ).toEqual(afterRotation.definitions);
   expect(afterRotation.definitions.tools[0].definition).toEqual(
     fresh.definitions.tools[0].definition,
   );

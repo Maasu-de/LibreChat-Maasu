@@ -4,6 +4,7 @@ import { Button, Spinner } from '@librechat/client';
 import { useQueryClient } from '@tanstack/react-query';
 import type { MCPGovernanceDefinition, MCPGovernanceToolDefinition } from 'librechat-data-provider';
 import {
+  mcpServerDefinitionsKey,
   refreshMCPServerDefinitions,
   useInspectMCPServerMutation,
   useMCPServerDefinitionsQuery,
@@ -15,6 +16,7 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
   const localize = useLocalize();
   const queryClient = useQueryClient();
   const [savedOpen, setSavedOpen] = useState(false);
+  const [readsBeforeInspection, setReadsBeforeInspection] = useState(0);
   const inspection = useInspectMCPServerMutation();
   const expanded = inspection.isSuccess || inspection.isError;
   const connectionFailureMessage = inspection.data?.oauthRequired
@@ -31,11 +33,15 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     isError: savedError,
   } = useMCPServerDefinitionsQuery(serverName, savedOpen || observed != null);
   const waitingForDefinitions = observed != null && current == null && isFetching;
-  const governance = savedOpen || observed ? (current ?? observed) : undefined;
-  const showSaved =
-    governance != null &&
-    (savedOpen || inspection.data?.success === false || (savedError && !current));
+  const successfulReads =
+    queryClient.getQueryState(mcpServerDefinitionsKey(serverName))?.dataUpdateCount ?? 0;
+  // Only a successful read made after Inspect was clicked can replace that inspection's result.
+  const governance = savedOpen
+    ? current
+    : observed && (successfulReads <= readsBeforeInspection ? observed : (current ?? observed));
+  const showSaved = governance != null && (savedOpen || inspection.data?.success === false);
   const inspect = () => {
+    setReadsBeforeInspection(successfulReads);
     setSavedOpen(false);
     inspection.mutate(serverName);
   };
