@@ -16,7 +16,9 @@ import type { MCPDefinitionObservation } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
 import {
   connectionDefinition,
+  currentMCPToolFingerprintParts,
   reconcileMCPDefinitions,
+  sameMCPDiscoveryConfig,
   safeMCPDefinitionSnapshot,
 } from './definitions';
 import { mutateGovernanceMCP, queueGovernanceMCPAudit } from './audit';
@@ -70,9 +72,22 @@ async function storedTools(
   session: ClientSession,
   includeTags = false,
 ) {
-  const query = tools().find({ connectionId: id }).sort({ position: 1 }).session(session);
-  if (includeTags) query.select('+comparisonTags +fingerprintParts');
+  const query = tools()
+    .find({ connectionId: id })
+    .select('+fingerprintParts')
+    .sort({ position: 1 })
+    .session(session);
+  if (includeTags) query.select('+comparisonTags');
   return query.lean<MCPGovernanceToolRecord[]>();
+}
+
+function savedToolParts(rows: MCPGovernanceToolRecord[]) {
+  return Object.fromEntries(
+    rows.flatMap(({ _id, fingerprintParts }) => {
+      const parts = currentMCPToolFingerprintParts(fingerprintParts);
+      return parts ? [[_id, parts] as const] : [];
+    }),
+  );
 }
 
 async function snapshot(
@@ -80,10 +95,14 @@ async function snapshot(
   session: ClientSession,
   decrypted?: ParsedServerConfig,
 ): Promise<MCPGovernanceDefinitions> {
-  return safeMCPDefinitionSnapshot({
-    connection: await connectionSnapshot(server, decrypted),
-    tools: (await storedTools(server._id, session)).map(({ tool }) => tool),
-  });
+  const rows = await storedTools(server._id, session);
+  return safeMCPDefinitionSnapshot(
+    {
+      connection: await connectionSnapshot(server, decrypted),
+      tools: rows.map(({ tool }) => tool),
+    },
+    savedToolParts(rows),
+  );
 }
 
 function managedScope() {
@@ -134,14 +153,11 @@ async function persist(
     authorizationScope: observation?.authorizationScope,
     unchangedFields: unchangedConnectionFields,
   });
-  const { definitions, changes, comparisonTags, connectionParts } = reconcileMCPDefinitions(
-    id,
-    definition,
-    observation?.tools ?? null,
-    previous,
-    {
+  const { definitions, changes, comparisonTags, connectionParts, toolParts } =
+    reconcileMCPDefinitions(id, definition, observation?.tools ?? null, previous, {
       previousTags,
       previousConnectionParts,
+      previousToolParts: savedToolParts(rows),
       unchangedConnectionFields,
       observedConnectionParts: observation?.connectionFingerprintParts,
       config,
@@ -150,8 +166,7 @@ async function persist(
         config.serverInstructions !== false && typeof config.serverInstructions !== 'string'
           ? observation?.instructions
           : undefined,
-    },
-  );
+    });
   await servers().updateOne(
     managedConnection(id),
     {
@@ -174,10 +189,11 @@ async function persist(
   const changesToTools = definitions.tools.flatMap((tool, position) => {
     const existing = byId.get(tool.id);
     const tags = comparisonTags?.tools?.[tool.id];
+    const parts = toolParts?.[tool.id];
     if (
       existing &&
       isDeepStrictEqual(existing.tool, tool) &&
-      !existing.fingerprintParts &&
+      isDeepStrictEqual(existing.fingerprintParts, parts) &&
       isDeepStrictEqual(existing.comparisonTags, tags)
     )
       return [];
@@ -186,6 +202,7 @@ async function persist(
       connectionId,
       position,
       tool,
+      ...(parts && { fingerprintParts: parts }),
       ...(tags && { comparisonTags: tags }),
     };
     return [{ replaceOne: { filter: { _id: tool.id, connectionId }, replacement, upsert: true } }];
@@ -233,8 +250,13 @@ export function createMCPDefinitionMutation(
         const metadata = definitionMetadata?.(result);
         if (!metadata) throw new Error('MCP configuration metadata is unavailable');
         const appliedSeq = previous?.governanceAppliedInspectionSeq ?? 0;
+        // A newer inspection of the old configuration cannot supersede discovery for this edit.
+        const newDiscoveryConfig =
+          previous && !sameMCPDiscoveryConfig(previous.config, server.config);
         const observation =
-          !update || update.inspectionSeq > appliedSeq ? metadata.observation : undefined;
+          !update || newDiscoveryConfig || update.inspectionSeq > appliedSeq
+            ? metadata.observation
+            : undefined;
         await persist(
           req,
           id,
@@ -242,7 +264,7 @@ export function createMCPDefinitionMutation(
           session,
           observation,
           previous ? await connectionSnapshot(previous).catch(() => undefined) : undefined,
-          observation && update ? update.inspectionSeq : appliedSeq,
+          observation && update ? Math.max(update.inspectionSeq, appliedSeq) : appliedSeq,
           previous?.config,
           previous?.governanceInstructionComparisonTag,
           previous?.governanceConnectionFingerprintParts,
@@ -298,7 +320,11 @@ export async function recordMCPDefinitionInspection(
           .select('+governanceInstructionComparisonTag +governanceConnectionFingerprintParts')
           .session(session)
           .lean<StoredConnection>();
-        if (!server || server.updatedAt?.getTime() !== config.updatedAt) {
+        if (
+          !server ||
+          server.updatedAt?.getTime() !== config.updatedAt ||
+          !sameMCPDiscoveryConfig(server.config, config)
+        ) {
           throw new Error('MCP configuration changed during inspection');
         }
 

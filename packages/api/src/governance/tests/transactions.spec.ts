@@ -1770,7 +1770,7 @@ it.each([
   ['workspace', 'rotated-test-key', false],
   ['initial-test-key', 'workspace', true],
 ] as const)(
-  'preserves or audits the safe snapshot through rotation (%s → %s)',
+  'masks the safe snapshot without auditing credential rotation (%s → %s)',
   async (key, rotatedKey, newlyMasked) => {
     const original = { ...config, apiKey: { ...config.apiKey, key } };
     const field = rotatedKey === 'workspace' ? 'workspace' : 'collection';
@@ -1813,6 +1813,9 @@ it.each([
       .patch(path)
       .send({ config: { ...original, apiKey: { ...config.apiKey, key: rotatedKey } } })
       .expect(200);
+    // Saving can re-mask already saved tools before another complete discovery.
+    const saved = await read();
+    expect(saved.tools[0].fingerprint).toBe(initial.tools[0].fingerprint);
     await inspect();
     const rotated = await read();
     expect(rotated.connection).toMatchObject({
@@ -1820,13 +1823,12 @@ it.each([
       changedFields: initial.connection.changedFields,
     });
     expect(rotated.connection.fingerprint).toBe(initial.connection.fingerprint);
-    const toolChangedFields = ['description', 'inputSchema', 'name'];
     expect(rotated.tools[0]).toMatchObject({
       id: initial.tools[0].id,
       definition: { description: 'Look up [redacted] records' },
-      changedFields: newlyMasked ? toolChangedFields : [],
+      changedFields: [],
     });
-    expect(rotated.tools[0].fingerprint === initial.tools[0].fingerprint).toBe(!newlyMasked);
+    expect(rotated.tools[0].fingerprint).toBe(initial.tools[0].fingerprint);
     const stored = await schemas.runAsSystem(() =>
       models.MCPServer.findById(dbId).select('+governanceInstructionComparisonTag').lean(),
     );
@@ -1837,7 +1839,12 @@ it.each([
       .lean();
     expect(storedTool?.comparisonTags?.description).toMatch(/^[a-f0-9]{64}$/);
     expect(JSON.stringify(rotated)).not.toContain(storedTool!.comparisonTags!.description!);
-    expect(storedTool?.fingerprintParts).toBeUndefined();
+    if (newlyMasked) {
+      expect(storedTool?.fingerprintParts?.description).toMatch(/^[a-f0-9]{64}$/);
+      expect(JSON.stringify(rotated)).not.toContain(storedTool!.fingerprintParts!.description);
+    } else {
+      expect(storedTool?.fingerprintParts).toBeUndefined();
+    }
     expect(JSON.stringify(stored?.governanceConnectionDefinition)).not.toContain(
       'example-only-value',
     );
@@ -1845,19 +1852,7 @@ it.each([
     expect(JSON.stringify(storedTool)).not.toContain('example-only-');
     const definitionChanges = () =>
       outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
-    const rotationEvents = newlyMasked
-      ? [
-          {
-            tool_id: rotated.tools[0].id,
-            changed_fields: toolChangedFields,
-            previous_fingerprint: initial.tools[0].fingerprint,
-            current_fingerprint: rotated.tools[0].fingerprint,
-          },
-        ]
-      : [];
-    expect((await definitionChanges()).map(({ payload }) => payload.definition_change)).toEqual(
-      rotationEvents,
-    );
+    expect(await definitionChanges()).toEqual([]);
 
     await inspect(true);
     const edited = await read();
@@ -1865,9 +1860,12 @@ it.each([
     await inspect();
     const restored = await read();
     expect(restored.tools[0].definition).toEqual(rotated.tools[0].definition);
-    expect(restored.tools[0].fingerprint).toBe(rotated.tools[0].fingerprint);
+    if (!newlyMasked) {
+      expect(restored.tools[0].fingerprint).toBe(rotated.tools[0].fingerprint);
+    }
+    await inspect();
+    expect(await read()).toEqual(restored);
     expect((await definitionChanges()).map(({ payload }) => payload.definition_change)).toEqual([
-      ...rotationEvents,
       {
         tool_id: initial.tools[0].id,
         changed_fields: ['inputSchema'],
@@ -1878,7 +1876,7 @@ it.each([
         tool_id: initial.tools[0].id,
         changed_fields: ['inputSchema'],
         previous_fingerprint: edited.tools[0].fingerprint,
-        current_fingerprint: rotated.tools[0].fingerprint,
+        current_fingerprint: restored.tools[0].fingerprint,
       },
     ]);
   },
@@ -1932,61 +1930,77 @@ it('returns the newer definition when an older inspection finishes late and does
   expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(1);
 });
 
-it('saves a display edit without replacing a newer tool inspection with the edit’s older discovery', async () => {
-  const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
-  const { observeMCPDefinitions } = await import('../definitions');
-  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
-    .body;
-  const path = '/servers/' + serverName;
-  const before = {
-    name: 'lookup',
-    description: 'Original description',
-    inputSchema: { type: 'object' as const },
-  };
-  const after = { ...before, description: 'Current description' };
-  mockDiscover.mockResolvedValueOnce({ tools: [before] });
-  await request(app)
-    .get(path + '/inspect')
-    .expect(200);
-
-  let releaseEdit!: () => void;
-  let discoveryStarted!: () => void;
-  const paused = new Promise<void>((resolve) => (releaseEdit = resolve));
-  const started = new Promise<void>((resolve) => (discoveryStarted = resolve));
-  jest
-    .mocked(MCPServerInspector.inspect)
-    .mockImplementationOnce(async (_name, input, _connection, _domains, _addresses, observe) => {
-      const observation = observeMCPDefinitions([before], input);
-      discoveryStarted();
-      await paused;
-      observe?.(observation);
-      return { ...input };
-    });
-  const title = 'New display title';
-  const edit = request(app)
-    .patch(path)
-    .send({ config: { ...config, title } })
-    .expect(200)
-    .then(({ body }) => body);
-  await started;
-  try {
-    mockDiscover.mockResolvedValueOnce({ tools: [after] });
-    const { body } = await request(app)
+it.each([false, true])(
+  'compares inspection order within the same configuration (endpoint changed: %s)',
+  async (endpointChanged) => {
+    const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
+    const { observeMCPDefinitions } = await import('../definitions');
+    const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+      .body;
+    const path = '/servers/' + serverName;
+    const before = {
+      name: 'lookup',
+      description: 'Original description',
+      inputSchema: { type: 'object' as const },
+    };
+    const after = { ...before, description: 'Current description' };
+    const editedTool = endpointChanged ? { ...before, name: 'new_endpoint_tool' } : before;
+    mockDiscover.mockResolvedValueOnce({ tools: [before] });
+    await request(app)
       .get(path + '/inspect')
       .expect(200);
-    expect(body.governance.tools[0].definition.description).toBe(after.description);
-  } finally {
-    releaseEdit();
-    await edit;
-  }
 
-  expect(await edit).toMatchObject({ title });
-  const { body } = await request(app)
-    .get('/definitions/' + dbId)
-    .expect(200);
-  expect(body.tools[0].definition.description).toBe(after.description);
-  expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(1);
-});
+    let releaseEdit!: () => void;
+    let discoveryStarted!: () => void;
+    const paused = new Promise<void>((resolve) => (releaseEdit = resolve));
+    const started = new Promise<void>((resolve) => (discoveryStarted = resolve));
+    jest
+      .mocked(MCPServerInspector.inspect)
+      .mockImplementationOnce(async (_name, input, _connection, _domains, _addresses, observe) => {
+        const observation = observeMCPDefinitions([editedTool], input);
+        discoveryStarted();
+        await paused;
+        observe?.(observation);
+        return { ...input };
+      });
+    const title = 'New display title';
+    const url = endpointChanged ? 'https://mcp.example/new-server' : config.url;
+    const edit = request(app)
+      .patch(path)
+      .send({ config: { ...config, title, url } })
+      .expect(200)
+      .then(({ body }) => body);
+    await started;
+    try {
+      mockDiscover.mockResolvedValueOnce({ tools: [after] });
+      const { body } = await request(app)
+        .get(path + '/inspect')
+        .expect(200);
+      expect(body.governance.tools[0].definition.description).toBe(after.description);
+    } finally {
+      releaseEdit();
+      await edit;
+    }
+
+    expect(await edit).toMatchObject({ title });
+    const { body } = await request(app)
+      .get('/definitions/' + dbId)
+      .expect(200);
+    const snapshot = body as MCPGovernanceDefinitions;
+    expect(snapshot.connection.definition.endpoint).toBe(url);
+    expect(
+      snapshot.tools.filter(({ available }) => available).map(({ definition }) => definition),
+    ).toEqual([endpointChanged ? editedTool : after]);
+    if (endpointChanged) {
+      expect(
+        snapshot.tools.find(({ definition }) => definition.name === before.name)?.available,
+      ).toBe(false);
+    }
+    expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(
+      endpointChanged ? 2 : 1,
+    );
+  },
+);
 
 it('reuses a complete save-time discovery and preserves the snapshot on incomplete discovery', async () => {
   const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');

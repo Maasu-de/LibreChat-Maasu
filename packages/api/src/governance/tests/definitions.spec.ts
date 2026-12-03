@@ -331,13 +331,16 @@ it('fingerprints the same current routing on fresh creation and after credential
     fresh.definitions.connection.fingerprint,
   );
   expect(afterRotation.changes.filter(({ tool_id }) => !tool_id)).toEqual([]);
-  expect(safeMCPDefinitionSnapshot(afterRotation.definitions)).toEqual(afterRotation.definitions);
+  expect(safeMCPDefinitionSnapshot(afterRotation.definitions, afterRotation.toolParts)).toEqual(
+    afterRotation.definitions,
+  );
   expect(afterRotation.definitions.tools[0].definition).toEqual(
     fresh.definitions.tools[0].definition,
   );
   expect(afterRotation.definitions.tools[0].fingerprint).toBe(
-    fresh.definitions.tools[0].fingerprint,
+    first.definitions.tools[0].fingerprint,
   );
+  expect(afterRotation.changes).toEqual([]);
 });
 
 it('canonicalizes schema keys that collapse to the same redacted name', () => {

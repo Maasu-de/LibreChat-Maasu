@@ -583,6 +583,15 @@ function connectionConfig(
   };
 }
 
+/** Compare the routing and authorization configuration, not presentation or stored credentials. */
+export function sameMCPDiscoveryConfig(a: MCPOptions, b: MCPOptions): boolean {
+  const projection = (config: MCPOptions) => ({
+    ...connectionConfig(config, (value) => value),
+    serverInstructions: config.serverInstructions,
+  });
+  return canonical(projection(a)) === canonical(projection(b));
+}
+
 /** Keep already-masked parts masked when the underlying configured value has not changed. */
 function preserveRedaction<T>(
   raw: T,
@@ -874,18 +883,23 @@ function canonicalDefinition<T>(
   return { definition, fingerprint: fingerprintDefinition(definition, parts) };
 }
 
-/** Normalize saved snapshots from before credential string constraints were excluded. */
+/** Normalize legacy schemas without discarding the current digest of a re-masked field. */
 export function safeMCPDefinitionSnapshot(
   snapshot: MCPGovernanceDefinitions,
+  toolParts?: Record<string, MCPDefinitionFingerprintParts>,
 ): MCPGovernanceDefinitions {
   return {
     connection: snapshot.connection,
-    tools: snapshot.tools.map((tool) => ({
-      ...tool,
-      ...canonicalDefinition(
-        normalizeToolDefinition(tool.definition as MCPObservedTool['definition']),
-      ),
-    })),
+    tools: snapshot.tools.map((tool) => {
+      const definition = normalizeToolDefinition(tool.definition as MCPObservedTool['definition']);
+      return {
+        ...tool,
+        ...canonicalDefinition(
+          definition,
+          canonical(definition) === canonical(tool.definition) ? toolParts?.[tool.id] : undefined,
+        ),
+      };
+    }),
   };
 }
 
@@ -898,6 +912,38 @@ function fieldFingerprint(value: unknown, field: string, parts?: MCPDefinitionFi
   return value === undefined
     ? undefined
     : (parts?.[field] ?? canonicalDefinition(value).fingerprint);
+}
+
+const toolPartsVersion = 'tool-redaction-v1';
+
+export function currentMCPToolFingerprintParts(
+  parts?: MCPDefinitionFingerprintParts,
+): MCPDefinitionFingerprintParts | undefined {
+  return parts?.version === toolPartsVersion ? parts : undefined;
+}
+
+/** Retain only the current field digests that differ from the redacted representation. */
+function retainToolFingerprintParts(
+  projected: MCPGovernanceToolDefinition,
+  previous: MCPGovernanceToolDefinition | undefined,
+  previousParts: MCPDefinitionFingerprintParts | undefined,
+  unchanged: readonly (keyof MCPGovernanceToolDefinition)[],
+): MCPDefinitionFingerprintParts | undefined {
+  if (!previous) return undefined;
+  const unchangedFields = new Set(unchanged);
+  const parts: MCPDefinitionFingerprintParts = {};
+  for (const field of Object.keys(projected) as (keyof MCPGovernanceToolDefinition)[]) {
+    if (projected[field] === undefined || previous[field] === undefined) continue;
+    const sameProjection = canonical(projected[field]) === canonical(previous[field]);
+    let prior = previousParts?.[field];
+    if (!sameProjection) {
+      if (!unchangedFields.has(field)) continue;
+      prior ??= fingerprintDefinition(previous[field]);
+      if (prior === fingerprintDefinition(projected[field])) continue;
+    }
+    if (prior) parts[field] = prior;
+  }
+  return Object.keys(parts).length ? { ...parts, version: toolPartsVersion } : undefined;
 }
 
 /** Derive parts from the current connection, not from how its masked display was reached. */
@@ -968,6 +1014,7 @@ export function reconcileMCPDefinitions(
   observation?: {
     previousTags?: MCPDefinitionComparisonTags;
     previousConnectionParts?: MCPDefinitionFingerprintParts;
+    previousToolParts?: Record<string, MCPDefinitionFingerprintParts>;
     unchangedConnectionFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>;
     instructions?: MCPDefinitionObservation['instructions'];
     observedConnectionParts?: MCPDefinitionFingerprintParts;
@@ -979,6 +1026,7 @@ export function reconcileMCPDefinitions(
   changes: MCPDefinitionChange[];
   comparisonTags?: MCPDefinitionComparisonTags;
   connectionParts?: MCPDefinitionFingerprintParts;
+  toolParts?: Record<string, MCPDefinitionFingerprintParts>;
 } {
   const changes: MCPDefinitionChange[] = [];
   const comparisonTags = {
@@ -1027,6 +1075,35 @@ export function reconcileMCPDefinitions(
   const tools = new Map(previous?.tools.map((tool) => [tool.id, tool]));
   const config = observation?.config;
   const redact = redactStrings([config?.apiKey?.key, config?.oauth?.client_secret]);
+  const toolParts: Record<string, MCPDefinitionFingerprintParts> = {};
+  const reconcileTool = (
+    toolId: string,
+    projected: MCPGovernanceToolDefinition,
+    prior: MCPGovernanceDefinitions['tools'][number] | undefined,
+    unchanged: readonly (keyof MCPGovernanceToolDefinition)[],
+    available: boolean,
+  ) => {
+    const previousParts = observation?.previousToolParts?.[toolId];
+    const parts = retainToolFingerprintParts(
+      projected,
+      prior?.definition,
+      previousParts,
+      unchanged,
+    );
+    if (parts) toolParts[toolId] = parts;
+    tools.set(
+      toolId,
+      current(
+        toolId,
+        projected,
+        prior,
+        changes,
+        true,
+        available,
+        parts || previousParts ? { parts, previousParts } : undefined,
+      ),
+    );
+  };
   const observedIds = new Set<string>();
   for (const observed of discovered ?? []) {
     const toolId = observed.idForConnection(id);
@@ -1038,7 +1115,7 @@ export function reconcileMCPDefinitions(
       prior?.definition as MCPObservedTool['definition'] | undefined,
       comparisonTags.tools[toolId],
     );
-    tools.set(toolId, current(toolId, stable.definition, prior, changes, true));
+    reconcileTool(toolId, stable.definition, prior, stable.unchangedFields, true);
     if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
   for (const [toolId, tool] of tools) {
@@ -1047,15 +1124,19 @@ export function reconcileMCPDefinitions(
       tool.definition as MCPObservedTool['definition'],
       redact,
     );
-    tools.set(
-      toolId,
-      current(toolId, projected, tool, changes, true, discovered == null && tool.available),
-    );
+    const normalized = normalizeToolDefinition(tool.definition as MCPObservedTool['definition']);
+    // A newly masked field in an unobserved tool is not evidence of a remote change.
+    const unchanged =
+      canonical(normalized) === canonical(tool.definition)
+        ? (Object.keys(projected) as (keyof MCPGovernanceToolDefinition)[])
+        : [];
+    reconcileTool(toolId, projected, tool, unchanged, discovered == null && tool.available);
   }
   return {
     definitions: { connection, tools: [...tools.values()] },
     changes,
     ...(connectionParts && { connectionParts }),
+    ...(Object.keys(toolParts).length && { toolParts }),
     ...(observation && { comparisonTags }),
   };
 }
