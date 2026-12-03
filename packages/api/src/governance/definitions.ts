@@ -169,10 +169,7 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
 }
 
 function isCredentialSchema(schema?: Record<string, unknown>): boolean {
-  return (
-    schema?.writeOnly === true ||
-    (typeof schema?.format === 'string' && isCredentialProperty(schema.format))
-  );
+  return typeof schema?.format === 'string' && isCredentialProperty(schema.format);
 }
 
 type SchemaObject = Record<string, unknown>;
@@ -242,9 +239,17 @@ function redactSchemaLiteral(
   value: unknown,
   redact: (text: string) => string,
   schemas: ScopedSchema[],
+  redactWriteOnly = false,
 ): unknown {
   const variants = schemaVariants(schemas);
-  if (!variants || variants.some(({ schema }) => isCredentialSchema(schema))) return REDACTED;
+  if (
+    !variants ||
+    variants.some(
+      ({ schema }) => isCredentialSchema(schema) || (redactWriteOnly && schema.writeOnly === true),
+    )
+  ) {
+    return REDACTED;
+  }
   if (Array.isArray(value)) {
     return value.map((item, index) =>
       redactSchemaLiteral(
@@ -257,6 +262,7 @@ function redactSchemaLiteral(
             : positional;
           return scopedSchema(child, root);
         }),
+        redactWriteOnly,
       ),
     );
   }
@@ -281,6 +287,7 @@ function redactSchemaLiteral(
               ];
               return children.flatMap((child) => scopedSchema(child, root));
             }),
+            redactWriteOnly,
           ),
     ]),
   );
@@ -292,28 +299,32 @@ function schemaDefinition(
   redact: (text: string) => string,
   credential = false,
   root: unknown = value,
+  withinWriteOnly = false,
 ): unknown {
   if (Array.isArray(value))
-    return value.map((entry) => schemaDefinition(entry, redact, credential, root));
+    return value.map((entry) => schemaDefinition(entry, redact, credential, root, withinWriteOnly));
   const schema = asObject(value);
   if (!schema) return redactData(value, redact);
   if (typeof schema.$id === 'string') root = schema;
   const variants = schemaVariants([{ schema, root }]);
   const sensitive =
     credential || !variants || variants.some(({ schema: variant }) => isCredentialSchema(variant));
+  const nestedCredential = credential || isCredentialSchema(schema);
+  const nestedWriteOnly = withinWriteOnly || schema.writeOnly === true;
+  // Write-only annotations can contain private sample data, but writeOnly alone
+  // does not make enum or const validation constraints credentials.
+  const hideSamples =
+    sensitive || nestedWriteOnly || variants.some(({ schema }) => schema.writeOnly === true);
   return Object.fromEntries(
     Object.entries(schema).flatMap(([key, entry]): [string, unknown][] => {
       const literal = (item: unknown) =>
         sensitive ? REDACTED : redactSchemaLiteral(item, redact, [{ schema, root }]);
       if (key === 'default' || key === 'example' || key === 'examples') {
-        return sensitive
+        const sample = (item: unknown) =>
+          redactSchemaLiteral(item, redact, [{ schema, root }], true);
+        return hideSamples
           ? []
-          : [
-              [
-                key,
-                key === 'examples' && Array.isArray(entry) ? entry.map(literal) : literal(entry),
-              ],
-            ];
+          : [[key, key === 'examples' && Array.isArray(entry) ? entry.map(sample) : sample(entry)]];
       }
       if (key === 'const') return [[key, literal(entry)]];
       if (key === 'type') {
@@ -346,8 +357,9 @@ function schemaDefinition(
                   : schemaDefinition(
                       child,
                       redact,
-                      credential || isCredentialSchema(schema) || isCredentialProperty(name),
+                      nestedCredential || isCredentialProperty(name),
                       root,
+                      nestedWriteOnly,
                     ),
               ]),
             ),
@@ -355,9 +367,7 @@ function schemaDefinition(
         ];
       }
       if (schemaArrays.has(key) || nestedSchemas.has(key))
-        return [
-          [key, schemaDefinition(entry, redact, credential || isCredentialSchema(schema), root)],
-        ];
+        return [[key, schemaDefinition(entry, redact, nestedCredential, root, nestedWriteOnly)]];
       return [[redact(key), redactData(entry, redact)]];
     }),
   );

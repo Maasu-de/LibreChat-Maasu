@@ -128,7 +128,12 @@ it('removes credential literals from input and output schemas without removing s
   const outputSchema = {
     type: 'object' as const,
     properties: {
-      value: { type: 'string', writeOnly: true, const: 'sample-response-value' },
+      value: {
+        type: 'string',
+        format: 'password',
+        writeOnly: true,
+        const: 'sample-response-value',
+      },
     },
     default: { value: 'sample-response-default' },
   };
@@ -150,10 +155,66 @@ it('removes credential literals from input and output schemas without removing s
   });
   expect(tools[0].definition.outputSchema).toEqual({
     type: 'object',
-    properties: { value: { type: 'string', writeOnly: true, const: '[redacted]' } },
+    properties: {
+      value: { type: 'string', format: 'password', writeOnly: true, const: '[redacted]' },
+    },
     default: { value: '[redacted]' },
   });
 });
+
+it.each(['enum', 'const'] as const)(
+  'fingerprints non-secret %s changes on a write-only input without exposing its examples',
+  (keyword) => {
+    const config = apiKeyConfig('sample-api-key');
+    const tool = (country: string): Tool => ({
+      ...lookup,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          country: {
+            type: 'string',
+            writeOnly: true,
+            [keyword]: keyword === 'enum' ? [country] : country,
+            examples: ['sample-write-only-value'],
+          },
+          other: { type: 'string', writeOnly: true, const: 'sample-api-key' },
+        },
+        default: { country: 'sample-nested-write-only-value' },
+      },
+    });
+    const definition = connectionDefinition(config);
+    const first = reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool('DE')], config).tools,
+    ).definitions;
+    const next = reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool('HR')], config).tools,
+      first,
+    );
+    expect(next.definitions.tools[0].definition.inputSchema).toEqual({
+      type: 'object',
+      properties: {
+        country: {
+          type: 'string',
+          writeOnly: true,
+          [keyword]: keyword === 'enum' ? ['HR'] : 'HR',
+        },
+        other: { type: 'string', writeOnly: true, const: '[redacted]' },
+      },
+      default: { country: '[redacted]' },
+    });
+    expect(next.changes).toEqual([
+      expect.objectContaining({
+        previous_fingerprint: first.tools[0].fingerprint,
+        current_fingerprint: next.definitions.tools[0].fingerprint,
+        changed_fields: ['inputSchema'],
+      }),
+    ]);
+  },
+);
 
 it('keeps tool identity independent of the credential used to inspect it', () => {
   const tool = { ...lookup, name: 'lookup_workspace' };
