@@ -4,7 +4,7 @@ import { Button, Spinner } from '@librechat/client';
 import { useQueryClient } from '@tanstack/react-query';
 import type { MCPGovernanceDefinition, MCPGovernanceToolDefinition } from 'librechat-data-provider';
 import {
-  mcpServerDefinitionsKey,
+  refreshMCPServerDefinitions,
   useInspectMCPServerMutation,
   useMCPServerDefinitionsQuery,
 } from '~/data-provider/MCP';
@@ -30,18 +30,14 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     isFetching,
     isError: savedError,
   } = useMCPServerDefinitionsQuery(serverName, savedOpen || observed != null);
+  const waitingForDefinitions = observed != null && current == null && isFetching;
   const governance = savedOpen || observed ? (current ?? observed) : undefined;
-  const showSaved = governance != null && (savedOpen || inspection.data?.success === false);
+  const showSaved =
+    governance != null &&
+    (savedOpen || inspection.data?.success === false || (savedError && !current));
   const inspect = () => {
     setSavedOpen(false);
-    inspection.mutate(serverName, {
-      onSuccess: (result) => {
-        if (!result.governance) return;
-        const key = mcpServerDefinitionsKey(serverName);
-        void queryClient.cancelQueries(key, {}, { revert: false });
-        queryClient.setQueryData(key, result.governance);
-      },
-    });
+    inspection.mutate(serverName);
   };
   const connection = governance?.connection;
   const connectionChanged = Boolean(connection?.changedFields.length);
@@ -76,7 +72,7 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
         onClick={() => {
           inspection.reset();
           setSavedOpen(!savedOpen);
-          if (!savedOpen) void queryClient.invalidateQueries(mcpServerDefinitionsKey(serverName));
+          if (!savedOpen) void refreshMCPServerDefinitions(queryClient, serverName);
         }}
         aria-expanded={savedOpen}
         disabled={inspection.isLoading}
@@ -92,7 +88,12 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
       {(inspection.isError || inspection.data?.success === false) && (
         <p role="alert">{localize(failureMessage)}</p>
       )}
-      {(inspection.data?.success || showSaved) && (
+      {waitingForDefinitions && (
+        <div role="status" aria-label={localize('com_ui_loading')}>
+          <Spinner className="size-4" />
+        </div>
+      )}
+      {!waitingForDefinitions && (inspection.data?.success || showSaved) && (
         <div role="status" className="space-y-3">
           {inspection.data?.success && <p>{localize('com_ui_mcp_inspection_success')}</p>}
           {showSaved && <p>{localize('com_ui_mcp_inspection_saved')}</p>}

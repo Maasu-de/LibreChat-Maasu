@@ -1,8 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
-import type {
-  MCPDefinitionComparisonTags,
-  MCPDefinitionFingerprintParts,
-} from '@librechat/data-schemas';
+import type { MCPDefinitionComparisonTags } from '@librechat/data-schemas';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type {
   MCPGovernanceConnectionDefinition,
@@ -43,7 +40,6 @@ interface ObservedDefinition<T> {
   definition: T;
   tags: (id: string) => DefinitionTags<T>;
   redactPrevious: (definition: T) => T;
-  redactText: (text: string) => string;
 }
 
 type Instructions = Pick<MCPGovernanceConnectionDefinition, 'serverInstructions'>;
@@ -68,8 +64,11 @@ const REDACTED = '[redacted]';
 function redactStrings(secrets: readonly (string | undefined)[]): (text: string) => string {
   const known = Array.from(new Set(secrets.filter((secret): secret is string => Boolean(secret))));
   if (!known.length) return (text) => text;
+  const literals = new Set(
+    known.flatMap((secret) => [secret, secret.replace(/~/g, '~0').replace(/\//g, '~1')]),
+  );
   const encoded = new Set<string>();
-  for (const secret of known) {
+  for (const secret of literals) {
     encoded.add(new URLSearchParams({ value: secret }).toString().slice('value='.length));
     try {
       encoded.add(encodeURIComponent(secret));
@@ -79,7 +78,7 @@ function redactStrings(secrets: readonly (string | undefined)[]): (text: string)
   }
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const alternatives = [
-    ...known.map((secret) => ({ length: secret.length, pattern: escape(secret) })),
+    ...[...literals].map((secret) => ({ length: secret.length, pattern: escape(secret) })),
     ...[...encoded].map((secret) => ({
       length: secret.length,
       pattern: escape(secret).replace(/%[0-9A-F]{2}/g, (byte) =>
@@ -91,7 +90,7 @@ function redactStrings(secrets: readonly (string | undefined)[]): (text: string)
     .sort((a, b) => b.length - a.length)
     .map((entry) => entry.pattern)
     .join('|');
-  const matches = new RegExp(pattern + '|\\[redacted\\]', 'g');
+  const matches = new RegExp('\\[redacted\\]|' + pattern, 'g');
   return (text) => text.replace(matches, REDACTED);
 }
 
@@ -125,6 +124,7 @@ const nestedSchemas = new Set([
   'contentSchema',
 ]);
 const schemaTypes = new Set(['null', 'boolean', 'object', 'array', 'number', 'string', 'integer']);
+const sensitiveSchemaText = new Set(['pattern', 'description', 'title', '$comment']);
 const schemaValues = new Set([
   'format',
   '$schema',
@@ -159,11 +159,19 @@ const schemaValues = new Set([
   'deprecated',
 ]);
 
+function redactedObject(entries: [string, unknown][]): Record<string, unknown> {
+  const projected = new Map<string, unknown>();
+  for (const [key, value] of entries) {
+    projected.set(key, projected.has(key) ? REDACTED : value);
+  }
+  return Object.fromEntries(projected);
+}
+
 function redactData(value: unknown, redact: (text: string) => string): unknown {
   if (typeof value === 'string') return redact(value);
   if (Array.isArray(value)) return value.map((item) => redactData(item, redact));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(
+    return redactedObject(
       Object.entries(value).map(([key, entry]) => [redact(key), redactData(entry, redact)]),
     );
   }
@@ -343,7 +351,7 @@ function redactSchemaLiteral(
   }
   const object = asObject(value);
   if (!object) return redactData(value, redact);
-  return Object.fromEntries(
+  return redactedObject(
     Object.entries(object).map(([key, entry]) => [
       redact(key),
       isCredentialProperty(key)
@@ -419,7 +427,7 @@ function schemaDefinition(
   // does not make enum or const validation constraints credentials.
   const hideSamples =
     sensitive || nestedWriteOnly || variants.some(({ schema }) => schema.writeOnly === true);
-  return Object.fromEntries(
+  return redactedObject(
     Object.entries(schema).flatMap(([key, entry]): [string, unknown][] => {
       const literal = (item: unknown) =>
         sensitive ? REDACTED : redactSchemaLiteral(item, redact, [{ schema, root }], references);
@@ -431,6 +439,7 @@ function schemaDefinition(
           : [[key, key === 'examples' && Array.isArray(entry) ? entry.map(sample) : sample(entry)]];
       }
       if (key === 'const') return [[key, literal(entry)]];
+      if (sensitive && sensitiveSchemaText.has(key)) return [[key, REDACTED]];
       if (key === 'type') {
         const type = (value: unknown) =>
           typeof value === 'string' && schemaTypes.has(value) ? value : redactData(value, redact);
@@ -450,7 +459,7 @@ function schemaDefinition(
         return [
           [
             key,
-            Object.fromEntries(
+            redactedObject(
               Object.entries(entry).map(([name, child]) => [
                 redact(name),
                 (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
@@ -492,7 +501,7 @@ function schemaDefinition(
         }
         return [[key, projected]];
       }
-      return [[redact(key), redactData(entry, redact)]];
+      return [[redact(key), sensitive ? REDACTED : redactData(entry, redact)]];
     }),
   );
 }
@@ -598,18 +607,15 @@ interface ConnectionObservation {
   authorizationScope?: string[];
 }
 
-export function projectMCPConnectionDefinition(
+export function connectionDefinition(
   config: MCPOptions & { oauthMetadata?: Record<string, unknown> | null },
   observation?: ConnectionObservation,
-): {
-  definition: MCPGovernanceConnectionDefinition;
-  comparison?: MCPGovernanceConnectionDefinition;
-} {
+): MCPGovernanceConnectionDefinition {
   const redact = redactStrings([config.apiKey?.key, config.oauth?.client_secret]);
   const definition = connectionConfig(config, redact, observation?.authorizationScope);
   const { previous, previousConfig } = observation ?? {};
-  const comparison = previous && { ...previous };
-  if (previous && previousConfig && comparison) {
+  const baseline = previous && { ...previous };
+  if (previous && previousConfig && baseline) {
     const raw = connectionConfig(config, (value) => value, observation?.authorizationScope);
     const prior = connectionConfig(previousConfig, (value) => value);
     // Retain the last observed scope across an unsuccessful lookup or a display edit.
@@ -628,7 +634,7 @@ export function projectMCPConnectionDefinition(
       canonical(routing(raw)) === canonical(routing(prior))
     ) {
       if (previous.authorizationScope) {
-        comparison.authorizationScope = definition.authorizationScope = orderedSet(
+        baseline.authorizationScope = definition.authorizationScope = orderedSet(
           previous.authorizationScope.map(redact),
         );
       } else {
@@ -642,10 +648,12 @@ export function projectMCPConnectionDefinition(
         previous[key] !== undefined &&
         canonical(raw[key]) === canonical(prior[key])
       ) {
-        const safe = preserveRedaction(raw[key], definition[key], previous[key], redact);
-        // Newly masked text is not a configuration change. Retain the fingerprint
-        // unless another non-secret part of the definition actually changed.
-        comparison[key] = definition[key] = safe;
+        baseline[key] = definition[key] = preserveRedaction(
+          raw[key],
+          definition[key],
+          previous[key],
+          redact,
+        );
       }
     };
     (Object.keys(definition) as (keyof MCPGovernanceConnectionDefinition)[]).forEach(preserve);
@@ -656,7 +664,7 @@ export function projectMCPConnectionDefinition(
       raw.authorizationScope &&
       definition.authorizationScope
     ) {
-      comparison.authorizationScope = definition.authorizationScope = preserveRedaction(
+      baseline.authorizationScope = definition.authorizationScope = preserveRedaction(
         raw.authorizationScope,
         definition.authorizationScope,
         previous.authorizationScope,
@@ -666,17 +674,15 @@ export function projectMCPConnectionDefinition(
   }
 
   let instructions: string | true | undefined = observation?.instructions;
-  if (comparison) {
-    const { serverInstructions, ...prior } = comparison;
-    if (typeof serverInstructions === 'string') {
-      comparison.serverInstructions = redact(serverInstructions);
-    }
+  if (baseline) {
+    const { serverInstructions, ...prior } = baseline;
     if (
       observation &&
       !('instructions' in observation) &&
       canonical(prior) === canonical(definition)
     ) {
-      instructions = comparison.serverInstructions;
+      instructions =
+        typeof serverInstructions === 'string' ? redact(serverInstructions) : serverInstructions;
     }
   }
   const configured = config.serverInstructions;
@@ -687,14 +693,7 @@ export function projectMCPConnectionDefinition(
       definition.serverInstructions = serverInstructions;
     }
   }
-  return { definition, comparison };
-}
-
-export function connectionDefinition(
-  config: MCPOptions & { oauthMetadata?: Record<string, unknown> | null },
-  observation?: ConnectionObservation,
-): MCPGovernanceConnectionDefinition {
-  return projectMCPConnectionDefinition(config, observation).definition;
+  return definition;
 }
 
 function toolDefinition(
@@ -727,6 +726,18 @@ function toolDefinition(
   };
 }
 
+function normalizeToolDefinition(tool: Tool): MCPObservedTool['definition'] {
+  return toolDefinition(tool, (text) => text);
+}
+
+function projectToolDefinition(
+  tool: Tool,
+  redact: (text: string) => string,
+): MCPObservedTool['definition'] {
+  // Reclassify references against the masked schema that will be saved and read.
+  return normalizeToolDefinition(toolDefinition(tool, redact));
+}
+
 /** Private equality tags are keyed and bound to the current record. Never expose them as fingerprints. */
 function comparisonTag(id: string, field: string, value: unknown): string | undefined {
   const key = process.env.CREDS_KEY;
@@ -739,7 +750,6 @@ function comparisonTag(id: string, field: string, value: unknown): string | unde
 function observeDefinition<T extends object>(
   raw: T,
   project: (value: T) => T,
-  redactText: ObservedDefinition<T>['redactText'],
 ): ObservedDefinition<T> {
   const definition = project(raw);
   return {
@@ -753,7 +763,6 @@ function observeDefinition<T extends object>(
       return tags;
     },
     redactPrevious: project,
-    redactText,
   };
 }
 
@@ -762,11 +771,10 @@ function stabilizeObservation<T extends object>(
   observed: ObservedDefinition<T>,
   previous?: T,
   previousTags?: DefinitionTags<T>,
-): { definition: T; comparison?: T; tags: DefinitionTags<T> } {
+): { definition: T; tags: DefinitionTags<T> } {
   const tags = observed.tags(id);
   const definition = { ...observed.definition };
   if (!previous) return { definition, tags };
-  const comparison = { ...previous };
   let redactedPrevious: T | undefined;
   for (const field of Object.keys(tags) as (keyof T)[]) {
     if (canonical(definition[field]) === canonical(previous[field])) continue;
@@ -774,9 +782,9 @@ function stabilizeObservation<T extends object>(
     if (priorTag !== tags[field]) continue;
     // If the unmasked field is unchanged, keep old masks and apply any new ones.
     redactedPrevious ??= observed.redactPrevious(previous);
-    comparison[field] = definition[field] = redactedPrevious[field];
+    definition[field] = redactedPrevious[field];
   }
-  return { definition, comparison, tags };
+  return { definition, tags };
 }
 
 export function observeMCPDefinitions(
@@ -794,23 +802,17 @@ export function observeMCPDefinitions(
   const instructions =
     serverInstructions == null
       ? undefined
-      : observeDefinition<Instructions>(
-          { serverInstructions },
-          (value) => ({
-            serverInstructions:
-              typeof value.serverInstructions === 'string'
-                ? redact(value.serverInstructions)
-                : value.serverInstructions,
-          }),
-          redact,
-        );
+      : observeDefinition<Instructions>({ serverInstructions }, (value) => ({
+          serverInstructions:
+            typeof value.serverInstructions === 'string'
+              ? redact(value.serverInstructions)
+              : value.serverInstructions,
+        }));
   return {
     tools: tools.map((tool) => ({
       idForConnection: (connectionId) => hash([connectionId, tool.name]),
-      ...observeDefinition(
-        toolDefinition(tool, (value) => value),
-        (value) => toolDefinition(value, redact),
-        redact,
+      ...observeDefinition(normalizeToolDefinition(tool), (value) =>
+        projectToolDefinition(value, redact),
       ),
     })),
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
@@ -819,111 +821,58 @@ export function observeMCPDefinitions(
   };
 }
 
-type DefinitionPath = (string | number)[];
+/** Compose a digest from the canonical safe definition alone, never from comparison tags or history. */
+function fingerprintDefinition(value: unknown): string {
+  if (Array.isArray(value)) return hash(['array', value.map(fingerprintDefinition)]);
+  const object = asObject(value);
+  if (!object) return hash(value);
+  return hash([
+    'object',
+    Object.fromEntries(
+      Object.entries(object).map(([key, entry]) => [
+        key,
+        [hash(key), fingerprintDefinition(entry)],
+      ]),
+    ),
+  ]);
+}
 
-/** Hash the safe projection, retaining only the original contribution of newly masked strings. */
-function fingerprintDefinition(
-  definition: object,
-  previous: object | undefined,
-  previousParts: MCPDefinitionFingerprintParts | undefined,
-  redactField: (field: DefinitionPath[0], text: string) => string,
-): { fingerprint: string; parts: MCPDefinitionFingerprintParts } {
-  const parts: MCPDefinitionFingerprintParts = {};
-  const hasPreviousParts = previousParts != null && Object.keys(previousParts).length > 0;
-  const stringPart = (
-    value: string,
-    prior: unknown,
-    kind: 'key' | 'value',
-    path: DefinitionPath,
-    priorPath: DefinitionPath,
-  ): string => {
-    const digest = hash(value);
-    if (typeof prior !== 'string' || (prior !== value && redactField(path[0], prior) !== value)) {
-      return digest;
-    }
-    const preserved =
-      (hasPreviousParts ? previousParts[hash([kind, priorPath])] : undefined) ??
-      (prior === value ? digest : hash(prior));
-    if (preserved !== digest) parts[hash([kind, path])] = preserved;
-    return preserved;
-  };
-  const visit = (
-    value: unknown,
-    prior: unknown,
-    path: DefinitionPath,
-    priorPath: DefinitionPath,
-  ): string => {
-    if (typeof value === 'string') return stringPart(value, prior, 'value', path, priorPath);
-    if (Array.isArray(value)) {
-      return hash([
-        'array',
-        value.map((entry, index) =>
-          visit(
-            entry,
-            Array.isArray(prior) ? prior[index] : undefined,
-            [...path, index],
-            [...priorPath, index],
-          ),
-        ),
-      ]);
-    }
-    const object = asObject(value);
-    if (!object) return hash(value);
-    const before = asObject(prior) ?? {};
-    const keys = new Map<string, string | undefined>();
-    for (const key of Object.keys(before)) {
-      const projectedKey = redactField(path[0], key);
-      if (projectedKey !== key) keys.set(projectedKey, keys.has(projectedKey) ? undefined : key);
-    }
-    return hash([
-      'object',
-      Object.fromEntries(
-        Object.entries(object).map(([key, entry]) => {
-          const oldKey = Object.prototype.hasOwnProperty.call(before, key) ? key : keys.get(key);
-          const nextPath = [...path, key];
-          const oldPath = [...priorPath, oldKey ?? key];
-          return [
-            stringPart(key, oldKey, 'key', nextPath, oldPath),
-            visit(entry, oldKey === undefined ? undefined : before[oldKey], nextPath, oldPath),
-          ];
-        }),
+function canonicalDefinition<T>(value: T): { definition: T; fingerprint: string } {
+  const definition = JSON.parse(canonical(value)!) as T;
+  return { definition, fingerprint: fingerprintDefinition(definition) };
+}
+
+/** Normalize saved snapshots from before credential string constraints were excluded. */
+export function safeMCPDefinitionSnapshot(
+  snapshot: MCPGovernanceDefinitions,
+): MCPGovernanceDefinitions {
+  return {
+    connection: { ...snapshot.connection, ...canonicalDefinition(snapshot.connection.definition) },
+    tools: snapshot.tools.map((tool) => ({
+      ...tool,
+      ...canonicalDefinition(
+        normalizeToolDefinition(tool.definition as MCPObservedTool['definition']),
       ),
-    ]);
+    })),
   };
-  return { fingerprint: visit(definition, previous, [], []), parts };
 }
 
 function current<T extends object>(
   id: string,
-  definition: T,
+  projected: T,
   previous: MCPGovernanceDefinition<T> | undefined,
   changes: MCPDefinitionChange[],
   tool = false,
-  comparison = previous?.definition,
-  previousParts?: MCPDefinitionFingerprintParts,
-  redactField: (field: DefinitionPath[0], text: string) => string = (_field, text) => text,
-): { snapshot: MCPGovernanceDefinition<T>; parts: MCPDefinitionFingerprintParts } {
-  const serialized = canonical(definition)!;
-  definition = JSON.parse(serialized) as T;
-  const baseline = comparison ?? previous?.definition;
-  const fields = new Set([...Object.keys(baseline ?? {}), ...Object.keys(definition)]);
-  const changedFields: (keyof T)[] = [];
-  for (const field of [...fields].sort() as (keyof T)[]) {
-    if (canonical(definition[field]) !== canonical(baseline?.[field])) {
-      changedFields.push(field);
-    }
-  }
-  const { fingerprint, parts } = fingerprintDefinition(
-    definition,
-    previous?.definition,
-    previousParts,
-    redactField,
+  available = true,
+): MCPGovernanceDefinition<T> {
+  const { definition, fingerprint } = canonicalDefinition(projected);
+  if (!previous) return { id, definition, fingerprint, available, changedFields: [] };
+  const fields = new Set([...Object.keys(previous.definition), ...Object.keys(definition)]);
+  const changedFields = ([...fields].sort() as (keyof T)[]).filter(
+    (field) => canonical(definition[field]) !== canonical(previous.definition[field]),
   );
-  if (!previous) {
-    return { snapshot: { id, definition, fingerprint, available: true, changedFields: [] }, parts };
-  }
-  if (previous.fingerprint === fingerprint || changedFields.length === 0) {
-    return { snapshot: { ...previous, definition, available: true }, parts };
+  if (changedFields.length === 0 || previous.fingerprint === fingerprint) {
+    return { ...previous, definition, fingerprint, available };
   }
   changes.push({
     ...(tool && { tool_id: id }),
@@ -931,12 +880,7 @@ function current<T extends object>(
     current_fingerprint: fingerprint,
     changed_fields: changedFields.map(String),
   });
-  return { snapshot: { id, definition, fingerprint, available: true, changedFields }, parts };
-}
-
-interface FingerprintParts {
-  connection?: MCPDefinitionFingerprintParts;
-  tools: Record<string, MCPDefinitionFingerprintParts>;
+  return { id, definition, fingerprint, available, changedFields };
 }
 
 export function reconcileMCPDefinitions(
@@ -944,10 +888,8 @@ export function reconcileMCPDefinitions(
   definition: MCPGovernanceConnectionDefinition,
   discovered: readonly MCPObservedTool[] | null,
   previous?: MCPGovernanceDefinitions,
-  comparison?: MCPGovernanceConnectionDefinition,
   observation?: {
     previousTags?: MCPDefinitionComparisonTags;
-    previousParts?: FingerprintParts;
     instructions?: MCPDefinitionObservation['instructions'];
     config?: MCPOptions;
   },
@@ -955,7 +897,6 @@ export function reconcileMCPDefinitions(
   definitions: MCPGovernanceDefinitions;
   changes: MCPDefinitionChange[];
   comparisonTags?: MCPDefinitionComparisonTags;
-  fingerprintParts?: FingerprintParts;
 } {
   const changes: MCPDefinitionChange[] = [];
   const comparisonTags = {
@@ -970,9 +911,6 @@ export function reconcileMCPDefinitions(
       { serverInstructions: comparisonTags.serverInstructions },
     );
     definition = { ...definition, ...stable.definition };
-    if (comparison && stable.comparison) {
-      comparison = { ...comparison, serverInstructions: stable.comparison.serverInstructions };
-    }
     if (stable.tags.serverInstructions) {
       comparisonTags.serverInstructions = stable.tags.serverInstructions;
     } else {
@@ -981,33 +919,10 @@ export function reconcileMCPDefinitions(
   } else if (definition.serverInstructions === undefined || (discovered != null && observation)) {
     delete comparisonTags.serverInstructions;
   }
+  const connection = current(id, definition, previous?.connection, changes);
+  const tools = new Map(previous?.tools.map((tool) => [tool.id, tool]));
   const config = observation?.config;
   const redact = redactStrings([config?.apiKey?.key, config?.oauth?.client_secret]);
-  const connection = current(
-    id,
-    definition,
-    previous?.connection,
-    changes,
-    false,
-    comparison,
-    observation?.previousParts?.connection,
-    (field, text) =>
-      field === 'serverInstructions' && observation?.instructions
-        ? observation.instructions.redactText(text)
-        : redact(text),
-  );
-  const fingerprintParts: FingerprintParts = {
-    ...(Object.keys(connection.parts).length > 0 && { connection: connection.parts }),
-    tools: { ...observation?.previousParts?.tools },
-  };
-  const rememberToolParts = (id: string, parts: MCPDefinitionFingerprintParts) => {
-    if (Object.keys(parts).length > 0) fingerprintParts.tools[id] = parts;
-    else delete fingerprintParts.tools[id];
-  };
-  const tools = new Map(previous?.tools.map((tool) => [tool.id, tool]));
-  if (discovered != null) {
-    for (const [id, tool] of tools) tools.set(id, { ...tool, available: false });
-  }
   const observedIds = new Set<string>();
   for (const observed of discovered ?? []) {
     const toolId = observed.idForConnection(id);
@@ -1019,45 +934,23 @@ export function reconcileMCPDefinitions(
       prior?.definition as MCPObservedTool['definition'] | undefined,
       comparisonTags.tools[toolId],
     );
-    const next = current(
-      toolId,
-      stable.definition,
-      prior,
-      changes,
-      true,
-      stable.comparison,
-      fingerprintParts.tools[toolId],
-      (_field, text) => observed.redactText(text),
-    );
-    tools.set(toolId, next.snapshot);
-    rememberToolParts(toolId, next.parts);
+    tools.set(toolId, current(toolId, stable.definition, prior, changes, true));
     if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
-  if (config?.apiKey?.key || config?.oauth?.client_secret) {
-    for (const [toolId, tool] of tools) {
-      if (!observedIds.has(toolId)) {
-        const projected = toolDefinition(tool.definition as MCPObservedTool['definition'], redact);
-        const serialized = canonical(projected)!;
-        if (canonical(tool.definition) !== serialized) {
-          const definition = JSON.parse(serialized) as MCPObservedTool['definition'];
-          const { parts } = fingerprintDefinition(
-            definition,
-            tool.definition,
-            fingerprintParts.tools[toolId],
-            (_field, text) => redact(text),
-          );
-          rememberToolParts(toolId, parts);
-          tools.set(toolId, { ...tool, definition });
-        }
-      }
-    }
+  for (const [toolId, tool] of tools) {
+    if (observedIds.has(toolId)) continue;
+    const projected = projectToolDefinition(
+      tool.definition as MCPObservedTool['definition'],
+      redact,
+    );
+    tools.set(
+      toolId,
+      current(toolId, projected, tool, changes, true, discovered == null && tool.available),
+    );
   }
   return {
-    definitions: { connection: connection.snapshot, tools: [...tools.values()] },
+    definitions: { connection, tools: [...tools.values()] },
     changes,
-    ...((fingerprintParts.connection || Object.keys(fingerprintParts.tools).length > 0) && {
-      fingerprintParts,
-    }),
     ...(observation && { comparisonTags }),
   };
 }

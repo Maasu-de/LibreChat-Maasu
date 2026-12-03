@@ -3,8 +3,8 @@ import type { MCPOptions } from 'librechat-data-provider';
 import {
   connectionDefinition,
   observeMCPDefinitions,
-  projectMCPConnectionDefinition,
   reconcileMCPDefinitions,
+  safeMCPDefinitionSnapshot,
 } from '../definitions';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 
@@ -208,8 +208,18 @@ it('removes credential literals from input and output schemas without removing s
         type: 'object',
         properties: {
           apiKey: { type: 'string', minLength: 8, default: 'sample-provider-key' },
-          confirmation: { type: 'string', format: 'password', examples: ['sample-confirmation'] },
-          mode: { type: 'string', enum: ['read', 'write'], default: 'read' },
+          confirmation: {
+            type: 'string',
+            format: 'password',
+            examples: ['sample-confirmation'],
+            pattern: '^sample-confirmation$',
+          },
+          mode: {
+            type: 'string',
+            enum: ['read', 'write'],
+            default: 'read',
+            pattern: '^(read|write)$',
+          },
         },
         examples: [
           { apiKey: 'sample-nested-key', confirmation: 'sample-nested-code', mode: 'read' },
@@ -225,6 +235,7 @@ it('removes credential literals from input and output schemas without removing s
         format: 'password',
         writeOnly: true,
         const: 'sample-response-value',
+        pattern: '^sample-response-value$',
       },
     },
     default: { value: 'sample-response-default' },
@@ -238,8 +249,13 @@ it('removes credential literals from input and output schemas without removing s
         type: 'object',
         properties: {
           apiKey: { type: 'string', minLength: 8 },
-          confirmation: { type: 'string', format: 'password' },
-          mode: { type: 'string', enum: ['read', 'write'], default: 'read' },
+          confirmation: { type: 'string', format: 'password', pattern: '[redacted]' },
+          mode: {
+            type: 'string',
+            enum: ['read', 'write'],
+            default: 'read',
+            pattern: '^(read|write)$',
+          },
         },
         examples: [{ apiKey: '[redacted]', confirmation: '[redacted]', mode: 'read' }],
       },
@@ -248,10 +264,112 @@ it('removes credential literals from input and output schemas without removing s
   expect(tools[0].definition.outputSchema).toEqual({
     type: 'object',
     properties: {
-      value: { type: 'string', format: 'password', writeOnly: true, const: '[redacted]' },
+      value: {
+        type: 'string',
+        format: 'password',
+        writeOnly: true,
+        const: '[redacted]',
+        pattern: '[redacted]',
+      },
     },
     default: { value: '[redacted]' },
   });
+});
+
+it('fingerprints the same safe snapshot the same way after a rotation or first inspection', () => {
+  const initial = {
+    ...apiKeyConfig('initial-test-key'),
+    url: 'https://mcp.example/workspace',
+  } satisfies MCPOptions;
+  const rotated = {
+    ...apiKeyConfig('workspace'),
+    url: initial.url,
+  } satisfies MCPOptions;
+  const tool = { ...lookup, description: 'Find workspace records' };
+  const first = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(initial),
+    observeMCPDefinitions([tool], initial).tools,
+    undefined,
+    { config: initial },
+  );
+  const projected = connectionDefinition(rotated, {
+    previous: first.definitions.connection.definition,
+    previousConfig: initial,
+  });
+  const afterRotation = reconcileMCPDefinitions(
+    'connection',
+    projected,
+    observeMCPDefinitions([tool], rotated).tools,
+    first.definitions,
+    { config: rotated, previousTags: first.comparisonTags },
+  );
+  const fresh = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(rotated),
+    observeMCPDefinitions([tool], rotated).tools,
+    undefined,
+    { config: rotated },
+  );
+  expect(afterRotation.definitions.connection.definition).toEqual(
+    fresh.definitions.connection.definition,
+  );
+  expect(afterRotation.definitions.connection.fingerprint).toBe(
+    fresh.definitions.connection.fingerprint,
+  );
+  expect(afterRotation.definitions.tools[0].definition).toEqual(
+    fresh.definitions.tools[0].definition,
+  );
+  expect(afterRotation.definitions.tools[0].fingerprint).toBe(
+    fresh.definitions.tools[0].fingerprint,
+  );
+});
+
+it('canonicalizes schema keys that collapse to the same redacted name', () => {
+  const config = apiKeyConfig('synthetic/key');
+  const inspect = (properties: Tool['inputSchema']['properties']) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(config),
+      observeMCPDefinitions([{ ...lookup, inputSchema: { type: 'object', properties } }], config)
+        .tools,
+    ).definitions.tools[0];
+  const first = inspect({
+    'synthetic/key': { type: 'string' },
+    'synthetic%2Fkey': { type: 'number' },
+  });
+  const reordered = inspect({
+    'synthetic%2Fkey': { type: 'number' },
+    'synthetic/key': { type: 'string' },
+  });
+  expect(first.definition.inputSchema).toEqual({
+    type: 'object',
+    properties: { '[redacted]': '[redacted]' },
+  });
+  expect(reordered).toEqual(first);
+});
+
+it('returns the same safe definition when a saved tool is read after inspection', () => {
+  const config = apiKeyConfig('synthetic/item');
+  const tool = {
+    ...lookup,
+    inputSchema: {
+      type: 'object' as const,
+      $defs: { 'synthetic/item': { type: 'string' } },
+      properties: {
+        query: { $ref: '#/$defs/synthetic~1item', pattern: '^[a-z]+$' },
+      },
+    },
+  };
+  const { definitions } = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(config),
+    observeMCPDefinitions([tool], config).tools,
+  );
+  expect(definitions.tools[0].definition.inputSchema).toMatchObject({
+    properties: { query: { $ref: '#/$defs/[redacted]', pattern: '^[a-z]+$' } },
+  });
+  expect(safeMCPDefinitionSnapshot(definitions)).toEqual(definitions);
 });
 
 it.each(['enum', 'const'] as const)(
@@ -589,18 +707,12 @@ it('does not restore cleared OAuth scopes from cached discovery metadata after a
     null,
   ).definitions;
   const inspect = (previous: typeof initial, authorizationScope?: string[]) => {
-    const projected = projectMCPConnectionDefinition(config, {
+    const projected = connectionDefinition(config, {
       previous: previous.connection.definition,
       previousConfig: config,
       authorizationScope,
     });
-    return reconcileMCPDefinitions(
-      'connection',
-      projected.definition,
-      null,
-      previous,
-      projected.comparison,
-    );
+    return reconcileMCPDefinitions('connection', projected, null, previous);
   };
   expect(initial.connection.definition.authorizationScope).toEqual(['read']);
   const cleared = inspect(initial, []);

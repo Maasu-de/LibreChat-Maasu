@@ -116,7 +116,10 @@ describe('governed MCP management isolation', () => {
     await act(async () => {
       await result.current.initializeServer('remote');
     });
-    expect(invalidate).toHaveBeenCalledWith(mcpServerDefinitionsKey('remote'));
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: mcpServerDefinitionsKey('remote'),
+      exact: true,
+    });
   });
 
   it.each([true, false])(

@@ -1,16 +1,28 @@
 import { useQuery, UseQueryOptions, QueryObserverResult } from '@tanstack/react-query';
 import { QueryKeys, dataService } from 'librechat-data-provider';
+import type { QueryClient } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
 
 export const mcpServerDefinitionsKey = (serverName: string) =>
   ['mcpServerDefinitions', serverName] as const;
 
+export async function refreshMCPServerDefinitions(queryClient: QueryClient, serverName: string) {
+  const filters = { queryKey: mcpServerDefinitionsKey(serverName), exact: true };
+  // Invalidating alone can reuse an older in-flight first read with no cached data.
+  await queryClient.cancelQueries(filters);
+  await queryClient.invalidateQueries(filters);
+}
+
 export const useMCPServerDefinitionsQuery = (serverName: string, enabled: boolean) =>
-  useQuery(mcpServerDefinitionsKey(serverName), () => dataService.getMCPServerDefinitions(serverName), {
-    enabled,
-    staleTime: Infinity,
-    retry: false,
-  });
+  useQuery(
+    mcpServerDefinitionsKey(serverName),
+    () => dataService.getMCPServerDefinitions(serverName),
+    {
+      enabled,
+      staleTime: Infinity,
+      retry: false,
+    },
+  );
 
 /**
  * Hook for fetching all accessible MCP servers with permission metadata

@@ -1,9 +1,9 @@
 import React from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { dataService } from 'librechat-data-provider';
-import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
-import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
+import type { MCPGovernanceDefinitions, MCPInspectionResponse } from 'librechat-data-provider';
+import { mcpServerDefinitionsKey, refreshMCPServerDefinitions } from '~/data-provider/MCP';
 import MCPInspection from '../MCPInspection';
 
 jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
@@ -14,7 +14,7 @@ jest.mock('librechat-data-provider', () => {
     dataService: {
       ...original.dataService,
       inspectMCPServer: jest.fn(),
-      getMCPServerDefinitions: jest.fn().mockResolvedValue(undefined),
+      getMCPServerDefinitions: jest.fn().mockRejectedValue(new Error('No saved definitions')),
     },
   };
 });
@@ -163,7 +163,7 @@ it('keeps the failure visible while showing the saved unavailable tools', async 
   renderInspection();
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('com_ui_mcp_server_connection_failed');
-  expect(screen.getByText('com_ui_mcp_inspection_saved')).toBeInTheDocument();
+  expect(await screen.findByText('com_ui_mcp_inspection_saved')).toBeInTheDocument();
   expect(screen.getByText('com_ui_mcp_tool_unavailable').parentElement).toHaveTextContent(
     'removed',
   );
@@ -199,10 +199,13 @@ it('shows refreshed availability in the open panel without inspecting again', as
     tools: [],
     governance: snapshot,
   });
-  jest.mocked(dataService.getMCPServerDefinitions).mockResolvedValueOnce({
-    ...snapshot,
-    tools: [{ ...snapshot.tools[0], available: false }],
-  });
+  jest
+    .mocked(dataService.getMCPServerDefinitions)
+    .mockResolvedValueOnce(snapshot)
+    .mockResolvedValueOnce({
+      ...snapshot,
+      tools: [{ ...snapshot.tools[0], available: false }],
+    });
   const client = new QueryClient();
   renderInspection(client);
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
@@ -211,7 +214,7 @@ it('shows refreshed availability in the open panel without inspecting again', as
   const inspectCalls = jest.mocked(dataService.inspectMCPServer).mock.calls.length;
 
   await act(async () => {
-    await client.invalidateQueries(mcpServerDefinitionsKey('remote'));
+    await refreshMCPServerDefinitions(client, 'remote');
   });
   expect(await screen.findByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
   expect(dataService.inspectMCPServer).toHaveBeenCalledTimes(inspectCalls);
@@ -251,3 +254,70 @@ it('opens and hides saved changed and unavailable definitions without a live ins
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_hide_saved_definitions' }));
   expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
 });
+
+it.each(['inspection response', 'first definitions read'] as const)(
+  'does not replace refreshed definitions when an older %s arrives late',
+  async (delayed) => {
+    const previous: MCPGovernanceDefinitions = {
+      connection: {
+        id: 'connection',
+        available: true,
+        changedFields: [],
+        fingerprint: 'connection',
+        definition: {
+          endpoint: 'https://mcp.example/remote',
+          transport: 'sse',
+          authentication: { mode: 'none' },
+        },
+      },
+      tools: [
+        {
+          id: 'lookup',
+          available: true,
+          changedFields: [],
+          fingerprint: 'before',
+          definition: { name: 'lookup', inputSchema: { type: 'object' } },
+        },
+      ],
+    };
+    const refreshed = {
+      ...previous,
+      tools: [{ ...previous.tools[0], available: false }],
+    };
+    const inspection = { success: true, tools: [], governance: previous };
+    const getDefinitions = jest.mocked(dataService.getMCPServerDefinitions);
+    const inspect = jest.mocked(dataService.inspectMCPServer);
+    const calls = getDefinitions.mock.calls.length;
+    const client = new QueryClient();
+    const key = mcpServerDefinitionsKey('remote');
+    let finishDelayedResponse: () => void;
+    if (delayed === 'inspection response') {
+      client.setQueryData(key, previous);
+      inspect.mockReturnValueOnce(
+        new Promise<MCPInspectionResponse>((resolve) => {
+          finishDelayedResponse = () => resolve(inspection);
+        }),
+      );
+    } else {
+      inspect.mockResolvedValueOnce(inspection);
+      getDefinitions.mockReturnValueOnce(
+        new Promise<MCPGovernanceDefinitions>((resolve) => {
+          finishDelayedResponse = () => resolve(previous);
+        }),
+      );
+    }
+    getDefinitions.mockResolvedValueOnce(refreshed);
+    renderInspection(client);
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+    if (delayed === 'first definitions read') {
+      // A first read with no cached data must also be superseded on reconnect.
+      await waitFor(() => expect(getDefinitions).toHaveBeenCalledTimes(calls + 1));
+    }
+    await act(async () => {
+      await refreshMCPServerDefinitions(client, 'remote');
+      finishDelayedResponse();
+    });
+    expect(await screen.findByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+    expect(client.getQueryData(key)).toEqual(refreshed);
+  },
+);

@@ -2,7 +2,7 @@ import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
 import { useMutation, useQueryClient, UseMutationResult } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
 import { saveMCPServer } from './saveError';
-import { mcpServerDefinitionsKey } from './queries';
+import { mcpServerDefinitionsKey, refreshMCPServerDefinitions } from './queries';
 
 /**
  * Hook for creating a new MCP server
@@ -109,7 +109,7 @@ export const useUpdateMCPServerMutation = (options?: {
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
 
         if (options?.administration) {
-          queryClient.invalidateQueries(mcpServerDefinitionsKey(variables.serverName));
+          void refreshMCPServerDefinitions(queryClient, variables.serverName);
         }
 
         return options?.onSuccess?.(updatedServer, variables, context);
@@ -187,8 +187,11 @@ export const useInspectMCPServerMutation = (): UseMutationResult<
       }
     },
     {
-      onSuccess: () => {
+      onSuccess: (result, serverName) => {
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+        if (result.governance) {
+          void refreshMCPServerDefinitions(queryClient, serverName);
+        }
       },
     },
   );
