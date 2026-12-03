@@ -13,7 +13,11 @@ import {
   MCPOAuthRevocationRequiredError,
   MCPOAuthSecretReentryRequiredError,
 } from '~/mcp/errors';
-import { createMCPDefinitionMutation, deleteMCPDefinitionMutation } from './fingerprints';
+import {
+  beginMCPDefinitionUpdate,
+  createMCPDefinitionMutation,
+  deleteMCPDefinitionMutation,
+} from './fingerprints';
 import { redactServerSecrets } from '~/mcp/utils';
 
 interface GovernanceMCPServerDependencies {
@@ -182,21 +186,20 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           revocation_endpoint_auth_methods_supported: undefined,
         };
       }
-      const config = await deps
-        .getRegistry()
-        .updateServer(
-          serverName,
-          input,
-          'DB',
-          request.user?.id,
-          createMCPDefinitionMutation(
-            request,
-            'mcp.updated',
-            connectionId,
-            closeLocalConnections(serverName),
-          ),
-          ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
-        );
+      if (!connectionId) throw new MCPConnectionNotFoundError();
+      const inspectionSeq = await beginMCPDefinitionUpdate(connectionId);
+      const config = await deps.getRegistry().updateServer(
+        serverName,
+        input,
+        'DB',
+        request.user?.id,
+        createMCPDefinitionMutation(request, 'mcp.updated', {
+          connectionId,
+          inspectionSeq,
+          closeLocalConnections: closeLocalConnections(serverName),
+        }),
+        ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
+      );
       committed = true;
       res.status(200).json(redactServerSecrets(config, { canEdit: true }));
     } catch (error) {

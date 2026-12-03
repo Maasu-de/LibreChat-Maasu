@@ -202,8 +202,11 @@ async function persist(
 export function createMCPDefinitionMutation(
   req: ServerRequest,
   action: 'mcp.created' | 'mcp.updated',
-  previousConnectionId?: string,
-  closeLocalConnections?: Parameters<typeof mutateGovernanceMCP>[4],
+  update?: {
+    connectionId: string;
+    inspectionSeq: number;
+    closeLocalConnections: Parameters<typeof mutateGovernanceMCP>[4];
+  },
 ): GovernanceMCPMutation {
   return (operation, connectionId, definitionMetadata) =>
     mutateGovernanceMCP(
@@ -211,9 +214,9 @@ export function createMCPDefinitionMutation(
       action,
       async (session, disconnect) => {
         if (!session) return operation();
-        const previous = previousConnectionId
+        const previous = update
           ? await servers()
-              .findOne(managedConnection(previousConnectionId))
+              .findOne(managedConnection(update.connectionId))
               .select('+governanceInstructionComparisonTag +governanceConnectionFingerprintParts')
               .session(session)
               .lean<StoredConnection>()
@@ -224,19 +227,22 @@ export function createMCPDefinitionMutation(
           .findOne(managedConnection(id))
           .session(session)
           .lean<StoredConnection>();
-        if (!server || (previousConnectionId && id !== previousConnectionId)) {
+        if (!server || (update && id !== update.connectionId)) {
           throw new MCPConnectionNotFoundError();
         }
         const metadata = definitionMetadata?.(result);
         if (!metadata) throw new Error('MCP configuration metadata is unavailable');
+        const appliedSeq = previous?.governanceAppliedInspectionSeq ?? 0;
+        const observation =
+          !update || update.inspectionSeq > appliedSeq ? metadata.observation : undefined;
         await persist(
           req,
           id,
           metadata.config,
           session,
-          metadata.observation,
+          observation,
           previous ? await connectionSnapshot(previous).catch(() => undefined) : undefined,
-          server.governanceInspectionSeq ?? 0,
+          observation && update ? update.inspectionSeq : appliedSeq,
           previous?.config,
           previous?.governanceInstructionComparisonTag,
           previous?.governanceConnectionFingerprintParts,
@@ -244,24 +250,37 @@ export function createMCPDefinitionMutation(
         return result;
       },
       connectionId,
-      closeLocalConnections,
+      update?.closeLocalConnections,
     );
+}
+
+async function reserveMCPDefinitionInspection(connectionId: string, updatedAt?: number) {
+  const server = await servers()
+    .findOneAndUpdate(
+      {
+        ...managedConnection(connectionId),
+        ...(updatedAt != null && { updatedAt: new Date(updatedAt) }),
+      },
+      { $inc: { governanceInspectionSeq: 1 } },
+      { returnDocument: 'after', timestamps: false, projection: { governanceInspectionSeq: 1 } },
+    )
+    .lean<Pick<StoredConnection, 'governanceInspectionSeq'>>();
+  return server?.governanceInspectionSeq;
 }
 
 /** Allocate before network discovery so an older result cannot overwrite a newer one across workers. */
 export async function beginMCPDefinitionInspection(config: ParsedServerConfig): Promise<number> {
   if (!config.dbId || config.updatedAt == null)
     throw new Error('MCP connection revision is unavailable');
-  const server = await servers()
-    .findOneAndUpdate(
-      { ...managedConnection(config.dbId), updatedAt: new Date(config.updatedAt) },
-      { $inc: { governanceInspectionSeq: 1 } },
-      { returnDocument: 'after', timestamps: false, projection: { governanceInspectionSeq: 1 } },
-    )
-    .lean<Pick<StoredConnection, 'governanceInspectionSeq'>>();
-  if (server?.governanceInspectionSeq == null)
-    throw new Error('MCP configuration changed during inspection');
-  return server.governanceInspectionSeq;
+  const sequence = await reserveMCPDefinitionInspection(config.dbId, config.updatedAt);
+  if (sequence == null) throw new Error('MCP configuration changed during inspection');
+  return sequence;
+}
+
+export async function beginMCPDefinitionUpdate(connectionId: string): Promise<number> {
+  const sequence = await reserveMCPDefinitionInspection(connectionId);
+  if (sequence == null) throw new MCPConnectionNotFoundError();
+  return sequence;
 }
 
 export async function recordMCPDefinitionInspection(

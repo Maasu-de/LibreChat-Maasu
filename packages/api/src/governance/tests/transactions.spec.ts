@@ -1616,6 +1616,46 @@ it('does not fingerprint credential rotation and display edits, but audits endpo
   expect((await read()).tools).toEqual([{ ...first.tools[0], available: false }]);
 });
 
+it('ignores rotated credentials echoed in server instructions but audits changes to the instructions', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const path = '/servers/' + serverName;
+  const inspect = async (serverInstructions: string) => {
+    mockDiscover.mockResolvedValueOnce({ tools: [], serverInstructions });
+    const { body } = await request(app)
+      .get(path + '/inspect')
+      .expect(200);
+    return (body.governance as MCPGovernanceDefinitions).connection;
+  };
+  const changes = () => outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+  const before = await inspect(`Use approved records. Session: ${config.apiKey.key}`);
+  expect(before.definition.serverInstructions).toBe('Use approved records. Session: [redacted]');
+  await outbox().deleteMany({ 'payload.action': 'mcp.definition.changed' });
+
+  const key = 'rotated-mcp-service-key';
+  await request(app)
+    .patch(path)
+    .send({ config: { ...config, apiKey: { ...config.apiKey, key } } })
+    .expect(200);
+  expect(await inspect(`Use approved records. Session: ${key}`)).toEqual(before);
+  expect(await changes()).toEqual([]);
+
+  const changed = await inspect(`Use approved invoices. Session: ${key}`);
+  const { body } = await request(app)
+    .get('/definitions/' + dbId)
+    .expect(200);
+  expect(body.connection).toEqual(changed);
+  expect(changed.definition.serverInstructions).toBe('Use approved invoices. Session: [redacted]');
+  expect(changed.fingerprint).not.toBe(before.fingerprint);
+  expect((await changes()).map(({ payload }) => payload.definition_change)).toEqual([
+    {
+      previous_fingerprint: before.fingerprint,
+      current_fingerprint: changed.fingerprint,
+      changed_fields: ['serverInstructions'],
+    },
+  ]);
+});
+
 it('audits a public-to-confidential OAuth transition without auditing secret rotation', async () => {
   const publicConfig = {
     type: 'sse',
@@ -1889,6 +1929,62 @@ it('returns the newer definition when an older inspection finishes late and does
       .expect(200)
   ).body;
   expect(snapshot.tools[0].definition.description).toBe('new');
+  expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(1);
+});
+
+it('saves a display edit without replacing a newer tool inspection with the edit’s older discovery', async () => {
+  const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
+  const { observeMCPDefinitions } = await import('../definitions');
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const path = '/servers/' + serverName;
+  const before = {
+    name: 'lookup',
+    description: 'Original description',
+    inputSchema: { type: 'object' as const },
+  };
+  const after = { ...before, description: 'Current description' };
+  mockDiscover.mockResolvedValueOnce({ tools: [before] });
+  await request(app)
+    .get(path + '/inspect')
+    .expect(200);
+
+  let releaseEdit!: () => void;
+  let discoveryStarted!: () => void;
+  const paused = new Promise<void>((resolve) => (releaseEdit = resolve));
+  const started = new Promise<void>((resolve) => (discoveryStarted = resolve));
+  jest
+    .mocked(MCPServerInspector.inspect)
+    .mockImplementationOnce(async (_name, input, _connection, _domains, _addresses, observe) => {
+      const observation = observeMCPDefinitions([before], input);
+      discoveryStarted();
+      await paused;
+      observe?.(observation);
+      return { ...input };
+    });
+  const title = 'New display title';
+  const edit = request(app)
+    .patch(path)
+    .send({ config: { ...config, title } })
+    .expect(200)
+    .then(({ body }) => body);
+  await started;
+  try {
+    mockDiscover.mockResolvedValueOnce({ tools: [after] });
+    const { body } = await request(app)
+      .get(path + '/inspect')
+      .expect(200);
+    expect(body.governance.tools[0].definition.description).toBe(after.description);
+  } finally {
+    releaseEdit();
+    await edit;
+  }
+
+  expect(await edit).toMatchObject({ title });
+  const { body } = await request(app)
+    .get('/definitions/' + dbId)
+    .expect(200);
+  expect(body.tools[0].definition.description).toBe(after.description);
   expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(1);
 });
 

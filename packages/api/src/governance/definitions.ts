@@ -830,7 +830,6 @@ export function observeMCPDefinitions(
               ? redact(value.serverInstructions)
               : value.serverInstructions,
         }));
-  const instructionPart = connectionFingerprintPart('serverInstructions', serverInstructions);
   const scopePart = connectionFingerprintPart(
     'authorizationScope',
     authorizationScope && orderedSet(authorizationScope),
@@ -846,7 +845,6 @@ export function observeMCPDefinitions(
     instructions,
     authorizationScope: authorizationScope?.map(redact),
     connectionFingerprintParts: {
-      ...(instructionPart && { serverInstructions: instructionPart }),
       ...(scopePart && { authorizationScope: scopePart }),
     },
   };
@@ -918,12 +916,10 @@ function fingerprintConnectionParts(
   for (const field of Object.keys(definition) as (keyof typeof definition)[]) {
     if (definition[field] === undefined) continue;
     let part: string | undefined;
-    if (field === 'serverInstructions' && typeof config.serverInstructions === 'string') {
-      part = connectionFingerprintPart(field, config.serverInstructions);
-    } else if (
-      field === 'serverInstructions' ||
-      (field === 'authorizationScope' && !config.oauth?.scope?.trim())
-    ) {
+    if (field === 'serverInstructions') {
+      // Hash the redacted instructions. Preserve the part when only the masking changed.
+      part = retainedFields?.has(field) ? retainedParts?.[field] : undefined;
+    } else if (field === 'authorizationScope' && !config.oauth?.scope?.trim()) {
       // A failed lookup is not a new observation. Keep the digest of the current saved value.
       part =
         observedParts?.[field] ?? (retainedFields?.has(field) ? retainedParts?.[field] : undefined);
@@ -1008,6 +1004,9 @@ export function reconcileMCPDefinitions(
     }
   } else if (definition.serverInstructions === undefined || (discovered != null && observation)) {
     delete comparisonTags.serverInstructions;
+  }
+  if (definition.serverInstructions === previous?.connection.definition.serverInstructions) {
+    unchangedConnectionFields.add('serverInstructions');
   }
   const previousConnectionParts =
     observation?.previousConnectionParts?.version === '1'
