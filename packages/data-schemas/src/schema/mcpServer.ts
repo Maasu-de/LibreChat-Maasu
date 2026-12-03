@@ -20,8 +20,8 @@ const mcpServerSchema: Schema<MCPServerDocument> = new Schema<MCPServerDocument>
       index: true,
     },
     managedByGovernance: Boolean,
-    governanceDefinitions: Schema.Types.Mixed,
-    governanceDefinitionComparisonTags: { type: Schema.Types.Mixed, select: false },
+    governanceConnectionDefinition: Schema.Types.Mixed,
+    governanceInstructionComparisonTag: { type: String, select: false },
     governanceInspectionSeq: Number,
     governanceAppliedInspectionSeq: Number,
     tenantId: {

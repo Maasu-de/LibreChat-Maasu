@@ -210,3 +210,73 @@ it('canonicalizes set-like schema keywords but preserves the order of positional
     ).changes,
   ).toEqual([expect.objectContaining({ changed_fields: ['inputSchema'] })]);
 });
+
+it('excludes credential literals through local references, including nested object defaults', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    definitions: {
+      credential: { type: 'string', format: 'password' },
+      location: { type: 'string' },
+      embedded: {
+        $id: 'embedded.json',
+        definitions: { location: { type: 'string', format: 'password' } },
+        properties: { value: { $ref: '#/definitions/location' } },
+      },
+      nested: {
+        type: 'object',
+        properties: { value: { allOf: [{ $ref: '#/definitions/credential' }] } },
+      },
+    },
+    properties: {
+      value: {
+        $ref: '#/definitions/credential',
+        default: 'synthetic-password',
+        enum: ['hidden-enum'],
+      },
+      nested: {
+        $ref: '#/definitions/nested',
+        examples: [{ value: 'nested-password', keep: 'public' }],
+      },
+      opaque: { $ref: 'https://example.test/schema', default: 'unclassified-default' },
+      embedded: { $ref: '#/definitions/embedded', default: { value: 'embedded-password' } },
+      plain: { type: 'string', default: 'safe-default' },
+    },
+  };
+  const observation = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  const result = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(remote),
+    observation.tools,
+  ).definitions;
+  expect(JSON.stringify(result)).not.toMatch(
+    /synthetic-password|hidden-enum|nested-password|unclassified-default|embedded-password/,
+  );
+  expect(result.tools[0].definition.inputSchema.properties).toMatchObject({
+    value: { $ref: '#/definitions/credential', enum: ['[redacted]'] },
+    nested: { examples: [{ value: '[redacted]', keep: 'public' }] },
+    plain: { default: 'safe-default' },
+    embedded: { default: { value: '[redacted]' } },
+  });
+});
+
+it('uses advertised scopes when appropriate and gives explicit scopes precedence', () => {
+  const discovered = {
+    ...remote,
+    requiresOAuth: true,
+    oauthMetadata: { scopes_supported: ['write', 'read', 'read'] },
+  };
+  expect(connectionDefinition(discovered).authorizationScope).toEqual(['read', 'write']);
+  expect(
+    connectionDefinition({ ...discovered, oauth: { scope: 'restricted' } }).authorizationScope,
+  ).toEqual(['restricted']);
+  expect(
+    connectionDefinition({
+      ...discovered,
+      oauth: {
+        client_id: 'pinned',
+        authorization_url: 'https://auth.example/authorize',
+        token_url: 'https://auth.example/token',
+      },
+    }).authorizationScope,
+  ).toBeUndefined();
+});

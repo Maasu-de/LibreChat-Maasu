@@ -3,7 +3,7 @@ import { MCPServerUserInputSchema } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { RequestHandler, Response } from 'express';
 import type { ServerRequest } from '~/types/http';
-import { createGovernanceMCPMutation, recordGovernanceMCPFailure } from './audit';
+import { recordGovernanceMCPFailure } from './audit';
 import { isGovernanceRemoteMCP, rejectGovernanceMCPUpdate } from './mcp';
 import {
   isMCPDomainNotAllowedError,
@@ -13,7 +13,7 @@ import {
   MCPOAuthRevocationRequiredError,
   MCPOAuthSecretReentryRequiredError,
 } from '~/mcp/errors';
-import { createMCPDefinitionMutation } from './fingerprints';
+import { createMCPDefinitionMutation, deleteMCPDefinitionMutation } from './fingerprints';
 import { redactServerSecrets } from '~/mcp/utils';
 
 interface GovernanceMCPServerDependencies {
@@ -192,7 +192,7 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           createMCPDefinitionMutation(
             request,
             'mcp.updated',
-            serverName,
+            connectionId,
             closeLocalConnections(serverName),
           ),
           ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
@@ -223,7 +223,7 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           serverName,
           'DB',
           request.user?.id,
-          createGovernanceMCPMutation(request, 'mcp.deleted', closeLocalConnections(serverName)),
+          deleteMCPDefinitionMutation(request, closeLocalConnections(serverName)),
           ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
         );
       committed = true;

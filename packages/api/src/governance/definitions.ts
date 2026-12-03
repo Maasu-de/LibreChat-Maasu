@@ -55,6 +55,7 @@ export interface MCPDefinitionObservation {
   tools: MCPObservedTool[];
   serverInstructions?: string;
   instructions?: ObservedDefinition<Instructions>;
+  authorizationScope?: string[];
 }
 
 const REDACTED = '[redacted]';
@@ -174,32 +175,113 @@ function isCredentialSchema(schema?: Record<string, unknown>): boolean {
   );
 }
 
-/** Literal annotations can embed an entire object, including children declared as credentials. */
+type SchemaObject = Record<string, unknown>;
+
+interface ScopedSchema {
+  schema: SchemaObject;
+  root: unknown;
+}
+
+function scopedSchema(value: unknown, root: unknown): ScopedSchema[] {
+  const schema = asObject(value);
+  return schema ? [{ schema, root: typeof schema.$id === 'string' ? schema : root }] : [];
+}
+
+function localSchema(root: unknown, ref: string): ScopedSchema[] | undefined {
+  if (ref === '#') return scopedSchema(root, root);
+  if (!ref.startsWith('#/')) return undefined;
+  try {
+    let target = root;
+    for (const part of decodeURIComponent(ref.slice(2)).split('/')) {
+      const key = part.replace(/~1/g, '/').replace(/~0/g, '~');
+      if (
+        !target ||
+        typeof target !== 'object' ||
+        !Object.prototype.hasOwnProperty.call(target, key)
+      ) {
+        return undefined;
+      }
+      target = (target as SchemaObject)[key];
+      if (typeof asObject(target)?.$id === 'string') root = target;
+    }
+    return typeof target === 'boolean' || asObject(target) ? scopedSchema(target, root) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** An unresolved reference prevents safe classification of literals at this location. */
+function schemaVariants(pending: ScopedSchema[]): ScopedSchema[] | undefined {
+  const seen = new Map<unknown, Set<SchemaObject>>();
+  const variants: ScopedSchema[] = [];
+  for (const candidate of pending) {
+    const { schema, root } = candidate;
+    const atRoot = seen.get(root) ?? new Set<SchemaObject>();
+    if (atRoot.has(schema)) continue;
+    atRoot.add(schema);
+    seen.set(root, atRoot);
+    variants.push(candidate);
+    if (schema.$dynamicRef != null || schema.$recursiveRef != null) return undefined;
+    if (typeof schema.$ref === 'string') {
+      const referenced = localSchema(root, schema.$ref);
+      if (!referenced) return undefined;
+      pending.push(...referenced);
+    }
+    for (const key of ['allOf', 'anyOf', 'oneOf']) {
+      const branches = schema[key];
+      if (Array.isArray(branches)) {
+        for (const branch of branches) pending.push(...scopedSchema(branch, root));
+      }
+    }
+    for (const key of ['then', 'else']) pending.push(...scopedSchema(schema[key], root));
+  }
+  return variants;
+}
+
 function redactSchemaLiteral(
   value: unknown,
   redact: (text: string) => string,
-  schema?: Record<string, unknown>,
+  schemas: ScopedSchema[],
 ): unknown {
-  if (isCredentialSchema(schema)) return REDACTED;
+  const variants = schemaVariants(schemas);
+  if (!variants || variants.some(({ schema }) => isCredentialSchema(schema))) return REDACTED;
   if (Array.isArray(value)) {
-    const positional = schema?.prefixItems ?? schema?.items;
     return value.map((item, index) =>
       redactSchemaLiteral(
         item,
         redact,
-        asObject(Array.isArray(positional) ? (positional[index] ?? schema?.items) : positional),
+        variants.flatMap(({ schema, root }) => {
+          const positional = schema.prefixItems ?? schema.items;
+          const child = Array.isArray(positional)
+            ? (positional[index] ?? (schema.prefixItems ? schema.items : schema.additionalItems))
+            : positional;
+          return scopedSchema(child, root);
+        }),
       ),
     );
   }
   const object = asObject(value);
   if (!object) return redactData(value, redact);
-  const properties = asObject(schema?.properties);
   return Object.fromEntries(
     Object.entries(object).map(([key, entry]) => [
       redact(key),
       isCredentialProperty(key)
         ? REDACTED
-        : redactSchemaLiteral(entry, redact, asObject(properties?.[key])),
+        : redactSchemaLiteral(
+            entry,
+            redact,
+            variants.flatMap(({ schema, root }) => {
+              const property = asObject(asObject(schema.properties)?.[key]);
+              // Check pattern schemas conservatively without executing remote regexes.
+              const patterns = Object.values(asObject(schema.patternProperties) ?? {});
+              const children = [
+                property,
+                ...patterns,
+                ...(!property ? [schema.additionalProperties] : []),
+              ];
+              return children.flatMap((child) => scopedSchema(child, root));
+            }),
+          ),
     ]),
   );
 }
@@ -209,16 +291,20 @@ function schemaDefinition(
   value: unknown,
   redact: (text: string) => string,
   credential = false,
+  root: unknown = value,
 ): unknown {
   if (Array.isArray(value))
-    return value.map((entry) => schemaDefinition(entry, redact, credential));
+    return value.map((entry) => schemaDefinition(entry, redact, credential, root));
   const schema = asObject(value);
   if (!schema) return redactData(value, redact);
-  const sensitive = credential || isCredentialSchema(schema);
+  if (typeof schema.$id === 'string') root = schema;
+  const variants = schemaVariants([{ schema, root }]);
+  const sensitive =
+    credential || !variants || variants.some(({ schema: variant }) => isCredentialSchema(variant));
   return Object.fromEntries(
     Object.entries(schema).flatMap(([key, entry]): [string, unknown][] => {
       const literal = (item: unknown) =>
-        sensitive ? REDACTED : redactSchemaLiteral(item, redact, schema);
+        sensitive ? REDACTED : redactSchemaLiteral(item, redact, [{ schema, root }]);
       if (key === 'default' || key === 'example' || key === 'examples') {
         return sensitive
           ? []
@@ -257,22 +343,30 @@ function schemaDefinition(
                 redact(name),
                 (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
                   ? orderedSet(child.map((item) => redactData(item, redact)))
-                  : schemaDefinition(child, redact, sensitive || isCredentialProperty(name)),
+                  : schemaDefinition(
+                      child,
+                      redact,
+                      credential || isCredentialSchema(schema) || isCredentialProperty(name),
+                      root,
+                    ),
               ]),
             ),
           ],
         ];
       }
       if (schemaArrays.has(key) || nestedSchemas.has(key))
-        return [[key, schemaDefinition(entry, redact, sensitive)]];
+        return [
+          [key, schemaDefinition(entry, redact, credential || isCredentialSchema(schema), root)],
+        ];
       return [[redact(key), redactData(entry, redact)]];
     }),
   );
 }
 
 function connectionConfig(
-  config: MCPOptions,
+  config: MCPOptions & { oauthMetadata?: Record<string, unknown> | null },
   redact: (value: string) => string,
+  observedScope?: string[],
 ): MCPGovernanceConnectionDefinition {
   if (config.type !== 'sse' && config.type !== 'streamable-http' && config.type !== 'http') {
     throw new Error('Expected a remote MCP connection');
@@ -280,7 +374,22 @@ function connectionConfig(
   const oauthMode = isOAuthServer(config);
   const oauth = oauthMode ? config.oauth : undefined;
   const apiKey = config.apiKey;
-  const authorizationScope = oauth?.scope?.trim().split(/\s+/).filter(Boolean);
+  let authorizationScope: string[] | undefined;
+  if (!apiKey && oauthMode) {
+    const configuredScope = oauth?.scope?.trim();
+    const pinned = oauth?.authorization_url && oauth.token_url && oauth.client_id;
+    const advertised = config.oauthMetadata?.scopes_supported;
+    if (configuredScope) {
+      authorizationScope = configuredScope.split(/\s+/);
+    } else if (!pinned) {
+      authorizationScope = observedScope;
+      if (authorizationScope === undefined && Array.isArray(advertised)) {
+        authorizationScope = advertised.filter(
+          (entry): entry is string => typeof entry === 'string',
+        );
+      }
+    }
+  }
   const url = (value?: string) => (value ? redact(new URL(value).href) : undefined);
   const list = (values?: string[]) => values?.map(redact);
   // Project only configuration fields used by governance, never whole config or OAuth objects.
@@ -344,26 +453,48 @@ function preserveRedaction<T>(
 interface ConnectionObservation {
   instructions?: string;
   previous?: MCPGovernanceConnectionDefinition;
-  previousConfig?: MCPOptions;
+  previousConfig?: MCPOptions & { oauthMetadata?: Record<string, unknown> | null };
+  authorizationScope?: string[];
 }
 
 export function projectMCPConnectionDefinition(
-  config: MCPOptions,
+  config: MCPOptions & { oauthMetadata?: Record<string, unknown> | null },
   observation?: ConnectionObservation,
 ): {
   definition: MCPGovernanceConnectionDefinition;
   comparison?: MCPGovernanceConnectionDefinition;
 } {
   const redact = redactStrings([config.apiKey?.key, config.oauth?.client_secret]);
-  const definition = connectionConfig(config, redact);
+  const definition = connectionConfig(config, redact, observation?.authorizationScope);
   const { previous, previousConfig } = observation ?? {};
   const comparison = previous && { ...previous };
   if (previous && previousConfig && comparison) {
-    const raw = connectionConfig(config, (value) => value);
+    const raw = connectionConfig(config, (value) => value, observation?.authorizationScope);
     const prior = connectionConfig(previousConfig, (value) => value);
+    // Retain the last observed scope across an unsuccessful metadata lookup or a
+    // display edit. A new OAuth binding or an observed empty list replaces it.
+    const routing = ({
+      authorizationScope: _scope,
+      ...fields
+    }: MCPGovernanceConnectionDefinition) => fields;
+    if (
+      observation?.authorizationScope === undefined &&
+      !config.oauth?.scope?.trim() &&
+      !previousConfig.oauth?.scope?.trim() &&
+      (raw.authorizationScope === undefined ||
+        canonical(raw.authorizationScope) === canonical(prior.authorizationScope)) &&
+      previous.authentication.mode === 'oauth' &&
+      previous.authorizationScope &&
+      canonical(routing(raw)) === canonical(routing(prior))
+    ) {
+      comparison.authorizationScope = definition.authorizationScope = orderedSet(
+        previous.authorizationScope.map(redact),
+      );
+    }
     const preserve = <K extends keyof MCPGovernanceConnectionDefinition>(key: K) => {
       if (
         key !== 'serverInstructions' &&
+        key !== 'authorizationScope' &&
         previous[key] !== undefined &&
         canonical(raw[key]) === canonical(prior[key])
       ) {
@@ -374,6 +505,20 @@ export function projectMCPConnectionDefinition(
       }
     };
     (Object.keys(definition) as (keyof MCPGovernanceConnectionDefinition)[]).forEach(preserve);
+    if (
+      config.oauth?.scope?.trim() &&
+      canonical(raw.authorizationScope) === canonical(prior.authorizationScope) &&
+      previous.authorizationScope &&
+      raw.authorizationScope &&
+      definition.authorizationScope
+    ) {
+      comparison.authorizationScope = definition.authorizationScope = preserveRedaction(
+        raw.authorizationScope,
+        definition.authorizationScope,
+        previous.authorizationScope,
+        redact,
+      );
+    }
   }
 
   let instructions: string | true | undefined = observation?.instructions;
@@ -402,7 +547,7 @@ export function projectMCPConnectionDefinition(
 }
 
 export function connectionDefinition(
-  config: MCPOptions,
+  config: MCPOptions & { oauthMetadata?: Record<string, unknown> | null },
   observation?: ConnectionObservation,
 ): MCPGovernanceConnectionDefinition {
   return projectMCPConnectionDefinition(config, observation).definition;
@@ -492,6 +637,7 @@ export function observeMCPDefinitions(
   config: MCPOptions,
   serverInstructions?: string,
   additionalSecrets: readonly (string | undefined)[] = [],
+  authorizationScope?: string[],
 ): MCPDefinitionObservation {
   const redact = redactStrings([
     config.apiKey?.key,
@@ -517,6 +663,7 @@ export function observeMCPDefinitions(
     })),
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
     instructions,
+    authorizationScope: authorizationScope?.map(redact),
   };
 }
 

@@ -90,6 +90,7 @@ beforeAll(async () => {
   });
   await mongoose.connect(replica.getUri());
   await models.MCPServer.init();
+  await models.MCPGovernanceTool.init();
   await models.AclEntry.init();
   await schemas.createMethods(mongoose).seedDefaultRoles();
   await mongoose.connection.db!.createCollection('governance_group_audit_outbox');
@@ -154,6 +155,7 @@ beforeEach(async () => {
   };
   await schemas.runAsSystem(async () => {
     await models.MCPServer.deleteMany({});
+    await models.MCPGovernanceTool.deleteMany({});
     await models.AclEntry.deleteMany({});
     await models.User.deleteMany({});
     await models.Token.deleteMany({});
@@ -1020,7 +1022,7 @@ it('rolls back an update when enqueue fails and records the actual failed outcom
     models.MCPServer.findOne({ serverName: name }).lean(),
   );
   expect(current!.config).toEqual(previous!.config);
-  expect(current!.governanceDefinitions).toEqual(previous!.governanceDefinitions);
+  expect(current!.governanceConnectionDefinition).toEqual(previous!.governanceConnectionDefinition);
   expect(current!.updatedAt).toEqual(previous!.updatedAt);
   expect((await outbox().findOne())?.payload).toMatchObject({
     action: 'mcp.updated',
@@ -1641,15 +1643,19 @@ it.each([
     changedFields: [],
   });
   const stored = await schemas.runAsSystem(() =>
-    models.MCPServer.findById(dbId).select('+governanceDefinitionComparisonTags').lean(),
+    models.MCPServer.findById(dbId).select('+governanceInstructionComparisonTag').lean(),
   );
-  expect(stored?.governanceDefinitionComparisonTags).toMatchObject({
-    serverInstructions: expect.stringMatching(/^[a-f0-9]{64}$/),
-  });
-  expect(JSON.stringify(rotated)).not.toContain(
-    stored!.governanceDefinitionComparisonTags!.serverInstructions!,
+  expect(stored?.governanceInstructionComparisonTag).toMatch(/^[a-f0-9]{64}$/);
+  expect(JSON.stringify(rotated)).not.toContain(stored!.governanceInstructionComparisonTag!);
+  const storedTool = await models.MCPGovernanceTool.findById(rotated.tools[0].id)
+    .select('+comparisonTags')
+    .lean();
+  expect(storedTool?.comparisonTags?.description).toMatch(/^[a-f0-9]{64}$/);
+  expect(JSON.stringify(rotated)).not.toContain(storedTool!.comparisonTags!.description!);
+  expect(JSON.stringify(stored?.governanceConnectionDefinition)).not.toContain(
+    'example-only-value',
   );
-  expect(JSON.stringify(stored?.governanceDefinitions)).not.toContain('example-only-value');
+  expect(JSON.stringify(storedTool)).not.toContain('example-only-value');
   const definitionChanges = () =>
     outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
   expect(await definitionChanges()).toHaveLength(0);
@@ -1715,7 +1721,6 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
   const { MCPServerInspector } = await import('~/mcp/registry/MCPServerInspector');
   const { MCPConnectionFactory } = await import('~/mcp/MCPConnectionFactory');
   const { MCPConnection } = await import('~/mcp/connection');
-  const { MCPToolDiscoveryIncompleteError } = await import('~/mcp/errors');
   jest.mocked(MCPServerInspector.inspect).mockRestore();
   const initial = {
     name: `lookup_${config.apiKey.key}`,
@@ -1728,7 +1733,10 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
   const fetchTools = jest
     .fn()
     .mockResolvedValueOnce([initial])
-    .mockRejectedValueOnce(new MCPToolDiscoveryIncompleteError())
+    .mockImplementationOnce(async (_strict, _beforePage, onIncomplete) => {
+      onIncomplete?.();
+      return [{ ...initial, name: 'partial_runtime_tool' }];
+    })
     .mockResolvedValueOnce([{ ...initial, description: 'new' }]);
   jest
     .spyOn(MCPConnectionFactory, 'create')
@@ -1773,6 +1781,12 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
     .send({ config: { ...config, title: 'Updated display name' } })
     .expect(200);
   expect(await read()).toEqual(first);
+  const partial = await schemas.runAsSystem(() => models.MCPServer.findById(dbId));
+  const partialConfig = partial?.config as ParsedServerConfig | undefined;
+  expect(partialConfig?.tools).toBe('partial_runtime_tool');
+  expect(Object.values(partialConfig?.toolFunctions ?? {})[0]?.function?.name).toContain(
+    'partial_runtime_tool',
+  );
   await request(app)
     .patch(path)
     .send({ config: { ...config, title: 'Other display name' } })
@@ -1781,7 +1795,9 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
     changedFields: ['description'],
     definition: { description: 'new' },
   });
-  expect(fetchTools.mock.calls).toEqual([[true], [true], [true]]);
+  expect(fetchTools.mock.calls).toEqual(
+    Array.from({ length: 3 }, () => [false, undefined, expect.any(Function)]),
+  );
   expect(mockDiscover).not.toHaveBeenCalled();
 });
 
@@ -1813,4 +1829,88 @@ it('reads saved definitions for administrators even if a live inspection fails',
   await request(app)
     .get(path + '/definitions')
     .expect(403);
+});
+
+it('keeps unavailable tools readable across large refreshes and deletes them with the connection', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const description = 'x'.repeat(110_000);
+  for (let refresh = 0; refresh < 4; refresh++) {
+    mockDiscover.mockResolvedValueOnce({
+      tools: Array.from({ length: 40 }, (_, index) => ({
+        name: `tool-${refresh}-${index}`,
+        description,
+        inputSchema: { type: 'object' },
+      })),
+    });
+    await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  }
+  const { body } = await request(app).get(`/definitions/${dbId}`).expect(200);
+  expect(body.tools).toHaveLength(160);
+  expect(body.tools.filter((tool: { available: boolean }) => tool.available)).toHaveLength(40);
+  expect(await models.MCPGovernanceTool.countDocuments({ connectionId: dbId })).toBe(160);
+  await request(app).delete(`/servers/${serverName}`).expect(200);
+  expect(await models.MCPGovernanceTool.countDocuments({ connectionId: dbId })).toBe(0);
+}, 30000);
+
+it('audits discovered scope changes and keeps the last scope when metadata was not observed', async () => {
+  const { observeMCPDefinitions } = await import('../definitions');
+  const { dbId, serverName } = (
+    await request(app)
+      .post('/servers')
+      .send({
+        config: {
+          type: 'sse',
+          url: 'https://mcp.example/oauth-scope',
+          title: 'Discovered scope',
+          oauth: { client_id: 'discovered-public-client' },
+        },
+      })
+      .expect(201)
+  ).body;
+  const inspect = async (scope?: string[]) => {
+    const options = { type: 'sse' as const, url: 'https://mcp.example/oauth-scope', oauth: {} };
+    mockDiscover.mockResolvedValueOnce({
+      tools: [],
+      governanceObservation: observeMCPDefinitions([], options, undefined, [], scope),
+    });
+    return (await request(app).get(`/servers/${serverName}/inspect`).expect(200)).body.governance
+      .connection;
+  };
+  const first = await inspect(['read']);
+  expect(first.definition.authorizationScope).toEqual(['read']);
+  expect(await inspect()).toEqual(first);
+  const changed = await inspect(['write', 'read', 'read']);
+  expect(changed.definition.authorizationScope).toEqual(['read', 'write']);
+  expect(await inspect(['read', 'write'])).toEqual(changed);
+  expect(
+    await outbox().findOne({
+      'payload.resource.id': dbId,
+      'payload.action': 'mcp.definition.changed',
+      'payload.definition_change.previous_fingerprint': first.fingerprint,
+    }),
+  ).toMatchObject({
+    payload: {
+      definition_change: {
+        previous_fingerprint: first.fingerprint,
+        current_fingerprint: changed.fingerprint,
+        changed_fields: ['authorizationScope'],
+      },
+    },
+  });
+  expect((await inspect([])).definition.authorizationScope).toBeUndefined();
+});
+
+it('rolls back a tool definition when its fingerprint audit cannot be written', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const inspect = `/servers/${serverName}/inspect`;
+  const fixture = { name: 'lookup', inputSchema: { type: 'object' } };
+  mockDiscover.mockResolvedValueOnce({ tools: [{ ...fixture, description: 'original' }] });
+  await request(app).get(inspect).expect(200);
+  const original = await models.MCPGovernanceTool.findOne({ connectionId: dbId }).lean();
+  failAudit(true);
+  mockDiscover.mockResolvedValueOnce({ tools: [{ ...fixture, description: 'updated' }] });
+  await request(app).get(inspect).expect(500);
+  expect(await models.MCPGovernanceTool.findOne({ connectionId: dbId }).lean()).toEqual(original);
 });

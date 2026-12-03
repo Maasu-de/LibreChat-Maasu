@@ -24,9 +24,10 @@ import type * as t from './types';
 import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { runOutsideTracing } from '~/utils/tracing';
 import { observeMCPDefinitions } from '~/governance/definitions';
+import { MCPOAuthHandler } from './oauth/handler';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
-import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
+import { isOAuthServer, sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
 import { withTimeout } from '~/utils/promise';
 import { MCPToolDiscoveryIncompleteError } from './errors';
 import { mcpConfig } from './mcpConfig';
@@ -1119,6 +1120,7 @@ interface MCPConnectionParams {
   userId?: string;
   oauthTokens?: MCPOAuthTokens | null;
   useSSRFProtection?: boolean;
+  allowedDomains?: string[] | null;
   allowedAddresses?: string[] | null;
   ephemeralConnection?: boolean;
 }
@@ -1148,6 +1150,7 @@ export class MCPConnection extends EventEmitter {
   private oauthRequired = false;
   private oauthRecovery = false;
   private readonly useSSRFProtection: boolean;
+  private readonly allowedDomains?: string[] | null;
   private readonly allowedAddresses?: string[] | null;
   private readonly ephemeralConnection: boolean;
   private readonly proxyConfig?: MCPProxyConfig;
@@ -1265,6 +1268,7 @@ export class MCPConnection extends EventEmitter {
     this.serverName = params.serverName;
     this.userId = params.userId;
     this.useSSRFProtection = params.useSSRFProtection === true;
+    this.allowedDomains = params.allowedDomains;
     this.allowedAddresses = params.allowedAddresses ?? null;
     this.ephemeralConnection = params.ephemeralConnection === true;
     this.proxyConfig = getMCPProxyConfig(params.serverConfig);
@@ -2263,16 +2267,31 @@ export class MCPConnection extends EventEmitter {
     }
   }
 
-  public governanceInspection(tools: MCPTool[]): {
+  public async governanceInspection(tools: MCPTool[]): Promise<{
     tools: MCPTool[];
     serverInstructions?: string;
     governanceObservation: MCPDefinitionObservation;
-  } {
+  }> {
+    const oauth = this.options.oauth;
+    const url = 'url' in this.options ? this.options.url : undefined;
+    const scope =
+      url &&
+      isOAuthServer(this.options) &&
+      !this.options.apiKey &&
+      !oauth?.scope?.trim() &&
+      !(oauth?.authorization_url && oauth.token_url && oauth.client_id)
+        ? await MCPOAuthHandler.discoverAuthorizationScope(
+            url,
+            this.allowedDomains,
+            this.allowedAddresses,
+          ).catch(() => undefined)
+        : undefined;
     const governanceObservation = observeMCPDefinitions(
       tools,
       this.options,
       this.client.getInstructions(),
       [this.oauthTokens?.access_token, this.oauthTokens?.refresh_token, this.oauthTokens?.id_token],
+      scope,
     );
     return {
       tools: governanceObservation.tools.map(({ definition }) => definition),
@@ -2289,11 +2308,13 @@ export class MCPConnection extends EventEmitter {
    * Pagination is bounded by {@link mcpConfig.TOOLS_LIST_MAX_PAGES}, aggregate
    * tool count, approximate serialized size, elapsed time, and a repeated-cursor
    * guard. Incomplete discovery returns the tools already fetched unless strict
-   * discovery is requested, in which case it throws.
+   * discovery is requested, in which case it throws. Best-effort callers may
+   * use onIncomplete to distinguish a partial list from a completed one.
    */
   async fetchTools(
     strict = false,
     beforePage?: () => Promise<void>,
+    onIncomplete?: () => void,
   ): Promise<MCPListToolsResult['tools']> {
     const capabilities = strict ? this.client.getServerCapabilities() : undefined;
     if (capabilities != null && capabilities.tools == null) return [];
@@ -2309,6 +2330,7 @@ export class MCPConnection extends EventEmitter {
     const stopIncomplete = (budget?: string): MCPListToolsResult['tools'] => {
       if (budget) this.warnToolsListBudgetExceeded(budget, allTools.length);
       if (strict) throw new MCPToolDiscoveryIncompleteError();
+      onIncomplete?.();
       return allTools;
     };
 
@@ -2333,7 +2355,7 @@ export class MCPConnection extends EventEmitter {
       if (result == null) {
         if (strict) throw new Error('MCP tool discovery failed');
         /** Request failed mid-pagination: return the pages already fetched instead of discarding them. */
-        return allTools;
+        return stopIncomplete();
       }
 
       for (const tool of result.tools) {

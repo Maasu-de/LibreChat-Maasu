@@ -19,9 +19,18 @@ export interface MCPServerDocument
     Document<Types.ObjectId> {
   author: Types.ObjectId; // ObjectId reference in DB (vs string in API)
   managedByGovernance?: boolean;
-  governanceDefinitions?: MCPGovernanceDefinitions;
-  governanceDefinitionComparisonTags?: MCPDefinitionComparisonTags;
+  governanceConnectionDefinition?: MCPGovernanceDefinitions['connection'];
+  governanceInstructionComparisonTag?: string;
   governanceInspectionSeq?: number;
   governanceAppliedInspectionSeq?: number;
   tenantId?: string;
+}
+
+/** Tool definitions are scoped by their owning MCPServer ID. */
+export interface MCPGovernanceToolRecord {
+  _id: string;
+  connectionId: Types.ObjectId;
+  position: number;
+  tool: MCPGovernanceDefinitions['tools'][number];
+  comparisonTags?: NonNullable<MCPDefinitionComparisonTags['tools']>[string];
 }

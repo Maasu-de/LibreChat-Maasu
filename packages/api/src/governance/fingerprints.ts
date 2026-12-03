@@ -1,11 +1,17 @@
+import { isDeepStrictEqual } from 'node:util';
 import mongoose from 'mongoose';
 import { decryptV2, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import type { MCPGovernanceDefinitions, MCPOptions } from 'librechat-data-provider';
-import type { MCPServerDocument } from '@librechat/data-schemas';
+import type {
+  MCPDefinitionComparisonTags,
+  MCPGovernanceToolRecord,
+  MCPServerDocument,
+} from '@librechat/data-schemas';
 import type { ClientSession, Model } from 'mongoose';
 import type { RequestHandler } from 'express';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
+import { MCPConnectionNotFoundError } from '~/mcp/errors';
 import type { MCPDefinitionObservation } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
 import {
@@ -16,6 +22,10 @@ import {
 import { mutateGovernanceMCP, queueGovernanceMCPAudit } from './audit';
 import { isGovernancePilotEnabled } from './mode';
 
+function tools(): Model<MCPGovernanceToolRecord> {
+  return mongoose.models.MCPGovernanceTool as Model<MCPGovernanceToolRecord>;
+}
+
 function servers(): Model<MCPServerDocument> {
   return mongoose.models.MCPServer as Model<MCPServerDocument>;
 }
@@ -24,18 +34,15 @@ type StoredConnection = Pick<
   MCPServerDocument,
   | '_id'
   | 'config'
-  | 'governanceDefinitions'
-  | 'governanceDefinitionComparisonTags'
+  | 'governanceConnectionDefinition'
+  | 'governanceInstructionComparisonTag'
   | 'updatedAt'
   | 'governanceInspectionSeq'
   | 'governanceAppliedInspectionSeq'
 >;
 
-async function snapshot(
-  server: StoredConnection,
-  decrypted?: MCPOptions,
-): Promise<MCPGovernanceDefinitions> {
-  if (server.governanceDefinitions) return server.governanceDefinitions;
+async function connectionSnapshot(server: StoredConnection, decrypted?: ParsedServerConfig) {
+  if (server.governanceConnectionDefinition) return server.governanceConnectionDefinition;
   // Connections saved before issue #268 have no snapshot yet. Use the actual credentials
   // for redaction if known values also occur in the non-secret projection.
   const { apiKey, oauth } = server.config;
@@ -46,8 +53,29 @@ async function snapshot(
       oauth: { ...oauth, client_secret: await decryptV2(oauth.client_secret) },
     }),
   };
-  return reconcileMCPDefinitions(String(server._id), connectionDefinition(config), null)
-    .definitions;
+  return reconcileMCPDefinitions(String(server._id), connectionDefinition(config), null).definitions
+    .connection;
+}
+
+async function storedTools(
+  id: StoredConnection['_id'],
+  session: ClientSession,
+  includeTags = false,
+) {
+  const query = tools().find({ connectionId: id }).sort({ position: 1 }).session(session);
+  if (includeTags) query.select('+comparisonTags');
+  return query.lean<MCPGovernanceToolRecord[]>();
+}
+
+async function snapshot(
+  server: StoredConnection,
+  session: ClientSession,
+  decrypted?: ParsedServerConfig,
+): Promise<MCPGovernanceDefinitions> {
+  return {
+    connection: await connectionSnapshot(server, decrypted),
+    tools: (await storedTools(server._id, session)).map(({ tool }) => tool),
+  };
 }
 
 function managedScope() {
@@ -65,18 +93,33 @@ function managedConnection(id: string) {
 async function persist(
   req: ServerRequest,
   id: string,
-  config: MCPOptions,
+  config: ParsedServerConfig,
   session: ClientSession,
   observation: MCPDefinitionObservation | undefined,
-  previous: MCPGovernanceDefinitions | undefined,
+  previousConnection: MCPGovernanceDefinitions['connection'] | undefined,
   appliedSeq: number,
-  previousConfig: MCPOptions | undefined,
-  previousTags: StoredConnection['governanceDefinitionComparisonTags'],
+  previousConfig: ParsedServerConfig | undefined,
+  previousInstructionTag: string | undefined,
 ): Promise<MCPGovernanceDefinitions> {
+  const connectionId = new mongoose.Types.ObjectId(id);
+  const rows = previousConnection ? await storedTools(connectionId, session, true) : [];
+  const previous = previousConnection && {
+    connection: previousConnection,
+    tools: rows.map(({ tool }) => tool),
+  };
+  const previousTags: MCPDefinitionComparisonTags = {
+    serverInstructions: previousInstructionTag,
+    tools: Object.fromEntries(
+      rows.flatMap(({ tool, comparisonTags }) =>
+        comparisonTags ? [[tool.id, comparisonTags]] : [],
+      ),
+    ),
+  };
   const { definition, comparison } = projectMCPConnectionDefinition(config, {
     previous: previous?.connection.definition,
     previousConfig,
     ...(observation && { instructions: observation.serverInstructions }),
+    authorizationScope: observation?.authorizationScope,
   });
   const { definitions, changes, comparisonTags } = reconcileMCPDefinitions(
     id,
@@ -97,13 +140,40 @@ async function persist(
     managedConnection(id),
     {
       $set: {
-        governanceDefinitions: definitions,
-        governanceDefinitionComparisonTags: comparisonTags,
+        governanceConnectionDefinition: definitions.connection,
         governanceAppliedInspectionSeq: appliedSeq,
+        ...(comparisonTags?.serverInstructions && {
+          governanceInstructionComparisonTag: comparisonTags.serverInstructions,
+        }),
       },
+      ...(!comparisonTags?.serverInstructions && {
+        $unset: { governanceInstructionComparisonTag: 1 },
+      }),
     },
     { session, timestamps: false },
   );
+  const byId = new Map(rows.map((row) => [row._id, row]));
+  const changesToTools = definitions.tools.flatMap((tool, position) => {
+    const existing = byId.get(tool.id);
+    const tags = comparisonTags?.tools?.[tool.id];
+    if (
+      existing &&
+      isDeepStrictEqual(existing.tool, tool) &&
+      isDeepStrictEqual(existing.comparisonTags, tags)
+    )
+      return [];
+    const replacement: MCPGovernanceToolRecord = {
+      _id: tool.id,
+      connectionId,
+      position,
+      tool,
+      ...(tags && { comparisonTags: tags }),
+    };
+    return [{ replaceOne: { filter: { _id: tool.id, connectionId }, replacement, upsert: true } }];
+  });
+  if (changesToTools.length) {
+    await tools().bulkWrite(changesToTools, { session });
+  }
   for (const change of changes) {
     await queueGovernanceMCPAudit(req, 'mcp.definition.changed', id, 'success', session, change);
   }
@@ -113,7 +183,7 @@ async function persist(
 export function createMCPDefinitionMutation(
   req: ServerRequest,
   action: 'mcp.created' | 'mcp.updated',
-  serverName?: string,
+  previousConnectionId?: string,
   closeLocalConnections?: Parameters<typeof mutateGovernanceMCP>[4],
 ): GovernanceMCPMutation {
   return (operation, connectionId, definitionMetadata) =>
@@ -122,10 +192,10 @@ export function createMCPDefinitionMutation(
       action,
       async (session, disconnect) => {
         if (!session) return operation();
-        const previous = serverName
+        const previous = previousConnectionId
           ? await servers()
-              .findOne({ ...managedScope(), serverName })
-              .select('+governanceDefinitionComparisonTags')
+              .findOne(managedConnection(previousConnectionId))
+              .select('+governanceInstructionComparisonTag')
               .session(session)
               .lean<StoredConnection>()
           : null;
@@ -135,7 +205,9 @@ export function createMCPDefinitionMutation(
           .findOne(managedConnection(id))
           .session(session)
           .lean<StoredConnection>();
-        if (!server) throw new Error('MCP connection not found');
+        if (!server || (previousConnectionId && id !== previousConnectionId)) {
+          throw new MCPConnectionNotFoundError();
+        }
         const metadata = definitionMetadata?.(result);
         if (!metadata) throw new Error('MCP configuration metadata is unavailable');
         await persist(
@@ -144,10 +216,10 @@ export function createMCPDefinitionMutation(
           metadata.config,
           session,
           metadata.observation,
-          previous ? await snapshot(previous).catch(() => undefined) : undefined,
+          previous ? await connectionSnapshot(previous).catch(() => undefined) : undefined,
           server.governanceInspectionSeq ?? 0,
           previous?.config,
-          previous?.governanceDefinitionComparisonTags,
+          previous?.governanceInstructionComparisonTag,
         );
         return result;
       },
@@ -184,13 +256,13 @@ export async function recordMCPDefinitionInspection(
       async () => {
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
-          .select('+governanceDefinitionComparisonTags')
+          .select('+governanceInstructionComparisonTag')
           .session(session)
           .lean<StoredConnection>();
         if (!server || server.updatedAt?.getTime() !== config.updatedAt) {
           throw new Error('MCP configuration changed during inspection');
         }
-        const previous = await snapshot(server, config);
+
         const current =
           observation && seq > (server.governanceAppliedInspectionSeq ?? 0)
             ? await persist(
@@ -199,12 +271,12 @@ export async function recordMCPDefinitionInspection(
                 config,
                 session,
                 observation,
-                previous,
+                await connectionSnapshot(server, config),
                 seq,
                 config,
-                server.governanceDefinitionComparisonTags,
+                server.governanceInstructionComparisonTag,
               )
-            : previous;
+            : await snapshot(server, session, config);
         await queueGovernanceMCPAudit(
           req,
           'mcp.inspected',
@@ -221,11 +293,51 @@ export async function recordMCPDefinitionInspection(
   }
 }
 
-export async function readMCPDefinitionSnapshot(
+export function deleteMCPDefinitionMutation(
+  req: ServerRequest,
+  closeLocalConnections: Parameters<typeof mutateGovernanceMCP>[4],
+): GovernanceMCPMutation {
+  return (operation, connectionId) =>
+    mutateGovernanceMCP(
+      req,
+      'mcp.deleted',
+      async (session, disconnect) => {
+        const result = await operation(session, disconnect);
+        if (session) {
+          const id = typeof connectionId === 'function' ? connectionId(result) : connectionId;
+          await tools().deleteMany({ connectionId: id }, { session });
+        }
+        return result;
+      },
+      connectionId,
+      closeLocalConnections,
+    );
+}
+
+async function readSnapshot(
+  filter: ReturnType<typeof managedScope> & { _id: string },
+  isStoredRemote?: (config: MCPOptions) => boolean,
+): Promise<MCPGovernanceDefinitions | undefined> {
+  const session = await mongoose.startSession();
+  try {
+    return await session.withTransaction(
+      async () => {
+        const server = await servers().findOne(filter).session(session).lean<StoredConnection>();
+        if (server && (!isStoredRemote || isStoredRemote(server.config))) {
+          return snapshot(server, session);
+        }
+      },
+      { readConcern: { level: 'snapshot' }, readPreference: 'primary' },
+    );
+  } finally {
+    await session.endSession();
+  }
+}
+
+export function readMCPDefinitionSnapshot(
   connectionId: string,
 ): Promise<MCPGovernanceDefinitions | undefined> {
-  const server = await servers().findOne(managedConnection(connectionId)).lean<StoredConnection>();
-  return server ? snapshot(server) : undefined;
+  return readSnapshot(managedConnection(connectionId));
 }
 
 export const createMCPGovernanceDefinitionsReader =
@@ -248,14 +360,12 @@ export const createMCPGovernanceDefinitionsReader =
         });
         return;
       }
-      const server = await servers()
-        .findOne({ ...scope, _id: connectionId })
-        .lean<StoredConnection>();
-      if (!server || !isStoredRemote(server.config)) {
+      const current = await readSnapshot({ ...scope, _id: connectionId }, isStoredRemote);
+      if (!current) {
         res.sendStatus(404);
         return;
       }
-      res.json(await snapshot(server));
+      res.json(current);
     } catch {
       res.status(503).json({ message: 'MCP governance definitions are unavailable' });
     }

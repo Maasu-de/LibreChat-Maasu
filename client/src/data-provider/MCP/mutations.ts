@@ -108,6 +108,10 @@ export const useUpdateMCPServerMutation = (options?: {
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
 
+        if (options?.administration) {
+          queryClient.invalidateQueries(mcpServerDefinitionsKey(variables.serverName));
+        }
+
         return options?.onSuccess?.(updatedServer, variables, context);
       },
     },
@@ -150,6 +154,7 @@ export const useDeleteMCPServerMutation = (options?: {
 
         // Remove from specific server query cache
         queryClient.removeQueries([QueryKeys.mcpServer, serverName]);
+        queryClient.removeQueries(mcpServerDefinitionsKey(serverName));
 
         // Invalidate list query to ensure consistency
         queryClient.invalidateQueries([QueryKeys.mcpServers]);
@@ -182,12 +187,7 @@ export const useInspectMCPServerMutation = (): UseMutationResult<
       }
     },
     {
-      onSuccess: async (result, serverName) => {
-        if (result.governance) {
-          const key = mcpServerDefinitionsKey(serverName);
-          await queryClient.cancelQueries(key);
-          queryClient.setQueryData(key, result.governance);
-        }
+      onSuccess: () => {
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
       },
     },

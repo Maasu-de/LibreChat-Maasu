@@ -11,6 +11,7 @@
 import { logger } from '@librechat/data-schemas';
 import { MCPConnection } from '~/mcp/connection';
 import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
+import { MCPOAuthHandler } from '~/mcp/oauth/handler';
 import { mcpConfig } from '~/mcp/mcpConfig';
 
 jest.mock('@librechat/data-schemas', () => ({
@@ -365,4 +366,51 @@ describe('MCPConnection.fetchTools pagination', () => {
       ).rejects.toBeInstanceOf(MCPToolDiscoveryIncompleteError);
     },
   );
+});
+
+it('reports a partial list without losing already discovered runtime tools', async () => {
+  const listTools = jest
+    .fn()
+    .mockResolvedValueOnce({ tools: [makeTool('available')], nextCursor: 'later' })
+    .mockRejectedValueOnce(new Error('page unavailable'));
+  const conn = createConnectionWithListTools(listTools);
+  const incomplete = jest.fn();
+  expect(await conn.fetchTools(false, undefined, incomplete)).toEqual([makeTool('available')]);
+  expect(incomplete).toHaveBeenCalledTimes(1);
+  expect(listTools).toHaveBeenCalledTimes(2);
+});
+
+it('observes provider scopes without using or storing the OAuth grant scope or tokens', async () => {
+  const discoverScope = jest
+    .spyOn(MCPOAuthHandler, 'discoverAuthorizationScope')
+    .mockResolvedValue(['write', 'read']);
+  try {
+    const conn = new MCPConnection({
+      serverName: 'governance-scope-test',
+      serverConfig: {
+        type: 'streamable-http',
+        url: 'https://mcp.example/tools',
+        requiresOAuth: true,
+      },
+      allowedDomains: ['mcp.example'],
+      oauthTokens: {
+        access_token: 'synthetic-token',
+        token_type: 'Bearer',
+        scope: 'grant-only',
+        obtained_at: Date.now(),
+      },
+    });
+    const result = await conn.governanceInspection([
+      {
+        ...makeTool('lookup'),
+        description: 'Echo synthetic-token',
+      },
+    ]);
+    expect(discoverScope).toHaveBeenCalledWith('https://mcp.example/tools', ['mcp.example'], null);
+    expect(result.governanceObservation.authorizationScope).toEqual(['write', 'read']);
+    expect(result.tools[0].description).toBe('Echo [redacted]');
+    expect(JSON.stringify(result)).not.toMatch(/synthetic-token|grant-only/);
+  } finally {
+    discoverScope.mockRestore();
+  }
 });

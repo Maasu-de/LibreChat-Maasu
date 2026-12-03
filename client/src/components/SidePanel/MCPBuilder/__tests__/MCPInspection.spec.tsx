@@ -216,3 +216,38 @@ it('shows refreshed availability in the open panel without inspecting again', as
   expect(await screen.findByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
   expect(dataService.inspectMCPServer).toHaveBeenCalledTimes(inspectCalls);
 });
+
+it('opens and hides saved changed and unavailable definitions without a live inspection', async () => {
+  jest.mocked(dataService.getMCPServerDefinitions).mockResolvedValueOnce({
+    connection: {
+      id: 'connection',
+      available: true,
+      changedFields: ['authorizationScope'],
+      fingerprint: 'current',
+      definition: {
+        endpoint: 'https://mcp.example/remote',
+        transport: 'sse',
+        authentication: { mode: 'oauth' },
+        authorizationScope: ['read'],
+      },
+    },
+    tools: [
+      {
+        id: 'removed',
+        available: false,
+        changedFields: [],
+        fingerprint: 'current',
+        definition: { name: 'removed', inputSchema: { type: 'object' } },
+      },
+    ],
+  });
+  const requests = jest.mocked(dataService.inspectMCPServer).mock.calls.length;
+  renderInspection();
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_view_saved_definitions' }));
+  expect(await screen.findByText('com_ui_mcp_connection_definition_changed')).toBeInTheDocument();
+  expect(screen.getByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+  expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
+  expect(dataService.inspectMCPServer).toHaveBeenCalledTimes(requests);
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_hide_saved_definitions' }));
+  expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
+});

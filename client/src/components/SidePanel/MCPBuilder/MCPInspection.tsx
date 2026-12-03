@@ -1,12 +1,20 @@
+import { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { Button, Spinner } from '@librechat/client';
+import { useQueryClient } from '@tanstack/react-query';
 import type { MCPGovernanceDefinition, MCPGovernanceToolDefinition } from 'librechat-data-provider';
-import { useInspectMCPServerMutation, useMCPServerDefinitionsQuery } from '~/data-provider/MCP';
+import {
+  mcpServerDefinitionsKey,
+  useInspectMCPServerMutation,
+  useMCPServerDefinitionsQuery,
+} from '~/data-provider/MCP';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 
 export default function MCPInspection({ serverName }: { serverName: string }) {
   const localize = useLocalize();
+  const queryClient = useQueryClient();
+  const [savedOpen, setSavedOpen] = useState(false);
   const inspection = useInspectMCPServerMutation();
   const expanded = inspection.isSuccess || inspection.isError;
   const connectionFailureMessage = inspection.data?.oauthRequired
@@ -17,9 +25,24 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     : connectionFailureMessage;
 
   const observed = inspection.data?.governance;
-  const { data: current } = useMCPServerDefinitionsQuery(serverName, observed != null);
-  const governance = observed && (current ?? observed);
-  const saved = inspection.data?.success === false && governance != null;
+  const {
+    data: current,
+    isFetching,
+    isError: savedError,
+  } = useMCPServerDefinitionsQuery(serverName, savedOpen || observed != null);
+  const governance = savedOpen || observed ? (current ?? observed) : undefined;
+  const showSaved = governance != null && (savedOpen || inspection.data?.success === false);
+  const inspect = () => {
+    setSavedOpen(false);
+    inspection.mutate(serverName, {
+      onSuccess: (result) => {
+        if (!result.governance) return;
+        const key = mcpServerDefinitionsKey(serverName);
+        void queryClient.cancelQueries(key, {}, { revert: false });
+        queryClient.setQueryData(key, result.governance);
+      },
+    });
+  };
   const connection = governance?.connection;
   const connectionChanged = Boolean(connection?.changedFields.length);
   const tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[] =
@@ -36,7 +59,7 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     <div className="mcp-inspection space-y-3 border-x border-b border-border-light p-3">
       <Button
         variant="outline"
-        onClick={() => (expanded ? inspection.reset() : inspection.mutate(serverName))}
+        onClick={() => (expanded ? inspection.reset() : inspect())}
         aria-expanded={expanded}
         disabled={inspection.isLoading}
       >
@@ -47,13 +70,32 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
           aria-hidden="true"
         />
       </Button>
+      <Button
+        className="ml-2"
+        variant="outline"
+        onClick={() => {
+          inspection.reset();
+          setSavedOpen(!savedOpen);
+          if (!savedOpen) void queryClient.invalidateQueries(mcpServerDefinitionsKey(serverName));
+        }}
+        aria-expanded={savedOpen}
+        disabled={inspection.isLoading}
+      >
+        {savedOpen && isFetching && <Spinner className="mr-2 size-4" />}
+        {localize(
+          savedOpen ? 'com_ui_mcp_hide_saved_definitions' : 'com_ui_mcp_view_saved_definitions',
+        )}
+      </Button>
+      {savedOpen && savedError && (
+        <p role="alert">{localize('com_ui_mcp_saved_definitions_unavailable')}</p>
+      )}
       {(inspection.isError || inspection.data?.success === false) && (
         <p role="alert">{localize(failureMessage)}</p>
       )}
-      {(inspection.data?.success || saved) && (
+      {(inspection.data?.success || showSaved) && (
         <div role="status" className="space-y-3">
           {inspection.data?.success && <p>{localize('com_ui_mcp_inspection_success')}</p>}
-          {saved && <p>{localize('com_ui_mcp_inspection_saved')}</p>}
+          {showSaved && <p>{localize('com_ui_mcp_inspection_saved')}</p>}
           {connection && connectionChanged && (
             <details className="rounded border border-border-light p-3">
               <summary className="cursor-pointer font-medium">
@@ -64,9 +106,8 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
               </pre>
             </details>
           )}
-          {inspection.data?.success && !tools.some((tool) => tool.available) && (
-            <p>{localize('com_ui_mcp_no_tools')}</p>
-          )}
+          {(inspection.data?.success || (savedOpen && governance)) &&
+            !tools.some((tool) => tool.available) && <p>{localize('com_ui_mcp_no_tools')}</p>}
           {tools.map(({ id, definition, available, changedFields }) => (
             <details key={id} className="rounded border border-border-light p-3">
               <summary className="cursor-pointer font-medium">

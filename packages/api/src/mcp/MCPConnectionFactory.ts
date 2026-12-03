@@ -226,6 +226,7 @@ export class MCPConnectionFactory {
       userId: this.userId,
       oauthTokens,
       useSSRFProtection: this.useSSRFProtection,
+      allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
       ephemeralConnection: this.ephemeralConnection,
     });
@@ -281,7 +282,9 @@ export class MCPConnectionFactory {
       if (connected) {
         if (governed) {
           const tools = await whileCurrent(connection.fetchTools(throwOnError, assertCurrent));
-          const inspection = throwOnError ? connection.governanceInspection(tools) : { tools };
+          const inspection = throwOnError
+            ? await whileCurrent(connection.governanceInspection(tools))
+            : { tools };
           await dispose();
           await assertCurrent();
           return { ...inspection, connection: null, oauthRequired: false, oauthUrl: null };
@@ -292,7 +295,7 @@ export class MCPConnectionFactory {
         connection.removeListener('oauthRequired', oauthHandler);
         const inspection =
           throwOnError && isGovernancePilotEnabled()
-            ? connection.governanceInspection(tools)
+            ? await connection.governanceInspection(tools)
             : { tools };
         return { ...inspection, connection, oauthRequired: false, oauthUrl: null };
       }
@@ -512,6 +515,7 @@ export class MCPConnectionFactory {
       userId: this.userId,
       oauthTokens,
       useSSRFProtection: this.useSSRFProtection,
+      allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
       ephemeralConnection: this.ephemeralConnection,
     });

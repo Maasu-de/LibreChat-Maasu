@@ -134,6 +134,24 @@ export class MCPOAuthHandler {
     };
   }
 
+  /** Read advertised scopes with the same metadata and precedence as authorization. */
+  static async discoverAuthorizationScope(
+    serverUrl: string,
+    allowedDomains?: string[] | null,
+    allowedAddresses?: string[] | null,
+  ): Promise<string[] | undefined> {
+    const { metadata, resourceMetadata, discovered } = await this.discoverMetadata(
+      serverUrl,
+      {},
+      allowedDomains,
+      allowedAddresses,
+    );
+    const scopes = resourceMetadata?.scopes_supported?.length
+      ? resourceMetadata.scopes_supported
+      : metadata.scopes_supported;
+    return scopes ?? (resourceMetadata || discovered ? [] : undefined);
+  }
+
   /**
    * Discovers OAuth metadata from the server
    */
@@ -146,6 +164,7 @@ export class MCPOAuthHandler {
     metadata: OAuthMetadata;
     resourceMetadata?: OAuthProtectedResourceMetadata;
     authServerUrl: URL;
+    discovered: boolean;
   }> {
     logger.debug(
       `[MCPOAuth] discoverMetadata called with serverUrl: ${sanitizeUrlForLogging(serverUrl)}`,
@@ -282,6 +301,7 @@ export class MCPOAuthHandler {
         metadata: fallbackMetadata,
         resourceMetadata,
         authServerUrl,
+        discovered: false,
       };
     }
 
@@ -318,6 +338,7 @@ export class MCPOAuthHandler {
       metadata: metadata as unknown as OAuthMetadata,
       resourceMetadata,
       authServerUrl,
+      discovered: true,
     };
   }
 

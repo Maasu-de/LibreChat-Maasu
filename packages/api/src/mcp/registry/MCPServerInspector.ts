@@ -133,13 +133,22 @@ export class MCPServerInspector {
     connection: MCPConnection,
     observe: (observation: MCPDefinitionObservation) => void,
   ): Promise<void> {
-    this.config.capabilities = JSON.stringify(connection.client.getServerCapabilities());
+    const capabilities = connection.client.getServerCapabilities();
+    this.config.capabilities = JSON.stringify(capabilities);
     await this.fetchServerInstructions();
-    const tools = await connection.fetchTools(true);
-    const { governanceObservation } = connection.governanceInspection(tools);
+    let complete = true;
+    const tools = await connection.fetchTools(false, undefined, () => {
+      complete = false;
+    });
     this.config.tools = tools.map(({ name }) => name).join(', ');
     this.config.toolFunctions = MCPServerInspector.toToolFunctions(this.serverName, tools);
-    observe(governanceObservation);
+    const noToolsCapability = capabilities != null && capabilities.tools == null;
+    if (complete || noToolsCapability) {
+      const { governanceObservation } = await connection.governanceInspection(
+        noToolsCapability ? [] : tools,
+      );
+      observe(governanceObservation);
+    }
   }
 
   private async detectOAuth(): Promise<void> {

@@ -264,7 +264,7 @@ async function reinitMCPServer({
       connection &&
       !oauthRequired &&
       isGovernancePilotEnabled()
-        ? connection.governanceInspection(tools)
+        ? await connection.governanceInspection(tools)
         : { tools }),
     };
 
