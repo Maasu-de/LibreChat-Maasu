@@ -54,8 +54,15 @@ async function connectionSnapshot(server: StoredConnection, decrypted?: ParsedSe
       oauth: { ...oauth, client_secret: await decryptV2(oauth.client_secret) },
     }),
   };
-  return reconcileMCPDefinitions(String(server._id), connectionDefinition(config), null).definitions
-    .connection;
+  return reconcileMCPDefinitions(
+    String(server._id),
+    connectionDefinition(config),
+    null,
+    undefined,
+    {
+      config,
+    },
+  ).definitions.connection;
 }
 
 async function storedTools(
@@ -73,13 +80,10 @@ async function snapshot(
   session: ClientSession,
   decrypted?: ParsedServerConfig,
 ): Promise<MCPGovernanceDefinitions> {
-  return safeMCPDefinitionSnapshot(
-    {
-      connection: await connectionSnapshot(server, decrypted),
-      tools: (await storedTools(server._id, session)).map(({ tool }) => tool),
-    },
-    server.governanceConnectionFingerprintParts,
-  );
+  return safeMCPDefinitionSnapshot({
+    connection: await connectionSnapshot(server, decrypted),
+    tools: (await storedTools(server._id, session)).map(({ tool }) => tool),
+  });
 }
 
 function managedScope() {
@@ -139,7 +143,9 @@ async function persist(
       previousTags,
       previousConnectionParts,
       unchangedConnectionFields,
+      observedConnectionParts: observation?.connectionFingerprintParts,
       config,
+      previousConfig,
       instructions:
         config.serverInstructions !== false && typeof config.serverInstructions !== 'string'
           ? observation?.instructions
@@ -337,11 +343,7 @@ async function readSnapshot(
   try {
     return await session.withTransaction(
       async () => {
-        const server = await servers()
-          .findOne(filter)
-          .select('+governanceConnectionFingerprintParts')
-          .session(session)
-          .lean<StoredConnection>();
+        const server = await servers().findOne(filter).session(session).lean<StoredConnection>();
         if (server && (!isStoredRemote || isStoredRemote(server.config))) {
           return snapshot(server, session);
         }

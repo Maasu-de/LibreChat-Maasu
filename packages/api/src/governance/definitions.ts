@@ -60,6 +60,7 @@ export interface MCPDefinitionObservation {
   serverInstructions?: string;
   instructions?: ObservedDefinition<Instructions>;
   authorizationScope?: string[];
+  connectionFingerprintParts?: MCPDefinitionFingerprintParts;
 }
 
 const REDACTED = '[redacted]';
@@ -760,6 +761,12 @@ function comparisonTag(id: string, field: string, value: unknown): string | unde
     .digest('hex');
 }
 
+function connectionFingerprintPart(field: string, value: unknown): string | undefined {
+  // The definition shown to administrators is masked separately. A keyed digest keeps
+  // the canonical field stable without publishing a hash of any coincident secret text.
+  return comparisonTag('mcp-connection-fingerprint-v1', field, value);
+}
+
 function observeDefinition<T extends object>(
   raw: T,
   project: (value: T) => T,
@@ -823,6 +830,11 @@ export function observeMCPDefinitions(
               ? redact(value.serverInstructions)
               : value.serverInstructions,
         }));
+  const instructionPart = connectionFingerprintPart('serverInstructions', serverInstructions);
+  const scopePart = connectionFingerprintPart(
+    'authorizationScope',
+    authorizationScope && orderedSet(authorizationScope),
+  );
   return {
     tools: tools.map((tool) => ({
       idForConnection: (connectionId) => hash([connectionId, tool.name]),
@@ -833,6 +845,10 @@ export function observeMCPDefinitions(
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
     instructions,
     authorizationScope: authorizationScope?.map(redact),
+    connectionFingerprintParts: {
+      ...(instructionPart && { serverInstructions: instructionPart }),
+      ...(scopePart && { authorizationScope: scopePart }),
+    },
   };
 }
 
@@ -863,13 +879,9 @@ function canonicalDefinition<T>(
 /** Normalize saved snapshots from before credential string constraints were excluded. */
 export function safeMCPDefinitionSnapshot(
   snapshot: MCPGovernanceDefinitions,
-  connectionParts?: MCPDefinitionFingerprintParts,
 ): MCPGovernanceDefinitions {
   return {
-    connection: {
-      ...snapshot.connection,
-      ...canonicalDefinition(snapshot.connection.definition, connectionParts),
-    },
+    connection: snapshot.connection,
     tools: snapshot.tools.map((tool) => ({
       ...tool,
       ...canonicalDefinition(
@@ -890,23 +902,36 @@ function fieldFingerprint(value: unknown, field: string, parts?: MCPDefinitionFi
     : (parts?.[field] ?? canonicalDefinition(value).fingerprint);
 }
 
-/** A new mask may change the safe text, but it must not change an already fingerprinted field. */
-function retainConnectionParts(
+/** Derive parts from the current connection, not from how its masked display was reached. */
+function fingerprintConnectionParts(
   definition: MCPGovernanceConnectionDefinition,
-  previous: MCPGovernanceConnectionDefinition | undefined,
-  unchangedFields: ReadonlySet<keyof MCPGovernanceConnectionDefinition>,
-  previousParts?: MCPDefinitionFingerprintParts,
+  config: MCPOptions | undefined,
+  retainedFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>,
+  retainedParts?: MCPDefinitionFingerprintParts,
+  observedParts?: MCPDefinitionFingerprintParts,
 ): MCPDefinitionFingerprintParts | undefined {
-  if (!previous) return undefined;
+  if (!config) return undefined;
+  // Only this allowlisted projection enters the fingerprint, never apiKey.key, client_secret,
+  // tokens, or whole config objects. The stored definition remains independently redacted.
+  const configured = connectionConfig(config, (value) => value);
   const parts: MCPDefinitionFingerprintParts = {};
-  for (const field of unchangedFields) {
-    const prior = fieldFingerprint(previous[field], field, previousParts);
-    const projected = fieldFingerprint(definition[field], field);
-    if (prior !== undefined && projected !== undefined && prior !== projected) {
-      parts[field] = prior;
+  for (const field of Object.keys(definition) as (keyof typeof definition)[]) {
+    if (definition[field] === undefined) continue;
+    let part: string | undefined;
+    if (field === 'serverInstructions' && typeof config.serverInstructions === 'string') {
+      part = connectionFingerprintPart(field, config.serverInstructions);
+    } else if (
+      field === 'serverInstructions' ||
+      (field === 'authorizationScope' && !config.oauth?.scope?.trim())
+    ) {
+      // A failed lookup is not a new observation. Keep the digest of the current saved value.
+      part =
+        observedParts?.[field] ?? (retainedFields?.has(field) ? retainedParts?.[field] : undefined);
     }
+    part ??= connectionFingerprintPart(field, configured[field] ?? definition[field]);
+    if (part) parts[field] = part;
   }
-  return Object.keys(parts).length ? parts : undefined;
+  return Object.keys(parts).length ? { ...parts, version: '1' } : undefined;
 }
 
 function current<T extends object>(
@@ -949,7 +974,9 @@ export function reconcileMCPDefinitions(
     previousConnectionParts?: MCPDefinitionFingerprintParts;
     unchangedConnectionFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>;
     instructions?: MCPDefinitionObservation['instructions'];
+    observedConnectionParts?: MCPDefinitionFingerprintParts;
     config?: MCPOptions;
+    previousConfig?: MCPOptions;
   },
 ): {
   definitions: MCPGovernanceDefinitions;
@@ -982,12 +1009,17 @@ export function reconcileMCPDefinitions(
   } else if (definition.serverInstructions === undefined || (discovered != null && observation)) {
     delete comparisonTags.serverInstructions;
   }
-  const previousConnectionParts = observation?.previousConnectionParts;
-  const connectionParts = retainConnectionParts(
+  const previousConnectionParts =
+    observation?.previousConnectionParts?.version === '1'
+      ? observation.previousConnectionParts
+      : previous &&
+        fingerprintConnectionParts(previous.connection.definition, observation?.previousConfig);
+  const connectionParts = fingerprintConnectionParts(
     definition,
-    previous?.connection.definition,
+    observation?.config,
     unchangedConnectionFields,
     previousConnectionParts,
+    observation?.observedConnectionParts,
   );
   const connection = current(id, definition, previous?.connection, changes, false, true, {
     parts: connectionParts,

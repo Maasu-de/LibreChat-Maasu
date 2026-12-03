@@ -1693,6 +1693,14 @@ it.each([
       definition: { endpoint: 'https://mcp.example/search/[redacted]' },
     });
     expect(after.fingerprint).toBe(before.fingerprint);
+    const freshConnection = await request(app)
+      .post('/servers')
+      .send({ config: { ...connectionConfig, apiKey: { ...config.apiKey, key: rotatedKey } } })
+      .expect(201);
+    const freshDefinitions = await request(app)
+      .get(`/definitions/${freshConnection.body.dbId}`)
+      .expect(200);
+    expect(freshDefinitions.body.connection.fingerprint).toBe(after.fingerprint);
     const changes = () => outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
     expect(await changes()).toEqual([]);
 

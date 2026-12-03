@@ -41,6 +41,8 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     : observed && (successfulReads <= readsBeforeInspection ? observed : (current ?? observed));
   const showSaved = governance != null && (savedOpen || inspection.data?.success === false);
   const inspect = () => {
+    // Discard reads already in flight so their completion cannot count as a newer snapshot.
+    void queryClient.cancelQueries({ queryKey: mcpServerDefinitionsKey(serverName), exact: true });
     setReadsBeforeInspection(successfulReads);
     setSavedOpen(false);
     inspection.mutate(serverName);

@@ -277,7 +277,8 @@ it('removes credential literals from input and output schemas without removing s
   });
 });
 
-it('keeps the connection fingerprint stable when rotation newly masks unchanged routing', () => {
+it('fingerprints the same current routing on fresh creation and after credential rotation', () => {
+  jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
   const initial = {
     ...apiKeyConfig('initial-test-key'),
     url: 'https://mcp.example/workspace',
@@ -305,7 +306,13 @@ it('keeps the connection fingerprint stable when rotation newly masks unchanged 
     projected,
     observeMCPDefinitions([tool], rotated).tools,
     first.definitions,
-    { config: rotated, previousTags: first.comparisonTags, unchangedConnectionFields },
+    {
+      config: rotated,
+      previousConfig: initial,
+      previousTags: first.comparisonTags,
+      previousConnectionParts: first.connectionParts,
+      unchangedConnectionFields,
+    },
   );
   const fresh = reconcileMCPDefinitions(
     'connection',
@@ -320,10 +327,11 @@ it('keeps the connection fingerprint stable when rotation newly masks unchanged 
   expect(afterRotation.definitions.connection.fingerprint).toBe(
     first.definitions.connection.fingerprint,
   );
+  expect(afterRotation.definitions.connection.fingerprint).toBe(
+    fresh.definitions.connection.fingerprint,
+  );
   expect(afterRotation.changes.filter(({ tool_id }) => !tool_id)).toEqual([]);
-  expect(
-    safeMCPDefinitionSnapshot(afterRotation.definitions, afterRotation.connectionParts),
-  ).toEqual(afterRotation.definitions);
+  expect(safeMCPDefinitionSnapshot(afterRotation.definitions)).toEqual(afterRotation.definitions);
   expect(afterRotation.definitions.tools[0].definition).toEqual(
     fresh.definitions.tools[0].definition,
   );

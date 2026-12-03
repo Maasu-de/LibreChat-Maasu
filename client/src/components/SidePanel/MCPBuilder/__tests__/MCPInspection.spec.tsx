@@ -220,62 +220,89 @@ it('shows refreshed availability in the open panel without inspecting again', as
   expect(dataService.inspectMCPServer).toHaveBeenCalledTimes(inspectCalls);
 });
 
-it('shows the committed inspection after a read failure and keeps a later successful read', async () => {
-  jest.spyOn(console, 'error').mockImplementation(() => {});
-  const cached: MCPGovernanceDefinitions = {
-    connection: {
-      id: 'connection',
-      available: true,
-      changedFields: [],
-      fingerprint: 'current',
-      definition: {
-        endpoint: 'https://mcp.example/remote',
-        transport: 'sse',
-        authentication: { mode: 'none' },
-      },
-    },
-    tools: [
-      {
-        id: 'lookup',
+it.each(['cached', 'in-flight'] as const)(
+  'keeps the committed inspection after a %s read and a failed refresh',
+  async (previousRead) => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const cached: MCPGovernanceDefinitions = {
+      connection: {
+        id: 'connection',
         available: true,
         changedFields: [],
         fingerprint: 'current',
-        definition: { name: 'lookup', inputSchema: { type: 'object' } },
+        definition: {
+          endpoint: 'https://mcp.example/remote',
+          transport: 'sse',
+          authentication: { mode: 'none' },
+        },
       },
-    ],
-  };
-  const client = new QueryClient();
-  const key = mcpServerDefinitionsKey('remote');
-  client.setQueryData(key, cached);
-  const committed = { ...cached, tools: [{ ...cached.tools[0], available: false }] };
-  jest.mocked(dataService.inspectMCPServer).mockResolvedValueOnce({
-    success: true,
-    tools: [],
-    governance: committed,
-  });
-  const read = jest.mocked(dataService.getMCPServerDefinitions);
-  read.mockRejectedValueOnce(new Error('Definitions read unavailable'));
+      tools: [
+        {
+          id: 'lookup',
+          available: true,
+          changedFields: [],
+          fingerprint: 'current',
+          definition: { name: 'lookup', inputSchema: { type: 'object' } },
+        },
+      ],
+    };
+    const client = new QueryClient();
+    const key = mcpServerDefinitionsKey('remote');
+    const committed = { ...cached, tools: [{ ...cached.tools[0], available: false }] };
+    const response = { success: true, tools: [], governance: committed };
+    const read = jest.mocked(dataService.getMCPServerDefinitions);
+    const inspect = jest.mocked(dataService.inspectMCPServer);
+    const priorReads = read.mock.calls.length;
+    const priorInspections = inspect.mock.calls.length;
+    let finishPreviousRead!: (snapshot: MCPGovernanceDefinitions) => void;
+    let finishInspection!: (result: MCPInspectionResponse) => void;
+    if (previousRead === 'cached') {
+      client.setQueryData(key, cached);
+      inspect.mockResolvedValueOnce(response);
+    } else {
+      read.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishPreviousRead = resolve;
+        }),
+      );
+      inspect.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishInspection = resolve;
+        }),
+      );
+    }
+    read.mockRejectedValueOnce(new Error('Definitions read unavailable'));
 
-  renderInspection(client);
-  fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
-  await waitFor(() => expect(client.getQueryState(key)?.status).toBe('error'));
-  expect(screen.getByText('com_ui_mcp_inspection_success')).toBeInTheDocument();
-  expect(screen.getByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+    renderInspection(client);
+    if (previousRead === 'in-flight') {
+      fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_view_saved_definitions' }));
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(priorReads + 1));
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+    if (previousRead === 'in-flight') {
+      await waitFor(() => expect(inspect).toHaveBeenCalledTimes(priorInspections + 1));
+      await act(async () => finishPreviousRead(cached));
+      await act(async () => finishInspection(response));
+    }
+    await waitFor(() => expect(client.getQueryState(key)?.status).toBe('error'));
+    expect(screen.getByText('com_ui_mcp_inspection_success')).toBeInTheDocument();
+    expect(screen.getByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
 
-  read.mockResolvedValueOnce(cached);
-  await act(async () => {
-    await refreshMCPServerDefinitions(client, 'remote');
-  });
-  await waitFor(() =>
-    expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument(),
-  );
+    read.mockResolvedValueOnce(cached);
+    await act(async () => {
+      await refreshMCPServerDefinitions(client, 'remote');
+    });
+    await waitFor(() =>
+      expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument(),
+    );
 
-  read.mockRejectedValueOnce(new Error('Definitions read unavailable again'));
-  await act(async () => {
-    await refreshMCPServerDefinitions(client, 'remote');
-  });
-  expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
-});
+    read.mockRejectedValueOnce(new Error('Definitions read unavailable again'));
+    await act(async () => {
+      await refreshMCPServerDefinitions(client, 'remote');
+    });
+    expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
+  },
+);
 
 it('opens and hides saved changed and unavailable definitions without a live inspection', async () => {
   jest.mocked(dataService.getMCPServerDefinitions).mockResolvedValueOnce({
