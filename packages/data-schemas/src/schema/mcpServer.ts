@@ -21,6 +21,7 @@ const mcpServerSchema: Schema<MCPServerDocument> = new Schema<MCPServerDocument>
     },
     managedByGovernance: Boolean,
     governanceDefinitions: Schema.Types.Mixed,
+    governanceDefinitionComparisonTags: { type: Schema.Types.Mixed, select: false },
     governanceInspectionSeq: Number,
     governanceAppliedInspectionSeq: Number,
     tenantId: {

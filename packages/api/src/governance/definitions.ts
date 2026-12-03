@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
+import type { MCPDefinitionComparisonTags } from '@librechat/data-schemas';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type {
   MCPGovernanceConnectionDefinition,
@@ -32,16 +33,31 @@ function hash(value: unknown): string {
   return createHash('sha256').update(canonical(value)!).digest('hex');
 }
 
+type DefinitionTags<T> = Partial<Record<keyof T, string>>;
+
+interface ObservedDefinition<T> {
+  definition: T;
+  tags: (id: string) => DefinitionTags<T>;
+  redactPrevious: (definition: T) => T;
+}
+
+type Instructions = Pick<MCPGovernanceConnectionDefinition, 'serverInstructions'>;
+
 /** Prepared in-process only. The ID is derived from the original name, never from the display text. */
-export interface MCPObservedTool {
+export interface MCPObservedTool
+  extends ObservedDefinition<
+    MCPGovernanceToolDefinition & Pick<Tool, 'inputSchema' | 'outputSchema'>
+  > {
   idForConnection: (connectionId: string) => string;
-  definition: MCPGovernanceToolDefinition & Pick<Tool, 'inputSchema' | 'outputSchema'>;
 }
 
 export interface MCPDefinitionObservation {
   tools: MCPObservedTool[];
   serverInstructions?: string;
+  instructions?: ObservedDefinition<Instructions>;
 }
+
+const REDACTED = '[redacted]';
 
 function redactStrings(secrets: readonly (string | undefined)[]): (text: string) => string {
   const known = Array.from(new Set(secrets.filter((secret): secret is string => Boolean(secret))));
@@ -70,7 +86,7 @@ function redactStrings(secrets: readonly (string | undefined)[]): (text: string)
     .map((entry) => entry.pattern)
     .join('|');
   const matches = new RegExp(pattern + '|\\[redacted\\]', 'g');
-  return (text) => text.replace(matches, '[redacted]');
+  return (text) => text.replace(matches, REDACTED);
 }
 
 function orderedSet<T>(values: readonly T[]): T[] {
@@ -105,9 +121,6 @@ const schemaValues = new Set([
   '$dynamicRef',
   '$comment',
   '$vocabulary',
-  'default',
-  'examples',
-  'const',
   'description',
   'title',
   'pattern',
@@ -143,21 +156,89 @@ function redactData(value: unknown, redact: (text: string) => string): unknown {
   return value;
 }
 
-/** Sort only arrays with set semantics at actual schema keyword positions. */
-function schemaDefinition(value: unknown, redact: (text: string) => string): unknown {
-  if (Array.isArray(value)) return value.map((entry) => schemaDefinition(entry, redact));
-  if (!value || typeof value !== 'object') return redactData(value, redact);
+function isCredentialProperty(name: string): boolean {
+  return /(?:password|passphrase|secret|token|credential|authorization|apikey|privatekey|passwordhash|sessioncookie|pin)$/.test(
+    name.replace(/[^a-z0-9]/gi, '').toLowerCase(),
+  );
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function isCredentialSchema(schema?: Record<string, unknown>): boolean {
+  return (
+    schema?.writeOnly === true ||
+    (typeof schema?.format === 'string' && isCredentialProperty(schema.format))
+  );
+}
+
+/** Literal annotations can embed an entire object, including children declared as credentials. */
+function redactSchemaLiteral(
+  value: unknown,
+  redact: (text: string) => string,
+  schema?: Record<string, unknown>,
+): unknown {
+  if (isCredentialSchema(schema)) return REDACTED;
+  if (Array.isArray(value)) {
+    const positional = schema?.prefixItems ?? schema?.items;
+    return value.map((item, index) =>
+      redactSchemaLiteral(
+        item,
+        redact,
+        asObject(Array.isArray(positional) ? (positional[index] ?? schema?.items) : positional),
+      ),
+    );
+  }
+  const object = asObject(value);
+  if (!object) return redactData(value, redact);
+  const properties = asObject(schema?.properties);
   return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => {
+    Object.entries(object).map(([key, entry]) => [
+      redact(key),
+      isCredentialProperty(key)
+        ? REDACTED
+        : redactSchemaLiteral(entry, redact, asObject(properties?.[key])),
+    ]),
+  );
+}
+
+/** Sort only arrays with set semantics at actual schema keyword positions. */
+function schemaDefinition(
+  value: unknown,
+  redact: (text: string) => string,
+  credential = false,
+): unknown {
+  if (Array.isArray(value))
+    return value.map((entry) => schemaDefinition(entry, redact, credential));
+  const schema = asObject(value);
+  if (!schema) return redactData(value, redact);
+  const sensitive = credential || isCredentialSchema(schema);
+  return Object.fromEntries(
+    Object.entries(schema).flatMap(([key, entry]): [string, unknown][] => {
+      const literal = (item: unknown) =>
+        sensitive ? REDACTED : redactSchemaLiteral(item, redact, schema);
+      if (key === 'default' || key === 'example' || key === 'examples') {
+        return sensitive
+          ? []
+          : [
+              [
+                key,
+                key === 'examples' && Array.isArray(entry) ? entry.map(literal) : literal(entry),
+              ],
+            ];
+      }
+      if (key === 'const') return [[key, literal(entry)]];
       if (key === 'type') {
         const type = (value: unknown) =>
           typeof value === 'string' && schemaTypes.has(value) ? value : redactData(value, redact);
-        return [key, Array.isArray(entry) ? orderedSet(entry.map(type)) : type(entry)];
+        return [[key, Array.isArray(entry) ? orderedSet(entry.map(type)) : type(entry)]];
       }
-      if (schemaValues.has(key)) return [key, redactData(entry, redact)];
+      if (schemaValues.has(key)) return [[key, redactData(entry, redact)]];
       if (key === 'required' || key === 'enum') {
-        const redacted = redactData(entry, redact);
-        return [key, Array.isArray(redacted) ? orderedSet(redacted) : redacted];
+        const project = key === 'enum' ? literal : (item: unknown) => redactData(item, redact);
+        return [[key, Array.isArray(entry) ? orderedSet(entry.map(project)) : project(entry)]];
       }
       if (
         (schemaMaps.has(key) ||
@@ -169,20 +250,22 @@ function schemaDefinition(value: unknown, redact: (text: string) => string): unk
         !Array.isArray(entry)
       ) {
         return [
-          key,
-          Object.fromEntries(
-            Object.entries(entry).map(([name, child]) => [
-              redact(name),
-              (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
-                ? orderedSet(child.map((item) => redactData(item, redact)))
-                : schemaDefinition(child, redact),
-            ]),
-          ),
+          [
+            key,
+            Object.fromEntries(
+              Object.entries(entry).map(([name, child]) => [
+                redact(name),
+                (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
+                  ? orderedSet(child.map((item) => redactData(item, redact)))
+                  : schemaDefinition(child, redact, sensitive || isCredentialProperty(name)),
+              ]),
+            ),
+          ],
         ];
       }
       if (schemaArrays.has(key) || nestedSchemas.has(key))
-        return [key, schemaDefinition(entry, redact)];
-      return [redact(key), redactData(entry, redact)];
+        return [[key, schemaDefinition(entry, redact, sensitive)]];
+      return [[redact(key), redactData(entry, redact)]];
     }),
   );
 }
@@ -325,6 +408,85 @@ export function connectionDefinition(
   return projectMCPConnectionDefinition(config, observation).definition;
 }
 
+function toolDefinition(
+  { name, description, inputSchema, outputSchema, annotations, execution }: Tool,
+  redact: (value: string) => string,
+): MCPObservedTool['definition'] {
+  const optional = (value?: string) => (value == null ? undefined : redact(value));
+  return {
+    name: redact(name),
+    description: optional(description),
+    inputSchema: schemaDefinition(
+      inputSchema,
+      redact,
+    ) as MCPObservedTool['definition']['inputSchema'],
+    outputSchema: schemaDefinition(
+      outputSchema,
+      redact,
+    ) as MCPObservedTool['definition']['outputSchema'],
+    ...(annotations && {
+      annotations: {
+        title: optional(annotations.title),
+        readOnlyHint: annotations.readOnlyHint,
+        destructiveHint: annotations.destructiveHint,
+        idempotentHint: annotations.idempotentHint,
+        openWorldHint: annotations.openWorldHint,
+      },
+    }),
+    ...(execution?.taskSupport && { execution: { taskSupport: execution.taskSupport } }),
+  };
+}
+
+/** Private equality tags are keyed and bound to the current record. Never expose them as fingerprints. */
+function comparisonTag(id: string, field: string, value: unknown): string | undefined {
+  const key = process.env.CREDS_KEY;
+  if (value === undefined || !key || !/^[a-f0-9]{64}$/i.test(key)) return undefined;
+  return createHmac('sha256', Buffer.from(key, 'hex'))
+    .update(canonical(['mcp-definition-comparison-v1', id, field, value])!)
+    .digest('hex');
+}
+
+function observeDefinition<T extends object>(
+  raw: T,
+  project: (value: T) => T,
+): ObservedDefinition<T> {
+  const definition = project(raw);
+  return {
+    definition,
+    tags: (id) => {
+      const tags: DefinitionTags<T> = {};
+      for (const field of Object.keys(raw) as (keyof T)[]) {
+        const tag = comparisonTag(id, String(field), raw[field]);
+        if (tag) tags[field] = tag;
+      }
+      return tags;
+    },
+    redactPrevious: project,
+  };
+}
+
+function stabilizeObservation<T extends object>(
+  id: string,
+  observed: ObservedDefinition<T>,
+  previous?: T,
+  previousTags?: DefinitionTags<T>,
+): { definition: T; comparison?: T; tags: DefinitionTags<T> } {
+  const tags = observed.tags(id);
+  const definition = { ...observed.definition };
+  if (!previous) return { definition, tags };
+  const comparison = { ...previous };
+  let redactedPrevious: T | undefined;
+  for (const field of Object.keys(tags) as (keyof T)[]) {
+    if (canonical(definition[field]) === canonical(previous[field])) continue;
+    const priorTag = previousTags?.[field] ?? comparisonTag(id, String(field), previous[field]);
+    if (priorTag !== tags[field]) continue;
+    // If the unmasked field is unchanged, keep old masks and apply any new ones.
+    redactedPrevious ??= observed.redactPrevious(previous);
+    comparison[field] = definition[field] = redactedPrevious[field];
+  }
+  return { definition, comparison, tags };
+}
+
 export function observeMCPDefinitions(
   tools: readonly Tool[],
   config: MCPOptions,
@@ -336,36 +498,25 @@ export function observeMCPDefinitions(
     config.oauth?.client_secret,
     ...additionalSecrets,
   ]);
-  const optional = (value?: string) => (value == null ? undefined : redact(value));
+  const instructions =
+    serverInstructions == null
+      ? undefined
+      : observeDefinition<Instructions>({ serverInstructions }, (value) => ({
+          serverInstructions:
+            typeof value.serverInstructions === 'string'
+              ? redact(value.serverInstructions)
+              : value.serverInstructions,
+        }));
   return {
-    tools: tools.map(
-      ({ name, description, inputSchema, outputSchema, annotations, execution }) => ({
-        idForConnection: (connectionId) => hash([connectionId, name]),
-        definition: {
-          name: redact(name),
-          description: optional(description),
-          inputSchema: schemaDefinition(
-            inputSchema,
-            redact,
-          ) as MCPObservedTool['definition']['inputSchema'],
-          outputSchema: schemaDefinition(
-            outputSchema,
-            redact,
-          ) as MCPObservedTool['definition']['outputSchema'],
-          ...(annotations && {
-            annotations: {
-              title: optional(annotations.title),
-              readOnlyHint: annotations.readOnlyHint,
-              destructiveHint: annotations.destructiveHint,
-              idempotentHint: annotations.idempotentHint,
-              openWorldHint: annotations.openWorldHint,
-            },
-          }),
-          ...(execution?.taskSupport && { execution: { taskSupport: execution.taskSupport } }),
-        },
-      }),
-    ),
-    serverInstructions: optional(serverInstructions),
+    tools: tools.map((tool) => ({
+      idForConnection: (connectionId) => hash([connectionId, tool.name]),
+      ...observeDefinition(
+        toolDefinition(tool, (value) => value),
+        (value) => toolDefinition(value, redact),
+      ),
+    })),
+    serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
+    instructions,
   };
 }
 
@@ -404,16 +555,78 @@ export function reconcileMCPDefinitions(
   discovered: readonly MCPObservedTool[] | null,
   previous?: MCPGovernanceDefinitions,
   comparison?: MCPGovernanceConnectionDefinition,
-): { definitions: MCPGovernanceDefinitions; changes: MCPDefinitionChange[] } {
+  observation?: {
+    previousTags?: MCPDefinitionComparisonTags;
+    instructions?: MCPDefinitionObservation['instructions'];
+    config?: MCPOptions;
+  },
+): {
+  definitions: MCPGovernanceDefinitions;
+  changes: MCPDefinitionChange[];
+  comparisonTags?: MCPDefinitionComparisonTags;
+} {
   const changes: MCPDefinitionChange[] = [];
+  const comparisonTags = {
+    ...observation?.previousTags,
+    tools: { ...observation?.previousTags?.tools },
+  };
+  if (observation?.instructions) {
+    const stable = stabilizeObservation(
+      id,
+      observation.instructions,
+      previous?.connection.definition,
+      { serverInstructions: comparisonTags.serverInstructions },
+    );
+    definition = { ...definition, ...stable.definition };
+    if (comparison && stable.comparison) {
+      comparison = { ...comparison, serverInstructions: stable.comparison.serverInstructions };
+    }
+    if (stable.tags.serverInstructions) {
+      comparisonTags.serverInstructions = stable.tags.serverInstructions;
+    } else {
+      delete comparisonTags.serverInstructions;
+    }
+  } else if (definition.serverInstructions === undefined || (discovered != null && observation)) {
+    delete comparisonTags.serverInstructions;
+  }
   const connection = current(id, definition, previous?.connection, changes, false, comparison);
   const tools = new Map(previous?.tools.map((tool) => [tool.id, tool]));
   if (discovered != null) {
     for (const [id, tool] of tools) tools.set(id, { ...tool, available: false });
   }
-  for (const { definition, idForConnection } of discovered ?? []) {
-    const toolId = idForConnection(id);
-    tools.set(toolId, current(toolId, definition, tools.get(toolId), changes, true));
+  const observedIds = new Set<string>();
+  for (const observed of discovered ?? []) {
+    const toolId = observed.idForConnection(id);
+    observedIds.add(toolId);
+    const prior = tools.get(toolId);
+    const stable = stabilizeObservation(
+      toolId,
+      observed,
+      prior?.definition as MCPObservedTool['definition'] | undefined,
+      comparisonTags.tools[toolId],
+    );
+    tools.set(toolId, current(toolId, stable.definition, prior, changes, true, stable.comparison));
+    if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
-  return { definitions: { connection, tools: [...tools.values()] }, changes };
+  const config = observation?.config;
+  if (config?.apiKey?.key || config?.oauth?.client_secret) {
+    const redact = redactStrings([config.apiKey?.key, config.oauth?.client_secret]);
+    for (const [toolId, tool] of tools) {
+      if (!observedIds.has(toolId)) {
+        const projected = toolDefinition(tool.definition as MCPObservedTool['definition'], redact);
+        const serialized = canonical(projected)!;
+        if (canonical(tool.definition) !== serialized) {
+          tools.set(toolId, {
+            ...tool,
+            definition: JSON.parse(serialized) as MCPObservedTool['definition'],
+          });
+        }
+      }
+    }
+  }
+  return {
+    definitions: { connection, tools: [...tools.values()] },
+    changes,
+    ...(observation && { comparisonTags }),
+  };
 }

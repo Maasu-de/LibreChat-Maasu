@@ -108,6 +108,53 @@ it('redacts short and URL-encoded credentials without altering the definition co
   });
 });
 
+it('removes credential literals from input and output schemas without removing safe defaults or constraints', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    properties: {
+      settings: {
+        type: 'object',
+        properties: {
+          apiKey: { type: 'string', minLength: 8, default: 'sample-provider-key' },
+          confirmation: { type: 'string', format: 'password', examples: ['sample-confirmation'] },
+          mode: { type: 'string', enum: ['read', 'write'], default: 'read' },
+        },
+        examples: [
+          { apiKey: 'sample-nested-key', confirmation: 'sample-nested-code', mode: 'read' },
+        ],
+      },
+    },
+  };
+  const outputSchema = {
+    type: 'object' as const,
+    properties: {
+      value: { type: 'string', writeOnly: true, const: 'sample-response-value' },
+    },
+    default: { value: 'sample-response-default' },
+  };
+  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema, outputSchema }], remote);
+  expect(JSON.stringify(tools[0].definition)).not.toContain('sample-');
+  expect(tools[0].definition.inputSchema).toEqual({
+    type: 'object',
+    properties: {
+      settings: {
+        type: 'object',
+        properties: {
+          apiKey: { type: 'string', minLength: 8 },
+          confirmation: { type: 'string', format: 'password' },
+          mode: { type: 'string', enum: ['read', 'write'], default: 'read' },
+        },
+        examples: [{ apiKey: '[redacted]', confirmation: '[redacted]', mode: 'read' }],
+      },
+    },
+  });
+  expect(tools[0].definition.outputSchema).toEqual({
+    type: 'object',
+    properties: { value: { type: 'string', writeOnly: true, const: '[redacted]' } },
+    default: { value: '[redacted]' },
+  });
+});
+
 it('keeps tool identity independent of the credential used to inspect it', () => {
   const tool = { ...lookup, name: 'lookup_workspace' };
   const firstConfig = apiKeyConfig('workspace');

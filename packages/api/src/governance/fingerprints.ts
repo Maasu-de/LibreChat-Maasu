@@ -25,6 +25,7 @@ type StoredConnection = Pick<
   | '_id'
   | 'config'
   | 'governanceDefinitions'
+  | 'governanceDefinitionComparisonTags'
   | 'updatedAt'
   | 'governanceInspectionSeq'
   | 'governanceAppliedInspectionSeq'
@@ -70,22 +71,37 @@ async function persist(
   previous: MCPGovernanceDefinitions | undefined,
   appliedSeq: number,
   previousConfig: MCPOptions | undefined,
+  previousTags: StoredConnection['governanceDefinitionComparisonTags'],
 ): Promise<MCPGovernanceDefinitions> {
   const { definition, comparison } = projectMCPConnectionDefinition(config, {
     previous: previous?.connection.definition,
     previousConfig,
     ...(observation && { instructions: observation.serverInstructions }),
   });
-  const { definitions, changes } = reconcileMCPDefinitions(
+  const { definitions, changes, comparisonTags } = reconcileMCPDefinitions(
     id,
     definition,
     observation?.tools ?? null,
     previous,
     comparison,
+    {
+      previousTags,
+      config,
+      instructions:
+        config.serverInstructions !== false && typeof config.serverInstructions !== 'string'
+          ? observation?.instructions
+          : undefined,
+    },
   );
   await servers().updateOne(
     managedConnection(id),
-    { $set: { governanceDefinitions: definitions, governanceAppliedInspectionSeq: appliedSeq } },
+    {
+      $set: {
+        governanceDefinitions: definitions,
+        governanceDefinitionComparisonTags: comparisonTags,
+        governanceAppliedInspectionSeq: appliedSeq,
+      },
+    },
     { session, timestamps: false },
   );
   for (const change of changes) {
@@ -109,6 +125,7 @@ export function createMCPDefinitionMutation(
         const previous = serverName
           ? await servers()
               .findOne({ ...managedScope(), serverName })
+              .select('+governanceDefinitionComparisonTags')
               .session(session)
               .lean<StoredConnection>()
           : null;
@@ -130,6 +147,7 @@ export function createMCPDefinitionMutation(
           previous ? await snapshot(previous).catch(() => undefined) : undefined,
           server.governanceInspectionSeq ?? 0,
           previous?.config,
+          previous?.governanceDefinitionComparisonTags,
         );
         return result;
       },
@@ -166,6 +184,7 @@ export async function recordMCPDefinitionInspection(
       async () => {
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
+          .select('+governanceDefinitionComparisonTags')
           .session(session)
           .lean<StoredConnection>();
         if (!server || server.updatedAt?.getTime() !== config.updatedAt) {
@@ -174,7 +193,17 @@ export async function recordMCPDefinitionInspection(
         const previous = await snapshot(server, config);
         const current =
           observation && seq > (server.governanceAppliedInspectionSeq ?? 0)
-            ? await persist(req, String(server._id), config, session, observation, previous, seq, config)
+            ? await persist(
+                req,
+                String(server._id),
+                config,
+                session,
+                observation,
+                previous,
+                seq,
+                config,
+                server.governanceDefinitionComparisonTags,
+              )
             : previous;
         await queueGovernanceMCPAudit(
           req,

@@ -1558,28 +1558,109 @@ it('does not fingerprint credential rotation and display edits, but audits endpo
 it.each([
   ['route-marker', 'different-key'],
   ['different-key', 'route-marker'],
-])('keeps an unchanged endpoint fingerprint through overlapping credential rotation (%s)', async (key, rotatedKey) => {
-  const url = 'https://mcp.example/search/route-marker';
-  const connectionConfig = { ...config, url, apiKey: { ...config.apiKey, key } };
+])(
+  'keeps an unchanged endpoint fingerprint through overlapping credential rotation (%s)',
+  async (key, rotatedKey) => {
+    const url = 'https://mcp.example/search/route-marker';
+    const connectionConfig = { ...config, url, apiKey: { ...config.apiKey, key } };
+    const { dbId, serverName } = (
+      await request(app).post('/servers').send({ config: connectionConfig }).expect(201)
+    ).body;
+    const path = `/servers/${serverName}`;
+    const read = async () =>
+      (await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions;
+    const fingerprint = (await read()).connection.fingerprint;
+    await request(app)
+      .patch(path)
+      .send({ config: { ...connectionConfig, apiKey: { ...config.apiKey, key: rotatedKey } } })
+      .expect(200);
+    mockDiscover.mockResolvedValueOnce({ tools: [] });
+    await request(app)
+      .get(path + '/inspect')
+      .expect(200);
+    expect((await read()).connection).toMatchObject({
+      fingerprint,
+      changedFields: [],
+      definition: { endpoint: 'https://mcp.example/search/[redacted]' },
+    });
+    expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(0);
+  },
+);
+
+it.each([
+  ['workspace', 'rotated-test-key'],
+  ['initial-test-key', 'workspace'],
+])('does not audit masking changes after a credential rotation (%s)', async (key, rotatedKey) => {
+  const original = { ...config, apiKey: { ...config.apiKey, key } };
   const { dbId, serverName } = (
-    await request(app).post('/servers').send({ config: connectionConfig }).expect(201)
+    await request(app).post('/servers').send({ config: original }).expect(201)
   ).body;
   const path = `/servers/${serverName}`;
   const read = async () =>
     (await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions;
-  const fingerprint = (await read()).connection.fingerprint;
+  const inspect = async (variant = false) => {
+    mockDiscover.mockResolvedValueOnce({
+      serverInstructions: 'Use workspace records',
+      tools: [
+        {
+          name: 'lookup_workspace',
+          description: 'Look up workspace records',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              workspaceAccessToken: { type: 'string', default: 'example-only-value' },
+              workspace: { type: 'string', minLength: variant ? 2 : 1 },
+            },
+          },
+        },
+      ],
+    });
+    await request(app)
+      .get(path + '/inspect')
+      .expect(200);
+  };
+
+  await inspect();
+  const initial = await read();
+  await outbox().deleteMany({ 'payload.action': 'mcp.definition.changed' });
   await request(app)
     .patch(path)
-    .send({ config: { ...connectionConfig, apiKey: { ...config.apiKey, key: rotatedKey } } })
+    .send({ config: { ...original, apiKey: { ...config.apiKey, key: rotatedKey } } })
     .expect(200);
-  mockDiscover.mockResolvedValueOnce({ tools: [] });
-  await request(app).get(path + '/inspect').expect(200);
-  expect((await read()).connection).toMatchObject({
-    fingerprint,
-    changedFields: [],
-    definition: { endpoint: 'https://mcp.example/search/[redacted]' },
+  await inspect();
+  const rotated = await read();
+  expect(rotated.connection).toMatchObject({
+    fingerprint: initial.connection.fingerprint,
+    definition: { serverInstructions: 'Use [redacted] records' },
+    changedFields: initial.connection.changedFields,
   });
-  expect(await outbox().countDocuments({ 'payload.action': 'mcp.definition.changed' })).toBe(0);
+  expect(rotated.tools[0]).toMatchObject({
+    id: initial.tools[0].id,
+    fingerprint: initial.tools[0].fingerprint,
+    definition: { description: 'Look up [redacted] records' },
+    changedFields: [],
+  });
+  const stored = await schemas.runAsSystem(() =>
+    models.MCPServer.findById(dbId).select('+governanceDefinitionComparisonTags').lean(),
+  );
+  expect(stored?.governanceDefinitionComparisonTags).toMatchObject({
+    serverInstructions: expect.stringMatching(/^[a-f0-9]{64}$/),
+  });
+  expect(JSON.stringify(rotated)).not.toContain(
+    stored!.governanceDefinitionComparisonTags!.serverInstructions!,
+  );
+  expect(JSON.stringify(stored?.governanceDefinitions)).not.toContain('example-only-value');
+  const definitionChanges = () =>
+    outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+  expect(await definitionChanges()).toHaveLength(0);
+
+  await inspect(true);
+  const changes = await definitionChanges();
+  expect(changes).toHaveLength(1);
+  expect(changes[0].payload.definition_change).toMatchObject({
+    tool_id: initial.tools[0].id,
+    changed_fields: ['inputSchema'],
+  });
 });
 
 it('returns the newer definition when an older inspection finishes late and does not audit a reversal', async () => {
@@ -1659,9 +1740,8 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
       jest.spyOn(connection, 'dispose').mockResolvedValue(undefined);
       return connection;
     });
-  const { dbId, serverName } = (
-    await request(app).post('/servers').send({ config }).expect(201)
-  ).body;
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
   const path = '/servers/' + serverName;
   const read = async () =>
     (
