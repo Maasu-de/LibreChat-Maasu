@@ -21,6 +21,7 @@ const mcpServerSchema: Schema<MCPServerDocument> = new Schema<MCPServerDocument>
     },
     managedByGovernance: Boolean,
     governanceConnectionDefinition: Schema.Types.Mixed,
+    governanceConnectionFingerprintParts: { type: Schema.Types.Mixed, select: false },
     governanceInstructionComparisonTag: { type: String, select: false },
     governanceInspectionSeq: Number,
     governanceAppliedInspectionSeq: Number,

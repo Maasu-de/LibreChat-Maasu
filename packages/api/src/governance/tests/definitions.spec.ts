@@ -474,6 +474,87 @@ it('excludes credential literals through local references, including nested obje
   });
 });
 
+it('redacts credential literals at local schema targets reached from credential properties', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    $defs: {
+      alias: { $ref: '#authValue' },
+      value: {
+        $anchor: 'authValue',
+        type: 'string',
+        format: 'opaque',
+        minLength: 8,
+        default: 'private-default',
+        examples: ['private-example'],
+        enum: ['private-choice'],
+        const: 'private-value',
+      },
+      publicValue: { type: 'string', default: 'public-default' },
+    },
+    properties: {
+      password: { allOf: [{ $ref: '#/$defs/alias' }] },
+      label: { $ref: '#/$defs/publicValue' },
+    },
+  };
+  const { definition } = observeMCPDefinitions(
+    [{ ...lookup, inputSchema, outputSchema: inputSchema }],
+    remote,
+  ).tools[0];
+  for (const schema of [definition.inputSchema, definition.outputSchema]) {
+    expect(JSON.stringify(schema)).not.toContain('private-');
+    expect(schema?.$defs).toEqual({
+      alias: { $ref: '#authValue' },
+      value: {
+        $anchor: 'authValue',
+        type: 'string',
+        format: 'opaque',
+        minLength: 8,
+        enum: ['[redacted]'],
+        const: '[redacted]',
+      },
+      publicValue: { type: 'string', default: 'public-default' },
+    });
+  }
+});
+
+it('treats omitted and explicit MCP tool defaults alike without ignoring non-defaults', () => {
+  const inspect = (
+    tool: Tool,
+    previous?: ReturnType<typeof reconcileMCPDefinitions>['definitions'],
+  ) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions([tool], remote).tools,
+      previous,
+    );
+  const first = inspect(lookup).definitions;
+  const defaults = inspect(
+    {
+      ...lookup,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      execution: { taskSupport: 'forbidden' },
+    },
+    first,
+  );
+  expect(defaults.definitions).toEqual(first);
+  expect(defaults.changes).toEqual([]);
+
+  const changed = inspect(
+    { ...lookup, annotations: { destructiveHint: false }, execution: { taskSupport: 'required' } },
+    first,
+  );
+  expect(changed.definitions.tools[0].fingerprint).not.toBe(first.tools[0].fingerprint);
+  expect(changed.changes).toEqual([
+    expect.objectContaining({ changed_fields: ['annotations', 'execution'] }),
+  ]);
+});
+
 it('uses advertised scopes when appropriate and gives explicit scopes precedence', () => {
   const discovered = {
     ...remote,

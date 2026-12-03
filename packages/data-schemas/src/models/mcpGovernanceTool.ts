@@ -8,6 +8,7 @@ const schema = new Schema<MCPGovernanceToolRecord>({
   connectionId: { type: Schema.Types.ObjectId, required: true },
   position: { type: Number, required: true },
   tool: { type: Schema.Types.Mixed, required: true },
+  fingerprintParts: { type: Schema.Types.Mixed, select: false },
   comparisonTags: { type: Schema.Types.Mixed, select: false },
 });
 schema.index({ connectionId: 1, position: 1 });

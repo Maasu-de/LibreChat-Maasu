@@ -1642,6 +1642,7 @@ it.each([
   ['initial-test-key', 'workspace'],
 ])('does not audit masking changes after a credential rotation (%s)', async (key, rotatedKey) => {
   const original = { ...config, apiKey: { ...config.apiKey, key } };
+  const field = rotatedKey === 'workspace' ? 'workspace' : 'collection';
   const { dbId, serverName } = (
     await request(app).post('/servers').send({ config: original }).expect(201)
   ).body;
@@ -1658,8 +1659,8 @@ it.each([
           inputSchema: {
             type: 'object',
             properties: {
-              workspaceAccessToken: { type: 'string', default: 'example-only-value' },
-              workspace: { type: 'string', minLength: variant ? 2 : 1 },
+              [field + 'AccessToken']: { type: 'string', default: 'example-only-value' },
+              [field]: { type: 'string', minLength: variant ? 2 : 1 },
             },
           },
         },
@@ -1696,10 +1697,16 @@ it.each([
   expect(stored?.governanceInstructionComparisonTag).toMatch(/^[a-f0-9]{64}$/);
   expect(JSON.stringify(rotated)).not.toContain(stored!.governanceInstructionComparisonTag!);
   const storedTool = await models.MCPGovernanceTool.findById(rotated.tools[0].id)
-    .select('+comparisonTags')
+    .select('+comparisonTags +fingerprintParts')
     .lean();
   expect(storedTool?.comparisonTags?.description).toMatch(/^[a-f0-9]{64}$/);
   expect(JSON.stringify(rotated)).not.toContain(storedTool!.comparisonTags!.description!);
+  if (rotatedKey === 'workspace') {
+    expect(Object.values(storedTool?.fingerprintParts ?? {})).not.toHaveLength(0);
+    for (const part of Object.values(storedTool?.fingerprintParts ?? {})) {
+      expect(JSON.stringify(rotated)).not.toContain(part);
+    }
+  }
   expect(JSON.stringify(stored?.governanceConnectionDefinition)).not.toContain(
     'example-only-value',
   );
@@ -1709,12 +1716,26 @@ it.each([
   expect(await definitionChanges()).toHaveLength(0);
 
   await inspect(true);
-  const changes = await definitionChanges();
-  expect(changes).toHaveLength(1);
-  expect(changes[0].payload.definition_change).toMatchObject({
-    tool_id: initial.tools[0].id,
-    changed_fields: ['inputSchema'],
-  });
+  const edited = await read();
+  expect(edited.tools[0].fingerprint).not.toBe(rotated.tools[0].fingerprint);
+  await inspect();
+  const restored = await read();
+  expect(restored.tools[0].definition).toEqual(rotated.tools[0].definition);
+  expect(restored.tools[0].fingerprint).toBe(rotated.tools[0].fingerprint);
+  expect((await definitionChanges()).map(({ payload }) => payload.definition_change)).toEqual([
+    {
+      tool_id: initial.tools[0].id,
+      changed_fields: ['inputSchema'],
+      previous_fingerprint: rotated.tools[0].fingerprint,
+      current_fingerprint: edited.tools[0].fingerprint,
+    },
+    {
+      tool_id: initial.tools[0].id,
+      changed_fields: ['inputSchema'],
+      previous_fingerprint: edited.tools[0].fingerprint,
+      current_fingerprint: rotated.tools[0].fingerprint,
+    },
+  ]);
 });
 
 it('returns the newer definition when an older inspection finishes late and does not audit a reversal', async () => {

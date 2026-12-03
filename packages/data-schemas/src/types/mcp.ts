@@ -10,6 +10,8 @@ export interface MCPDefinitionComparisonTags {
   tools?: Record<string, Partial<Record<keyof MCPGovernanceToolDefinition, string>>>;
 }
 
+export type MCPDefinitionFingerprintParts = Record<string, string>;
+
 /**
  * Mongoose document interface for MCP Server
  * Extends API interface with Mongoose-specific database fields
@@ -20,6 +22,7 @@ export interface MCPServerDocument
   author: Types.ObjectId; // ObjectId reference in DB (vs string in API)
   managedByGovernance?: boolean;
   governanceConnectionDefinition?: MCPGovernanceDefinitions['connection'];
+  governanceConnectionFingerprintParts?: MCPDefinitionFingerprintParts;
   governanceInstructionComparisonTag?: string;
   governanceInspectionSeq?: number;
   governanceAppliedInspectionSeq?: number;
@@ -32,5 +35,6 @@ export interface MCPGovernanceToolRecord {
   connectionId: Types.ObjectId;
   position: number;
   tool: MCPGovernanceDefinitions['tools'][number];
+  fingerprintParts?: MCPDefinitionFingerprintParts;
   comparisonTags?: NonNullable<MCPDefinitionComparisonTags['tools']>[string];
 }
