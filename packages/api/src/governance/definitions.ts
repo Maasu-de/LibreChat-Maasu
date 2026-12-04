@@ -60,6 +60,7 @@ export interface MCPDefinitionObservation {
   serverInstructions?: string;
   instructions?: ObservedDefinition<Instructions>;
   authorizationScope?: string[];
+  oauthGrant?: string;
 }
 
 const REDACTED = '[redacted]';
@@ -131,7 +132,8 @@ const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
 const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
-  /^(?:\(\?[:=!]|[.^$*+?()|]|\\[dDsSwW]|\[\^?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+\]|\{\d+(?:,\d*)?\})+$/;
+  /^(?:\(\?[:=!]|[.^$*+?()|]|-(?=\[|\\[dDsSwW])|\\[dDsSwW]|\[\^?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+\]|\{\d+(?:,\d*)?\})+$/;
+const schemaVersionQueryKeys = new Set(['v', 'version', 'api-version']);
 const schemaValues = new Set([
   'format',
   '$anchor',
@@ -192,13 +194,12 @@ function redactSchemaUri(uri: string, redact: (text: string) => string): string 
     .slice(queryStart + 1)
     .split('&')
     .filter((parameter) => {
-      const [name = ''] = new URLSearchParams(parameter).keys();
-      const key = name.toLowerCase().replace(/[^a-z0-9]/g, '');
-      return (
-        !/auth|token|secret|passw|passphrase|credential|signature|session|cookie|apikey|bearer/.test(
-          key,
-        ) && !/^(sig|key|code|pw|pwd|pass)$/.test(key)
-      );
+      const [[name, value] = ['', '']] = new URLSearchParams(parameter);
+      // A provider can put credentials in arbitrary query parameters.
+      if (schemaVersionQueryKeys.has(name)) {
+        return /^(?:v?\d[\d.-]{0,31}|latest|stable|draft)$/i.test(value);
+      }
+      return name === 'format' && /^(?:json|yaml|yml)$/i.test(value);
     })
     .join('&');
   return redact(resource.slice(0, queryStart) + (query ? '?' + query : '') + fragment);
@@ -866,6 +867,7 @@ export function observeMCPDefinitions(
   serverInstructions?: string,
   additionalSecrets: readonly (string | undefined)[] = [],
   authorizationScope?: string[],
+  grant?: { generation: number; scope?: string },
 ): MCPDefinitionObservation {
   const redact = redactStrings([
     config.apiKey?.key,
@@ -891,6 +893,12 @@ export function observeMCPDefinitions(
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
     instructions,
     authorizationScope: authorizationScope?.map(redact),
+    ...(grant && {
+      oauthGrant: hash([
+        grant.generation,
+        orderedSet(grant.scope?.trim().split(/\s+/).filter(Boolean) ?? []),
+      ]),
+    }),
   };
 }
 
@@ -1021,6 +1029,7 @@ export function reconcileMCPDefinitions(
     previousTags?: MCPDefinitionComparisonTags;
     previousConnectionParts?: MCPDefinitionFingerprintParts;
     previousToolParts?: Record<string, MCPDefinitionFingerprintParts>;
+    canUpdateTool?: (toolId: string) => boolean;
     unchangedConnectionFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>;
     instructions?: MCPDefinitionObservation['instructions'];
     config?: MCPOptions;
@@ -1114,6 +1123,7 @@ export function reconcileMCPDefinitions(
   for (const observed of discovered ?? []) {
     const toolId = observed.idForConnection(id);
     observedIds.add(toolId);
+    if (observation?.canUpdateTool?.(toolId) === false) continue;
     const prior = tools.get(toolId);
     const stable = stabilizeObservation(
       toolId,

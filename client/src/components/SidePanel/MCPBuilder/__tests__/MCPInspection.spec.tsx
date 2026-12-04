@@ -136,6 +136,60 @@ it('identifies changed and unavailable definitions from the governance snapshot'
   expect(screen.getByText(/"outputSchema"/)).toHaveTextContent('result');
 });
 
+it('shows only live OAuth tools until the administrator opens saved definitions', async () => {
+  const shared = { name: 'lookup', inputSchema: { type: 'object' as const } };
+  const snapshot: MCPGovernanceDefinitions = {
+    connection: {
+      id: 'oauth-connection',
+      fingerprint: 'connection-fingerprint',
+      available: true,
+      changedFields: [],
+      definition: {
+        endpoint: 'https://mcp.example/',
+        transport: 'streamable-http',
+        authentication: { mode: 'oauth' },
+      },
+    },
+    tools: [
+      {
+        id: 'live-tool',
+        fingerprint: 'live-fingerprint',
+        available: true,
+        changedFields: ['inputSchema'],
+        definition: shared,
+      },
+      {
+        id: 'other-tool',
+        fingerprint: 'other-fingerprint',
+        available: true,
+        changedFields: [],
+        definition: { ...shared, name: 'other grant export' },
+      },
+    ],
+  };
+  jest.mocked(dataService.getMCPServerDefinitions).mockImplementation(async () => snapshot);
+  jest.mocked(dataService.inspectMCPServer).mockResolvedValueOnce({
+    success: true,
+    tools: [shared],
+    observedToolIds: ['live-tool'],
+    governance: snapshot,
+  });
+  try {
+    renderInspection();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+    expect(await screen.findByText('com_ui_mcp_tool_definition_changed')).toBeInTheDocument();
+    expect(screen.getByText('com_ui_mcp_inspection_success')).toBeInTheDocument();
+    expect(screen.queryByText('other grant export')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_view_saved_definitions' }));
+    expect(await screen.findByText('other grant export')).toBeInTheDocument();
+    expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
+  } finally {
+    jest
+      .mocked(dataService.getMCPServerDefinitions)
+      .mockRejectedValue(new Error('No saved definitions'));
+  }
+});
+
 it('keeps the failure visible while showing the saved unavailable tools', async () => {
   jest.mocked(dataService.inspectMCPServer).mockRejectedValueOnce(new Error('Remote unreachable'));
   jest.mocked(dataService.getMCPServerDefinitions).mockResolvedValueOnce({

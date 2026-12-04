@@ -49,7 +49,7 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
   };
   const connection = governance?.connection;
   const connectionChanged = Boolean(connection?.changedFields.length);
-  const tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[] =
+  let tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[] =
     governance?.tools ??
     (inspection.data?.tools ?? []).map((definition) => ({
       id: definition.name,
@@ -58,6 +58,18 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
       available: true,
       changedFields: [],
     }));
+  if (
+    !savedOpen &&
+    inspection.data?.success &&
+    observed?.connection.definition.authentication.mode === 'oauth'
+  ) {
+    const toolIds = inspection.data.observedToolIds && new Set(inspection.data.observedToolIds);
+    const toolNames = new Set(inspection.data.tools.map(({ name }) => name));
+    tools = tools.filter(
+      ({ id, available, definition }) =>
+        available && (toolIds ? toolIds.has(id) : toolNames.has(definition.name)),
+    );
+  }
 
   return (
     <div className="mcp-inspection space-y-3 border-x border-b border-border-light p-3">

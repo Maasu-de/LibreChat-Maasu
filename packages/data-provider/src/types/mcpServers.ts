@@ -108,5 +108,6 @@ export interface MCPInspectionResponse {
   oauthRequired?: boolean;
   incomplete?: boolean;
   governance?: MCPGovernanceDefinitions;
+  observedToolIds?: string[];
   tools: { name: string; description?: string; inputSchema: JSONSchema7 }[];
 }

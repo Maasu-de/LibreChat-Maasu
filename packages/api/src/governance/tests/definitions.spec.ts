@@ -209,9 +209,10 @@ it('keeps schema references without persisting or fingerprinting embedded creden
       $id: `https://schema-user:${credential}@schemas.example/tool?v=2`,
       properties: {
         external: {
-          $ref: `https://schemas.example/types?version=3&X-Amz-Signature=${credential}#/$defs/value`,
+          $ref: `https://schemas.example/types?version=3&X-Amz-Signature=${credential}&subscription-key=${credential}#/$defs/value`,
         },
         relative: { $dynamicRef: `./types?%61ccess_token=${credential}#value` },
+        opaque: { $ref: `./types?arbitrary=${credential}&version=${credential}#value` },
         local: { $ref: '#/$defs/value' },
       },
       $defs: { value: { type: 'string' } },
@@ -230,6 +231,7 @@ it('keeps schema references without persisting or fingerprinting embedded creden
     properties: {
       external: { $ref: 'https://schemas.example/types?version=3#/$defs/value' },
       relative: { $dynamicRef: './types#value' },
+      opaque: { $ref: './types#value' },
       local: { $ref: '#/$defs/value' },
     },
   });
@@ -317,6 +319,8 @@ it.each([
   ['^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$', '^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$'],
   ['^[0-9]{6}$', '^[0-9]{6}$'],
   ['^[0-9a-fA-F]{64}$', '^[0-9a-fA-F]{64}$'],
+  ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{4}$'],
+  ['^[0-9a-f]{8}-embedded-secret$', '[redacted]'],
   ['^123456$', '[redacted]'],
   ['^[1][2][3][4][5][6]$', '[redacted]'],
 ])(
@@ -333,23 +337,26 @@ it.each([
   },
 );
 
-it('audits changes to hexadecimal input constraints for a credential property', () => {
-  const tools = (length: number) =>
+it.each([
+  ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
+  ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
+])('audits changes to hexadecimal input constraints (%s to %s)', (before, after) => {
+  const tools = (pattern: string) =>
     observeMCPDefinitions(
       [
         {
           ...lookup,
           inputSchema: {
             type: 'object',
-            properties: { token: { type: 'string', pattern: `^[0-9a-f]{${length}}$` } },
+            properties: { token: { type: 'string', pattern } },
           },
         },
       ],
       remote,
     ).tools;
   const connection = connectionDefinition(remote);
-  const first = reconcileMCPDefinitions('connection', connection, tools(32));
-  const next = reconcileMCPDefinitions('connection', connection, tools(64), first.definitions);
+  const first = reconcileMCPDefinitions('connection', connection, tools(before));
+  const next = reconcileMCPDefinitions('connection', connection, tools(after), first.definitions);
   expect(next.changes).toEqual([
     {
       tool_id: first.definitions.tools[0].id,

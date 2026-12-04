@@ -303,6 +303,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         success,
         ...(result.oauthRequired && isOAuthServer(config) && { oauthRequired: true }),
         ...(governance && { governance }),
+        ...(observedOAuthTools && { observedToolIds: [...observedOAuthTools] }),
         tools: reportedTools.map(({ name, description, inputSchema }) => ({
           name,
           description,

@@ -225,6 +225,7 @@ export class MCPConnectionFactory {
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
+      ...(governed && { getOAuthGeneration: () => this.oauthGeneration }),
       useSSRFProtection: this.useSSRFProtection,
       allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
@@ -509,11 +510,13 @@ export class MCPConnectionFactory {
       oauthTokens = await this.getOAuthTokens();
     }
 
+    const governedOAuth = Boolean(this.useOAuth && this.oauthBinding && this.oauthConnectionId);
     const connection = new MCPConnection({
       serverName: this.serverName,
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
+      ...(governedOAuth && { getOAuthGeneration: () => this.oauthGeneration }),
       useSSRFProtection: this.useSSRFProtection,
       allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
@@ -521,7 +524,6 @@ export class MCPConnectionFactory {
     });
 
     let cleanupOAuthHandlers: (() => void) | null = null;
-    const governedOAuth = Boolean(this.useOAuth && this.oauthBinding && this.oauthConnectionId);
     if (governedOAuth) MCPConnectionFactory.governedConnections.set(connection, this);
     if (this.useOAuth && !this.usesObo) {
       cleanupOAuthHandlers = this.handleOAuthEvents(connection);

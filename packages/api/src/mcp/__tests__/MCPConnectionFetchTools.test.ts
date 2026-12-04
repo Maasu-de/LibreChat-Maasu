@@ -380,11 +380,12 @@ it('reports a partial list without losing already discovered runtime tools', asy
   expect(listTools).toHaveBeenCalledTimes(2);
 });
 
-it('observes provider scopes without using or storing the OAuth grant scope or tokens', async () => {
+it('observes provider scopes and distinguishes reauthorization without exposing the grant or tokens', async () => {
   const discoverScope = jest
     .spyOn(MCPOAuthHandler, 'discoverAuthorizationScope')
     .mockResolvedValue(['write', 'read']);
   try {
+    let generation = 1;
     const conn = new MCPConnection({
       serverName: 'governance-scope-test',
       serverConfig: {
@@ -393,6 +394,7 @@ it('observes provider scopes without using or storing the OAuth grant scope or t
         requiresOAuth: true,
       },
       allowedDomains: ['mcp.example'],
+      getOAuthGeneration: () => generation,
       oauthTokens: {
         access_token: 'synthetic-token',
         token_type: 'Bearer',
@@ -408,8 +410,16 @@ it('observes provider scopes without using or storing the OAuth grant scope or t
     ]);
     expect(discoverScope).toHaveBeenCalledWith('https://mcp.example/tools', ['mcp.example'], null);
     expect(result.governanceObservation.authorizationScope).toEqual(['write', 'read']);
+    expect(result.governanceObservation.oauthGrant).toMatch(/^[a-f0-9]{64}$/);
     expect(result.tools[0].description).toBe('Echo [redacted]');
     expect(JSON.stringify(result)).not.toMatch(/synthetic-token|grant-only/);
+    const repeated = await conn.governanceInspection([]);
+    expect(repeated.governanceObservation.oauthGrant).toBe(result.governanceObservation.oauthGrant);
+    generation++;
+    const reauthorized = await conn.governanceInspection([]);
+    expect(reauthorized.governanceObservation.oauthGrant).not.toBe(
+      result.governanceObservation.oauthGrant,
+    );
   } finally {
     discoverScope.mockRestore();
   }

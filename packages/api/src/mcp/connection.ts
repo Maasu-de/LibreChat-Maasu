@@ -1119,6 +1119,7 @@ interface MCPConnectionParams {
   serverConfig: t.MCPOptions;
   userId?: string;
   oauthTokens?: MCPOAuthTokens | null;
+  getOAuthGeneration?: () => number | undefined;
   useSSRFProtection?: boolean;
   allowedDomains?: string[] | null;
   allowedAddresses?: string[] | null;
@@ -1146,6 +1147,7 @@ export class MCPConnection extends EventEmitter {
   private lastPingTime: number;
   private lastConnectionCheckAt: number = 0;
   private oauthTokens?: MCPOAuthTokens | null;
+  private readonly getOAuthGeneration?: () => number | undefined;
   private requestHeaders?: Record<string, string> | null;
   private oauthRequired = false;
   private oauthRecovery = false;
@@ -1267,6 +1269,7 @@ export class MCPConnection extends EventEmitter {
     this.options = params.serverConfig;
     this.serverName = params.serverName;
     this.userId = params.userId;
+    this.getOAuthGeneration = params.getOAuthGeneration;
     this.useSSRFProtection = params.useSSRFProtection === true;
     this.allowedDomains = params.allowedDomains;
     this.allowedAddresses = params.allowedAddresses ?? null;
@@ -2273,6 +2276,8 @@ export class MCPConnection extends EventEmitter {
     governanceObservation: MCPDefinitionObservation;
   }> {
     const oauth = this.options.oauth;
+    const tokens = this.oauthTokens;
+    const generation = this.getOAuthGeneration?.();
     const url = 'url' in this.options ? this.options.url : undefined;
     const scope =
       url &&
@@ -2290,8 +2295,9 @@ export class MCPConnection extends EventEmitter {
       tools,
       this.options,
       this.client.getInstructions(),
-      [this.oauthTokens?.access_token, this.oauthTokens?.refresh_token, this.oauthTokens?.id_token],
+      [tokens?.access_token, tokens?.refresh_token, tokens?.id_token],
       scope,
+      tokens && generation != null ? { generation, scope: tokens.scope } : undefined,
     );
     return {
       tools: governanceObservation.tools.map(({ definition }) => definition),

@@ -2244,7 +2244,7 @@ it('returns the same unconstrained property and fingerprint after a MongoDB roun
     type: 'object',
     properties: {
       result: {
-        $ref: 'https://reader:reference-secret@schemas.example/v1?sig=signed-secret#result',
+        $ref: 'https://reader:reference-secret@schemas.example/v1?subscription-key=signed-secret#result',
       },
     },
   };
@@ -2261,6 +2261,7 @@ it('returns the same unconstrained property and fingerprint after a MongoDB roun
 });
 
 it('does not treat a narrower OAuth grant as loss of shared tool availability', async () => {
+  const { observeMCPDefinitions } = await import('../definitions');
   const firstAdmin = actor;
   const secondAdmin = await schemas.runAsSystem(() =>
     models.User.create({
@@ -2274,10 +2275,24 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
   const { dbId, serverName } = (
     await request(app).post('/servers').send({ config: basicOAuthConfig }).expect(201)
   ).body;
-  const inspect = async (administrator: IUser, names: string[]) => {
+  const inspect = async (administrator: IUser, names: string[], generation = 1, scope = 'read') => {
     actor = administrator;
-    mockDiscover.mockResolvedValueOnce({
-      tools: names.map((name) => ({ name, inputSchema: { type: 'object' } })),
+    mockDiscover.mockImplementationOnce(async ({ serverConfig }) => {
+      const tools = names.map((name) => ({ name, inputSchema: { type: 'object' as const } }));
+      return {
+        tools,
+        governanceObservation: observeMCPDefinitions(
+          tools,
+          serverConfig,
+          undefined,
+          [],
+          undefined,
+          {
+            generation,
+            scope,
+          },
+        ),
+      };
     });
     const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
     expect(body.success).toBe(true);
@@ -2287,7 +2302,7 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
     );
     const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
     expect(body.governance).toEqual(saved.body);
-    expect(JSON.stringify(saved.body)).not.toContain('oauthDiscoverySources');
+    expect(JSON.stringify(saved.body)).not.toContain('oauthDiscoveryGrants');
     return Object.fromEntries(
       (saved.body as MCPGovernanceDefinitions).tools.map((tool) => [
         tool.definition.name,
@@ -2295,12 +2310,104 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
       ]),
     );
   };
-  expect(await inspect(firstAdmin, ['read', 'export'])).toEqual({ read: true, export: true });
+  expect(await inspect(firstAdmin, ['read', 'export'], 1, 'read export')).toEqual({
+    read: true,
+    export: true,
+  });
   expect(await inspect(secondAdmin, ['read'])).toEqual({ read: true, export: true });
-  expect(await inspect(firstAdmin, ['export'])).toEqual({ read: true, export: true });
-  expect(await inspect(firstAdmin, [])).toEqual({ read: true, export: false });
+  expect(await inspect(firstAdmin, ['read'], 2, 'read')).toEqual({ read: true, export: true });
+  expect(await inspect(firstAdmin, ['export'], 2, 'read export')).toEqual({
+    read: true,
+    export: true,
+  });
+  expect(await inspect(firstAdmin, [], 2, 'read')).toEqual({ read: true, export: true });
+  expect(await inspect(firstAdmin, [], 2, 'read export')).toEqual({ read: true, export: false });
   expect(await inspect(secondAdmin, [])).toEqual({ read: false, export: false });
 });
+
+it.each([true, false])(
+  'preserves newer definitions and merges a late inspection only from a different OAuth source (different: %s)',
+  async (differentOwner) => {
+    const { observeMCPDefinitions } = await import('../definitions');
+    const firstAdmin = actor;
+    const otherAdmin = differentOwner
+      ? await schemas.runAsSystem(() =>
+          models.User.create({
+            email: 'other-admin@example.test',
+            provider: 'openid',
+            role: 'GOVERNANCE_ADMIN',
+            openidIssuer: 'https://identity.example',
+            openidId: 'second-administrator',
+          }),
+        )
+      : firstAdmin;
+    const { dbId, serverName } = (
+      await request(app).post('/servers').send({ config: basicOAuthConfig }).expect(201)
+    ).body;
+    const inspectPath = `/servers/${serverName}/inspect`;
+    const discovery = (serverConfig: ParsedServerConfig, description: string, unique?: string) => {
+      const tools = ['shared', ...(unique ? [unique] : [])].map((name) => ({
+        name,
+        description,
+        inputSchema: { type: 'object' as const },
+      }));
+      return {
+        tools,
+        governanceObservation: observeMCPDefinitions(
+          tools,
+          serverConfig,
+          description,
+          [],
+          undefined,
+          { generation: 1, scope: 'read' },
+        ),
+      };
+    };
+    let release!: () => void;
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockDiscover.mockImplementationOnce(async ({ serverConfig }) => {
+      start();
+      await paused;
+      return discovery(serverConfig, 'older', 'unique-to-first');
+    });
+    const slow = request(app)
+      .get(inspectPath)
+      .expect(200)
+      .then(({ body }) => body);
+    await started;
+    actor = otherAdmin;
+    mockDiscover.mockImplementationOnce(async ({ serverConfig }) =>
+      discovery(serverConfig, 'newer'),
+    );
+    try {
+      const fast = await request(app).get(inspectPath).expect(200);
+      expect(fast.body.tools).toEqual([
+        expect.objectContaining({ name: 'shared', description: 'newer' }),
+      ]);
+    } finally {
+      release();
+      await slow;
+    }
+    const late = await slow;
+    const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+    expect(saved.body).toEqual(late.governance);
+    expect(saved.body.connection.definition.serverInstructions).toBe('newer');
+    const expected = [expect.objectContaining({ name: 'shared', description: 'newer' })];
+    if (differentOwner) expected.push(expect.objectContaining({ name: 'unique-to-first' }));
+    expect(late.tools).toEqual(expected);
+    expect(
+      saved.body.tools.map(
+        ({ definition }: MCPGovernanceDefinitions['tools'][number]) => definition,
+      ),
+    ).toEqual(expected);
+  },
+);
 
 it.each(['unknown tenant', '__SYSTEM__', ''])(
   'rejects an invalid supplied tenant header (%s) instead of returning the default inventory',

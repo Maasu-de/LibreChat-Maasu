@@ -26,6 +26,7 @@ export interface MCPServerDocument
   governanceInstructionComparisonTag?: string;
   governanceInspectionSeq?: number;
   governanceAppliedInspectionSeq?: number;
+  governanceOAuthInspectionSeqs?: Record<string, number>;
   tenantId?: string;
 }
 
@@ -37,5 +38,6 @@ export interface MCPGovernanceToolRecord {
   tool: MCPGovernanceDefinitions['tools'][number];
   fingerprintParts?: MCPDefinitionFingerprintParts;
   comparisonTags?: NonNullable<MCPDefinitionComparisonTags['tools']>[string];
-  oauthDiscoverySources?: string[];
+  oauthDiscoveryGrants?: Record<string, string>;
+  observedAtSeq?: number;
 }

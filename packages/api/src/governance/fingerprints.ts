@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import mongoose from 'mongoose';
 import { decryptV2, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
@@ -13,6 +14,7 @@ import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import { isPreAuthTenantId } from '~/middleware/preAuthTenant';
 import { MCPConnectionNotFoundError } from '~/mcp/errors';
+import { isOAuthServer } from '~/mcp/utils';
 import type { MCPDefinitionObservation } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
 import {
@@ -43,7 +45,15 @@ type StoredConnection = Pick<
   | 'updatedAt'
   | 'governanceInspectionSeq'
   | 'governanceAppliedInspectionSeq'
+  | 'governanceOAuthInspectionSeqs'
 >;
+
+function oauthDiscoveryOwner(req: ServerRequest, config: ParsedServerConfig): string | undefined {
+  const owner = req.user?.id ?? req.user?._id?.toString();
+  if (owner && !config.apiKey && isOAuthServer(config)) {
+    return createHash('sha256').update(owner).digest('hex');
+  }
+}
 
 async function connectionSnapshot(server: StoredConnection, decrypted?: ParsedServerConfig) {
   if (server.governanceConnectionDefinition) return server.governanceConnectionDefinition;
@@ -78,7 +88,7 @@ async function storedTools(
     .select('+fingerprintParts')
     .sort({ position: 1 })
     .session(session);
-  if (includeTags) query.select('+comparisonTags +oauthDiscoverySources');
+  if (includeTags) query.select('+comparisonTags +oauthDiscoveryGrants +observedAtSeq');
   return query.lean<MCPGovernanceToolRecord[]>();
 }
 
@@ -129,6 +139,7 @@ async function persist(
   previousConfig: ParsedServerConfig | undefined,
   previousInstructionTag: string | undefined,
   previousConnectionParts: StoredConnection['governanceConnectionFingerprintParts'],
+  inspection?: { sequence: number; lastAppliedSeq: number; oauthOwner?: string },
 ): Promise<MCPGovernanceDefinitions> {
   const connectionId = new mongoose.Types.ObjectId(id);
   const rows = previousConnection ? await storedTools(connectionId, session, true) : [];
@@ -154,39 +165,67 @@ async function persist(
     authorizationScope: observation?.authorizationScope,
     unchangedFields: unchangedConnectionFields,
   });
+  const byId = new Map(rows.map((row) => [row._id, row]));
+  const updateConnection = !inspection || inspection.sequence > inspection.lastAppliedSeq;
+  const observedSeq = inspection?.sequence ?? appliedSeq;
+  const canUpdateTool = (toolId: string) => {
+    const existing = byId.get(toolId);
+    return (
+      updateConnection ||
+      !existing ||
+      observedSeq >= (existing.observedAtSeq ?? inspection?.lastAppliedSeq ?? 0)
+    );
+  };
   const { definitions, changes, comparisonTags, connectionParts, toolParts } =
-    reconcileMCPDefinitions(id, definition, observation?.tools ?? null, previous, {
-      previousTags,
-      previousConnectionParts,
-      previousToolParts: savedToolParts(rows),
-      unchangedConnectionFields,
-      config,
-      instructions:
-        config.serverInstructions !== false && typeof config.serverInstructions !== 'string'
-          ? observation?.instructions
-          : undefined,
-    });
+    reconcileMCPDefinitions(
+      id,
+      updateConnection ? definition : previousConnection!.definition,
+      observation?.tools ?? null,
+      previous,
+      {
+        previousTags,
+        previousConnectionParts,
+        previousToolParts: savedToolParts(rows),
+        canUpdateTool,
+        unchangedConnectionFields,
+        config,
+        instructions:
+          updateConnection &&
+          config.serverInstructions !== false &&
+          typeof config.serverInstructions !== 'string'
+            ? observation?.instructions
+            : undefined,
+      },
+    );
+  if (!updateConnection) definitions.connection = previousConnection!;
   await servers().updateOne(
     managedConnection(id),
     {
       $set: {
-        governanceConnectionDefinition: definitions.connection,
         governanceAppliedInspectionSeq: appliedSeq,
-        ...(connectionParts && { governanceConnectionFingerprintParts: connectionParts }),
-        ...(comparisonTags?.serverInstructions && {
-          governanceInstructionComparisonTag: comparisonTags.serverInstructions,
+        ...(inspection?.oauthOwner && {
+          [`governanceOAuthInspectionSeqs.${inspection.oauthOwner}`]: inspection.sequence,
+        }),
+        ...(updateConnection && {
+          governanceConnectionDefinition: definitions.connection,
+          ...(connectionParts && { governanceConnectionFingerprintParts: connectionParts }),
+          ...(comparisonTags?.serverInstructions && {
+            governanceInstructionComparisonTag: comparisonTags.serverInstructions,
+          }),
         }),
       },
       $unset: {
-        ...(!comparisonTags?.serverInstructions && { governanceInstructionComparisonTag: 1 }),
-        ...(!connectionParts && { governanceConnectionFingerprintParts: 1 }),
+        ...(updateConnection &&
+          !comparisonTags?.serverInstructions && { governanceInstructionComparisonTag: 1 }),
+        ...(updateConnection && !connectionParts && { governanceConnectionFingerprintParts: 1 }),
       },
     },
     { session, timestamps: false },
   );
-  const byId = new Map(rows.map((row) => [row._id, row]));
   const oauth = definition.authentication.mode === 'oauth';
-  const oauthSource = req.user?.id ?? req.user?._id?.toString();
+  const oauthOwner = inspection?.oauthOwner;
+  const grant = observation?.oauthGrant;
+  const observedIds = new Set(observation?.tools.map((tool) => tool.idForConnection(id)));
   const resetSources =
     previousConnection?.definition.authentication.mode !== 'oauth' ||
     (previousConfig != null && !sameMCPDiscoveryConfig(previousConfig, config));
@@ -194,21 +233,20 @@ async function persist(
     const existing = byId.get(tool.id);
     const tags = comparisonTags?.tools?.[tool.id];
     const parts = toolParts?.[tool.id];
-    let oauthDiscoverySources = oauth ? existing?.oauthDiscoverySources : undefined;
-    if (oauth && resetSources) oauthDiscoverySources = [];
+    let oauthDiscoveryGrants = oauth && !resetSources ? existing?.oauthDiscoveryGrants : undefined;
+    const observed = observedIds.has(tool.id);
+    let observedAtSeq = oauth ? existing?.observedAtSeq : undefined;
+    if (oauth && observed && canUpdateTool(tool.id)) observedAtSeq = observedSeq;
     if (oauth && observation) {
-      if (oauthSource && tool.available) {
-        oauthDiscoverySources = [
-          ...new Set([...(oauthDiscoverySources ?? []), oauthSource]),
-        ].sort();
-      } else if (!tool.available) {
-        // A complete OAuth list can only withdraw this administrator's observation.
-        // Older rows with no provenance are retained until a grant sees them again.
-        if (oauthSource && oauthDiscoverySources != null) {
-          oauthDiscoverySources = oauthDiscoverySources.filter((source) => source !== oauthSource);
-          tool.available = oauthDiscoverySources.length > 0;
-        } else {
-          tool.available = existing?.tool.available ?? false;
+      // An omission can only withdraw a positive observation from the same grant.
+      tool.available = observed || (existing?.tool.available ?? false);
+      if (oauthOwner && grant) {
+        if (observed) {
+          oauthDiscoveryGrants = { ...oauthDiscoveryGrants, [oauthOwner]: grant };
+        } else if (oauthDiscoveryGrants?.[oauthOwner] === grant) {
+          const { [oauthOwner]: _withdrawn, ...remaining } = oauthDiscoveryGrants;
+          oauthDiscoveryGrants = remaining;
+          tool.available = Object.keys(remaining).length > 0;
         }
       }
     }
@@ -217,7 +255,8 @@ async function persist(
       isDeepStrictEqual(existing.tool, tool) &&
       isDeepStrictEqual(existing.fingerprintParts, parts) &&
       isDeepStrictEqual(existing.comparisonTags, tags) &&
-      isDeepStrictEqual(existing.oauthDiscoverySources, oauthDiscoverySources)
+      isDeepStrictEqual(existing.oauthDiscoveryGrants, oauthDiscoveryGrants) &&
+      existing.observedAtSeq === observedAtSeq
     )
       return [];
     const replacement: MCPGovernanceToolRecord = {
@@ -227,7 +266,8 @@ async function persist(
       tool,
       ...(parts && { fingerprintParts: parts }),
       ...(tags && { comparisonTags: tags }),
-      ...(oauthDiscoverySources && { oauthDiscoverySources }),
+      ...(oauthDiscoveryGrants && { oauthDiscoveryGrants }),
+      ...(observedAtSeq != null && { observedAtSeq }),
     };
     return [{ replaceOne: { filter: { _id: tool.id, connectionId }, replacement, upsert: true } }];
   });
@@ -235,6 +275,7 @@ async function persist(
     await tools().bulkWrite(changesToTools, { session });
   }
   for (const change of changes) {
+    if (!updateConnection && !change.tool_id) continue;
     await queueGovernanceMCPAudit(req, 'mcp.definition.changed', id, 'success', session, change);
   }
   return definitions;
@@ -341,7 +382,9 @@ export async function recordMCPDefinitionInspection(
       async () => {
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
-          .select('+governanceInstructionComparisonTag +governanceConnectionFingerprintParts')
+          .select(
+            '+governanceInstructionComparisonTag +governanceConnectionFingerprintParts +governanceOAuthInspectionSeqs',
+          )
           .session(session)
           .lean<StoredConnection>();
         if (
@@ -352,8 +395,13 @@ export async function recordMCPDefinitionInspection(
           throw new Error('MCP configuration changed during inspection');
         }
 
+        const lastAppliedSeq = server.governanceAppliedInspectionSeq ?? 0;
+        const oauthOwner = oauthDiscoveryOwner(req, config);
+        const lastComparableSeq = oauthOwner
+          ? (server.governanceOAuthInspectionSeqs?.[oauthOwner] ?? 0)
+          : lastAppliedSeq;
         const current =
-          observation && seq > (server.governanceAppliedInspectionSeq ?? 0)
+          observation && seq > lastComparableSeq
             ? await persist(
                 req,
                 String(server._id),
@@ -361,10 +409,11 @@ export async function recordMCPDefinitionInspection(
                 session,
                 observation,
                 await connectionSnapshot(server, config),
-                seq,
+                Math.max(seq, lastAppliedSeq),
                 config,
                 server.governanceInstructionComparisonTag,
                 server.governanceConnectionFingerprintParts,
+                { sequence: seq, lastAppliedSeq, oauthOwner },
               )
             : await snapshot(server, session, config);
         await queueGovernanceMCPAudit(
