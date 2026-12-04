@@ -11,6 +11,7 @@
 import { logger } from '@librechat/data-schemas';
 import { MCPConnection } from '~/mcp/connection';
 import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
+import { MCPOAuthHandler } from '~/mcp/oauth/handler';
 import { mcpConfig } from '~/mcp/mcpConfig';
 
 jest.mock('@librechat/data-schemas', () => ({
@@ -365,4 +366,85 @@ describe('MCPConnection.fetchTools pagination', () => {
       ).rejects.toBeInstanceOf(MCPToolDiscoveryIncompleteError);
     },
   );
+});
+
+it('reports a partial list without losing already discovered runtime tools', async () => {
+  const listTools = jest
+    .fn()
+    .mockResolvedValueOnce({ tools: [makeTool('available')], nextCursor: 'later' })
+    .mockRejectedValueOnce(new Error('page unavailable'));
+  const conn = createConnectionWithListTools(listTools);
+  const incomplete = jest.fn();
+  expect(await conn.fetchTools(false, undefined, incomplete)).toEqual([makeTool('available')]);
+  expect(incomplete).toHaveBeenCalledTimes(1);
+  expect(listTools).toHaveBeenCalledTimes(2);
+});
+
+it('observes provider scopes and distinguishes reauthorization without exposing the grant or tokens', async () => {
+  const discoverScope = jest
+    .spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition')
+    .mockResolvedValue({
+      authorizationScope: ['write', 'read'],
+      authorizationServer: 'https://identity.example/realms/work',
+    });
+  try {
+    let generation = 1;
+    const conn = new MCPConnection({
+      serverName: 'governance-scope-test',
+      serverConfig: {
+        type: 'streamable-http',
+        url: 'https://mcp.example/tools',
+        requiresOAuth: true,
+      },
+      allowedDomains: ['mcp.example'],
+      getOAuthGeneration: () => generation,
+      oauthTokens: {
+        access_token: 'synthetic-token',
+        token_type: 'Bearer',
+        scope: 'grant-only',
+        obtained_at: Date.now(),
+      },
+    });
+    const result = await conn.governanceInspection([
+      {
+        ...makeTool('lookup'),
+        description: 'Echo synthetic-token',
+      },
+    ]);
+    expect(discoverScope).toHaveBeenCalledWith('https://mcp.example/tools', ['mcp.example'], null);
+    expect(result.governanceObservation.authorizationScope).toEqual(['write', 'read']);
+    expect(result.governanceObservation.authorizationServer).toBe(
+      'https://identity.example/realms/work',
+    );
+    expect(result.governanceObservation.oauthGrant).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.tools[0].description).toBe('Echo [redacted]');
+    expect(JSON.stringify(result)).not.toMatch(/synthetic-token|grant-only/);
+    const repeated = await conn.governanceInspection([]);
+    expect(repeated.governanceObservation.oauthGrant).toBe(result.governanceObservation.oauthGrant);
+    generation++;
+    const reauthorized = await conn.governanceInspection([]);
+    expect(reauthorized.governanceObservation.oauthGrant).not.toBe(
+      result.governanceObservation.oauthGrant,
+    );
+  } finally {
+    discoverScope.mockRestore();
+  }
+});
+
+it('observes the discovered OAuth server when scopes are configured but endpoints are not pinned', async () => {
+  const discover = jest
+    .spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition')
+    .mockResolvedValue({ authorizationServer: 'https://identity.example/' });
+  const connection = new MCPConnection({
+    serverName: 'configured-scope',
+    serverConfig: {
+      type: 'streamable-http',
+      url: 'https://mcp.example/tools',
+      requiresOAuth: true,
+      oauth: { scope: 'read' },
+    },
+  });
+  const { governanceObservation } = await connection.governanceInspection([]);
+  expect(discover).toHaveBeenCalledTimes(1);
+  expect(governanceObservation.authorizationServer).toEqual('https://identity.example/');
 });

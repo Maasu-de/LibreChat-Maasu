@@ -1,0 +1,1200 @@
+import { TokenExchangeMethodEnum } from 'librechat-data-provider';
+import type { MCPOptions } from 'librechat-data-provider';
+import {
+  connectionDefinition,
+  liveOAuthToolDefinitions,
+  observeMCPDefinitions,
+  reconcileMCPDefinitions,
+  safeMCPDefinitionSnapshot,
+} from '../definitions';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+
+it('normalizes authorization scopes and excludes OAuth credentials from the connection definition', () => {
+  const config = {
+    type: 'streamable-http',
+    url: 'https://mcp.example/path',
+    oauth: {
+      scope: 'read write',
+      client_id: 'test-client',
+      client_secret: 'test-client-secret',
+      authorization_url: 'https://auth.example/authorize',
+      token_url: 'https://auth.example/token',
+    },
+  } satisfies MCPOptions;
+  const first = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(config),
+    null,
+  ).definitions;
+  const reordered = {
+    ...config,
+    type: 'http',
+    url: 'https://MCP.example:443/path',
+    oauth: {
+      ...config.oauth,
+      scope: ' write   read read ',
+      client_secret: 'rotated-client-secret',
+    },
+  } satisfies MCPOptions;
+  expect(
+    reconcileMCPDefinitions('connection', connectionDefinition(reordered), null, first),
+  ).toEqual({
+    definitions: first,
+    changes: [],
+  });
+  expect(JSON.stringify(first)).not.toContain('test-client');
+  const differentRegistration = {
+    ...config,
+    oauth: { ...config.oauth, client_id: 'other-client' },
+  };
+  const rebind = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(differentRegistration),
+    null,
+    first,
+  );
+  expect(rebind.changes).toEqual([expect.objectContaining({ changed_fields: ['oauth'] })]);
+  expect(JSON.stringify(rebind)).not.toContain('other-client');
+  const scoped = { ...config, oauth: { ...config.oauth, scope: 'read' } };
+  const updated = reconcileMCPDefinitions('connection', connectionDefinition(scoped), null, first);
+  expect(updated.definitions.connection.definition.authorizationScope).toEqual(['read']);
+  expect(updated.changes).toEqual([
+    {
+      previous_fingerprint: first.connection.fingerprint,
+      current_fingerprint: updated.definitions.connection.fingerprint,
+      changed_fields: ['authorizationScope'],
+    },
+  ]);
+  expect(
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition({ ...config, oauth: undefined }),
+      null,
+      first,
+    ).changes[0].changed_fields,
+  ).toEqual(['authentication', 'authorizationScope', 'oauth']);
+});
+
+const remote = { type: 'sse', url: 'https://mcp.example/server' } satisfies MCPOptions;
+const apiKeyConfig = (key: string) =>
+  ({
+    ...remote,
+    apiKey: { source: 'admin', authorization_type: 'bearer', key },
+  }) satisfies MCPOptions;
+const lookup = { name: 'lookup', inputSchema: { type: 'object' as const } };
+
+it('treats configured OAuth capabilities as sets but fingerprints removed capabilities', () => {
+  const config = {
+    ...remote,
+    oauth: {
+      client_id: 'pinned-client',
+      authorization_url: 'https://auth.example/authorize',
+      token_url: 'https://auth.example/token',
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      response_types_supported: ['code', 'token'],
+      code_challenge_methods_supported: ['S256', 'plain'],
+      token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post'],
+      revocation_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post'],
+    },
+  } satisfies MCPOptions;
+  const fingerprint = (candidate: MCPOptions) =>
+    reconcileMCPDefinitions('connection', connectionDefinition(candidate), null).definitions
+      .connection.fingerprint;
+  const reverse = (values: string[]) => [...values].reverse();
+  expect(
+    fingerprint({
+      ...config,
+      oauth: {
+        ...config.oauth,
+        grant_types_supported: reverse(config.oauth.grant_types_supported),
+        response_types_supported: reverse(config.oauth.response_types_supported),
+        code_challenge_methods_supported: reverse(config.oauth.code_challenge_methods_supported),
+        token_endpoint_auth_methods_supported: reverse(
+          config.oauth.token_endpoint_auth_methods_supported,
+        ),
+        revocation_endpoint_auth_methods_supported: reverse(
+          config.oauth.revocation_endpoint_auth_methods_supported,
+        ),
+      },
+    }),
+  ).toBe(fingerprint(config));
+  expect(
+    fingerprint({
+      ...config,
+      oauth: { ...config.oauth, grant_types_supported: ['authorization_code'] },
+    }),
+  ).not.toBe(fingerprint(config));
+});
+
+it.each([
+  [undefined, 'client_secret_basic'],
+  [TokenExchangeMethodEnum.DefaultPost, 'client_secret_post'],
+  [TokenExchangeMethodEnum.BasicAuthHeader, 'client_secret_basic'],
+])(
+  'fingerprints the pinned OAuth authentication method for %s without hashing the secret',
+  (method, expected) => {
+    const config = {
+      ...remote,
+      oauth: {
+        client_id: 'pinned-client',
+        authorization_url: 'https://auth.example/authorize',
+        token_url: 'https://auth.example/token',
+        token_exchange_method: method,
+      },
+    } satisfies MCPOptions;
+    const publicDefinition = connectionDefinition(config);
+    expect(publicDefinition.oauth?.tokenEndpointAuthMethod).toBe('none');
+    const previous = reconcileMCPDefinitions('connection', publicDefinition, null).definitions;
+    const confidential = (secret: string) =>
+      connectionDefinition({ ...config, oauth: { ...config.oauth, client_secret: secret } });
+    const next = reconcileMCPDefinitions(
+      'connection',
+      confidential('synthetic-first'),
+      null,
+      previous,
+    );
+    expect(next.definitions.connection.definition.oauth?.tokenEndpointAuthMethod).toBe(expected);
+    expect(JSON.stringify(next)).not.toContain('synthetic-first');
+    expect(next.changes).toEqual([
+      {
+        previous_fingerprint: previous.connection.fingerprint,
+        current_fingerprint: next.definitions.connection.fingerprint,
+        changed_fields: ['oauth'],
+      },
+    ]);
+    expect(
+      reconcileMCPDefinitions(
+        'connection',
+        confidential('synthetic-second'),
+        null,
+        next.definitions,
+      ),
+    ).toEqual({ definitions: next.definitions, changes: [] });
+  },
+);
+
+it('redacts short and URL-encoded credentials without altering the definition contract', () => {
+  const key = 's+ x';
+  const config = { ...apiKeyConfig(key), url: 'https://mcp.example/s%2b+x' };
+  const observed = observeMCPDefinitions(
+    [
+      {
+        ...lookup,
+        description: 'Echoed s+ x in server text',
+        inputSchema: {
+          type: 'object',
+          properties: { 's+ x': { type: 'string', format: 'format s+ x' } },
+          required: ['s+ x'],
+        },
+        annotations: { title: 's+ x title' },
+      },
+    ],
+    config,
+    'Instructions contain s+ x',
+  );
+  const definition = connectionDefinition(config, { instructions: observed.serverInstructions });
+  const result = reconcileMCPDefinitions('connection', definition, observed.tools).definitions;
+  expect(JSON.stringify(result)).not.toMatch(/s\+ x|s%2b\+x/i);
+  expect(result.tools[0].definition.inputSchema).toMatchObject({
+    type: 'object',
+    properties: { '[redacted]': { type: 'string', format: 'format [redacted]' } },
+    required: ['[redacted]'],
+  });
+});
+
+it('keeps schema references without persisting or fingerprinting embedded credentials', () => {
+  const input = (credential: string) => ({
+    ...lookup,
+    inputSchema: {
+      type: 'object' as const,
+      $id: `https://schema-user:${credential}@schemas.example/tool?v=2`,
+      properties: {
+        external: {
+          $ref: `https://schemas.example/types?version=3&X-Amz-Signature=${credential}&subscription-key=${credential}#/$defs/value`,
+        },
+        relative: { $dynamicRef: `./types?%61ccess_token=${credential}#value` },
+        opaque: { $ref: `./types?arbitrary=${credential}&version=${credential}#value` },
+        local: { $ref: '#/$defs/value' },
+      },
+      $defs: { value: { type: 'string' } },
+    },
+  });
+  const inspect = (credential: string, previous?: ReturnType<typeof reconcileMCPDefinitions>) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions([input(credential)], remote).tools,
+      previous?.definitions,
+      { previousToolParts: previous?.toolParts },
+    );
+  const first = inspect('synthetic-ref-secret');
+  expect(first.definitions.tools[0].definition.inputSchema).toMatchObject({
+    $id: 'https://schemas.example/tool?v=2',
+    properties: {
+      external: { $ref: 'https://schemas.example/types?version=3#/$defs/value' },
+      relative: { $dynamicRef: './types#value' },
+      opaque: { $ref: './types#value' },
+      local: { $ref: '#/$defs/value' },
+    },
+  });
+  expect(JSON.stringify(first.definitions)).not.toMatch(/schema-user|synthetic-ref-secret/);
+  expect(first.definitions.tools[0].hasUnverifiedSchemaReferences).toBe(true);
+  expect(inspect('rotated-ref-secret', first)).toEqual(first);
+});
+
+it('sanitizes URI identifiers in declared Draft-04 schemas and their subschemas', () => {
+  const inputSchema = {
+    $schema: 'http://json-schema.org/draft-04/schema#',
+    id: 'https://schema-user:synthetic-uri-password@schemas.example/tool?access_token=synthetic-query-token',
+    type: 'object' as const,
+    definitions: {
+      record: {
+        id: './record?subscription-key=synthetic-subscription-key#record',
+        type: 'string',
+      },
+      modern: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        id: 'provider-metadata',
+        type: 'string',
+      },
+    },
+  };
+  const observation = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  const { definitions, toolParts } = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(remote),
+    observation.tools,
+  );
+  expect(definitions.tools[0].definition.inputSchema).toMatchObject({
+    id: 'https://schemas.example/tool',
+    definitions: {
+      record: { id: './record#record' },
+      modern: { id: 'provider-metadata' },
+    },
+  });
+  expect(JSON.stringify(definitions)).not.toMatch(/synthetic-|schema-user/);
+  expect(definitions.tools[0].unverifiedSchemaFields).toEqual(['inputSchema']);
+  expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
+});
+
+it('preserves typed public selectors and flags opaque schema selection without storing query values', () => {
+  const tool = (query: string) => ({
+    ...lookup,
+    inputSchema: {
+      type: 'object' as const,
+      properties: { data: { $ref: `/schema?${query}#data` } },
+    },
+  });
+  const inspect = (query: string, previous?: ReturnType<typeof reconcileMCPDefinitions>) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions([tool(query)], remote).tools,
+      previous?.definitions,
+      { previousToolParts: previous?.toolParts },
+    );
+  const version1 = inspect('version=1');
+  const version2 = inspect('version=2', version1);
+  expect(version1.definitions.tools[0].hasUnverifiedSchemaReferences).toBeUndefined();
+  expect(version2.changes[0].changed_fields).toEqual(['inputSchema']);
+  const invoice = inspect('schema=invoice');
+  const account = inspect('schema=account', invoice);
+  expect(invoice.definitions.tools[0].hasUnverifiedSchemaReferences).toBe(true);
+  expect(account.definitions.tools[0].hasUnverifiedSchemaReferences).toBe(true);
+  expect(JSON.stringify(account.definitions)).not.toMatch(/invoice|account/);
+  expect(account.changes).toEqual([]);
+  expect(
+    inspect('version=1', account).definitions.tools[0].hasUnverifiedSchemaReferences,
+  ).toBeUndefined();
+});
+
+it.each(['inputSchema', 'outputSchema'] as const)(
+  'fingerprints and audits the verification status of %s without fingerprinting selector values',
+  (field) => {
+    const observe = (ref: string) =>
+      observeMCPDefinitions(
+        [{ ...lookup, [field]: { type: 'object', properties: { data: { $ref: ref } } } }],
+        remote,
+      ).tools;
+    const inspect = (ref: string, previous?: ReturnType<typeof reconcileMCPDefinitions>) =>
+      reconcileMCPDefinitions(
+        'connection',
+        connectionDefinition(remote),
+        observe(ref),
+        previous?.definitions,
+        { previousToolParts: previous?.toolParts },
+      );
+    const verified = inspect('/schema');
+    const opaque = inspect('/schema?selector=synthetic-records', verified);
+    const first = verified.definitions.tools[0];
+    const second = opaque.definitions.tools[0];
+    expect(second.definition).toEqual(first.definition);
+    expect(second.fingerprint).not.toBe(first.fingerprint);
+    expect(second.changedFields).toEqual([field]);
+    expect(second).toMatchObject({
+      hasUnverifiedSchemaReferences: true,
+      unverifiedSchemaFields: [field],
+    });
+    expect(opaque.changes).toEqual([
+      {
+        tool_id: first.id,
+        previous_fingerprint: first.fingerprint,
+        current_fingerprint: second.fingerprint,
+        changed_fields: [field],
+      },
+    ]);
+    expect(JSON.stringify(opaque)).not.toContain('synthetic-records');
+    expect(safeMCPDefinitionSnapshot(opaque.definitions, opaque.toolParts)).toEqual(
+      opaque.definitions,
+    );
+    expect(
+      liveOAuthToolDefinitions(
+        'connection',
+        observe('/schema?selector=synthetic-records'),
+        verified.definitions.tools,
+        {},
+      ),
+    ).toEqual([{ ...second, changedFields: [] }]);
+    expect(inspect('/schema?selector=another-opaque-value', opaque)).toEqual({
+      ...opaque,
+      changes: [],
+    });
+    const restored = inspect('/schema', opaque);
+    expect(restored.definitions.tools[0].unverifiedSchemaFields).toBeUndefined();
+    expect(restored.definitions.tools[0].hasUnverifiedSchemaReferences).toBeUndefined();
+    expect(restored.definitions.tools[0].fingerprint).toBe(first.fingerprint);
+    expect(restored.changes[0].changed_fields).toEqual([field]);
+  },
+);
+
+it('audits a second opaque reference in the same schema while ignoring reordered branches and opaque values', () => {
+  const inspect = (
+    secondQuery: string,
+    reverse = false,
+    previous?: ReturnType<typeof reconcileMCPDefinitions>,
+  ) => {
+    const branches = [
+      { properties: { left: { $ref: '/types/left?selector=synthetic-first' } } },
+      { properties: { right: { $ref: '/types/right' + secondQuery } } },
+    ];
+    return reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions(
+        [
+          {
+            ...lookup,
+            inputSchema: { type: 'object', allOf: reverse ? branches.reverse() : branches },
+          },
+        ],
+        remote,
+      ).tools,
+      previous?.definitions,
+      { previousToolParts: previous?.toolParts },
+    );
+  };
+  const first = inspect('');
+  const changed = inspect('?selector=synthetic-second', true, first);
+  expect(changed.definitions.tools[0].definition).toEqual(first.definitions.tools[0].definition);
+  expect(changed.definitions.tools[0].fingerprint).not.toBe(first.definitions.tools[0].fingerprint);
+  expect(changed.changes[0].changed_fields).toEqual(['inputSchema']);
+  expect(JSON.stringify(changed)).not.toMatch(/synthetic-first|synthetic-second/);
+  expect(inspect('?selector=synthetic-rotated', false, changed)).toEqual({
+    ...changed,
+    changes: [],
+  });
+  expect(safeMCPDefinitionSnapshot(changed.definitions, changed.toolParts)).toEqual(
+    changed.definitions,
+  );
+});
+
+it.each([{ format: 'password' }, { writeOnly: true }])(
+  'redacts unclassified sample property values governed by unevaluatedProperties (%j)',
+  (annotation) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { known: { type: 'string' } },
+      unevaluatedProperties: { type: 'string', ...annotation },
+      examples: [{ known: 'public', other: 'private-example' }],
+      default: { known: 'public', other: 'private-default' },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      examples: [{ known: 'public', other: '[redacted]' }],
+      default: { known: 'public', other: '[redacted]' },
+    });
+  },
+);
+
+it.each(['#sample', './value', './value#sample'])(
+  'redacts a credential target behind a Draft-04 identifier (%s)',
+  (id) => {
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: 'http://json-schema.org/draft-04/schema#',
+      id: 'https://schemas.example/tool',
+      properties: { password: { $ref: id } },
+      definitions: {
+        value: { id, type: 'string', default: 'private-default', examples: ['private-example'] },
+        publicValue: { type: 'string', default: 'public-default' },
+      },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(JSON.stringify(tools[0].definition.inputSchema)).not.toMatch(
+      /private-default|private-example/,
+    );
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      properties: { password: { $ref: id } },
+      definitions: { value: { id, type: 'string' }, publicValue: { default: 'public-default' } },
+    });
+  },
+);
+
+it.each(['dependentSchemas', 'dependencies'])(
+  'redacts sample credentials only when the %s trigger is present',
+  (keyword) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { enabled: { type: 'boolean' }, value: { type: 'string' } },
+      [keyword]: {
+        enabled: { properties: { value: { type: 'string', format: 'password' } } },
+      },
+      examples: [
+        { enabled: false, value: 'synthetic-password-sample' },
+        { value: 'public-sample' },
+      ],
+      default: { enabled: true, value: 'synthetic-password-default' },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      examples: [{ enabled: false, value: '[redacted]' }, { value: 'public-sample' }],
+      default: { enabled: true, value: '[redacted]' },
+    });
+  },
+);
+
+it.each([
+  [{ $dynamicRef: '#/$defs/value' }, {}],
+  [{ $dynamicRef: '#local-value' }, { $dynamicAnchor: 'local-value' }],
+  [{ $ref: 'https://schemas.example/local' }, { $id: 'https://schemas.example/local' }],
+  [{ $ref: './local' }, { $id: 'https://schemas.example/local' }],
+  [{ $ref: 'https://schemas.example/local' }, { $id: './local' }],
+])('hides samples at credential reference targets (%j)', (ref, identifier) => {
+  const schema = {
+    $id: 'https://schemas.example/tool',
+    type: 'object' as const,
+    properties: { password: ref },
+    $defs: {
+      value: {
+        ...identifier,
+        type: 'string',
+        default: 'synthetic-password',
+        examples: ['sample-password'],
+      },
+    },
+  };
+  const { tools } = observeMCPDefinitions(
+    [{ ...lookup, inputSchema: schema, outputSchema: schema }],
+    remote,
+  );
+  expect(JSON.stringify(tools[0].definition)).not.toMatch(/synthetic-password|sample-password/);
+  expect(tools[0].definition.inputSchema).toMatchObject({
+    properties: { password: ref },
+    $defs: { value: { ...identifier, type: 'string' } },
+  });
+});
+
+it('hides write-only samples at a local reference target without dropping its validation constraints', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    properties: { value: { writeOnly: true, $ref: '#/$defs/value' } },
+    $defs: {
+      value: {
+        type: 'string',
+        enum: ['one', 'two'],
+        default: 'private-sample',
+        examples: ['private-example'],
+      },
+    },
+  };
+  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  expect(JSON.stringify(tools[0].definition)).not.toMatch(/private-sample|private-example/);
+  expect(tools[0].definition.inputSchema).toMatchObject({
+    $defs: { value: { enum: ['one', 'two'] } },
+  });
+});
+
+it('removes credential literals from input and output schemas without removing safe defaults or constraints', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    properties: {
+      settings: {
+        type: 'object',
+        properties: {
+          apiKey: { type: 'string', minLength: 8, default: 'sample-provider-key' },
+          confirmation: {
+            type: 'string',
+            format: 'password',
+            examples: ['sample-confirmation'],
+            pattern: '^sample-confirmation$',
+          },
+          mode: {
+            type: 'string',
+            enum: ['read', 'write'],
+            default: 'read',
+            pattern: '^(read|write)$',
+          },
+        },
+        examples: [
+          { apiKey: 'sample-nested-key', confirmation: 'sample-nested-code', mode: 'read' },
+        ],
+      },
+    },
+  };
+  const outputSchema = {
+    type: 'object' as const,
+    properties: {
+      value: {
+        type: 'string',
+        format: 'password',
+        writeOnly: true,
+        const: 'sample-response-value',
+        pattern: '^sample-response-value$',
+      },
+    },
+    default: { value: 'sample-response-default' },
+  };
+  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema, outputSchema }], remote);
+  expect(JSON.stringify(tools[0].definition)).not.toContain('sample-');
+  expect(tools[0].definition.inputSchema).toEqual({
+    type: 'object',
+    properties: {
+      settings: {
+        type: 'object',
+        properties: {
+          apiKey: { type: 'string', minLength: 8 },
+          confirmation: { type: 'string', format: 'password', pattern: '[redacted]' },
+          mode: {
+            type: 'string',
+            enum: ['read', 'write'],
+            default: 'read',
+            pattern: '^(read|write)$',
+          },
+        },
+        examples: [{ apiKey: '[redacted]', confirmation: '[redacted]', mode: 'read' }],
+      },
+    },
+  });
+  expect(tools[0].definition.outputSchema).toEqual({
+    type: 'object',
+    properties: {
+      value: {
+        type: 'string',
+        format: 'password',
+        writeOnly: true,
+        const: '[redacted]',
+        pattern: '[redacted]',
+      },
+    },
+    default: { value: '[redacted]' },
+  });
+});
+
+it.each([
+  ['^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$', '^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$'],
+  ['^[0-9]{6}$', '^[0-9]{6}$'],
+  ['^[0-9a-fA-F]{64}$', '^[0-9a-fA-F]{64}$'],
+  ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{32}$'],
+  ['^[-0-9a-f]{8}$', '^[-0-9a-f]{8}$'],
+  ['^[A-Fa-f0-9-secret]{32}$', '[redacted]'],
+  ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{4}$'],
+  ['^(?:[0-9a-f]{2}-?){6}$', '^(?:[0-9a-f]{2}-?){6}$'],
+  ['^[0-9a-f]{8}-embedded-secret$', '[redacted]'],
+  ['^[0-9a-f]{8}-?embedded-secret$', '[redacted]'],
+  ['^123456$', '[redacted]'],
+  ['^[1][2][3][4][5][6]$', '[redacted]'],
+])(
+  'keeps generic credential validation rules and masks literal patterns (%s)',
+  (pattern, expected) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { password: { type: 'string', format: 'password', pattern } },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      properties: { password: { pattern: expected } },
+    });
+  },
+);
+
+it.each([
+  ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
+  ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],
+  ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
+  ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
+  ['^(?:[0-9a-f]{2}-?){6}$', '^(?:[0-9a-f]{2}-?){8}$'],
+])('audits changes to hexadecimal input constraints (%s to %s)', (before, after) => {
+  const tools = (pattern: string) =>
+    observeMCPDefinitions(
+      [
+        {
+          ...lookup,
+          inputSchema: {
+            type: 'object',
+            properties: { token: { type: 'string', pattern } },
+          },
+        },
+      ],
+      remote,
+    ).tools;
+  const connection = connectionDefinition(remote);
+  const first = reconcileMCPDefinitions('connection', connection, tools(before));
+  const next = reconcileMCPDefinitions('connection', connection, tools(after), first.definitions);
+  expect(next.changes).toEqual([
+    {
+      tool_id: first.definitions.tools[0].id,
+      previous_fingerprint: first.definitions.tools[0].fingerprint,
+      current_fingerprint: next.definitions.tools[0].fingerprint,
+      changed_fields: ['inputSchema'],
+    },
+  ]);
+});
+
+it('keeps the saved fingerprint and redaction digests when an older observation is skipped', () => {
+  jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
+  const initial = apiKeyConfig('synthetic-old-key');
+  const rotated = apiKeyConfig('workspace');
+  const tool = { ...lookup, description: 'Read workspace records' };
+  const before = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(initial),
+    observeMCPDefinitions([tool], initial).tools,
+    undefined,
+    { config: initial },
+  );
+  const after = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(rotated),
+    observeMCPDefinitions([tool], rotated).tools,
+    before.definitions,
+    {
+      config: rotated,
+      previousTags: before.comparisonTags,
+    },
+  );
+  expect(Object.keys(after.toolParts ?? {})).toHaveLength(1);
+  const late = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(rotated),
+    observeMCPDefinitions([{ ...tool, description: 'Stale description' }], rotated).tools,
+    after.definitions,
+    {
+      config: rotated,
+      previousToolParts: after.toolParts,
+      previousTags: after.comparisonTags,
+      canUpdateTool: () => false,
+    },
+  );
+  expect(late.changes).toEqual([]);
+  expect(late.toolParts).toEqual(after.toolParts);
+  expect(safeMCPDefinitionSnapshot(late.definitions, late.toolParts).tools).toEqual(
+    after.definitions.tools,
+  );
+});
+
+it('does not depend on the application encryption key to fingerprint a connection', () => {
+  jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
+  const connection = connectionDefinition(remote);
+  const first = reconcileMCPDefinitions('connection', connection, null, undefined, {
+    config: remote,
+  });
+  process.env.CREDS_KEY = 'b'.repeat(64);
+  expect(
+    reconcileMCPDefinitions('connection', connection, null, undefined, {
+      config: remote,
+    }),
+  ).toEqual(first);
+  expect(
+    reconcileMCPDefinitions('connection', connection, null, first.definitions, {
+      config: remote,
+      previousConnectionParts: first.connectionParts,
+    }),
+  ).toEqual(first);
+});
+
+it('replaces an older key-dependent digest without auditing an unchanged definition', () => {
+  const connection = connectionDefinition(remote);
+  const before = reconcileMCPDefinitions('connection', connection, null);
+  const legacy = {
+    ...before.definitions,
+    connection: { ...before.definitions.connection, fingerprint: 'a'.repeat(64) },
+  };
+  const after = reconcileMCPDefinitions('connection', connection, null, legacy, {
+    previousConnectionParts: { version: '1', endpoint: 'b'.repeat(64) },
+  });
+  expect(after.definitions).toEqual(before.definitions);
+  expect(after.changes).toEqual([]);
+});
+
+it('fingerprints the same current routing on fresh creation and after credential rotation', () => {
+  jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
+  const initial = {
+    ...apiKeyConfig('initial-test-key'),
+    url: 'https://mcp.example/workspace',
+  } satisfies MCPOptions;
+  const rotated = {
+    ...apiKeyConfig('rotated-test-key'),
+    url: initial.url,
+  } satisfies MCPOptions;
+  const tool = { ...lookup, description: 'Find workspace records' };
+  const first = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(initial),
+    observeMCPDefinitions([tool], initial).tools,
+    undefined,
+    { config: initial },
+  );
+  const unchangedConnectionFields = new Set<keyof typeof first.definitions.connection.definition>();
+  const projected = connectionDefinition(rotated, {
+    previous: first.definitions.connection.definition,
+    previousConfig: initial,
+    unchangedFields: unchangedConnectionFields,
+  });
+  const afterRotation = reconcileMCPDefinitions(
+    'connection',
+    projected,
+    observeMCPDefinitions([tool], rotated).tools,
+    first.definitions,
+    {
+      config: rotated,
+      previousTags: first.comparisonTags,
+      previousConnectionParts: first.connectionParts,
+      unchangedConnectionFields,
+    },
+  );
+  const fresh = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(rotated),
+    observeMCPDefinitions([tool], rotated).tools,
+    undefined,
+    { config: rotated },
+  );
+  expect(afterRotation.definitions.connection.definition).toEqual(
+    fresh.definitions.connection.definition,
+  );
+  expect(afterRotation.definitions.connection.fingerprint).toBe(
+    first.definitions.connection.fingerprint,
+  );
+  expect(afterRotation.definitions.connection.fingerprint).toBe(
+    fresh.definitions.connection.fingerprint,
+  );
+  expect(afterRotation.changes.filter(({ tool_id }) => !tool_id)).toEqual([]);
+  expect(safeMCPDefinitionSnapshot(afterRotation.definitions, afterRotation.toolParts)).toEqual(
+    afterRotation.definitions,
+  );
+  expect(afterRotation.definitions.tools[0].definition).toEqual(
+    fresh.definitions.tools[0].definition,
+  );
+  expect(afterRotation.definitions.tools[0].fingerprint).toBe(
+    first.definitions.tools[0].fingerprint,
+  );
+  expect(afterRotation.changes).toEqual([]);
+});
+
+it('canonicalizes schema keys that collapse to the same redacted name', () => {
+  const config = apiKeyConfig('synthetic/key');
+  const inspect = (properties: Tool['inputSchema']['properties']) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(config),
+      observeMCPDefinitions([{ ...lookup, inputSchema: { type: 'object', properties } }], config)
+        .tools,
+    ).definitions.tools[0];
+  const first = inspect({
+    'synthetic/key': { type: 'string' },
+    'synthetic%2Fkey': { type: 'number' },
+  });
+  const reordered = inspect({
+    'synthetic%2Fkey': { type: 'number' },
+    'synthetic/key': { type: 'string' },
+  });
+  expect(first.definition.inputSchema).toEqual({
+    type: 'object',
+    properties: { '[redacted]': '[redacted]' },
+  });
+  expect(reordered).toEqual(first);
+});
+
+it('returns the same safe definition when a saved tool is read after inspection', () => {
+  const config = apiKeyConfig('synthetic/item');
+  const tool = {
+    ...lookup,
+    inputSchema: {
+      type: 'object' as const,
+      $defs: { 'synthetic/item': { type: 'string' } },
+      properties: {
+        query: { $ref: '#/$defs/synthetic~1item', pattern: '^[a-z]+$' },
+      },
+    },
+  };
+  const { definitions } = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(config),
+    observeMCPDefinitions([tool], config).tools,
+  );
+  expect(definitions.tools[0].definition.inputSchema).toMatchObject({
+    properties: { query: { $ref: '#/$defs/[redacted]', pattern: '^[a-z]+$' } },
+  });
+  expect(safeMCPDefinitionSnapshot(definitions)).toEqual(definitions);
+});
+
+it.each(['enum', 'const'] as const)(
+  'fingerprints non-secret %s changes on a write-only input without exposing its examples',
+  (keyword) => {
+    const config = apiKeyConfig('sample-api-key');
+    const tool = (country: string): Tool => ({
+      ...lookup,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          country: {
+            type: 'string',
+            writeOnly: true,
+            [keyword]: keyword === 'enum' ? [country] : country,
+            examples: ['sample-write-only-value'],
+          },
+          other: { type: 'string', writeOnly: true, const: 'sample-api-key' },
+        },
+        default: { country: 'sample-nested-write-only-value' },
+      },
+    });
+    const definition = connectionDefinition(config);
+    const first = reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool('DE')], config).tools,
+    ).definitions;
+    const next = reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool('HR')], config).tools,
+      first,
+    );
+    expect(next.definitions.tools[0].definition.inputSchema).toEqual({
+      type: 'object',
+      properties: {
+        country: {
+          type: 'string',
+          writeOnly: true,
+          [keyword]: keyword === 'enum' ? ['HR'] : 'HR',
+        },
+        other: { type: 'string', writeOnly: true, const: '[redacted]' },
+      },
+      default: { country: '[redacted]' },
+    });
+    expect(next.changes).toEqual([
+      expect.objectContaining({
+        previous_fingerprint: first.tools[0].fingerprint,
+        current_fingerprint: next.definitions.tools[0].fingerprint,
+        changed_fields: ['inputSchema'],
+      }),
+    ]);
+  },
+);
+
+it('keeps tool identity independent of the credential used to inspect it', () => {
+  const tool = { ...lookup, name: 'lookup_workspace' };
+  const firstConfig = apiKeyConfig('workspace');
+  const first = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(firstConfig),
+    observeMCPDefinitions([tool], firstConfig).tools,
+  ).definitions;
+  const nextConfig = apiKeyConfig('changed-key');
+  const next = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(nextConfig),
+    observeMCPDefinitions([tool], nextConfig).tools,
+    first,
+  ).definitions;
+  expect(first.tools[0].definition.name).toBe('lookup_[redacted]');
+  expect(next.tools).toEqual([expect.objectContaining({ id: first.tools[0].id, available: true })]);
+});
+
+it('canonicalizes set-like schema keywords but preserves the order of positional data', () => {
+  const tool = (required: string[], order: string[]): Tool => ({
+    ...lookup,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        required: { type: 'string', enum: required },
+        nested: { type: 'object', required },
+        positional: { items: order.map((description) => ({ description })) },
+      },
+    },
+    outputSchema: { type: 'object', required },
+  });
+  const definition = connectionDefinition(remote);
+  const initial = reconcileMCPDefinitions(
+    'connection',
+    definition,
+    observeMCPDefinitions([tool(['x', 'y'], ['a', 'b'])], remote).tools,
+  ).definitions;
+  expect(
+    reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool(['y', 'x'], ['a', 'b'])], remote).tools,
+      initial,
+    ).changes,
+  ).toEqual([]);
+  expect(
+    reconcileMCPDefinitions(
+      'connection',
+      definition,
+      observeMCPDefinitions([tool(['y', 'x'], ['b', 'a'])], remote).tools,
+      initial,
+    ).changes,
+  ).toEqual([expect.objectContaining({ changed_fields: ['inputSchema'] })]);
+});
+
+it.each(['allOf', 'anyOf', 'oneOf'] as const)(
+  'keeps reordered %s branches stable in both tool schemas and audits changes to their constraints',
+  (keyword) => {
+    const branches = [{ minLength: 2 }, { maxLength: 8 }];
+    const inspect = (
+      combination: object[],
+      previous?: ReturnType<typeof reconcileMCPDefinitions>['definitions'],
+    ) => {
+      const schema = {
+        type: 'object' as const,
+        properties: { value: { type: 'string', [keyword]: combination } },
+      };
+      return reconcileMCPDefinitions(
+        'connection',
+        connectionDefinition(remote),
+        observeMCPDefinitions([{ ...lookup, inputSchema: schema, outputSchema: schema }], remote)
+          .tools,
+        previous,
+      );
+    };
+    const first = inspect(branches).definitions;
+    expect(inspect([...branches].reverse(), first)).toEqual({ definitions: first, changes: [] });
+    expect(inspect([branches[0], { maxLength: 7 }], first).changes).toEqual([
+      expect.objectContaining({ changed_fields: ['inputSchema', 'outputSchema'] }),
+    ]);
+  },
+);
+
+it('preserves oneOf multiplicity and order when a JSON Pointer selects a branch by index', () => {
+  const first = { required: ['first'] };
+  const second = { required: ['second'] };
+  const project = (oneOf: object[], ref?: string) =>
+    observeMCPDefinitions(
+      [
+        {
+          ...lookup,
+          inputSchema: {
+            ...lookup.inputSchema,
+            oneOf,
+            ...(ref && { properties: { result: { $ref: ref } } }),
+          },
+        },
+      ],
+      remote,
+    ).tools[0].definition.inputSchema;
+  expect(project([first, first]).oneOf).toEqual([first, first]);
+  expect(project([second, first], '#%2FoneOf%2F0').oneOf).toEqual([second, first]);
+  expect(project([first, second], '#/oneOf/0').oneOf).toEqual([first, second]);
+});
+
+it('retains the declared order of position-sensitive prefixItems', () => {
+  const inputSchema = {
+    ...lookup.inputSchema,
+    properties: {
+      tuple: { type: 'array', prefixItems: [{ type: 'string' }, { type: 'number' }] },
+    },
+  };
+  expect(
+    observeMCPDefinitions([{ ...lookup, inputSchema }], remote).tools[0].definition.inputSchema,
+  ).toEqual(inputSchema);
+});
+
+it('excludes credential literals through local references, including nested object defaults', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    definitions: {
+      credential: { type: 'string', format: 'password' },
+      location: { type: 'string' },
+      embedded: {
+        $id: 'embedded.json',
+        definitions: { location: { type: 'string', format: 'password' } },
+        properties: { value: { $ref: '#/definitions/location' } },
+      },
+      nested: {
+        type: 'object',
+        properties: { value: { allOf: [{ $ref: '#/definitions/credential' }] } },
+      },
+    },
+    properties: {
+      value: {
+        $ref: '#/definitions/credential',
+        default: 'synthetic-password',
+        enum: ['hidden-enum'],
+      },
+      nested: {
+        $ref: '#/definitions/nested',
+        examples: [{ value: 'nested-password', keep: 'public' }],
+      },
+      opaque: { $ref: 'https://example.test/schema', default: 'unclassified-default' },
+      embedded: { $ref: '#/definitions/embedded', default: { value: 'embedded-password' } },
+      plain: { type: 'string', default: 'safe-default' },
+    },
+  };
+  const observation = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  const result = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(remote),
+    observation.tools,
+  ).definitions;
+  expect(JSON.stringify(result)).not.toMatch(
+    /synthetic-password|hidden-enum|nested-password|unclassified-default|embedded-password/,
+  );
+  expect(result.tools[0].definition.inputSchema.properties).toMatchObject({
+    value: { $ref: '#/definitions/credential', enum: ['[redacted]'] },
+    nested: { examples: [{ value: '[redacted]', keep: 'public' }] },
+    plain: { default: 'safe-default' },
+    embedded: { default: { value: '[redacted]' } },
+  });
+});
+
+it('redacts credential literals at local schema targets reached from credential properties', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    $defs: {
+      alias: { $ref: '#authValue' },
+      value: {
+        $anchor: 'authValue',
+        type: 'string',
+        format: 'opaque',
+        minLength: 8,
+        default: 'private-default',
+        examples: ['private-example'],
+        enum: ['private-choice'],
+        const: 'private-value',
+      },
+      publicValue: { type: 'string', default: 'public-default' },
+    },
+    properties: {
+      password: { allOf: [{ $ref: '#/$defs/alias' }] },
+      label: { $ref: '#/$defs/publicValue' },
+    },
+  };
+  const { definition } = observeMCPDefinitions(
+    [{ ...lookup, inputSchema, outputSchema: inputSchema }],
+    remote,
+  ).tools[0];
+  for (const schema of [definition.inputSchema, definition.outputSchema]) {
+    expect(JSON.stringify(schema)).not.toContain('private-');
+    expect(schema?.$defs).toEqual({
+      alias: { $ref: '#authValue' },
+      value: {
+        $anchor: 'authValue',
+        type: 'string',
+        format: 'opaque',
+        minLength: 8,
+        enum: ['[redacted]'],
+        const: '[redacted]',
+      },
+      publicValue: { type: 'string', default: 'public-default' },
+    });
+  }
+});
+
+it('treats omitted and explicit MCP tool defaults alike without ignoring non-defaults', () => {
+  const inspect = (
+    tool: Tool,
+    previous?: ReturnType<typeof reconcileMCPDefinitions>['definitions'],
+  ) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions([tool], remote).tools,
+      previous,
+    );
+  const first = inspect(lookup).definitions;
+  const defaults = inspect(
+    {
+      ...lookup,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      execution: { taskSupport: 'forbidden' },
+    },
+    first,
+  );
+  expect(defaults.definitions).toEqual(first);
+  expect(defaults.changes).toEqual([]);
+
+  const changed = inspect(
+    { ...lookup, annotations: { destructiveHint: false }, execution: { taskSupport: 'required' } },
+    first,
+  );
+  expect(changed.definitions.tools[0].fingerprint).not.toBe(first.tools[0].fingerprint);
+  expect(changed.changes).toEqual([
+    expect.objectContaining({ changed_fields: ['annotations', 'execution'] }),
+  ]);
+});
+
+it('uses advertised scopes when appropriate and gives explicit scopes precedence', () => {
+  const discovered = {
+    ...remote,
+    requiresOAuth: true,
+    oauthMetadata: { scopes_supported: ['write', 'read', 'read'] },
+  };
+  expect(connectionDefinition(discovered).authorizationScope).toEqual(['read', 'write']);
+  expect(
+    connectionDefinition({ ...discovered, oauth: { scope: 'restricted' } }).authorizationScope,
+  ).toEqual(['restricted']);
+  expect(
+    connectionDefinition({
+      ...discovered,
+      oauth: {
+        client_id: 'pinned',
+        authorization_url: 'https://auth.example/authorize',
+        token_url: 'https://auth.example/token',
+      },
+    }).authorizationScope,
+  ).toBeUndefined();
+});
+
+it('does not restore cleared OAuth scopes from cached discovery metadata after an incomplete lookup', () => {
+  const config = {
+    ...remote,
+    requiresOAuth: true,
+    oauthMetadata: { scopes_supported: ['read'] },
+  };
+  const initial = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(config),
+    null,
+  ).definitions;
+  const inspect = (previous: typeof initial, authorizationScope?: string[]) => {
+    const projected = connectionDefinition(config, {
+      previous: previous.connection.definition,
+      previousConfig: config,
+      authorizationScope,
+    });
+    return reconcileMCPDefinitions('connection', projected, null, previous);
+  };
+  expect(initial.connection.definition.authorizationScope).toEqual(['read']);
+  const cleared = inspect(initial, []);
+  expect(cleared.definitions.connection.definition.authorizationScope).toBeUndefined();
+  expect(inspect(cleared.definitions)).toEqual({ definitions: cleared.definitions, changes: [] });
+  expect(inspect(cleared.definitions, ['read']).changes).toEqual([
+    expect.objectContaining({ changed_fields: ['authorizationScope'] }),
+  ]);
+});

@@ -134,6 +134,28 @@ export class MCPOAuthHandler {
     };
   }
 
+  /** Observe the selected server and advertised scopes using authorization's own discovery. */
+  static async discoverAuthorizationDefinition(
+    serverUrl: string,
+    allowedDomains?: string[] | null,
+    allowedAddresses?: string[] | null,
+  ): Promise<{ authorizationServer?: string; authorizationScope?: string[] } | undefined> {
+    const { metadata, resourceMetadata, authServerUrl, discovered, resourceDiscoveryComplete } =
+      await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses);
+    const resourceScopes = resourceMetadata?.scopes_supported;
+    // A failed lookup is not evidence that an advertised scope was removed.
+    let authorizationScope: string[] | undefined;
+    if (resourceScopes?.length) authorizationScope = resourceScopes;
+    else if (resourceDiscoveryComplete && discovered)
+      authorizationScope = metadata.scopes_supported ?? [];
+    // Complete resource discovery establishes the selected server, even when it selects
+    // the MCP URL as a fallback and that server has no separate authorization metadata.
+    const authorizationServer = resourceDiscoveryComplete ? authServerUrl.href : undefined;
+    return authorizationScope === undefined && authorizationServer === undefined
+      ? undefined
+      : { authorizationScope, authorizationServer };
+  }
+
   /**
    * Discovers OAuth metadata from the server
    */
@@ -146,6 +168,8 @@ export class MCPOAuthHandler {
     metadata: OAuthMetadata;
     resourceMetadata?: OAuthProtectedResourceMetadata;
     authServerUrl: URL;
+    discovered: boolean;
+    resourceDiscoveryComplete: boolean;
   }> {
     logger.debug(
       `[MCPOAuth] discoverMetadata called with serverUrl: ${sanitizeUrlForLogging(serverUrl)}`,
@@ -201,6 +225,8 @@ export class MCPOAuthHandler {
       }
     }
 
+    let resourceDiscoveryComplete = true;
+    let resourceStatus: number | undefined;
     try {
       logger.debug(
         `[MCPOAuth] Attempting to discover protected resource metadata from ${sanitizeUrlForLogging(serverUrl)}`,
@@ -208,9 +234,16 @@ export class MCPOAuthHandler {
       resourceMetadata = await discoverOAuthProtectedResourceMetadata(
         serverUrl,
         { resourceMetadataUrl: hintUrl },
-        fetchFn,
+        async (url, init) => {
+          resourceStatus = undefined;
+          const response = await fetchFn(url, init);
+          resourceStatus = response.status;
+          return response;
+        },
       );
     } catch (error) {
+      // The SDK throws for an absent document as well as for request failures.
+      resourceDiscoveryComplete = resourceStatus === 404;
       logger.debug('[MCPOAuth] Resource metadata discovery failed, continuing with server URL', {
         error: sanitizeMCPErrorForLogging(error),
       });
@@ -282,6 +315,8 @@ export class MCPOAuthHandler {
         metadata: fallbackMetadata,
         resourceMetadata,
         authServerUrl,
+        discovered: false,
+        resourceDiscoveryComplete,
       };
     }
 
@@ -318,6 +353,8 @@ export class MCPOAuthHandler {
       metadata: metadata as unknown as OAuthMetadata,
       resourceMetadata,
       authServerUrl,
+      discovered: true,
+      resourceDiscoveryComplete,
     };
   }
 

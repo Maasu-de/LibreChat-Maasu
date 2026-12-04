@@ -17,6 +17,13 @@ import type {
   MCPOptions,
   MCPServerUserInput,
 } from 'librechat-data-provider';
+import { observeMCPDefinitions } from './definitions';
+import {
+  beginMCPDefinitionInspection,
+  createMCPGovernanceDefinitionsReader,
+  readMCPDefinitionSnapshot,
+  recordMCPDefinitionInspection,
+} from './fingerprints';
 import { isGovernancePilotEnabled } from './mode';
 import {
   isGovernanceMCPAuditConfigured,
@@ -88,7 +95,7 @@ export function isGovernanceMCPApi(method: string, path: string): boolean {
   const normalized = path.replace(/\/+$/, '');
   if (method === 'GET') {
     return (
-      /^\/mcp\/servers(?:\/[^/]+(?:\/inspect)?)?$/.test(normalized) ||
+      /^\/mcp\/servers(?:\/[^/]+(?:\/(?:inspect|definitions))?)?$/.test(normalized) ||
       /^\/mcp\/connection\/status(?:\/[^/]+)?$/.test(normalized) ||
       /^\/mcp\/[^/]+\/oauth\/callback$/.test(normalized) ||
       /^\/mcp\/oauth\/status\/[^/]+$/.test(normalized)
@@ -139,6 +146,9 @@ export function isGovernanceStoredRemoteMCP(
     isGovernanceMCPUrl(value, isNonSecretRoutingParameter),
   );
 }
+
+export const readMCPGovernanceDefinitions: RequestHandler<{ connectionId?: string }> =
+  createMCPGovernanceDefinitionsReader(isGovernanceStoredRemoteMCP);
 
 export function preserveGovernanceMCPSecrets(
   config: ParsedServerConfig,
@@ -230,16 +240,22 @@ interface GovernanceMCPDependencies {
     serverConfig: ParsedServerConfig;
   }) => Promise<ToolDiscoveryResult>;
   revoke: ReturnType<typeof createMCPOAuthDisconnect>;
+  beginInspection?: typeof beginMCPDefinitionInspection;
+  recordInspection?: typeof recordMCPDefinitionInspection;
 }
 
 export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
   inspect: RequestHandler<{ serverName: string }>;
+  definitions: RequestHandler<{ serverName: string }>;
   revoke: RequestHandler<{ serverName: string }>;
 } {
+  const beginInspection = deps.beginInspection ?? beginMCPDefinitionInspection;
+  const recordInspection = deps.recordInspection ?? recordMCPDefinitionInspection;
   const inspect: RequestHandler<{ serverName: string }> = async (req, res) => {
     const request = req as ServerRequest;
     const { serverName } = req.params;
     let config: ParsedServerConfig | undefined;
+    let sequence: number | undefined;
     res.set('Cache-Control', 'no-store');
     try {
       config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
@@ -253,6 +269,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         res.status(400).json({ success: false, tools: [], message: 'MCP routing is not allowed' });
         return;
       }
+      if (isGovernancePilotEnabled()) sequence = await beginInspection(config);
       const result = await deps.discover({
         user: createSafeUser(request.user),
         serverName,
@@ -260,30 +277,75 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       });
       const tools = result.oauthRequired ? null : result.tools;
       const success = tools != null;
-      await queueGovernanceMCPAudit(
-        request,
-        'mcp.inspected',
-        config.dbId,
-        success ? 'success' : 'failure',
-      );
+      const observation =
+        tools == null || sequence == null
+          ? undefined
+          : (result.governanceObservation ??
+            observeMCPDefinitions(tools, config, result.serverInstructions));
+      const recorded =
+        sequence == null
+          ? undefined
+          : await recordInspection(request, config, sequence, observation, true);
+      const { governance, liveTools } = recorded ?? {};
+      const reportedTools =
+        liveTools?.map(({ definition }) => definition) ??
+        (success && governance
+          ? governance.tools
+              .filter(({ available }) => available)
+              .map(({ definition }) => definition)
+          : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []));
       res.json({
         success,
         ...(result.oauthRequired && isOAuthServer(config) && { oauthRequired: true }),
-        tools: (tools ?? []).map(({ name, description, inputSchema }) => ({
+        ...(governance && {
+          governance: liveTools ? { ...governance, tools: liveTools } : governance,
+        }),
+        ...(liveTools && { toolInventoryScope: 'oauth-grant' }),
+        tools: reportedTools.map(({ name, description, inputSchema }) => ({
           name,
           description,
           inputSchema,
         })),
       });
     } catch (error) {
-      await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
-      if (error instanceof MCPToolDiscoveryIncompleteError) {
-        res.json({ success: false, incomplete: true, tools: [] });
-        return;
+      if (error instanceof MCPToolDiscoveryIncompleteError && config?.dbId) {
+        try {
+          const recorded =
+            sequence == null ? undefined : await recordInspection(request, config, sequence);
+          const governance = recorded?.governance;
+          res.json({
+            success: false,
+            incomplete: true,
+            tools: [],
+            ...(governance && { governance }),
+          });
+          return;
+        } catch {
+          // An outdated inspection or unavailable metadata store is an inspection failure.
+        }
       }
+      await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
       res
         .status(500)
         .json({ success: false, tools: [], message: 'MCP connection inspection failed' });
+    }
+  };
+  const definitions: RequestHandler<{ serverName: string }> = async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const config = await deps
+        .getRegistry()
+        .getServerConfig(req.params.serverName, (req as ServerRequest).user?.id);
+      if (config?.dbId && isGovernanceStoredRemoteMCP(config)) {
+        const current = await readMCPDefinitionSnapshot(config.dbId);
+        if (current) {
+          res.json(current);
+          return;
+        }
+      }
+      res.status(404).json({ message: 'MCP connection not found' });
+    } catch {
+      res.status(503).json({ message: 'MCP governance definitions are unavailable' });
     }
   };
   const revoke: RequestHandler<{ serverName: string }> = async (req, res) => {
@@ -445,7 +507,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       });
     }
   };
-  return { inspect, revoke };
+  return { inspect, definitions, revoke };
 }
 
 interface GovernanceMCPOAuthFailureDependencies {

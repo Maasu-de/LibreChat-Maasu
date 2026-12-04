@@ -4,6 +4,8 @@ import { logger } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
 import type { IGroup } from '@librechat/data-schemas';
 import type { MCPProviderRevocation } from 'librechat-data-provider';
+import type { MCPDefinitionChange, MCPDefinitionObservation } from './definitions';
+import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import { isGovernancePilotEnabled } from './mode';
 
@@ -19,6 +21,7 @@ export type MCPAuditAction =
   | 'mcp.updated'
   | 'mcp.deleted'
   | 'mcp.inspected'
+  | 'mcp.definition.changed'
   | 'mcp.oauth.authorized'
   | 'mcp.oauth.cancelled'
   | 'mcp.oauth.revoked'
@@ -42,6 +45,7 @@ interface GroupAuditDelivery {
     outcome: 'success' | 'failure';
     reason?: MCPProviderRevocation['reason'];
     http_status?: number;
+    definition_change?: MCPDefinitionChange;
     actor: { issuer: string; user_id: string };
     resource:
       | { type: 'group'; id: string; affected_user_id?: string }
@@ -110,7 +114,7 @@ export async function queueGovernanceMCPAudit(
   connectionId: string,
   outcome: 'success' | 'failure' = 'success',
   session?: ClientSession,
-  provider?: MCPProviderRevocation,
+  details?: MCPProviderRevocation | MCPDefinitionChange,
 ): Promise<void> {
   if (!isGovernancePilotEnabled()) return;
   const actor = req.user;
@@ -120,6 +124,8 @@ export async function queueGovernanceMCPAudit(
   if (!/^[a-fA-F0-9]{24}$/.test(connectionId)) {
     throw new Error('Invalid MCP connection identifier');
   }
+  const change = details && 'changed_fields' in details ? details : undefined;
+  const provider = details && 'outcome' in details ? details : undefined;
   const occurredAt = new Date();
   const id = randomUUID();
   await outbox().insertOne(
@@ -136,6 +142,7 @@ export async function queueGovernanceMCPAudit(
         outcome,
         ...(provider?.reason && { reason: provider.reason }),
         ...(provider?.http_status && { http_status: provider.http_status }),
+        ...(change && { definition_change: change }),
         actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
         resource: { type: 'mcp_connection', id: connectionId },
       },
@@ -156,6 +163,10 @@ type GovernedMCPWrite<T> = (
 export type GovernanceMCPMutation = <T>(
   operation: GovernedMCPWrite<T>,
   connectionId: string | ((result: T) => string),
+  definitionMetadata?: (result: T) => {
+    config: ParsedServerConfig;
+    observation?: MCPDefinitionObservation;
+  },
 ) => Promise<T>;
 
 /** Commit connection state and its durable audit delivery in the same transaction. */

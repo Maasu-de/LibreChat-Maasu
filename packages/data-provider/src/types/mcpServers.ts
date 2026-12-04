@@ -56,9 +56,67 @@ export type MCPServerDBObjectResponse = {
 
 export type MCPServersListResponse = Record<string, MCPServerDBObjectResponse>;
 
+export interface MCPGovernanceConnectionDefinition {
+  endpoint: string;
+  transport: 'streamable-http' | 'sse';
+  authentication: {
+    mode: 'none' | 'oauth' | 'api-key';
+    scheme?: 'basic' | 'bearer' | 'custom';
+    header?: string;
+  };
+  authorizationScope?: string[];
+  authorizationServer?: string;
+  oauth?: Omit<
+    NonNullable<MCPOptions['oauth']>,
+    'client_id' | 'client_secret' | 'scope' | 'audience' | 'forward_audience_on_refresh'
+  > & {
+    clientIdFingerprint?: string;
+    tokenEndpointAuthMethod?: 'none' | 'client_secret_basic' | 'client_secret_post';
+  };
+  serverInstructions?: string | true;
+}
+
+export interface MCPGovernanceToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema: JSONSchema7;
+  outputSchema?: JSONSchema7;
+  annotations?: {
+    title?: string;
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
+  execution?: { taskSupport?: 'optional' | 'required' | 'forbidden' };
+}
+
+export interface MCPGovernanceDefinition<T> {
+  id: string;
+  definition: T;
+  fingerprint: string;
+  available: boolean;
+  changedFields: (keyof T)[];
+}
+
+export type MCPGovernanceToolSchemaField = 'inputSchema' | 'outputSchema';
+
+export interface MCPGovernanceTool extends MCPGovernanceDefinition<MCPGovernanceToolDefinition> {
+  /** Redacted URL parameters may select a different schema at the same public URL. */
+  hasUnverifiedSchemaReferences?: true;
+  unverifiedSchemaFields?: MCPGovernanceToolSchemaField[];
+}
+
+export interface MCPGovernanceDefinitions {
+  connection: MCPGovernanceDefinition<MCPGovernanceConnectionDefinition>;
+  tools: MCPGovernanceTool[];
+}
+
 export interface MCPInspectionResponse {
   success: boolean;
   oauthRequired?: boolean;
   incomplete?: boolean;
+  governance?: MCPGovernanceDefinitions;
+  toolInventoryScope?: 'oauth-grant';
   tools: { name: string; description?: string; inputSchema: JSONSchema7 }[];
 }

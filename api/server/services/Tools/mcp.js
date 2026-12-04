@@ -47,6 +47,7 @@ async function reinitMCPServer({
   requestBody,
   requestScopedConnections,
   oauthEnd,
+  observeGovernance = false,
 }) {
   /** @type {MCPConnection | null} */
   let connection = null;
@@ -258,7 +259,13 @@ async function reinitMCPServer({
       oauthRequired,
       serverName,
       oauthUrl,
-      tools,
+      ...(observeGovernance &&
+      tools != null &&
+      connection &&
+      !oauthRequired &&
+      isGovernancePilotEnabled()
+        ? await connection.governanceInspection(tools)
+        : { tools }),
     };
 
     logger.debug(`[MCP Reinitialize] Response for ${serverName}:`, {
