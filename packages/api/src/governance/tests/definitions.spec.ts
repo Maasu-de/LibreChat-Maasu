@@ -201,6 +201,42 @@ it('redacts short and URL-encoded credentials without altering the definition co
   });
 });
 
+it('keeps schema references without persisting or fingerprinting embedded credentials', () => {
+  const input = (credential: string) => ({
+    ...lookup,
+    inputSchema: {
+      type: 'object' as const,
+      $id: `https://schema-user:${credential}@schemas.example/tool?v=2`,
+      properties: {
+        external: {
+          $ref: `https://schemas.example/types?version=3&X-Amz-Signature=${credential}#/$defs/value`,
+        },
+        relative: { $dynamicRef: `./types?%61ccess_token=${credential}#value` },
+        local: { $ref: '#/$defs/value' },
+      },
+      $defs: { value: { type: 'string' } },
+    },
+  });
+  const inspect = (credential: string, previous?: ReturnType<typeof reconcileMCPDefinitions>) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions([input(credential)], remote).tools,
+      previous?.definitions,
+    );
+  const first = inspect('synthetic-ref-secret');
+  expect(first.definitions.tools[0].definition.inputSchema).toMatchObject({
+    $id: 'https://schemas.example/tool?v=2',
+    properties: {
+      external: { $ref: 'https://schemas.example/types?version=3#/$defs/value' },
+      relative: { $dynamicRef: './types#value' },
+      local: { $ref: '#/$defs/value' },
+    },
+  });
+  expect(JSON.stringify(first.definitions)).not.toMatch(/schema-user|synthetic-ref-secret/);
+  expect(inspect('rotated-ref-secret', first)).toEqual(first);
+});
+
 it('removes credential literals from input and output schemas without removing safe defaults or constraints', () => {
   const inputSchema = {
     type: 'object' as const,
@@ -280,6 +316,7 @@ it('removes credential literals from input and output schemas without removing s
 it.each([
   ['^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$', '^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$'],
   ['^[0-9]{6}$', '^[0-9]{6}$'],
+  ['^[0-9a-fA-F]{64}$', '^[0-9a-fA-F]{64}$'],
   ['^123456$', '[redacted]'],
   ['^[1][2][3][4][5][6]$', '[redacted]'],
 ])(
@@ -296,6 +333,67 @@ it.each([
   },
 );
 
+it('audits changes to hexadecimal input constraints for a credential property', () => {
+  const tools = (length: number) =>
+    observeMCPDefinitions(
+      [
+        {
+          ...lookup,
+          inputSchema: {
+            type: 'object',
+            properties: { token: { type: 'string', pattern: `^[0-9a-f]{${length}}$` } },
+          },
+        },
+      ],
+      remote,
+    ).tools;
+  const connection = connectionDefinition(remote);
+  const first = reconcileMCPDefinitions('connection', connection, tools(32));
+  const next = reconcileMCPDefinitions('connection', connection, tools(64), first.definitions);
+  expect(next.changes).toEqual([
+    {
+      tool_id: first.definitions.tools[0].id,
+      previous_fingerprint: first.definitions.tools[0].fingerprint,
+      current_fingerprint: next.definitions.tools[0].fingerprint,
+      changed_fields: ['inputSchema'],
+    },
+  ]);
+});
+
+it('does not depend on the application encryption key to fingerprint a connection', () => {
+  jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
+  const connection = connectionDefinition(remote);
+  const first = reconcileMCPDefinitions('connection', connection, null, undefined, {
+    config: remote,
+  });
+  process.env.CREDS_KEY = 'b'.repeat(64);
+  expect(
+    reconcileMCPDefinitions('connection', connection, null, undefined, {
+      config: remote,
+    }),
+  ).toEqual(first);
+  expect(
+    reconcileMCPDefinitions('connection', connection, null, first.definitions, {
+      config: remote,
+      previousConnectionParts: first.connectionParts,
+    }),
+  ).toEqual(first);
+});
+
+it('replaces an older key-dependent digest without auditing an unchanged definition', () => {
+  const connection = connectionDefinition(remote);
+  const before = reconcileMCPDefinitions('connection', connection, null);
+  const legacy = {
+    ...before.definitions,
+    connection: { ...before.definitions.connection, fingerprint: 'a'.repeat(64) },
+  };
+  const after = reconcileMCPDefinitions('connection', connection, null, legacy, {
+    previousConnectionParts: { version: '1', endpoint: 'b'.repeat(64) },
+  });
+  expect(after.definitions).toEqual(before.definitions);
+  expect(after.changes).toEqual([]);
+});
+
 it('fingerprints the same current routing on fresh creation and after credential rotation', () => {
   jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
   const initial = {
@@ -303,7 +401,7 @@ it('fingerprints the same current routing on fresh creation and after credential
     url: 'https://mcp.example/workspace',
   } satisfies MCPOptions;
   const rotated = {
-    ...apiKeyConfig('workspace'),
+    ...apiKeyConfig('rotated-test-key'),
     url: initial.url,
   } satisfies MCPOptions;
   const tool = { ...lookup, description: 'Find workspace records' };
@@ -327,7 +425,6 @@ it('fingerprints the same current routing on fresh creation and after credential
     first.definitions,
     {
       config: rotated,
-      previousConfig: initial,
       previousTags: first.comparisonTags,
       previousConnectionParts: first.connectionParts,
       unchangedConnectionFields,

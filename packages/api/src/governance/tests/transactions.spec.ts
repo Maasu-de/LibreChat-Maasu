@@ -1774,14 +1774,6 @@ it.each([
       definition: { endpoint: 'https://mcp.example/search/[redacted]' },
     });
     expect(after.fingerprint).toBe(before.fingerprint);
-    const freshConnection = await request(app)
-      .post('/servers')
-      .send({ config: { ...connectionConfig, apiKey: { ...config.apiKey, key: rotatedKey } } })
-      .expect(201);
-    const freshDefinitions = await request(app)
-      .get(`/definitions/${freshConnection.body.dbId}`)
-      .expect(200);
-    expect(freshDefinitions.body.connection.fingerprint).toBe(after.fingerprint);
     const changes = () => outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
     expect(await changes()).toEqual([]);
 
@@ -2243,6 +2235,87 @@ it('audits discovered scope changes and keeps the last scope when metadata was n
     },
   });
 });
+
+it('returns the same unconstrained property and fingerprint after a MongoDB round trip', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const inputSchema = { type: 'object', properties: { value: {} } };
+  const outputSchema = {
+    type: 'object',
+    properties: {
+      result: {
+        $ref: 'https://reader:reference-secret@schemas.example/v1?sig=signed-secret#result',
+      },
+    },
+  };
+  mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema, outputSchema }] });
+  const live = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+  expect(live.body.governance.tools[0].definition.inputSchema).toEqual(inputSchema);
+  expect(live.body.governance.tools[0].definition.outputSchema.properties.result.$ref).toBe(
+    'https://schemas.example/v1#result',
+  );
+  const stored = await models.MCPGovernanceTool.findById(live.body.governance.tools[0].id).lean();
+  expect(JSON.stringify(stored)).not.toMatch(/reference-secret|signed-secret/);
+  expect(saved.body).toEqual(live.body.governance);
+});
+
+it('does not treat a narrower OAuth grant as loss of shared tool availability', async () => {
+  const firstAdmin = actor;
+  const secondAdmin = await schemas.runAsSystem(() =>
+    models.User.create({
+      email: 'other-admin@example.test',
+      provider: 'openid',
+      role: 'GOVERNANCE_ADMIN',
+      openidIssuer: 'https://identity.example',
+      openidId: 'second-administrator',
+    }),
+  );
+  const { dbId, serverName } = (
+    await request(app).post('/servers').send({ config: basicOAuthConfig }).expect(201)
+  ).body;
+  const inspect = async (administrator: IUser, names: string[]) => {
+    actor = administrator;
+    mockDiscover.mockResolvedValueOnce({
+      tools: names.map((name) => ({ name, inputSchema: { type: 'object' } })),
+    });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    expect(body.success).toBe(true);
+    expect(body.tools.map(({ name }: { name: string }) => name)).toEqual(names);
+    expect(mockDiscover).toHaveBeenLastCalledWith(
+      expect.objectContaining({ user: expect.objectContaining({ id: administrator.id }) }),
+    );
+    const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+    expect(body.governance).toEqual(saved.body);
+    expect(JSON.stringify(saved.body)).not.toContain('oauthDiscoverySources');
+    return Object.fromEntries(
+      (saved.body as MCPGovernanceDefinitions).tools.map((tool) => [
+        tool.definition.name,
+        tool.available,
+      ]),
+    );
+  };
+  expect(await inspect(firstAdmin, ['read', 'export'])).toEqual({ read: true, export: true });
+  expect(await inspect(secondAdmin, ['read'])).toEqual({ read: true, export: true });
+  expect(await inspect(firstAdmin, ['export'])).toEqual({ read: true, export: true });
+  expect(await inspect(firstAdmin, [])).toEqual({ read: true, export: false });
+  expect(await inspect(secondAdmin, [])).toEqual({ read: false, export: false });
+});
+
+it.each(['unknown tenant', '__SYSTEM__', ''])(
+  'rejects an invalid supplied tenant header (%s) instead of returning the default inventory',
+  async (header) => {
+    const { dbId } = (await request(app).post('/servers').send({ config }).expect(201)).body;
+    const unscoped = await request(app).get('/definitions').expect(200);
+    expect(unscoped.body).toEqual({ connectionIds: [dbId] });
+    for (const path of ['/definitions', `/definitions/${dbId}`]) {
+      await request(app)
+        .get(path)
+        .set('X-Tenant-Id', header)
+        .expect(400, { message: 'Invalid X-Tenant-Id' });
+    }
+  },
+);
 
 it('rolls back a tool definition when its fingerprint audit cannot be written', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))

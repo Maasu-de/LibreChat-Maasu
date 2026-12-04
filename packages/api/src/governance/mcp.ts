@@ -286,10 +286,17 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         sequence == null
           ? undefined
           : await recordInspection(request, config, sequence, observation);
+      const observedOAuthTools =
+        isOAuthServer(config) && observation
+          ? new Set(observation.tools.map((tool) => tool.idForConnection(connectionId)))
+          : undefined;
       const reportedTools =
         success && governance
           ? governance.tools
-              .filter(({ available }) => available)
+              .filter(
+                ({ id, available }) =>
+                  available && (!observedOAuthTools || observedOAuthTools.has(id)),
+              )
               .map(({ definition }) => definition)
           : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []);
       res.json({

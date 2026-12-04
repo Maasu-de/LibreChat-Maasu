@@ -37,4 +37,5 @@ export interface MCPGovernanceToolRecord {
   tool: MCPGovernanceDefinitions['tools'][number];
   fingerprintParts?: MCPDefinitionFingerprintParts;
   comparisonTags?: NonNullable<MCPDefinitionComparisonTags['tools']>[string];
+  oauthDiscoverySources?: string[];
 }

@@ -11,6 +11,7 @@ import type { ClientSession, Model } from 'mongoose';
 import type { RequestHandler } from 'express';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
+import { isPreAuthTenantId } from '~/middleware/preAuthTenant';
 import { MCPConnectionNotFoundError } from '~/mcp/errors';
 import type { MCPDefinitionObservation } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
@@ -77,7 +78,7 @@ async function storedTools(
     .select('+fingerprintParts')
     .sort({ position: 1 })
     .session(session);
-  if (includeTags) query.select('+comparisonTags');
+  if (includeTags) query.select('+comparisonTags +oauthDiscoverySources');
   return query.lean<MCPGovernanceToolRecord[]>();
 }
 
@@ -159,9 +160,7 @@ async function persist(
       previousConnectionParts,
       previousToolParts: savedToolParts(rows),
       unchangedConnectionFields,
-      observedConnectionParts: observation?.connectionFingerprintParts,
       config,
-      previousConfig,
       instructions:
         config.serverInstructions !== false && typeof config.serverInstructions !== 'string'
           ? observation?.instructions
@@ -186,15 +185,39 @@ async function persist(
     { session, timestamps: false },
   );
   const byId = new Map(rows.map((row) => [row._id, row]));
+  const oauth = definition.authentication.mode === 'oauth';
+  const oauthSource = req.user?.id ?? req.user?._id?.toString();
+  const resetSources =
+    previousConnection?.definition.authentication.mode !== 'oauth' ||
+    (previousConfig != null && !sameMCPDiscoveryConfig(previousConfig, config));
   const changesToTools = definitions.tools.flatMap((tool, position) => {
     const existing = byId.get(tool.id);
     const tags = comparisonTags?.tools?.[tool.id];
     const parts = toolParts?.[tool.id];
+    let oauthDiscoverySources = oauth ? existing?.oauthDiscoverySources : undefined;
+    if (oauth && resetSources) oauthDiscoverySources = [];
+    if (oauth && observation) {
+      if (oauthSource && tool.available) {
+        oauthDiscoverySources = [
+          ...new Set([...(oauthDiscoverySources ?? []), oauthSource]),
+        ].sort();
+      } else if (!tool.available) {
+        // A complete OAuth list can only withdraw this administrator's observation.
+        // Older rows with no provenance are retained until a grant sees them again.
+        if (oauthSource && oauthDiscoverySources != null) {
+          oauthDiscoverySources = oauthDiscoverySources.filter((source) => source !== oauthSource);
+          tool.available = oauthDiscoverySources.length > 0;
+        } else {
+          tool.available = existing?.tool.available ?? false;
+        }
+      }
+    }
     if (
       existing &&
       isDeepStrictEqual(existing.tool, tool) &&
       isDeepStrictEqual(existing.fingerprintParts, parts) &&
-      isDeepStrictEqual(existing.comparisonTags, tags)
+      isDeepStrictEqual(existing.comparisonTags, tags) &&
+      isDeepStrictEqual(existing.oauthDiscoverySources, oauthDiscoverySources)
     )
       return [];
     const replacement: MCPGovernanceToolRecord = {
@@ -204,6 +227,7 @@ async function persist(
       tool,
       ...(parts && { fingerprintParts: parts }),
       ...(tags && { comparisonTags: tags }),
+      ...(oauthDiscoverySources && { oauthDiscoverySources }),
     };
     return [{ replaceOne: { filter: { _id: tool.id, connectionId }, replacement, upsert: true } }];
   });
@@ -413,6 +437,14 @@ export const createMCPGovernanceDefinitionsReader =
     const { connectionId } = req.params;
     if (!isGovernancePilotEnabled() || (connectionId && !/^[a-f0-9]{24}$/i.test(connectionId))) {
       res.sendStatus(404);
+      return;
+    }
+    const tenantHeader = req.headers['x-tenant-id'];
+    if (
+      tenantHeader !== undefined &&
+      (typeof tenantHeader !== 'string' || !isPreAuthTenantId(tenantHeader.trim()))
+    ) {
+      res.status(400).json({ message: 'Invalid X-Tenant-Id' });
       return;
     }
     try {

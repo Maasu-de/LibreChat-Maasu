@@ -60,7 +60,6 @@ export interface MCPDefinitionObservation {
   serverInstructions?: string;
   instructions?: ObservedDefinition<Instructions>;
   authorizationScope?: string[];
-  connectionFingerprintParts?: MCPDefinitionFingerprintParts;
 }
 
 const REDACTED = '[redacted]';
@@ -129,19 +128,15 @@ const nestedSchemas = new Set([
 ]);
 const schemaTypes = new Set(['null', 'boolean', 'object', 'array', 'number', 'string', 'integer']);
 const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
+const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
-  /^(?:\(\?[:=!]|[.^$*+?()|]|\\[dDsSwW]|\[\^?(?:A-Z|a-z|0-9|\\[dDsSwW])+\]|\{\d+(?:,\d*)?\})+$/;
+  /^(?:\(\?[:=!]|[.^$*+?()|]|\\[dDsSwW]|\[\^?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+\]|\{\d+(?:,\d*)?\})+$/;
 const schemaValues = new Set([
   'format',
-  '$schema',
-  '$id',
   '$anchor',
   '$dynamicAnchor',
-  '$ref',
-  '$dynamicRef',
   '$comment',
-  '$vocabulary',
   'description',
   'title',
   'pattern',
@@ -183,6 +178,30 @@ function redactData(value: unknown, redact: (text: string) => string): unknown {
     );
   }
   return value;
+}
+
+/** External schema references may carry credentials unrelated to the MCP connection. */
+function redactSchemaUri(uri: string, redact: (text: string) => string): string {
+  const withoutUserInfo = uri.replace(/^((?:[a-z][a-z\d+.-]*:)?\/\/)[^/?#]*@/i, '$1');
+  const fragmentStart = withoutUserInfo.indexOf('#');
+  const resource = fragmentStart < 0 ? withoutUserInfo : withoutUserInfo.slice(0, fragmentStart);
+  const fragment = fragmentStart < 0 ? '' : withoutUserInfo.slice(fragmentStart);
+  const queryStart = resource.indexOf('?');
+  if (queryStart < 0) return redact(withoutUserInfo);
+  const query = resource
+    .slice(queryStart + 1)
+    .split('&')
+    .filter((parameter) => {
+      const [name = ''] = new URLSearchParams(parameter).keys();
+      const key = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return (
+        !/auth|token|secret|passw|passphrase|credential|signature|session|cookie|apikey|bearer/.test(
+          key,
+        ) && !/^(sig|key|code|pw|pwd|pass)$/.test(key)
+      );
+    })
+    .join('&');
+  return redact(resource.slice(0, queryStart) + (query ? '?' + query : '') + fragment);
 }
 
 function isCredentialProperty(name: string): boolean {
@@ -458,6 +477,25 @@ function schemaDefinition(
         const type = (value: unknown) =>
           typeof value === 'string' && schemaTypes.has(value) ? value : redactData(value, redact);
         return [[key, Array.isArray(entry) ? orderedSet(entry.map(type)) : type(entry)]];
+      }
+      if (schemaUriKeywords.has(key) && typeof entry === 'string') {
+        return [[key, redactSchemaUri(entry, redact)]];
+      }
+      if (key === '$vocabulary') {
+        const vocabulary = asObject(entry);
+        if (vocabulary) {
+          return [
+            [
+              key,
+              redactedObject(
+                Object.entries(vocabulary).map(([uri, value]) => [
+                  redactSchemaUri(uri, redact),
+                  redactData(value, redact),
+                ]),
+              ),
+            ],
+          ];
+        }
       }
       if (schemaValues.has(key)) return [[key, redactData(entry, redact)]];
       if (key === 'required' || key === 'enum') {
@@ -780,12 +818,6 @@ function comparisonTag(id: string, field: string, value: unknown): string | unde
     .digest('hex');
 }
 
-function connectionFingerprintPart(field: string, value: unknown): string | undefined {
-  // The definition shown to administrators is masked separately. A keyed digest keeps
-  // the canonical field stable without publishing a hash of any coincident secret text.
-  return comparisonTag('mcp-connection-fingerprint-v1', field, value);
-}
-
 function observeDefinition<T extends object>(
   raw: T,
   project: (value: T) => T,
@@ -849,10 +881,6 @@ export function observeMCPDefinitions(
               ? redact(value.serverInstructions)
               : value.serverInstructions,
         }));
-  const scopePart = connectionFingerprintPart(
-    'authorizationScope',
-    authorizationScope && orderedSet(authorizationScope),
-  );
   return {
     tools: tools.map((tool) => ({
       idForConnection: (connectionId) => hash([connectionId, tool.name]),
@@ -863,9 +891,6 @@ export function observeMCPDefinitions(
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
     instructions,
     authorizationScope: authorizationScope?.map(redact),
-    connectionFingerprintParts: {
-      ...(scopePart && { authorizationScope: scopePart }),
-    },
   };
 }
 
@@ -925,6 +950,7 @@ function fieldFingerprint(value: unknown, field: string, parts?: MCPDefinitionFi
 }
 
 const toolPartsVersion = 'tool-redaction-v1';
+const connectionPartsVersion = 'connection-redaction-v2';
 
 export function currentMCPToolFingerprintParts(
   parts?: MCPDefinitionFingerprintParts,
@@ -933,57 +959,27 @@ export function currentMCPToolFingerprintParts(
 }
 
 /** Retain only the current field digests that differ from the redacted representation. */
-function retainToolFingerprintParts(
-  projected: MCPGovernanceToolDefinition,
-  previous: MCPGovernanceToolDefinition | undefined,
+function retainRedactionFingerprintParts<T extends object>(
+  projected: T,
+  previous: T | undefined,
   previousParts: MCPDefinitionFingerprintParts | undefined,
-  unchanged: readonly (keyof MCPGovernanceToolDefinition)[],
+  unchanged: ReadonlySet<keyof T>,
+  version: string,
 ): MCPDefinitionFingerprintParts | undefined {
   if (!previous) return undefined;
-  const unchangedFields = new Set(unchanged);
   const parts: MCPDefinitionFingerprintParts = {};
-  for (const field of Object.keys(projected) as (keyof MCPGovernanceToolDefinition)[]) {
+  for (const field of Object.keys(projected) as (keyof T & string)[]) {
     if (projected[field] === undefined || previous[field] === undefined) continue;
     const sameProjection = canonical(projected[field]) === canonical(previous[field]);
     let prior = previousParts?.[field];
     if (!sameProjection) {
-      if (!unchangedFields.has(field)) continue;
+      if (!unchanged.has(field)) continue;
       prior ??= fingerprintDefinition(previous[field]);
       if (prior === fingerprintDefinition(projected[field])) continue;
     }
     if (prior) parts[field] = prior;
   }
-  return Object.keys(parts).length ? { ...parts, version: toolPartsVersion } : undefined;
-}
-
-/** Derive parts from the current connection, not from how its masked display was reached. */
-function fingerprintConnectionParts(
-  definition: MCPGovernanceConnectionDefinition,
-  config: MCPOptions | undefined,
-  retainedFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>,
-  retainedParts?: MCPDefinitionFingerprintParts,
-  observedParts?: MCPDefinitionFingerprintParts,
-): MCPDefinitionFingerprintParts | undefined {
-  if (!config) return undefined;
-  // Only this allowlisted projection enters the fingerprint, never apiKey.key, client_secret,
-  // tokens, or whole config objects. The stored definition remains independently redacted.
-  const configured = connectionConfig(config, (value) => value);
-  const parts: MCPDefinitionFingerprintParts = {};
-  for (const field of Object.keys(definition) as (keyof typeof definition)[]) {
-    if (definition[field] === undefined) continue;
-    let part: string | undefined;
-    if (field === 'serverInstructions') {
-      // Hash the redacted instructions. Preserve the part when only the masking changed.
-      part = retainedFields?.has(field) ? retainedParts?.[field] : undefined;
-    } else if (field === 'authorizationScope' && !config.oauth?.scope?.trim()) {
-      // A failed lookup is not a new observation. Keep the digest of the current saved value.
-      part =
-        observedParts?.[field] ?? (retainedFields?.has(field) ? retainedParts?.[field] : undefined);
-    }
-    part ??= connectionFingerprintPart(field, configured[field] ?? definition[field]);
-    if (part) parts[field] = part;
-  }
-  return Object.keys(parts).length ? { ...parts, version: '1' } : undefined;
+  return Object.keys(parts).length ? { ...parts, version } : undefined;
 }
 
 function current<T extends object>(
@@ -1027,9 +1023,7 @@ export function reconcileMCPDefinitions(
     previousToolParts?: Record<string, MCPDefinitionFingerprintParts>;
     unchangedConnectionFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>;
     instructions?: MCPDefinitionObservation['instructions'];
-    observedConnectionParts?: MCPDefinitionFingerprintParts;
     config?: MCPOptions;
-    previousConfig?: MCPOptions;
   },
 ): {
   definitions: MCPGovernanceDefinitions;
@@ -1067,16 +1061,17 @@ export function reconcileMCPDefinitions(
     unchangedConnectionFields.add('serverInstructions');
   }
   const previousConnectionParts =
-    observation?.previousConnectionParts?.version === '1'
+    observation?.previousConnectionParts?.version === connectionPartsVersion
       ? observation.previousConnectionParts
-      : previous &&
-        fingerprintConnectionParts(previous.connection.definition, observation?.previousConfig);
-  const connectionParts = fingerprintConnectionParts(
+      : undefined;
+  // Public digests are independent of CREDS_KEY. Only retain an existing public
+  // digest when the same field was re-masked, never hash the newly hidden value.
+  const connectionParts = retainRedactionFingerprintParts(
     definition,
-    observation?.config,
-    unchangedConnectionFields,
+    previous?.connection.definition,
     previousConnectionParts,
-    observation?.observedConnectionParts,
+    unchangedConnectionFields,
+    connectionPartsVersion,
   );
   const connection = current(id, definition, previous?.connection, changes, false, true, {
     parts: connectionParts,
@@ -1094,11 +1089,12 @@ export function reconcileMCPDefinitions(
     available: boolean,
   ) => {
     const previousParts = observation?.previousToolParts?.[toolId];
-    const parts = retainToolFingerprintParts(
+    const parts = retainRedactionFingerprintParts(
       projected,
       prior?.definition,
       previousParts,
-      unchanged,
+      new Set(unchanged),
+      toolPartsVersion,
     );
     if (parts) toolParts[toolId] = parts;
     tools.set(
