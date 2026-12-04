@@ -712,7 +712,7 @@ it('retries a durable bulk deletion with exactly the IDs committed by MongoDB', 
   });
 });
 
-it.each([302, 200])('keeps a deletion queued after HTTP %i until a direct 204', async (status) => {
+it.each([302, 200, 404])('retries a deletion after HTTP %i until a direct 204', async (status) => {
   const receiver = express();
   receiver.use(express.json());
   let acknowledged = false;
@@ -728,6 +728,8 @@ it.each([302, 200])('keeps a deletion queued after HTTP %i until a direct 204', 
       res.status(204).end();
     } else if (status === 302) {
       res.redirect('/maintenance');
+    } else if (status === 404) {
+      res.status(404).end();
     } else {
       res.type('html').send('<p>Maintenance</p>');
     }

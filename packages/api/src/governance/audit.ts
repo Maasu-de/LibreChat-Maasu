@@ -463,8 +463,13 @@ async function deliverPendingAudit(kind: AuditKind): Promise<void> {
       // Store only a fixed error category; provider bodies and credentials stay out of the outbox.
     }
     const retryCount = (record.retryCount ?? 0) + 1;
+    // An older receiver may be missing the deletion route during rollout.
     const rejected =
-      status != null && status >= 400 && status < 500 && ![408, 425, 429].includes(status);
+      status != null &&
+      status >= 400 &&
+      status < 500 &&
+      ![408, 425, 429].includes(status) &&
+      !(kind === 'chat_deletion' && status === 404);
     const lastError: NonNullable<AuditDeliveryState['lastError']> =
       status == null ? { kind: 'network' } : { kind: 'http', status };
     await collection.updateOne(filter, {
