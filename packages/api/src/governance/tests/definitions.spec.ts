@@ -2,6 +2,7 @@ import { TokenExchangeMethodEnum } from 'librechat-data-provider';
 import type { MCPOptions } from 'librechat-data-provider';
 import {
   connectionDefinition,
+  liveOAuthToolDefinitions,
   observeMCPDefinitions,
   reconcileMCPDefinitions,
   safeMCPDefinitionSnapshot,
@@ -240,6 +241,41 @@ it('keeps schema references without persisting or fingerprinting embedded creden
   expect(inspect('rotated-ref-secret', first)).toEqual(first);
 });
 
+it('sanitizes URI identifiers in declared Draft-04 schemas and their subschemas', () => {
+  const inputSchema = {
+    $schema: 'http://json-schema.org/draft-04/schema#',
+    id: 'https://schema-user:synthetic-uri-password@schemas.example/tool?access_token=synthetic-query-token',
+    type: 'object' as const,
+    definitions: {
+      record: {
+        id: './record?subscription-key=synthetic-subscription-key#record',
+        type: 'string',
+      },
+      modern: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        id: 'provider-metadata',
+        type: 'string',
+      },
+    },
+  };
+  const observation = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  const { definitions } = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(remote),
+    observation.tools,
+  );
+  expect(definitions.tools[0].definition.inputSchema).toMatchObject({
+    id: 'https://schemas.example/tool',
+    definitions: {
+      record: { id: './record#record' },
+      modern: { id: 'provider-metadata' },
+    },
+  });
+  expect(JSON.stringify(definitions)).not.toMatch(/synthetic-|schema-user/);
+  expect(definitions.tools[0].unverifiedSchemaFields).toEqual(['inputSchema']);
+  expect(safeMCPDefinitionSnapshot(definitions)).toEqual(definitions);
+});
+
 it('preserves typed public selectors and flags opaque schema selection without storing query values', () => {
   const tool = (query: string) => ({
     ...lookup,
@@ -269,6 +305,87 @@ it('preserves typed public selectors and flags opaque schema selection without s
     inspect('version=1', account).definitions.tools[0].hasUnverifiedSchemaReferences,
   ).toBeUndefined();
 });
+
+it.each(['inputSchema', 'outputSchema'] as const)(
+  'fingerprints and audits the verification status of %s without fingerprinting selector values',
+  (field) => {
+    const observe = (ref: string) =>
+      observeMCPDefinitions(
+        [{ ...lookup, [field]: { type: 'object', properties: { data: { $ref: ref } } } }],
+        remote,
+      ).tools;
+    const inspect = (ref: string, previous?: ReturnType<typeof reconcileMCPDefinitions>) =>
+      reconcileMCPDefinitions(
+        'connection',
+        connectionDefinition(remote),
+        observe(ref),
+        previous?.definitions,
+      );
+    const verified = inspect('/schema');
+    const opaque = inspect('/schema?selector=synthetic-records', verified);
+    const first = verified.definitions.tools[0];
+    const second = opaque.definitions.tools[0];
+    expect(second.definition).toEqual(first.definition);
+    expect(second.fingerprint).not.toBe(first.fingerprint);
+    expect(second.changedFields).toEqual([field]);
+    expect(second).toMatchObject({
+      hasUnverifiedSchemaReferences: true,
+      unverifiedSchemaFields: [field],
+    });
+    expect(opaque.changes).toEqual([
+      {
+        tool_id: first.id,
+        previous_fingerprint: first.fingerprint,
+        current_fingerprint: second.fingerprint,
+        changed_fields: [field],
+      },
+    ]);
+    expect(JSON.stringify(opaque)).not.toContain('synthetic-records');
+    expect(safeMCPDefinitionSnapshot(opaque.definitions, opaque.toolParts)).toEqual(
+      opaque.definitions,
+    );
+    expect(
+      liveOAuthToolDefinitions(
+        'connection',
+        observe('/schema?selector=synthetic-records'),
+        verified.definitions.tools,
+        {},
+      ),
+    ).toEqual([{ ...second, changedFields: [] }]);
+    expect(inspect('/schema?selector=another-opaque-value', opaque)).toEqual({
+      ...opaque,
+      changes: [],
+    });
+    const restored = inspect('/schema', opaque);
+    expect(restored.definitions.tools[0].unverifiedSchemaFields).toBeUndefined();
+    expect(restored.definitions.tools[0].hasUnverifiedSchemaReferences).toBeUndefined();
+    expect(restored.definitions.tools[0].fingerprint).toBe(first.fingerprint);
+    expect(restored.changes[0].changed_fields).toEqual([field]);
+  },
+);
+
+it.each(['dependentSchemas', 'dependencies'])(
+  'redacts sample credentials only when the %s trigger is present',
+  (keyword) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { enabled: { type: 'boolean' }, value: { type: 'string' } },
+      [keyword]: {
+        enabled: { properties: { value: { type: 'string', format: 'password' } } },
+      },
+      examples: [
+        { enabled: false, value: 'synthetic-password-sample' },
+        { value: 'public-sample' },
+      ],
+      default: { enabled: true, value: 'synthetic-password-default' },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      examples: [{ enabled: false, value: '[redacted]' }, { value: 'public-sample' }],
+      default: { enabled: true, value: '[redacted]' },
+    });
+  },
+);
 
 it.each([
   [{ $dynamicRef: '#/$defs/value' }, {}],
@@ -402,7 +519,9 @@ it.each([
   ['^[0-9]{6}$', '^[0-9]{6}$'],
   ['^[0-9a-fA-F]{64}$', '^[0-9a-fA-F]{64}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{4}$'],
+  ['^(?:[0-9a-f]{2}-?){6}$', '^(?:[0-9a-f]{2}-?){6}$'],
   ['^[0-9a-f]{8}-embedded-secret$', '[redacted]'],
+  ['^[0-9a-f]{8}-?embedded-secret$', '[redacted]'],
   ['^123456$', '[redacted]'],
   ['^[1][2][3][4][5][6]$', '[redacted]'],
 ])(
@@ -423,6 +542,7 @@ it.each([
   ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
   ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
+  ['^(?:[0-9a-f]{2}-?){6}$', '^(?:[0-9a-f]{2}-?){8}$'],
 ])('audits changes to hexadecimal input constraints (%s to %s)', (before, after) => {
   const tools = (pattern: string) =>
     observeMCPDefinitions(

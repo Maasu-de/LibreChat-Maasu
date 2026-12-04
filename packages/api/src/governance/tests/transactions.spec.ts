@@ -2237,28 +2237,51 @@ it('audits discovered scope changes and keeps the last scope when metadata was n
   });
 });
 
-it('returns the same unconstrained property and fingerprint after a MongoDB round trip', async () => {
+it('persists and audits schema reference verification without storing the omitted values', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;
   const inputSchema = { type: 'object', properties: { value: {} } };
-  const outputSchema = {
+  const outputSchema = ($ref: string) => ({
     type: 'object',
     properties: {
-      result: {
-        $ref: 'https://reader:reference-secret@schemas.example/v1?subscription-key=signed-secret#result',
-      },
+      result: { $ref },
     },
+  });
+  const inspect = async (ref: string) => {
+    mockDiscover.mockResolvedValueOnce({
+      tools: [{ name: 'lookup', inputSchema, outputSchema: outputSchema(ref) }],
+    });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    return (body.governance as MCPGovernanceDefinitions).tools[0];
   };
-  mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema, outputSchema }] });
-  const live = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
-  const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
-  expect(live.body.governance.tools[0].definition.inputSchema).toEqual(inputSchema);
-  expect(live.body.governance.tools[0].definition.outputSchema.properties.result.$ref).toBe(
-    'https://schemas.example/v1#result',
+  const publicRef = 'https://schemas.example/v1#result';
+  const before = await inspect(publicRef);
+  const live = await inspect(
+    'https://reader:reference-secret@schemas.example/v1?subscription-key=signed-secret#result',
   );
-  const stored = await models.MCPGovernanceTool.findById(live.body.governance.tools[0].id).lean();
+  const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+  expect(live.definition.inputSchema).toEqual(inputSchema);
+  expect(live.definition).toEqual(before.definition);
+  expect(live).toMatchObject({
+    id: before.id,
+    hasUnverifiedSchemaReferences: true,
+    unverifiedSchemaFields: ['outputSchema'],
+    changedFields: ['outputSchema'],
+  });
+  expect(live.fingerprint).not.toBe(before.fingerprint);
+  const stored = await models.MCPGovernanceTool.findById(live.id).lean();
   expect(JSON.stringify(stored)).not.toMatch(/reference-secret|signed-secret/);
-  expect(saved.body).toEqual(live.body.governance);
+  expect(saved.body.tools).toEqual([live]);
+  const changes = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+  expect(changes.map(({ payload }) => payload.definition_change)).toEqual([
+    {
+      tool_id: live.id,
+      previous_fingerprint: before.fingerprint,
+      current_fingerprint: live.fingerprint,
+      changed_fields: ['outputSchema'],
+    },
+  ]);
+  expect(JSON.stringify(changes)).not.toMatch(/reference-secret|signed-secret/);
 });
 
 it('does not treat a narrower OAuth grant as loss of shared tool availability', async () => {

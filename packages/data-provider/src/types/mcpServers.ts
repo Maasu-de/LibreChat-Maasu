@@ -98,9 +98,12 @@ export interface MCPGovernanceDefinition<T> {
   changedFields: (keyof T)[];
 }
 
+export type MCPGovernanceToolSchemaField = 'inputSchema' | 'outputSchema';
+
 export interface MCPGovernanceTool extends MCPGovernanceDefinition<MCPGovernanceToolDefinition> {
   /** Redacted URL parameters may select a different schema at the same public URL. */
   hasUnverifiedSchemaReferences?: true;
+  unverifiedSchemaFields?: MCPGovernanceToolSchemaField[];
 }
 
 export interface MCPGovernanceDefinitions {
