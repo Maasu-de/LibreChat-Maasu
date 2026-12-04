@@ -38,6 +38,5 @@ export interface MCPGovernanceToolRecord {
   tool: MCPGovernanceDefinitions['tools'][number];
   fingerprintParts?: MCPDefinitionFingerprintParts;
   comparisonTags?: NonNullable<MCPDefinitionComparisonTags['tools']>[string];
-  oauthDiscoveryGrants?: Record<string, string>;
   observedAtSeq?: number;
 }

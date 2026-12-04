@@ -2066,8 +2066,8 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
       jest.spyOn(connection, 'dispose').mockResolvedValue(undefined);
       return connection;
     });
-  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
-    .body;
+  const creation = (await request(app).post('/servers').send({ config }).expect(201)).body;
+  const { dbId, serverName } = creation;
   const path = '/servers/' + serverName;
   const read = async () =>
     (
@@ -2089,22 +2089,23 @@ it('reuses a complete save-time discovery and preserves the snapshot on incomple
   ]);
   const stored = await schemas.runAsSystem(() => models.MCPServer.findById(dbId));
   const savedConfig = stored?.config as ParsedServerConfig | undefined;
-  expect(savedConfig?.tools).toBe(initial.name);
-  expect(Object.values(savedConfig?.toolFunctions ?? {})[0]?.function).toMatchObject({
-    name: expect.stringContaining(initial.name),
-    parameters: initial.inputSchema,
-  });
-  await request(app)
+  for (const connection of [creation, savedConfig]) {
+    expect(connection).toBeDefined();
+    expect(connection).not.toHaveProperty('tools');
+    expect(connection).not.toHaveProperty('toolFunctions');
+  }
+  const edit = await request(app)
     .patch(path)
     .send({ config: { ...config, title: 'Updated display name' } })
     .expect(200);
   expect(await read()).toEqual(first);
   const partial = await schemas.runAsSystem(() => models.MCPServer.findById(dbId));
   const partialConfig = partial?.config as ParsedServerConfig | undefined;
-  expect(partialConfig?.tools).toBe('partial_runtime_tool');
-  expect(Object.values(partialConfig?.toolFunctions ?? {})[0]?.function?.name).toContain(
-    'partial_runtime_tool',
-  );
+  for (const connection of [edit.body, partialConfig]) {
+    expect(connection).toBeDefined();
+    expect(connection).not.toHaveProperty('tools');
+    expect(connection).not.toHaveProperty('toolFunctions');
+  }
   await request(app)
     .patch(path)
     .send({ config: { ...config, title: 'Other display name' } })
@@ -2301,8 +2302,12 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
       expect.objectContaining({ user: expect.objectContaining({ id: administrator.id }) }),
     );
     const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
-    expect(body.governance).toEqual(saved.body);
-    expect(JSON.stringify(saved.body)).not.toContain('oauthDiscoveryGrants');
+    expect(body.toolInventoryScope).toBe('oauth-grant');
+    expect(body.governance.connection).toEqual(saved.body.connection);
+    expect(
+      (body.governance as MCPGovernanceDefinitions).tools.map((tool) => tool.definition.name),
+    ).toEqual(names);
+    expect(JSON.stringify(saved.body)).not.toMatch(/oauthDiscovery|oauthGrant|observedAtSeq/);
     return Object.fromEntries(
       (saved.body as MCPGovernanceDefinitions).tools.map((tool) => [
         tool.definition.name,
@@ -2321,31 +2326,53 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
     export: true,
   });
   expect(await inspect(firstAdmin, [], 2, 'read')).toEqual({ read: true, export: true });
-  expect(await inspect(firstAdmin, [], 2, 'read export')).toEqual({ read: true, export: false });
-  expect(await inspect(secondAdmin, [])).toEqual({ read: false, export: false });
+  expect(await inspect(firstAdmin, [], 2, 'read export')).toEqual({ read: true, export: true });
+  expect(await inspect(secondAdmin, [])).toEqual({ read: true, export: true });
+
+  await request(app)
+    .patch(`/servers/${serverName}`)
+    .send({
+      config: { ...config, title: basicOAuthConfig.title },
+    })
+    .expect(200);
+  mockDiscover.mockResolvedValueOnce({
+    tools: [{ name: 'read', inputSchema: { type: 'object' } }],
+  });
+  await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const authoritative = (await request(app).get(`/definitions/${dbId}`).expect(200))
+    .body as MCPGovernanceDefinitions;
+  expect(
+    Object.fromEntries(authoritative.tools.map((tool) => [tool.definition.name, tool.available])),
+  ).toEqual({ read: true, export: false });
 });
 
-it.each([true, false])(
-  'preserves newer definitions and merges a late inspection only from a different OAuth source (different: %s)',
-  async (differentOwner) => {
+it.each(['different owner', 'different scope', 'same context'] as const)(
+  'isolates live OAuth definitions and preserves the newer shared definition (%s)',
+  async (comparison) => {
     const { observeMCPDefinitions } = await import('../definitions');
     const firstAdmin = actor;
-    const otherAdmin = differentOwner
-      ? await schemas.runAsSystem(() =>
-          models.User.create({
-            email: 'other-admin@example.test',
-            provider: 'openid',
-            role: 'GOVERNANCE_ADMIN',
-            openidIssuer: 'https://identity.example',
-            openidId: 'second-administrator',
-          }),
-        )
-      : firstAdmin;
+    const otherAdmin =
+      comparison === 'different owner'
+        ? await schemas.runAsSystem(() =>
+            models.User.create({
+              email: 'other-admin@example.test',
+              provider: 'openid',
+              role: 'GOVERNANCE_ADMIN',
+              openidIssuer: 'https://identity.example',
+              openidId: 'second-administrator',
+            }),
+          )
+        : firstAdmin;
     const { dbId, serverName } = (
       await request(app).post('/servers').send({ config: basicOAuthConfig }).expect(201)
     ).body;
     const inspectPath = `/servers/${serverName}/inspect`;
-    const discovery = (serverConfig: ParsedServerConfig, description: string, unique?: string) => {
+    const discovery = (
+      serverConfig: ParsedServerConfig,
+      description: string,
+      scope: string,
+      unique?: string,
+    ) => {
       const tools = ['shared', ...(unique ? [unique] : [])].map((name) => ({
         name,
         description,
@@ -2359,7 +2386,7 @@ it.each([true, false])(
           description,
           [],
           undefined,
-          { generation: 1, scope: 'read' },
+          { generation: 1, scope },
         ),
       };
     };
@@ -2374,7 +2401,7 @@ it.each([true, false])(
     mockDiscover.mockImplementationOnce(async ({ serverConfig }) => {
       start();
       await paused;
-      return discovery(serverConfig, 'older', 'unique-to-first');
+      return discovery(serverConfig, 'older', 'read export', 'unique-to-first');
     });
     const slow = request(app)
       .get(inspectPath)
@@ -2383,7 +2410,7 @@ it.each([true, false])(
     await started;
     actor = otherAdmin;
     mockDiscover.mockImplementationOnce(async ({ serverConfig }) =>
-      discovery(serverConfig, 'newer'),
+      discovery(serverConfig, 'newer', comparison === 'different scope' ? 'read' : 'read export'),
     );
     try {
       const fast = await request(app).get(inspectPath).expect(200);
@@ -2396,11 +2423,20 @@ it.each([true, false])(
     }
     const late = await slow;
     const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
-    expect(saved.body).toEqual(late.governance);
+    expect(late.toolInventoryScope).toBe('oauth-grant');
+    expect(saved.body.connection).toEqual(late.governance.connection);
     expect(saved.body.connection.definition.serverInstructions).toBe('newer');
     const expected = [expect.objectContaining({ name: 'shared', description: 'newer' })];
-    if (differentOwner) expected.push(expect.objectContaining({ name: 'unique-to-first' }));
-    expect(late.tools).toEqual(expected);
+    if (comparison !== 'same context') {
+      expected.push(expect.objectContaining({ name: 'unique-to-first', description: 'older' }));
+    }
+    const expectedLive = ['shared', 'unique-to-first'].map((name) =>
+      expect.objectContaining({ name, description: 'older' }),
+    );
+    expect(late.tools).toEqual(expectedLive);
+    expect(
+      (late.governance as MCPGovernanceDefinitions).tools.map(({ definition }) => definition),
+    ).toEqual(expectedLive);
     expect(
       saved.body.tools.map(
         ({ definition }: MCPGovernanceDefinitions['tools'][number]) => definition,

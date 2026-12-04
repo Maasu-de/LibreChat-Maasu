@@ -282,28 +282,25 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
           ? undefined
           : (result.governanceObservation ??
             observeMCPDefinitions(tools, config, result.serverInstructions));
-      const governance =
+      const recorded =
         sequence == null
           ? undefined
-          : await recordInspection(request, config, sequence, observation);
-      const observedOAuthTools =
-        isOAuthServer(config) && observation
-          ? new Set(observation.tools.map((tool) => tool.idForConnection(connectionId)))
-          : undefined;
+          : await recordInspection(request, config, sequence, observation, true);
+      const { governance, liveTools } = recorded ?? {};
       const reportedTools =
-        success && governance
+        liveTools?.map(({ definition }) => definition) ??
+        (success && governance
           ? governance.tools
-              .filter(
-                ({ id, available }) =>
-                  available && (!observedOAuthTools || observedOAuthTools.has(id)),
-              )
+              .filter(({ available }) => available)
               .map(({ definition }) => definition)
-          : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []);
+          : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []));
       res.json({
         success,
         ...(result.oauthRequired && isOAuthServer(config) && { oauthRequired: true }),
-        ...(governance && { governance }),
-        ...(observedOAuthTools && { observedToolIds: [...observedOAuthTools] }),
+        ...(governance && {
+          governance: liveTools ? { ...governance, tools: liveTools } : governance,
+        }),
+        ...(liveTools && { toolInventoryScope: 'oauth-grant' }),
         tools: reportedTools.map(({ name, description, inputSchema }) => ({
           name,
           description,
@@ -313,8 +310,9 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
     } catch (error) {
       if (error instanceof MCPToolDiscoveryIncompleteError && config?.dbId) {
         try {
-          const governance =
+          const recorded =
             sequence == null ? undefined : await recordInspection(request, config, sequence);
+          const governance = recorded?.governance;
           res.json({
             success: false,
             incomplete: true,

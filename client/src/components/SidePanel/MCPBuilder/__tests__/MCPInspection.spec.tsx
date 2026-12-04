@@ -137,7 +137,12 @@ it('identifies changed and unavailable definitions from the governance snapshot'
 });
 
 it('shows only live OAuth tools until the administrator opens saved definitions', async () => {
-  const shared = { name: 'lookup', inputSchema: { type: 'object' as const } };
+  const shared = {
+    name: 'lookup',
+    description: 'Shared snapshot description',
+    inputSchema: { type: 'object' as const },
+  };
+  const own = { ...shared, description: 'Live grant description' };
   const snapshot: MCPGovernanceDefinitions = {
     connection: {
       id: 'oauth-connection',
@@ -163,25 +168,37 @@ it('shows only live OAuth tools until the administrator opens saved definitions'
         fingerprint: 'other-fingerprint',
         available: true,
         changedFields: [],
-        definition: { ...shared, name: 'other grant export' },
+        definition: { ...shared, name: 'other grant export', description: undefined },
       },
     ],
   };
   jest.mocked(dataService.getMCPServerDefinitions).mockImplementation(async () => snapshot);
   jest.mocked(dataService.inspectMCPServer).mockResolvedValueOnce({
     success: true,
-    tools: [shared],
-    observedToolIds: ['live-tool'],
-    governance: snapshot,
+    tools: [own],
+    toolInventoryScope: 'oauth-grant',
+    governance: {
+      ...snapshot,
+      tools: [{ ...snapshot.tools[0], definition: own, hasUnverifiedSchemaReferences: true }],
+    },
   });
   try {
-    renderInspection();
+    const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    renderInspection(client);
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
     expect(await screen.findByText('com_ui_mcp_tool_definition_changed')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(client.getQueryData(mcpServerDefinitionsKey('remote'))).toEqual(snapshot),
+    );
     expect(screen.getByText('com_ui_mcp_inspection_success')).toBeInTheDocument();
+    expect(screen.getByText('Live grant description')).toBeInTheDocument();
+    expect(screen.getByText('com_ui_mcp_schema_reference_unverified')).toBeInTheDocument();
+    expect(screen.queryByText('Shared snapshot description')).not.toBeInTheDocument();
     expect(screen.queryByText('other grant export')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_view_saved_definitions' }));
     expect(await screen.findByText('other grant export')).toBeInTheDocument();
+    expect(screen.getByText('Shared snapshot description')).toBeInTheDocument();
+    expect(screen.queryByText('Live grant description')).not.toBeInTheDocument();
     expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
   } finally {
     jest

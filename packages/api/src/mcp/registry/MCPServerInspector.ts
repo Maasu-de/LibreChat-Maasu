@@ -74,6 +74,16 @@ export class MCPServerInspector {
   private async inspectServer(
     observe?: (observation: MCPDefinitionObservation) => void,
   ): Promise<void> {
+    const governed = observe != null || (isGovernancePilotEnabled() && isUserSourced(this.config));
+    if (governed) {
+      // The governed snapshot is the only store for inspected provider metadata.
+      delete this.config.capabilities;
+      delete this.config.tools;
+      delete this.config.toolFunctions;
+      if (typeof this.config.serverInstructions === 'string') {
+        delete this.config.serverInstructions;
+      }
+    }
     this.warnOnUnrestrictedRuntimeUrl();
     await this.detectOAuth();
 
@@ -100,7 +110,7 @@ export class MCPServerInspector {
       try {
         if (observe) {
           await Promise.allSettled([this.inspectGovernedTools(this.connection, observe)]);
-        } else {
+        } else if (!governed) {
           await Promise.allSettled([
             this.fetchServerInstructions(),
             this.fetchServerCapabilities(),
@@ -134,14 +144,10 @@ export class MCPServerInspector {
     observe: (observation: MCPDefinitionObservation) => void,
   ): Promise<void> {
     const capabilities = connection.client.getServerCapabilities();
-    this.config.capabilities = JSON.stringify(capabilities);
-    await this.fetchServerInstructions();
     let complete = true;
     const tools = await connection.fetchTools(false, undefined, () => {
       complete = false;
     });
-    this.config.tools = tools.map(({ name }) => name).join(', ');
-    this.config.toolFunctions = MCPServerInspector.toToolFunctions(this.serverName, tools);
     const noToolsCapability = capabilities != null && capabilities.tools == null;
     if (complete || noToolsCapability) {
       const { governanceObservation } = await connection.governanceInspection(

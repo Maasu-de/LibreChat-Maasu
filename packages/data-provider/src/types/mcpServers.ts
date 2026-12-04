@@ -98,9 +98,14 @@ export interface MCPGovernanceDefinition<T> {
   changedFields: (keyof T)[];
 }
 
+export interface MCPGovernanceTool extends MCPGovernanceDefinition<MCPGovernanceToolDefinition> {
+  /** Redacted URL parameters may select a different schema at the same public URL. */
+  hasUnverifiedSchemaReferences?: true;
+}
+
 export interface MCPGovernanceDefinitions {
   connection: MCPGovernanceDefinition<MCPGovernanceConnectionDefinition>;
-  tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[];
+  tools: MCPGovernanceTool[];
 }
 
 export interface MCPInspectionResponse {
@@ -108,6 +113,6 @@ export interface MCPInspectionResponse {
   oauthRequired?: boolean;
   incomplete?: boolean;
   governance?: MCPGovernanceDefinitions;
-  observedToolIds?: string[];
+  toolInventoryScope?: 'oauth-grant';
   tools: { name: string; description?: string; inputSchema: JSONSchema7 }[];
 }

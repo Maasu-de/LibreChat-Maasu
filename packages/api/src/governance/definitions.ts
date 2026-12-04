@@ -53,6 +53,7 @@ export interface MCPObservedTool
     MCPGovernanceToolDefinition & Pick<Tool, 'inputSchema' | 'outputSchema'>
   > {
   idForConnection: (connectionId: string) => string;
+  hasUnverifiedSchemaReferences?: true;
 }
 
 export interface MCPDefinitionObservation {
@@ -132,7 +133,7 @@ const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
 const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
-  /^(?:\(\?[:=!]|[.^$*+?()|]|-(?=\[|\\[dDsSwW])|\\[dDsSwW]|\[\^?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+\]|\{\d+(?:,\d*)?\})+$/;
+  /^(?:\(\?[:=!]|[.^$*+?()|]|[-:](?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+\]|\{\d+(?:,\d*)?\})+$/;
 const schemaVersionQueryKeys = new Set(['v', 'version', 'api-version']);
 const schemaValues = new Set([
   'format',
@@ -183,25 +184,31 @@ function redactData(value: unknown, redact: (text: string) => string): unknown {
 }
 
 /** External schema references may carry credentials unrelated to the MCP connection. */
-function redactSchemaUri(uri: string, redact: (text: string) => string): string {
+function redactSchemaUri(
+  uri: string,
+  redact: (text: string) => string,
+  unverified?: () => void,
+): string {
   const withoutUserInfo = uri.replace(/^((?:[a-z][a-z\d+.-]*:)?\/\/)[^/?#]*@/i, '$1');
   const fragmentStart = withoutUserInfo.indexOf('#');
   const resource = fragmentStart < 0 ? withoutUserInfo : withoutUserInfo.slice(0, fragmentStart);
   const fragment = fragmentStart < 0 ? '' : withoutUserInfo.slice(fragmentStart);
   const queryStart = resource.indexOf('?');
   if (queryStart < 0) return redact(withoutUserInfo);
-  const query = resource
+  const parameters = resource
     .slice(queryStart + 1)
     .split('&')
-    .filter((parameter) => {
-      const [[name, value] = ['', '']] = new URLSearchParams(parameter);
-      // A provider can put credentials in arbitrary query parameters.
-      if (schemaVersionQueryKeys.has(name)) {
-        return /^(?:v?\d[\d.-]{0,31}|latest|stable|draft)$/i.test(value);
-      }
-      return name === 'format' && /^(?:json|yaml|yml)$/i.test(value);
-    })
-    .join('&');
+    .filter(Boolean);
+  const safeParameters = parameters.filter((parameter) => {
+    const [[name, value] = ['', '']] = new URLSearchParams(parameter);
+    // A provider can put credentials in arbitrary query parameters.
+    if (schemaVersionQueryKeys.has(name)) {
+      return /^(?:v?\d[\d.-]{0,31}|latest|stable|draft)$/i.test(value);
+    }
+    return name === 'format' && /^(?:json|yaml|yml)$/i.test(value);
+  });
+  if (safeParameters.length !== parameters.length) unverified?.();
+  const query = safeParameters.join('&');
   return redact(resource.slice(0, queryStart) + (query ? '?' + query : '') + fragment);
 }
 
@@ -229,7 +236,9 @@ interface ScopedSchema {
 
 interface SchemaReferences {
   isCredential: (schema: SchemaObject) => boolean;
-  resolve: (root: unknown, ref: string) => ScopedSchema[] | undefined;
+  hidesSamples: (schema: SchemaObject) => boolean;
+  resolve: (root: unknown, ref: string, keyword?: string) => ScopedSchema[] | undefined;
+  unverified?: () => void;
 }
 
 function scopedSchema(value: unknown, root: unknown): ScopedSchema[] {
@@ -263,18 +272,51 @@ function localSchema(root: unknown, ref: string): ScopedSchema[] | undefined {
 /** Classify credential targets before projecting definitions that may appear before their references. */
 function schemaReferences(value: unknown): SchemaReferences {
   const anchors = new Map<unknown, Map<string, ScopedSchema[]>>();
+  const dynamicAnchors = new Map<string, ScopedSchema[]>();
+  const recursiveAnchors: ScopedSchema[] = [];
+  const resources = new Map<string, ScopedSchema[]>();
+  const bases = new Map<unknown, string>();
+  // A synthetic base resolves relative in-document IDs without loading any URI.
+  const documentBase = 'https://json-schema.invalid/';
+  const resourceId = (uri: string, base = documentBase) => {
+    try {
+      const url = new URL(uri, base);
+      url.hash = '';
+      return url.href;
+    } catch {
+      return undefined;
+    }
+  };
+  const setBase = (node: ScopedSchema, parentBase?: string) => {
+    if (typeof node.schema.$id !== 'string') return;
+    const base = resourceId(node.schema.$id, parentBase);
+    if (base) bases.set(node.root, base);
+  };
   const children = new Map<SchemaObject, ScopedSchema[]>();
   const credentialSources: ScopedSchema[] = [];
+  const sampleSources: ScopedSchema[] = [];
+  const add = (index: Map<string, ScopedSchema[]>, key: string, node: ScopedSchema) => {
+    const entries = index.get(key);
+    if (entries) entries.push(node);
+    else index.set(key, [node]);
+  };
   const pending = scopedSchema(value, value);
+  pending.forEach((node) => setBase(node));
   for (const node of pending) {
     const { schema, root } = node;
     if (children.has(schema)) continue;
     if (isCredentialSchema(schema)) credentialSources.push(node);
-    if (typeof schema.$anchor === 'string') {
-      const index = anchors.get(root) ?? new Map<string, ScopedSchema[]>();
-      index.set(schema.$anchor, [...(index.get(schema.$anchor) ?? []), node]);
+    if (schema.writeOnly === true) sampleSources.push(node);
+    if (schema.$recursiveAnchor === true) recursiveAnchors.push(node);
+    const base = bases.get(root);
+    if (typeof schema.$id === 'string' && base) add(resources, base, node);
+    for (const name of [schema.$anchor, schema.$dynamicAnchor]) {
+      if (typeof name !== 'string') continue;
+      const index = anchors.get(root) ?? new Map();
+      add(index, name, node);
       anchors.set(root, index);
     }
+    if (typeof schema.$dynamicAnchor === 'string') add(dynamicAnchors, schema.$dynamicAnchor, node);
     const direct = Object.entries(schema).flatMap(([key, entry]) => {
       if (schemaMaps.has(key)) {
         return Object.entries(asObject(entry) ?? {}).flatMap(([name, child]) => {
@@ -287,28 +329,65 @@ function schemaReferences(value: unknown): SchemaReferences {
       const entries = Array.isArray(entry) ? entry : [entry];
       return entries.flatMap((child) => scopedSchema(child, root));
     });
+    direct.forEach((child) => setBase(child, base));
     children.set(schema, direct);
     pending.push(...direct);
   }
-  const resolve: SchemaReferences['resolve'] = (root, ref) => {
-    if (ref === '#' || ref.startsWith('#/')) return localSchema(root, ref);
-    if (!ref.startsWith('#')) return undefined;
+  const resolveFragment = (root: unknown, fragment: string) => {
+    if (fragment === '#' || fragment.startsWith('#/')) return localSchema(root, fragment);
     try {
-      return anchors.get(root)?.get(decodeURIComponent(ref.slice(1)));
+      return anchors.get(root)?.get(decodeURIComponent(fragment.slice(1)));
     } catch {
       return undefined;
     }
   };
-  const credentials = new Set<SchemaObject>();
-  for (const { schema, root } of credentialSources) {
-    if (credentials.has(schema)) continue;
-    credentials.add(schema);
-    credentialSources.push(...(children.get(schema) ?? []));
-    if (typeof schema.$ref === 'string') {
-      credentialSources.push(...(resolve(root, schema.$ref) ?? []));
+  const resolve: SchemaReferences['resolve'] = (root, ref, keyword = '$ref') => {
+    const fragmentAt = ref.indexOf('#');
+    const resource = fragmentAt < 0 ? ref : ref.slice(0, fragmentAt);
+    const fragment = fragmentAt < 0 ? '#' : ref.slice(fragmentAt);
+    const targetId = resource ? resourceId(resource, bases.get(root)) : undefined;
+    const embedded = targetId
+      ? resources
+          .get(targetId)
+          ?.map((node) => resolveFragment(node.root, fragment))
+          .filter((entry) => entry != null)
+      : undefined;
+    let targets: ScopedSchema[] | undefined;
+    if (!resource) targets = resolveFragment(root, fragment);
+    else if (embedded?.length) targets = embedded.flat();
+    if (!targets || keyword === '$ref') return targets;
+    // Dynamic resolution can select another in-document anchor. Consider all
+    // matching local candidates for redaction, without dereferencing remote URLs.
+    if (keyword === '$recursiveRef' && fragment === '#') return [...targets, ...recursiveAnchors];
+    if (keyword === '$dynamicRef' && !fragment.startsWith('#/')) {
+      try {
+        return [...targets, ...(dynamicAnchors.get(decodeURIComponent(fragment.slice(1))) ?? [])];
+      } catch {
+        return targets;
+      }
     }
-  }
-  return { isCredential: (schema) => credentials.has(schema), resolve };
+    return targets;
+  };
+  const propagate = (sources: ScopedSchema[]) => {
+    const sensitive = new Set<SchemaObject>();
+    for (const { schema, root } of sources) {
+      if (sensitive.has(schema)) continue;
+      sensitive.add(schema);
+      sources.push(...(children.get(schema) ?? []));
+      for (const keyword of ['$ref', '$dynamicRef', '$recursiveRef']) {
+        const ref = schema[keyword];
+        if (typeof ref === 'string') sources.push(...(resolve(root, ref, keyword) ?? []));
+      }
+    }
+    return sensitive;
+  };
+  const credentials = propagate(credentialSources);
+  const hiddenSamples = propagate(sampleSources);
+  return {
+    isCredential: (schema) => credentials.has(schema),
+    hidesSamples: (schema) => hiddenSamples.has(schema),
+    resolve,
+  };
 }
 
 /** An unresolved reference prevents safe classification of literals at this location. */
@@ -354,7 +433,7 @@ function redactSchemaLiteral(
     !variants ||
     variants.some(
       ({ schema }) =>
-        references.isCredential(schema) || (redactWriteOnly && schema.writeOnly === true),
+        references.isCredential(schema) || (redactWriteOnly && references.hidesSamples(schema)),
     )
   ) {
     return REDACTED;
@@ -449,11 +528,11 @@ function schemaDefinition(
   const sensitive =
     credential || !variants || variants.some(({ schema }) => references.isCredential(schema));
   const nestedCredential = credential || references.isCredential(schema);
-  const nestedWriteOnly = withinWriteOnly || schema.writeOnly === true;
+  const nestedWriteOnly = withinWriteOnly || references.hidesSamples(schema);
   // Write-only annotations can contain private sample data, but writeOnly alone
   // does not make enum or const validation constraints credentials.
   const hideSamples =
-    sensitive || nestedWriteOnly || variants.some(({ schema }) => schema.writeOnly === true);
+    sensitive || nestedWriteOnly || variants.some(({ schema }) => references.hidesSamples(schema));
   return redactedObject(
     Object.entries(schema).flatMap(([key, entry]): [string, unknown][] => {
       const literal = (item: unknown) =>
@@ -480,7 +559,7 @@ function schemaDefinition(
         return [[key, Array.isArray(entry) ? orderedSet(entry.map(type)) : type(entry)]];
       }
       if (schemaUriKeywords.has(key) && typeof entry === 'string') {
-        return [[key, redactSchemaUri(entry, redact)]];
+        return [[key, redactSchemaUri(entry, redact, references.unverified)]];
       }
       if (key === '$vocabulary') {
         const vocabulary = asObject(entry);
@@ -490,7 +569,7 @@ function schemaDefinition(
               key,
               redactedObject(
                 Object.entries(vocabulary).map(([uri, value]) => [
-                  redactSchemaUri(uri, redact),
+                  redactSchemaUri(uri, redact, references.unverified),
                   redactData(value, redact),
                 ]),
               ),
@@ -771,8 +850,14 @@ export function connectionDefinition(
 function toolDefinition(
   { name, description, inputSchema, outputSchema, annotations, execution }: Tool,
   redact: (value: string) => string,
+  unverified?: () => void,
 ): MCPObservedTool['definition'] {
   const optional = (value?: string) => (value == null ? undefined : redact(value));
+  const projectSchema = (value: unknown) =>
+    schemaDefinition(value, redact, false, value, false, undefined, {
+      ...schemaReferences(value),
+      unverified,
+    });
   // Omit MCP defaults so explicitly declaring them cannot change a fingerprint.
   const hints = {
     ...(annotations?.title != null && { title: optional(annotations.title) }),
@@ -785,29 +870,27 @@ function toolDefinition(
   return {
     name: redact(name),
     description: optional(description),
-    inputSchema: schemaDefinition(
-      inputSchema,
-      redact,
-    ) as MCPObservedTool['definition']['inputSchema'],
-    outputSchema: schemaDefinition(
-      outputSchema,
-      redact,
-    ) as MCPObservedTool['definition']['outputSchema'],
+    inputSchema: projectSchema(inputSchema) as MCPObservedTool['definition']['inputSchema'],
+    outputSchema: projectSchema(outputSchema) as MCPObservedTool['definition']['outputSchema'],
     ...(Object.keys(hints).length > 0 && { annotations: hints }),
     ...(taskSupport && taskSupport !== 'forbidden' && { execution: { taskSupport } }),
   };
 }
 
-function normalizeToolDefinition(tool: Tool): MCPObservedTool['definition'] {
-  return toolDefinition(tool, (text) => text);
+function normalizeToolDefinition(
+  tool: Tool,
+  unverified?: () => void,
+): MCPObservedTool['definition'] {
+  return toolDefinition(tool, (text) => text, unverified);
 }
 
 function projectToolDefinition(
   tool: Tool,
   redact: (text: string) => string,
+  unverified?: () => void,
 ): MCPObservedTool['definition'] {
   // Reclassify references against the masked schema that will be saved and read.
-  return normalizeToolDefinition(toolDefinition(tool, redact));
+  return normalizeToolDefinition(toolDefinition(tool, redact, unverified), unverified);
 }
 
 /** Private equality tags are keyed and bound to the current record. Never expose them as fingerprints. */
@@ -884,12 +967,20 @@ export function observeMCPDefinitions(
               : value.serverInstructions,
         }));
   return {
-    tools: tools.map((tool) => ({
-      idForConnection: (connectionId) => hash([connectionId, tool.name]),
-      ...observeDefinition(normalizeToolDefinition(tool), (value) =>
-        projectToolDefinition(value, redact),
-      ),
-    })),
+    tools: tools.map((tool) => {
+      const references = { unverified: false };
+      const unverified = () => {
+        references.unverified = true;
+      };
+      const observed = observeDefinition(normalizeToolDefinition(tool, unverified), (value) =>
+        projectToolDefinition(value, redact, unverified),
+      );
+      return {
+        idForConnection: (connectionId) => hash([connectionId, tool.name]),
+        ...observed,
+        ...(references.unverified && { hasUnverifiedSchemaReferences: true as const }),
+      };
+    }),
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
     instructions,
     authorizationScope: authorizationScope?.map(redact),
@@ -934,9 +1025,16 @@ export function safeMCPDefinitionSnapshot(
   return {
     connection: snapshot.connection,
     tools: snapshot.tools.map((tool) => {
-      const definition = normalizeToolDefinition(tool.definition as MCPObservedTool['definition']);
+      let unverified = tool.hasUnverifiedSchemaReferences;
+      const definition = normalizeToolDefinition(
+        tool.definition as MCPObservedTool['definition'],
+        () => {
+          unverified = true;
+        },
+      );
       return {
         ...tool,
+        ...(unverified && { hasUnverifiedSchemaReferences: true }),
         ...canonicalDefinition(
           definition,
           canonical(definition) === canonical(tool.definition) ? toolParts?.[tool.id] : undefined,
@@ -944,6 +1042,35 @@ export function safeMCPDefinitionSnapshot(
       };
     }),
   };
+}
+
+/** Project the grant's own live definitions without substituting the shared inventory. */
+export function liveOAuthToolDefinitions(
+  connectionId: string,
+  observed: readonly MCPObservedTool[],
+  saved: MCPGovernanceDefinitions['tools'],
+  tags: Partial<NonNullable<MCPDefinitionComparisonTags['tools']>>,
+): MCPGovernanceDefinitions['tools'] {
+  const byId = new Map(saved.map((tool) => [tool.id, tool]));
+  return observed.map((tool) => {
+    const id = tool.idForConnection(connectionId);
+    const prior = byId.get(id);
+    const { definition } = stabilizeObservation(
+      id,
+      tool,
+      prior?.definition as MCPObservedTool['definition'] | undefined,
+      tags?.[id],
+    );
+    const matchesSaved = prior && canonical(prior.definition) === canonical(definition);
+    return {
+      id,
+      definition,
+      fingerprint: matchesSaved ? prior.fingerprint : canonicalDefinition(definition).fingerprint,
+      changedFields: matchesSaved ? prior.changedFields : [],
+      available: true,
+      ...(tool.hasUnverifiedSchemaReferences && { hasUnverifiedSchemaReferences: true }),
+    };
+  });
 }
 
 interface FingerprintComparison {
@@ -1030,6 +1157,7 @@ export function reconcileMCPDefinitions(
     previousConnectionParts?: MCPDefinitionFingerprintParts;
     previousToolParts?: Record<string, MCPDefinitionFingerprintParts>;
     canUpdateTool?: (toolId: string) => boolean;
+    authoritativeInventory?: boolean;
     unchangedConnectionFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>;
     instructions?: MCPDefinitionObservation['instructions'];
     config?: MCPOptions;
@@ -1096,6 +1224,7 @@ export function reconcileMCPDefinitions(
     prior: MCPGovernanceDefinitions['tools'][number] | undefined,
     unchanged: readonly (keyof MCPGovernanceToolDefinition)[],
     available: boolean,
+    hasUnverifiedSchemaReferences?: true,
   ) => {
     const previousParts = observation?.previousToolParts?.[toolId];
     const parts = retainRedactionFingerprintParts(
@@ -1106,24 +1235,31 @@ export function reconcileMCPDefinitions(
       toolPartsVersion,
     );
     if (parts) toolParts[toolId] = parts;
-    tools.set(
+    const { hasUnverifiedSchemaReferences: _previousStatus, ...definition } = current(
       toolId,
-      current(
-        toolId,
-        projected,
-        prior,
-        changes,
-        true,
-        available,
-        parts || previousParts ? { parts, previousParts } : undefined,
-      ),
-    );
+      projected,
+      prior,
+      changes,
+      true,
+      available,
+      parts || previousParts ? { parts, previousParts } : undefined,
+    ) as MCPGovernanceDefinitions['tools'][number];
+    tools.set(toolId, {
+      ...definition,
+      ...(hasUnverifiedSchemaReferences && { hasUnverifiedSchemaReferences }),
+    });
   };
   const observedIds = new Set<string>();
   for (const observed of discovered ?? []) {
     const toolId = observed.idForConnection(id);
     observedIds.add(toolId);
-    if (observation?.canUpdateTool?.(toolId) === false) continue;
+    if (observation?.canUpdateTool?.(toolId) === false) {
+      const parts = observation.previousToolParts?.[toolId];
+      if (parts) toolParts[toolId] = parts;
+      const prior = tools.get(toolId);
+      if (prior && !prior.available) tools.set(toolId, { ...prior, available: true });
+      continue;
+    }
     const prior = tools.get(toolId);
     const stable = stabilizeObservation(
       toolId,
@@ -1131,14 +1267,25 @@ export function reconcileMCPDefinitions(
       prior?.definition as MCPObservedTool['definition'] | undefined,
       comparisonTags.tools[toolId],
     );
-    reconcileTool(toolId, stable.definition, prior, stable.unchangedFields, true);
+    reconcileTool(
+      toolId,
+      stable.definition,
+      prior,
+      stable.unchangedFields,
+      true,
+      observed.hasUnverifiedSchemaReferences,
+    );
     if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
   for (const [toolId, tool] of tools) {
     if (observedIds.has(toolId)) continue;
+    let unverified = tool.hasUnverifiedSchemaReferences;
     const projected = projectToolDefinition(
       tool.definition as MCPObservedTool['definition'],
       redact,
+      () => {
+        unverified = true;
+      },
     );
     const normalized = normalizeToolDefinition(tool.definition as MCPObservedTool['definition']);
     // A newly masked field in an unobserved tool is not evidence of a remote change.
@@ -1146,7 +1293,14 @@ export function reconcileMCPDefinitions(
       canonical(normalized) === canonical(tool.definition)
         ? (Object.keys(projected) as (keyof MCPGovernanceToolDefinition)[])
         : [];
-    reconcileTool(toolId, projected, tool, unchanged, discovered == null && tool.available);
+    reconcileTool(
+      toolId,
+      projected,
+      tool,
+      unchanged,
+      (discovered == null || observation?.authoritativeInventory === false) && tool.available,
+      unverified,
+    );
   }
   return {
     definitions: { connection, tools: [...tools.values()] },

@@ -11,7 +11,6 @@ const schema = new Schema<MCPGovernanceToolRecord>(
     tool: { type: Schema.Types.Mixed, required: true },
     fingerprintParts: { type: Schema.Types.Mixed, select: false },
     comparisonTags: { type: Schema.Types.Mixed, select: false },
-    oauthDiscoveryGrants: { type: Schema.Types.Mixed, select: false },
     observedAtSeq: { type: Number, select: false },
   },
   { minimize: false },

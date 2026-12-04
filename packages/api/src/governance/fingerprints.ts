@@ -20,6 +20,7 @@ import type { GovernanceMCPMutation } from './audit';
 import {
   connectionDefinition,
   currentMCPToolFingerprintParts,
+  liveOAuthToolDefinitions,
   reconcileMCPDefinitions,
   sameMCPDiscoveryConfig,
   safeMCPDefinitionSnapshot,
@@ -48,10 +49,16 @@ type StoredConnection = Pick<
   | 'governanceOAuthInspectionSeqs'
 >;
 
-function oauthDiscoveryOwner(req: ServerRequest, config: ParsedServerConfig): string | undefined {
+function oauthDiscoveryContext(
+  req: ServerRequest,
+  config: ParsedServerConfig,
+  observation?: MCPDefinitionObservation,
+): string | undefined {
   const owner = req.user?.id ?? req.user?._id?.toString();
-  if (owner && !config.apiKey && isOAuthServer(config)) {
-    return createHash('sha256').update(owner).digest('hex');
+  if (owner && !config.apiKey && isOAuthServer(config) && observation?.oauthGrant) {
+    return createHash('sha256')
+      .update(JSON.stringify([owner, observation.oauthGrant]))
+      .digest('hex');
   }
 }
 
@@ -88,7 +95,7 @@ async function storedTools(
     .select('+fingerprintParts')
     .sort({ position: 1 })
     .session(session);
-  if (includeTags) query.select('+comparisonTags +oauthDiscoveryGrants +observedAtSeq');
+  if (includeTags) query.select('+comparisonTags +observedAtSeq');
   return query.lean<MCPGovernanceToolRecord[]>();
 }
 
@@ -139,7 +146,7 @@ async function persist(
   previousConfig: ParsedServerConfig | undefined,
   previousInstructionTag: string | undefined,
   previousConnectionParts: StoredConnection['governanceConnectionFingerprintParts'],
-  inspection?: { sequence: number; lastAppliedSeq: number; oauthOwner?: string },
+  inspection?: { sequence: number; lastAppliedSeq: number; oauthContext?: string },
 ): Promise<MCPGovernanceDefinitions> {
   const connectionId = new mongoose.Types.ObjectId(id);
   const rows = previousConnection ? await storedTools(connectionId, session, true) : [];
@@ -166,6 +173,7 @@ async function persist(
     unchangedFields: unchangedConnectionFields,
   });
   const byId = new Map(rows.map((row) => [row._id, row]));
+  const oauth = definition.authentication.mode === 'oauth';
   const updateConnection = !inspection || inspection.sequence > inspection.lastAppliedSeq;
   const observedSeq = inspection?.sequence ?? appliedSeq;
   const canUpdateTool = (toolId: string) => {
@@ -187,6 +195,8 @@ async function persist(
         previousConnectionParts,
         previousToolParts: savedToolParts(rows),
         canUpdateTool,
+        // Administrator OAuth observations can add tools, but cannot prove global removal.
+        authoritativeInventory: !oauth,
         unchangedConnectionFields,
         config,
         instructions:
@@ -203,8 +213,8 @@ async function persist(
     {
       $set: {
         governanceAppliedInspectionSeq: appliedSeq,
-        ...(inspection?.oauthOwner && {
-          [`governanceOAuthInspectionSeqs.${inspection.oauthOwner}`]: inspection.sequence,
+        ...(inspection?.oauthContext && {
+          [`governanceOAuthInspectionSeqs.${inspection.oauthContext}`]: inspection.sequence,
         }),
         ...(updateConnection && {
           governanceConnectionDefinition: definitions.connection,
@@ -218,44 +228,28 @@ async function persist(
         ...(updateConnection &&
           !comparisonTags?.serverInstructions && { governanceInstructionComparisonTag: 1 }),
         ...(updateConnection && !connectionParts && { governanceConnectionFingerprintParts: 1 }),
+        ...(!inspection &&
+          previousConfig &&
+          !sameMCPDiscoveryConfig(previousConfig, config) && {
+            governanceOAuthInspectionSeqs: 1,
+          }),
       },
     },
     { session, timestamps: false },
   );
-  const oauth = definition.authentication.mode === 'oauth';
-  const oauthOwner = inspection?.oauthOwner;
-  const grant = observation?.oauthGrant;
   const observedIds = new Set(observation?.tools.map((tool) => tool.idForConnection(id)));
-  const resetSources =
-    previousConnection?.definition.authentication.mode !== 'oauth' ||
-    (previousConfig != null && !sameMCPDiscoveryConfig(previousConfig, config));
   const changesToTools = definitions.tools.flatMap((tool, position) => {
     const existing = byId.get(tool.id);
     const tags = comparisonTags?.tools?.[tool.id];
     const parts = toolParts?.[tool.id];
-    let oauthDiscoveryGrants = oauth && !resetSources ? existing?.oauthDiscoveryGrants : undefined;
     const observed = observedIds.has(tool.id);
     let observedAtSeq = oauth ? existing?.observedAtSeq : undefined;
     if (oauth && observed && canUpdateTool(tool.id)) observedAtSeq = observedSeq;
-    if (oauth && observation) {
-      // An omission can only withdraw a positive observation from the same grant.
-      tool.available = observed || (existing?.tool.available ?? false);
-      if (oauthOwner && grant) {
-        if (observed) {
-          oauthDiscoveryGrants = { ...oauthDiscoveryGrants, [oauthOwner]: grant };
-        } else if (oauthDiscoveryGrants?.[oauthOwner] === grant) {
-          const { [oauthOwner]: _withdrawn, ...remaining } = oauthDiscoveryGrants;
-          oauthDiscoveryGrants = remaining;
-          tool.available = Object.keys(remaining).length > 0;
-        }
-      }
-    }
     if (
       existing &&
       isDeepStrictEqual(existing.tool, tool) &&
       isDeepStrictEqual(existing.fingerprintParts, parts) &&
       isDeepStrictEqual(existing.comparisonTags, tags) &&
-      isDeepStrictEqual(existing.oauthDiscoveryGrants, oauthDiscoveryGrants) &&
       existing.observedAtSeq === observedAtSeq
     )
       return [];
@@ -266,7 +260,6 @@ async function persist(
       tool,
       ...(parts && { fingerprintParts: parts }),
       ...(tags && { comparisonTags: tags }),
-      ...(oauthDiscoveryGrants && { oauthDiscoveryGrants }),
       ...(observedAtSeq != null && { observedAtSeq }),
     };
     return [{ replaceOne: { filter: { _id: tool.id, connectionId }, replacement, upsert: true } }];
@@ -375,7 +368,11 @@ export async function recordMCPDefinitionInspection(
   config: ParsedServerConfig,
   seq: number,
   observation?: MCPDefinitionObservation,
-): Promise<MCPGovernanceDefinitions> {
+  includeLiveTools = false,
+): Promise<{
+  governance: MCPGovernanceDefinitions;
+  liveTools?: MCPGovernanceDefinitions['tools'];
+}> {
   const session = await mongoose.startSession();
   try {
     return await session.withTransaction(
@@ -396,11 +393,11 @@ export async function recordMCPDefinitionInspection(
         }
 
         const lastAppliedSeq = server.governanceAppliedInspectionSeq ?? 0;
-        const oauthOwner = oauthDiscoveryOwner(req, config);
-        const lastComparableSeq = oauthOwner
-          ? (server.governanceOAuthInspectionSeqs?.[oauthOwner] ?? 0)
+        const oauthContext = oauthDiscoveryContext(req, config, observation);
+        const lastComparableSeq = oauthContext
+          ? (server.governanceOAuthInspectionSeqs?.[oauthContext] ?? 0)
           : lastAppliedSeq;
-        const current =
+        const governance =
           observation && seq > lastComparableSeq
             ? await persist(
                 req,
@@ -413,7 +410,7 @@ export async function recordMCPDefinitionInspection(
                 config,
                 server.governanceInstructionComparisonTag,
                 server.governanceConnectionFingerprintParts,
-                { sequence: seq, lastAppliedSeq, oauthOwner },
+                { sequence: seq, lastAppliedSeq, oauthContext },
               )
             : await snapshot(server, session, config);
         await queueGovernanceMCPAudit(
@@ -423,7 +420,22 @@ export async function recordMCPDefinitionInspection(
           observation ? 'success' : 'failure',
           session,
         );
-        return current;
+        if (!includeLiveTools || !observation || config.apiKey || !isOAuthServer(config)) {
+          return { governance };
+        }
+        const rows = await storedTools(server._id, session, true);
+        const tags = Object.fromEntries(
+          rows.map(({ _id, comparisonTags }) => [_id, comparisonTags]),
+        );
+        return {
+          governance,
+          liveTools: liveOAuthToolDefinitions(
+            String(server._id),
+            observation.tools,
+            governance.tools,
+            tags,
+          ),
+        };
       },
       { writeConcern: { w: 'majority' } },
     );

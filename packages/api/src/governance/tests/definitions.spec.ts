@@ -236,7 +236,89 @@ it('keeps schema references without persisting or fingerprinting embedded creden
     },
   });
   expect(JSON.stringify(first.definitions)).not.toMatch(/schema-user|synthetic-ref-secret/);
+  expect(first.definitions.tools[0].hasUnverifiedSchemaReferences).toBe(true);
   expect(inspect('rotated-ref-secret', first)).toEqual(first);
+});
+
+it('preserves typed public selectors and flags opaque schema selection without storing query values', () => {
+  const tool = (query: string) => ({
+    ...lookup,
+    inputSchema: {
+      type: 'object' as const,
+      properties: { data: { $ref: `/schema?${query}#data` } },
+    },
+  });
+  const inspect = (query: string, previous?: ReturnType<typeof reconcileMCPDefinitions>) =>
+    reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions([tool(query)], remote).tools,
+      previous?.definitions,
+    );
+  const version1 = inspect('version=1');
+  const version2 = inspect('version=2', version1);
+  expect(version1.definitions.tools[0].hasUnverifiedSchemaReferences).toBeUndefined();
+  expect(version2.changes[0].changed_fields).toEqual(['inputSchema']);
+  const invoice = inspect('schema=invoice');
+  const account = inspect('schema=account', invoice);
+  expect(invoice.definitions.tools[0].hasUnverifiedSchemaReferences).toBe(true);
+  expect(account.definitions.tools[0].hasUnverifiedSchemaReferences).toBe(true);
+  expect(JSON.stringify(account.definitions)).not.toMatch(/invoice|account/);
+  expect(account.changes).toEqual([]);
+  expect(
+    inspect('version=1', account).definitions.tools[0].hasUnverifiedSchemaReferences,
+  ).toBeUndefined();
+});
+
+it.each([
+  [{ $dynamicRef: '#/$defs/value' }, {}],
+  [{ $dynamicRef: '#local-value' }, { $dynamicAnchor: 'local-value' }],
+  [{ $ref: 'https://schemas.example/local' }, { $id: 'https://schemas.example/local' }],
+  [{ $ref: './local' }, { $id: 'https://schemas.example/local' }],
+  [{ $ref: 'https://schemas.example/local' }, { $id: './local' }],
+])('hides samples at credential reference targets (%j)', (ref, identifier) => {
+  const schema = {
+    $id: 'https://schemas.example/tool',
+    type: 'object' as const,
+    properties: { password: ref },
+    $defs: {
+      value: {
+        ...identifier,
+        type: 'string',
+        default: 'synthetic-password',
+        examples: ['sample-password'],
+      },
+    },
+  };
+  const { tools } = observeMCPDefinitions(
+    [{ ...lookup, inputSchema: schema, outputSchema: schema }],
+    remote,
+  );
+  expect(JSON.stringify(tools[0].definition)).not.toMatch(/synthetic-password|sample-password/);
+  expect(tools[0].definition.inputSchema).toMatchObject({
+    properties: { password: ref },
+    $defs: { value: { ...identifier, type: 'string' } },
+  });
+});
+
+it('hides write-only samples at a local reference target without dropping its validation constraints', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    properties: { value: { writeOnly: true, $ref: '#/$defs/value' } },
+    $defs: {
+      value: {
+        type: 'string',
+        enum: ['one', 'two'],
+        default: 'private-sample',
+        examples: ['private-example'],
+      },
+    },
+  };
+  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  expect(JSON.stringify(tools[0].definition)).not.toMatch(/private-sample|private-example/);
+  expect(tools[0].definition.inputSchema).toMatchObject({
+    $defs: { value: { enum: ['one', 'two'] } },
+  });
 });
 
 it('removes credential literals from input and output schemas without removing safe defaults or constraints', () => {
@@ -340,6 +422,7 @@ it.each([
 it.each([
   ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
+  ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
 ])('audits changes to hexadecimal input constraints (%s to %s)', (before, after) => {
   const tools = (pattern: string) =>
     observeMCPDefinitions(
@@ -365,6 +448,48 @@ it.each([
       changed_fields: ['inputSchema'],
     },
   ]);
+});
+
+it('keeps the saved fingerprint and redaction digests when an older observation is skipped', () => {
+  jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
+  const initial = apiKeyConfig('synthetic-old-key');
+  const rotated = apiKeyConfig('workspace');
+  const tool = { ...lookup, description: 'Read workspace records' };
+  const before = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(initial),
+    observeMCPDefinitions([tool], initial).tools,
+    undefined,
+    { config: initial },
+  );
+  const after = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(rotated),
+    observeMCPDefinitions([tool], rotated).tools,
+    before.definitions,
+    {
+      config: rotated,
+      previousTags: before.comparisonTags,
+    },
+  );
+  expect(Object.keys(after.toolParts ?? {})).toHaveLength(1);
+  const late = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(rotated),
+    observeMCPDefinitions([{ ...tool, description: 'Stale description' }], rotated).tools,
+    after.definitions,
+    {
+      config: rotated,
+      previousToolParts: after.toolParts,
+      previousTags: after.comparisonTags,
+      canUpdateTool: () => false,
+    },
+  );
+  expect(late.changes).toEqual([]);
+  expect(late.toolParts).toEqual(after.toolParts);
+  expect(safeMCPDefinitionSnapshot(late.definitions, late.toolParts).tools).toEqual(
+    after.definitions.tools,
+  );
 });
 
 it('does not depend on the application encryption key to fingerprint a connection', () => {

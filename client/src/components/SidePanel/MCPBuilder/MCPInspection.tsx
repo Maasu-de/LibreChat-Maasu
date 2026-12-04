@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { Button, Spinner } from '@librechat/client';
 import { useQueryClient } from '@tanstack/react-query';
-import type { MCPGovernanceDefinition, MCPGovernanceToolDefinition } from 'librechat-data-provider';
+import type { MCPGovernanceTool } from 'librechat-data-provider';
 import {
   mcpServerDefinitionsKey,
   refreshMCPServerDefinitions,
@@ -27,18 +27,22 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
     : connectionFailureMessage;
 
   const observed = inspection.data?.governance;
+  const showsLiveGrant = !savedOpen && inspection.data?.toolInventoryScope === 'oauth-grant';
   const {
     data: current,
     isFetching,
     isError: savedError,
   } = useMCPServerDefinitionsQuery(serverName, savedOpen || observed != null);
-  const waitingForDefinitions = observed != null && current == null && isFetching;
+  const waitingForDefinitions =
+    !showsLiveGrant && observed != null && current == null && isFetching;
   const successfulReads =
     queryClient.getQueryState(mcpServerDefinitionsKey(serverName))?.dataUpdateCount ?? 0;
-  // Only a successful read made after Inspect was clicked can replace that inspection's result.
-  const governance = savedOpen
-    ? current
-    : observed && (successfulReads <= readsBeforeInspection ? observed : (current ?? observed));
+  // An OAuth grant's live result never changes when a shared snapshot refreshes.
+  let governance = observed;
+  if (savedOpen) governance = current;
+  else if (!showsLiveGrant && observed && successfulReads > readsBeforeInspection) {
+    governance = current ?? observed;
+  }
   const showSaved = governance != null && (savedOpen || inspection.data?.success === false);
   const inspect = () => {
     // Discard reads already in flight so their completion cannot count as a newer snapshot.
@@ -49,7 +53,7 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
   };
   const connection = governance?.connection;
   const connectionChanged = Boolean(connection?.changedFields.length);
-  let tools: MCPGovernanceDefinition<MCPGovernanceToolDefinition>[] =
+  const tools: MCPGovernanceTool[] =
     governance?.tools ??
     (inspection.data?.tools ?? []).map((definition) => ({
       id: definition.name,
@@ -58,18 +62,6 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
       available: true,
       changedFields: [],
     }));
-  if (
-    !savedOpen &&
-    inspection.data?.success &&
-    observed?.connection.definition.authentication.mode === 'oauth'
-  ) {
-    const toolIds = inspection.data.observedToolIds && new Set(inspection.data.observedToolIds);
-    const toolNames = new Set(inspection.data.tools.map(({ name }) => name));
-    tools = tools.filter(
-      ({ id, available, definition }) =>
-        available && (toolIds ? toolIds.has(id) : toolNames.has(definition.name)),
-    );
-  }
 
   return (
     <div className="mcp-inspection space-y-3 border-x border-b border-border-light p-3">
@@ -129,36 +121,43 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
           )}
           {(inspection.data?.success || (savedOpen && governance)) &&
             !tools.some((tool) => tool.available) && <p>{localize('com_ui_mcp_no_tools')}</p>}
-          {tools.map(({ id, definition, available, changedFields }) => (
-            <details key={id} className="rounded border border-border-light p-3">
-              <summary className="cursor-pointer font-medium">
-                {definition.name}
-                {!available && (
-                  <span className="ml-2 text-sm">{localize('com_ui_mcp_tool_unavailable')}</span>
+          {tools.map(
+            ({ id, definition, available, changedFields, hasUnverifiedSchemaReferences }) => (
+              <details key={id} className="rounded border border-border-light p-3">
+                <summary className="cursor-pointer font-medium">
+                  {definition.name}
+                  {!available && (
+                    <span className="ml-2 text-sm">{localize('com_ui_mcp_tool_unavailable')}</span>
+                  )}
+                  {changedFields.length > 0 && (
+                    <span className="ml-2 text-sm">
+                      {localize('com_ui_mcp_tool_definition_changed')}
+                    </span>
+                  )}
+                </summary>
+                {hasUnverifiedSchemaReferences && (
+                  <p className="my-2 text-sm">
+                    {localize('com_ui_mcp_schema_reference_unverified')}
+                  </p>
                 )}
-                {changedFields.length > 0 && (
-                  <span className="ml-2 text-sm">
-                    {localize('com_ui_mcp_tool_definition_changed')}
-                  </span>
-                )}
-              </summary>
-              {definition.description && <p className="my-2 text-sm">{definition.description}</p>}
-              <pre className="overflow-auto whitespace-pre-wrap text-xs">
-                {JSON.stringify(
-                  definition.outputSchema || definition.annotations || definition.execution
-                    ? {
-                        inputSchema: definition.inputSchema,
-                        outputSchema: definition.outputSchema,
-                        annotations: definition.annotations,
-                        execution: definition.execution,
-                      }
-                    : definition.inputSchema,
-                  null,
-                  2,
-                )}
-              </pre>
-            </details>
-          ))}
+                {definition.description && <p className="my-2 text-sm">{definition.description}</p>}
+                <pre className="overflow-auto whitespace-pre-wrap text-xs">
+                  {JSON.stringify(
+                    definition.outputSchema || definition.annotations || definition.execution
+                      ? {
+                          inputSchema: definition.inputSchema,
+                          outputSchema: definition.outputSchema,
+                          annotations: definition.annotations,
+                          execution: definition.execution,
+                        }
+                      : definition.inputSchema,
+                    null,
+                    2,
+                  )}
+                </pre>
+              </details>
+            ),
+          )}
         </div>
       )}
     </div>

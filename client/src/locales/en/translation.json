@@ -36,6 +36,7 @@
   "com_ui_mcp_connection_definition_changed": "Connection definition changed",
   "com_ui_mcp_tool_definition_changed": "Definition changed",
   "com_ui_mcp_tool_unavailable": "Unavailable",
+  "com_ui_mcp_schema_reference_unverified": "Some schema reference query parameters were omitted. Matching fingerprints may refer to different schemas.",
   "com_ui_mcp_inspection_incomplete": "Inspection could not retrieve the complete tool list. No tools were executed.",
   "com_ui_mcp_no_tools": "No tools discovered.",
   "com_ui_mcp_authorized": "Authorized",
