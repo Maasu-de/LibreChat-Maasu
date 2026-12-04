@@ -58,9 +58,8 @@ export async function deleteGovernanceConversations(
   const user = req.user?.id;
   if (!user) throw new Error('Authenticated user is required');
   const startedAt = new Date();
-  const { conversationIds, cleanup, cleanupSearch, ...result } = await commitAuditedChatDeletion(
-    req,
-    async (session) => {
+  const { conversationIds, alreadyDeleted, cleanup, cleanupSearch, ...result } =
+    await commitAuditedChatDeletion(req, async (session) => {
       const result = await db.deleteConvos(user, conversationId ? { conversationId } : {}, session);
       return {
         result,
@@ -69,10 +68,9 @@ export async function deleteGovernanceConversations(
           ? { scope: 'conversation', conversation_id: conversationId }
           : { scope: 'all_conversations', conversation_ids: result.conversationIds },
       };
-    },
-  );
+    });
 
-  if (conversationId && result.deletedCount === 0) return result;
+  if (conversationId && result.deletedCount === 0 && !alreadyDeleted) return result;
   const tasks = {
     conversation_metadata: cleanup,
     search_index: cleanupSearch,

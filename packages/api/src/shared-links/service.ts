@@ -6,7 +6,7 @@ import {
   AccessRoleIds,
   PermissionBits,
 } from 'librechat-data-provider';
-import type { Model, Types, DeleteResult, UpdateQuery } from 'mongoose';
+import type { ClientSession, Model, Types, DeleteResult, UpdateQuery } from 'mongoose';
 import type { IAclEntry, ISharedLink } from '@librechat/data-schemas';
 import { AccessControlService } from '~/acl/accessControlService';
 
@@ -222,12 +222,13 @@ export async function cleanupSharedLinkPermissions(
 
 export async function cleanupBulkSharedLinkPermissions(
   resourceIds: (string | Types.ObjectId)[],
+  session?: ClientSession,
 ): Promise<DeleteResult> {
   const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
-  return AclEntry.deleteMany({
-    resourceType: ResourceType.SHARED_LINK,
-    resourceId: { $in: resourceIds },
-  });
+  return AclEntry.deleteMany(
+    { resourceType: ResourceType.SHARED_LINK, resourceId: { $in: resourceIds } },
+    { session },
+  );
 }
 
 export async function updateSharedLinkPermissionsExpiration(
@@ -282,28 +283,34 @@ export async function deleteConvoSharedLinksWithCleanup(
   options?: { awaitPermissions?: boolean },
 ): Promise<{ message: string; deletedCount: number }> {
   const SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
-  const links = await SharedLink.find({ user, conversationId }).select('_id').lean();
-  const ids = links.map((l) => l._id);
-  const result = await SharedLink.deleteMany({ user, conversationId });
-
-  if (ids.length > 0) {
-    const cleanup = cleanupBulkSharedLinkPermissions(ids);
-    if (options?.awaitPermissions) {
-      await cleanup;
-    } else {
-      void cleanup.catch((err) => {
-        logger.error('[deleteConvoSharedLinksWithCleanup] ACL cleanup failed', {
-          conversationId,
-          error: err instanceof Error ? err.message : String(err),
+  const filter = { user, conversationId };
+  const deleteLinks = async (session?: ClientSession) => {
+    const links = await SharedLink.find(filter, '_id', { session }).lean();
+    const result = await SharedLink.deleteMany(filter, { session });
+    if (links.length > 0) {
+      const cleanup = cleanupBulkSharedLinkPermissions(
+        links.map((link) => link._id),
+        session,
+      );
+      if (session) {
+        await cleanup;
+      } else {
+        void cleanup.catch((err) => {
+          logger.error('[deleteConvoSharedLinksWithCleanup] ACL cleanup failed', {
+            conversationId,
+            error: err instanceof Error ? err.message : String(err),
+          });
         });
-      });
+      }
     }
-  }
 
-  return {
-    message: 'Shared links deleted successfully',
-    deletedCount: result.deletedCount,
+    return {
+      message: 'Shared links deleted successfully',
+      deletedCount: result.deletedCount,
+    };
   };
+  // Keep the link IDs available for a later retry if permission cleanup fails.
+  return options?.awaitPermissions ? mongoose.connection.transaction(deleteLinks) : deleteLinks();
 }
 
 export async function deleteAllSharedLinksWithCleanup(

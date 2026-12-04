@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import { GOVERNANCE_ENDPOINT } from 'librechat-data-provider';
+import { GOVERNANCE_ENDPOINT, PrincipalType, ResourceType } from 'librechat-data-provider';
 import { createModels, createMethods, runAsSystem } from '@librechat/data-schemas';
 import type { ClientSession, FilterQuery } from 'mongoose';
 import type { IConversation, IUser } from '@librechat/data-schemas';
@@ -520,6 +520,55 @@ it('audits one conversation and reports cleanup failure after commit', async () 
     expect(await deletionOutbox().findOne()).toMatchObject({
       payload: { resource: { scope: 'conversation', conversation_id: 'mine', deleted_count: 1 } },
     });
+  });
+});
+
+it('retries owned single-conversation cleanup without auditing the no-op', async () => {
+  await runAsSystem(async () => {
+    const user = actor.id;
+    const conversationId = 'mine';
+    const toolCall = { conversationId, messageId: 'owned-message', toolId: 'tool' };
+    await seedHistory(conversationId, user, toolCall.messageId);
+    const [ownedCall, unrelatedCall] = await models.ToolCall.create([
+      { ...toolCall, user },
+      { ...toolCall, user: new mongoose.Types.ObjectId() },
+    ]);
+    const [ownedLink, unrelatedLink] = await models.SharedLink.create([
+      { conversationId, user },
+      { conversationId, user: unrelatedCall.user.toString() },
+    ]);
+    const [ownedAcl, unrelatedAcl] = await models.AclEntry.create(
+      [ownedLink, unrelatedLink].map((link) => ({
+        principalType: PrincipalType.PUBLIC,
+        resourceType: ResourceType.SHARED_LINK,
+        resourceId: link._id,
+      })),
+    );
+    const pendingLink = await models.SharedLink.create({ conversationId: 'pending', user });
+
+    jest.spyOn(methods, 'deleteToolCalls').mockRejectedValueOnce(new Error('test'));
+    jest.spyOn(models.AclEntry, 'deleteMany').mockRejectedValueOnce(new Error('test'));
+    expect(
+      await deleteGovernanceConversations({ user: actor }, methods, conversationId),
+    ).toMatchObject({ deletedCount: 1, cleanupFailures: ['tool_calls', 'shared_links'] });
+    expect(await models.SharedLink.exists({ _id: ownedLink._id })).toBeTruthy();
+    expect(await models.AclEntry.exists({ _id: ownedAcl._id })).toBeTruthy();
+    expect(await models.ToolCall.exists({ _id: ownedCall._id })).toBeTruthy();
+
+    const retry = await deleteGovernanceConversations({ user: actor }, methods, conversationId);
+    expect(retry.deletedCount).toBe(0);
+    expect(retry.cleanupFailures).toBeUndefined();
+    expect(retry).not.toHaveProperty('alreadyDeleted');
+    expect(await models.ToolCall.exists({ _id: ownedCall._id })).toBeNull();
+    expect(await models.SharedLink.exists({ _id: ownedLink._id })).toBeNull();
+    expect(await models.AclEntry.exists({ _id: ownedAcl._id })).toBeNull();
+    expect(await models.ToolCall.exists({ _id: unrelatedCall._id })).toBeTruthy();
+    expect(await models.SharedLink.exists({ _id: unrelatedLink._id })).toBeTruthy();
+    expect(await models.AclEntry.exists({ _id: unrelatedAcl._id })).toBeTruthy();
+
+    await deleteGovernanceConversations({ user: actor }, methods, 'pending');
+    expect(await models.SharedLink.exists({ _id: pendingLink._id })).toBeTruthy();
+    expect(await deletionOutbox().countDocuments()).toBe(1);
   });
 });
 

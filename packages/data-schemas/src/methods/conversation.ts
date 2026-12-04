@@ -19,6 +19,7 @@ import logger from '~/config/winston';
 type ConversationDeletionResult = DeleteResult & { messages: DeleteResult };
 type AuditedConversationDeletionResult = ConversationDeletionResult & {
   conversationIds: string[];
+  alreadyDeleted?: boolean;
   cleanup: () => Promise<void>;
   cleanupSearch: () => Promise<void>;
 };
@@ -832,11 +833,21 @@ export function createConversationMethods(
         if (!session) {
           throw new Error('Conversation not found or already deleted.');
         }
+        const { conversationId } = filter;
+        const alreadyDeleted =
+          typeof conversationId === 'string' &&
+          Boolean(
+            await deletedConversations(mongoose).findOne(
+              { _id: { user, conversationId } },
+              { session },
+            ),
+          );
         const empty: DeleteResult = { acknowledged: true, deletedCount: 0 };
         return {
           ...empty,
           messages: empty,
           conversationIds,
+          alreadyDeleted,
           cleanup: async () => {},
           cleanupSearch: async () => {},
         };
