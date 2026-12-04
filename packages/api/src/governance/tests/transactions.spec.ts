@@ -2172,7 +2172,7 @@ it('keeps unavailable tools readable across large refreshes and deletes them wit
   expect(await models.MCPGovernanceTool.countDocuments({ connectionId: dbId })).toBe(0);
 }, 30000);
 
-it('audits discovered scope changes and keeps the last scope when metadata was not observed', async () => {
+it('audits discovered scope and server changes and retains them when metadata is unavailable', async () => {
   const { observeMCPDefinitions } = await import('../definitions');
   const { dbId, serverName } = (
     await request(app)
@@ -2187,17 +2187,24 @@ it('audits discovered scope changes and keeps the last scope when metadata was n
       })
       .expect(201)
   ).body;
-  const inspect = async (scope?: string[]) => {
+  const inspect = async (scope?: string[], authorizationServer?: string) => {
     const options = { type: 'sse' as const, url: 'https://mcp.example/oauth-scope', oauth: {} };
     mockDiscover.mockResolvedValueOnce({
       tools: [],
-      governanceObservation: observeMCPDefinitions([], options, undefined, [], scope),
+      governanceObservation: observeMCPDefinitions([], options, undefined, [], {
+        authorizationScope: scope,
+        authorizationServer,
+      }),
     });
     return (await request(app).get(`/servers/${serverName}/inspect`).expect(200)).body.governance
       .connection;
   };
-  const first = await inspect(['read']);
+  const first = await inspect(
+    ['read'],
+    'https://id-one.example/tenant?token=synthetic-discovery-token',
+  );
   expect(first.definition.authorizationScope).toEqual(['read']);
+  expect(first.definition.authorizationServer).toBe('https://id-one.example/tenant');
   expect(await inspect()).toEqual(first);
   const changed = await inspect(['write', 'read', 'read']);
   expect(changed.definition.authorizationScope).toEqual(['read', 'write']);
@@ -2235,6 +2242,23 @@ it('audits discovered scope changes and keeps the last scope when metadata was n
       },
     },
   });
+  const moved = await inspect([], 'https://id-two.example/tenant');
+  expect(moved.definition.authorizationServer).toBe('https://id-two.example/tenant');
+  expect(moved.fingerprint).not.toBe(cleared.fingerprint);
+  expect(moved.changedFields).toEqual(['authorizationServer']);
+  expect(await inspect()).toEqual(moved);
+  const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+  expect(saved.body.connection).toEqual(moved);
+  const issuerAudit = await outbox().findOne({
+    'payload.resource.id': dbId,
+    'payload.action': 'mcp.definition.changed',
+    'payload.definition_change.previous_fingerprint': cleared.fingerprint,
+  });
+  expect(issuerAudit?.payload.definition_change).toEqual({
+    previous_fingerprint: cleared.fingerprint,
+    current_fingerprint: moved.fingerprint,
+    changed_fields: ['authorizationServer'],
+  });
 });
 
 it('persists and audits schema reference verification without storing the omitted values', async () => {
@@ -2245,6 +2269,7 @@ it('persists and audits schema reference verification without storing the omitte
     type: 'object',
     properties: {
       result: { $ref },
+      other: { $ref: '/other?selector=opaque-first' },
     },
   });
   const inspect = async (ref: string) => {
@@ -2305,17 +2330,9 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
       const tools = names.map((name) => ({ name, inputSchema: { type: 'object' as const } }));
       return {
         tools,
-        governanceObservation: observeMCPDefinitions(
-          tools,
-          serverConfig,
-          undefined,
-          [],
-          undefined,
-          {
-            generation,
-            scope,
-          },
-        ),
+        governanceObservation: observeMCPDefinitions(tools, serverConfig, undefined, [], {
+          grant: { generation, scope },
+        }),
       };
     });
     const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
@@ -2403,14 +2420,9 @@ it.each(['different owner', 'different scope', 'same context'] as const)(
       }));
       return {
         tools,
-        governanceObservation: observeMCPDefinitions(
-          tools,
-          serverConfig,
-          description,
-          [],
-          undefined,
-          { generation: 1, scope },
-        ),
+        governanceObservation: observeMCPDefinitions(tools, serverConfig, description, [], {
+          grant: { generation: 1, scope },
+        }),
       };
     };
     let release!: () => void;

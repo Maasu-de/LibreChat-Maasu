@@ -20,7 +20,10 @@ const authorizationMetadata = {
   response_types_supported: ['code'],
 };
 
-describe('MCPOAuthHandler.discoverAuthorizationScope', () => {
+const discoverScope = async (url: string, allowedDomains?: string[]) =>
+  (await MCPOAuthHandler.discoverAuthorizationDefinition(url, allowedDomains))?.authorizationScope;
+
+describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
   it.each([[undefined], [[]]])(
     'treats resource scopes %j as unknown if the authorization server fallback was not discovered',
     async (scopes_supported) => {
@@ -29,7 +32,7 @@ describe('MCPOAuthHandler.discoverAuthorizationScope', () => {
         scopes_supported,
       });
       jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValue(undefined);
-      await expect(MCPOAuthHandler.discoverAuthorizationScope(serverUrl)).resolves.toBeUndefined();
+      await expect(discoverScope(serverUrl)).resolves.toBeUndefined();
     },
   );
 
@@ -42,9 +45,7 @@ describe('MCPOAuthHandler.discoverAuthorizationScope', () => {
       ...authorizationMetadata,
       scopes_supported: ['server:read'],
     });
-    await expect(
-      MCPOAuthHandler.discoverAuthorizationScope(serverUrl, ['mcp.example']),
-    ).resolves.toEqual(['resource:read']);
+    await expect(discoverScope(serverUrl, ['mcp.example'])).resolves.toEqual(['resource:read']);
   });
 
   it.each([[[]], [undefined]])(
@@ -55,9 +56,7 @@ describe('MCPOAuthHandler.discoverAuthorizationScope', () => {
         scopes_supported,
       });
       jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce(authorizationMetadata);
-      await expect(
-        MCPOAuthHandler.discoverAuthorizationScope(serverUrl, ['mcp.example']),
-      ).resolves.toEqual([]);
+      await expect(discoverScope(serverUrl, ['mcp.example'])).resolves.toEqual([]);
     },
   );
 
@@ -82,9 +81,7 @@ describe('MCPOAuthHandler.discoverAuthorizationScope', () => {
         ...authorizationMetadata,
         scopes_supported: scopes,
       });
-      await expect(
-        MCPOAuthHandler.discoverAuthorizationScope(serverUrl, ['mcp.example']),
-      ).resolves.toEqual(expected);
+      await expect(discoverScope(serverUrl, ['mcp.example'])).resolves.toEqual(expected);
     },
   );
 
@@ -99,9 +96,46 @@ describe('MCPOAuthHandler.discoverAuthorizationScope', () => {
         ...authorizationMetadata,
         scopes_supported,
       });
+      await expect(discoverScope(serverUrl, ['mcp.example'])).resolves.toEqual(scopes_supported);
+    },
+  );
+
+  it('observes the selected authorization server independently of the advertised scope', async () => {
+    for (const host of ['first.example', 'second.example']) {
+      const issuer = `https://${host}/tenant`;
+      jest.mocked(discoverOAuthProtectedResourceMetadata).mockResolvedValueOnce({
+        resource: serverUrl,
+        authorization_servers: [issuer, 'https://unused.example/'],
+        scopes_supported: ['read'],
+      });
+      jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce({
+        ...authorizationMetadata,
+        issuer,
+      });
       await expect(
-        MCPOAuthHandler.discoverAuthorizationScope(serverUrl, ['mcp.example']),
-      ).resolves.toEqual(scopes_supported);
+        MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example', host]),
+      ).resolves.toEqual({ authorizationServer: issuer, authorizationScope: ['read'] });
+    }
+  });
+
+  it.each([404, 503])(
+    'only reports the fallback authorization server when resource metadata is known absent (HTTP %i)',
+    async (status) => {
+      const sdk = jest.requireActual<typeof import('@modelcontextprotocol/sdk/client/auth.js')>(
+        '@modelcontextprotocol/sdk/client/auth.js',
+      );
+      jest
+        .mocked(discoverOAuthProtectedResourceMetadata)
+        .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata);
+      jest
+        .spyOn(hardenedFetch, 'createHardenedOAuthFetch')
+        .mockReturnValue(async () => new Response(null, { status }));
+      jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValue(undefined);
+      const result = await MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, [
+        'mcp.example',
+      ]);
+      expect(result?.authorizationServer).toBe(status === 404 ? serverUrl : undefined);
+      expect(result?.authorizationScope).toBeUndefined();
     },
   );
 });

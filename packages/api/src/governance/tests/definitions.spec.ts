@@ -225,6 +225,7 @@ it('keeps schema references without persisting or fingerprinting embedded creden
       connectionDefinition(remote),
       observeMCPDefinitions([input(credential)], remote).tools,
       previous?.definitions,
+      { previousToolParts: previous?.toolParts },
     );
   const first = inspect('synthetic-ref-secret');
   expect(first.definitions.tools[0].definition.inputSchema).toMatchObject({
@@ -259,7 +260,7 @@ it('sanitizes URI identifiers in declared Draft-04 schemas and their subschemas'
     },
   };
   const observation = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
-  const { definitions } = reconcileMCPDefinitions(
+  const { definitions, toolParts } = reconcileMCPDefinitions(
     'connection',
     connectionDefinition(remote),
     observation.tools,
@@ -273,7 +274,7 @@ it('sanitizes URI identifiers in declared Draft-04 schemas and their subschemas'
   });
   expect(JSON.stringify(definitions)).not.toMatch(/synthetic-|schema-user/);
   expect(definitions.tools[0].unverifiedSchemaFields).toEqual(['inputSchema']);
-  expect(safeMCPDefinitionSnapshot(definitions)).toEqual(definitions);
+  expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
 });
 
 it('preserves typed public selectors and flags opaque schema selection without storing query values', () => {
@@ -290,6 +291,7 @@ it('preserves typed public selectors and flags opaque schema selection without s
       connectionDefinition(remote),
       observeMCPDefinitions([tool(query)], remote).tools,
       previous?.definitions,
+      { previousToolParts: previous?.toolParts },
     );
   const version1 = inspect('version=1');
   const version2 = inspect('version=2', version1);
@@ -320,6 +322,7 @@ it.each(['inputSchema', 'outputSchema'] as const)(
         connectionDefinition(remote),
         observe(ref),
         previous?.definitions,
+        { previousToolParts: previous?.toolParts },
       );
     const verified = inspect('/schema');
     const opaque = inspect('/schema?selector=synthetic-records', verified);
@@ -361,6 +364,89 @@ it.each(['inputSchema', 'outputSchema'] as const)(
     expect(restored.definitions.tools[0].hasUnverifiedSchemaReferences).toBeUndefined();
     expect(restored.definitions.tools[0].fingerprint).toBe(first.fingerprint);
     expect(restored.changes[0].changed_fields).toEqual([field]);
+  },
+);
+
+it('audits a second opaque reference in the same schema while ignoring reordered branches and opaque values', () => {
+  const inspect = (
+    secondQuery: string,
+    reverse = false,
+    previous?: ReturnType<typeof reconcileMCPDefinitions>,
+  ) => {
+    const branches = [
+      { properties: { left: { $ref: '/types/left?selector=synthetic-first' } } },
+      { properties: { right: { $ref: '/types/right' + secondQuery } } },
+    ];
+    return reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      observeMCPDefinitions(
+        [
+          {
+            ...lookup,
+            inputSchema: { type: 'object', allOf: reverse ? branches.reverse() : branches },
+          },
+        ],
+        remote,
+      ).tools,
+      previous?.definitions,
+      { previousToolParts: previous?.toolParts },
+    );
+  };
+  const first = inspect('');
+  const changed = inspect('?selector=synthetic-second', true, first);
+  expect(changed.definitions.tools[0].definition).toEqual(first.definitions.tools[0].definition);
+  expect(changed.definitions.tools[0].fingerprint).not.toBe(first.definitions.tools[0].fingerprint);
+  expect(changed.changes[0].changed_fields).toEqual(['inputSchema']);
+  expect(JSON.stringify(changed)).not.toMatch(/synthetic-first|synthetic-second/);
+  expect(inspect('?selector=synthetic-rotated', false, changed)).toEqual({
+    ...changed,
+    changes: [],
+  });
+  expect(safeMCPDefinitionSnapshot(changed.definitions, changed.toolParts)).toEqual(
+    changed.definitions,
+  );
+});
+
+it.each([{ format: 'password' }, { writeOnly: true }])(
+  'redacts unclassified sample property values governed by unevaluatedProperties (%j)',
+  (annotation) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { known: { type: 'string' } },
+      unevaluatedProperties: { type: 'string', ...annotation },
+      examples: [{ known: 'public', other: 'private-example' }],
+      default: { known: 'public', other: 'private-default' },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      examples: [{ known: 'public', other: '[redacted]' }],
+      default: { known: 'public', other: '[redacted]' },
+    });
+  },
+);
+
+it.each(['#sample', './value', './value#sample'])(
+  'redacts a credential target behind a Draft-04 identifier (%s)',
+  (id) => {
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: 'http://json-schema.org/draft-04/schema#',
+      id: 'https://schemas.example/tool',
+      properties: { password: { $ref: id } },
+      definitions: {
+        value: { id, type: 'string', default: 'private-default', examples: ['private-example'] },
+        publicValue: { type: 'string', default: 'public-default' },
+      },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(JSON.stringify(tools[0].definition.inputSchema)).not.toMatch(
+      /private-default|private-example/,
+    );
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      properties: { password: { $ref: id } },
+      definitions: { value: { id, type: 'string' }, publicValue: { default: 'public-default' } },
+    });
   },
 );
 
@@ -518,6 +604,9 @@ it.each([
   ['^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$', '^(?=.*[A-Z])(?=.*\\d)[A-Za-z0-9]{8,}$'],
   ['^[0-9]{6}$', '^[0-9]{6}$'],
   ['^[0-9a-fA-F]{64}$', '^[0-9a-fA-F]{64}$'],
+  ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{32}$'],
+  ['^[-0-9a-f]{8}$', '^[-0-9a-f]{8}$'],
+  ['^[A-Fa-f0-9-secret]{32}$', '[redacted]'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{4}$'],
   ['^(?:[0-9a-f]{2}-?){6}$', '^(?:[0-9a-f]{2}-?){6}$'],
   ['^[0-9a-f]{8}-embedded-secret$', '[redacted]'],
@@ -540,6 +629,7 @@ it.each([
 
 it.each([
   ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
+  ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
   ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
   ['^(?:[0-9a-f]{2}-?){6}$', '^(?:[0-9a-f]{2}-?){8}$'],

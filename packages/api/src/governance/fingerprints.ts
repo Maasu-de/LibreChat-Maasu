@@ -170,6 +170,7 @@ async function persist(
     previousConfig,
     ...(observation && { instructions: observation.serverInstructions }),
     authorizationScope: observation?.authorizationScope,
+    authorizationServer: observation?.authorizationServer,
     unchangedFields: unchangedConnectionFields,
   });
   const byId = new Map(rows.map((row) => [row._id, row]));
@@ -434,6 +435,7 @@ export async function recordMCPDefinitionInspection(
             observation.tools,
             governance.tools,
             tags,
+            savedToolParts(rows),
           ),
         };
       },

@@ -134,19 +134,26 @@ export class MCPOAuthHandler {
     };
   }
 
-  /** Read advertised scopes with the same metadata and precedence as authorization. */
-  static async discoverAuthorizationScope(
+  /** Observe the selected server and advertised scopes using authorization's own discovery. */
+  static async discoverAuthorizationDefinition(
     serverUrl: string,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
-  ): Promise<string[] | undefined> {
-    const { metadata, resourceMetadata, discovered, resourceDiscoveryComplete } =
+  ): Promise<{ authorizationServer?: string; authorizationScope?: string[] } | undefined> {
+    const { metadata, resourceMetadata, authServerUrl, discovered, resourceDiscoveryComplete } =
       await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses);
     const resourceScopes = resourceMetadata?.scopes_supported;
-    if (resourceScopes?.length) return resourceScopes;
     // A failed lookup is not evidence that an advertised scope was removed.
-    if (!resourceDiscoveryComplete || !discovered) return undefined;
-    return metadata.scopes_supported ?? [];
+    let authorizationScope: string[] | undefined;
+    if (resourceScopes?.length) authorizationScope = resourceScopes;
+    else if (resourceDiscoveryComplete && discovered)
+      authorizationScope = metadata.scopes_supported ?? [];
+    // Complete resource discovery establishes the selected server, even when it selects
+    // the MCP URL as a fallback and that server has no separate authorization metadata.
+    const authorizationServer = resourceDiscoveryComplete ? authServerUrl.href : undefined;
+    return authorizationScope === undefined && authorizationServer === undefined
+      ? undefined
+      : { authorizationScope, authorizationServer };
   }
 
   /**

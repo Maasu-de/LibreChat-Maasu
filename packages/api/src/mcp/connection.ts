@@ -2279,13 +2279,12 @@ export class MCPConnection extends EventEmitter {
     const tokens = this.oauthTokens;
     const generation = this.getOAuthGeneration?.();
     const url = 'url' in this.options ? this.options.url : undefined;
-    const scope =
+    const discovery =
       url &&
       isOAuthServer(this.options) &&
       !this.options.apiKey &&
-      !oauth?.scope?.trim() &&
       !(oauth?.authorization_url && oauth.token_url && oauth.client_id)
-        ? await MCPOAuthHandler.discoverAuthorizationScope(
+        ? await MCPOAuthHandler.discoverAuthorizationDefinition(
             url,
             this.allowedDomains,
             this.allowedAddresses,
@@ -2296,8 +2295,10 @@ export class MCPConnection extends EventEmitter {
       this.options,
       this.client.getInstructions(),
       [tokens?.access_token, tokens?.refresh_token, tokens?.id_token],
-      scope,
-      tokens && generation != null ? { generation, scope: tokens.scope } : undefined,
+      {
+        ...discovery,
+        grant: tokens && generation != null ? { generation, scope: tokens.scope } : undefined,
+      },
     );
     return {
       tools: governanceObservation.tools.map(({ definition }) => definition),

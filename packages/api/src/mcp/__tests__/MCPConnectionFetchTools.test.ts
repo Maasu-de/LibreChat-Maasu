@@ -382,8 +382,11 @@ it('reports a partial list without losing already discovered runtime tools', asy
 
 it('observes provider scopes and distinguishes reauthorization without exposing the grant or tokens', async () => {
   const discoverScope = jest
-    .spyOn(MCPOAuthHandler, 'discoverAuthorizationScope')
-    .mockResolvedValue(['write', 'read']);
+    .spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition')
+    .mockResolvedValue({
+      authorizationScope: ['write', 'read'],
+      authorizationServer: 'https://identity.example/realms/work',
+    });
   try {
     let generation = 1;
     const conn = new MCPConnection({
@@ -410,6 +413,9 @@ it('observes provider scopes and distinguishes reauthorization without exposing 
     ]);
     expect(discoverScope).toHaveBeenCalledWith('https://mcp.example/tools', ['mcp.example'], null);
     expect(result.governanceObservation.authorizationScope).toEqual(['write', 'read']);
+    expect(result.governanceObservation.authorizationServer).toBe(
+      'https://identity.example/realms/work',
+    );
     expect(result.governanceObservation.oauthGrant).toMatch(/^[a-f0-9]{64}$/);
     expect(result.tools[0].description).toBe('Echo [redacted]');
     expect(JSON.stringify(result)).not.toMatch(/synthetic-token|grant-only/);
@@ -423,4 +429,22 @@ it('observes provider scopes and distinguishes reauthorization without exposing 
   } finally {
     discoverScope.mockRestore();
   }
+});
+
+it('observes the discovered OAuth server when scopes are configured but endpoints are not pinned', async () => {
+  const discover = jest
+    .spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition')
+    .mockResolvedValue({ authorizationServer: 'https://identity.example/' });
+  const connection = new MCPConnection({
+    serverName: 'configured-scope',
+    serverConfig: {
+      type: 'streamable-http',
+      url: 'https://mcp.example/tools',
+      requiresOAuth: true,
+      oauth: { scope: 'read' },
+    },
+  });
+  const { governanceObservation } = await connection.governanceInspection([]);
+  expect(discover).toHaveBeenCalledTimes(1);
+  expect(governanceObservation.authorizationServer).toEqual('https://identity.example/');
 });
