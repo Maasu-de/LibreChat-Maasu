@@ -1,7 +1,12 @@
 import mongoose from 'mongoose';
+import { createServer } from 'node:http';
+import { MeiliSearch } from 'meilisearch';
 import { EModelEndpoint } from 'librechat-data-provider';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import mongoMeili, { type SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import type { DocumentWithMeiliIndex, SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import { createConversationMethods } from '~/methods/conversation';
+import { createMessageMethods } from '~/methods/message';
+import mongoMeili from '~/models/plugins/mongoMeili';
 import { createConversationModel } from '~/models/convo';
 import { createMessageModel } from '~/models/message';
 
@@ -57,7 +62,8 @@ const mockAddDocuments = jest.fn();
 const mockAddDocumentsInBatches = jest.fn();
 const mockUpdateDocuments = jest.fn();
 const mockDeleteDocument = jest.fn();
-const mockDeleteDocuments = jest.fn();
+const mockDeleteDocuments = jest.fn().mockResolvedValue({ taskUid: 1 });
+const mockWaitForTask = jest.fn().mockResolvedValue({ status: 'succeeded' });
 const mockGetDocument = jest.fn();
 const mockIndex = jest.fn().mockReturnValue({
   getRawInfo: jest.fn(),
@@ -75,6 +81,7 @@ jest.mock('meilisearch', () => {
     MeiliSearch: jest.fn().mockImplementation(() => {
       return {
         index: mockIndex,
+        waitForTask: mockWaitForTask,
       };
     }),
   };
@@ -83,17 +90,18 @@ jest.mock('meilisearch', () => {
 describe('Meilisearch Mongoose plugin', () => {
   const OLD_ENV = process.env;
 
-  let mongoServer: MongoMemoryServer;
+  let mongoServer: MongoMemoryReplSet;
 
   beforeAll(async () => {
     process.env = {
       ...OLD_ENV,
+      SEARCH: 'true',
       // Set a fake meilisearch host/key so that we activate the meilisearch plugin
       MEILI_HOST: 'foo',
       MEILI_MASTER_KEY: 'bar',
     };
 
-    mongoServer = await MongoMemoryServer.create();
+    mongoServer = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
     const mongoUri = mongoServer.getUri();
     await mongoose.connect(mongoUri);
   });
@@ -104,6 +112,7 @@ describe('Meilisearch Mongoose plugin', () => {
     mockUpdateDocuments.mockClear();
     mockDeleteDocument.mockClear();
     mockDeleteDocuments.mockClear();
+    mockWaitForTask.mockClear();
     mockGetDocument.mockClear();
   });
 
@@ -185,6 +194,72 @@ describe('Meilisearch Mongoose plugin', () => {
       [expect.objectContaining({ messageId: expect.anything() })],
       { primaryKey: 'messageId' },
     );
+  });
+
+  test('retries a failed removal task after a late post-commit index write', async () => {
+    const Message = createMessageModel(mongoose) as unknown as SchemaWithMeiliMethods;
+    const messageId = new mongoose.Types.ObjectId().toString();
+    const message = await mongoose.connection.transaction(
+      async (session) =>
+        await Message.findOneAndUpdate(
+          { messageId },
+          {
+            conversationId: new mongoose.Types.ObjectId().toString(),
+            user: new mongoose.Types.ObjectId().toString(),
+            isCreatedByUser: true,
+            text: 'Synthetic message',
+          },
+          { session, new: true, upsert: true },
+        ).orFail(),
+    );
+
+    const indexedMessages = new Set<string>();
+    let startWrite!: () => void;
+    let releaseWrite!: () => void;
+    const writeStarted = new Promise<void>((resolve) => {
+      startWrite = resolve;
+    });
+    const writeReleased = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    mockAddDocuments.mockImplementationOnce(async () => {
+      startWrite();
+      await writeReleased;
+      indexedMessages.add(messageId);
+    });
+    mockDeleteDocuments
+      .mockResolvedValueOnce({ taskUid: 1 })
+      .mockResolvedValueOnce({ taskUid: 2 })
+      .mockResolvedValueOnce({ taskUid: 3 });
+    mockWaitForTask.mockImplementationOnce(async () => {
+      indexedMessages.delete(messageId);
+      return { status: 'succeeded' };
+    });
+    mockWaitForTask.mockImplementationOnce(async () => {
+      expect(indexedMessages.has(messageId)).toBe(true);
+      return { status: 'failed' };
+    });
+    mockWaitForTask.mockImplementationOnce(async () => {
+      indexedMessages.delete(messageId);
+      return { status: 'succeeded' };
+    });
+
+    const pendingIndex = Message.indexAfterCommit(message);
+    try {
+      await writeStarted;
+      await mongoose.connection.transaction(
+        async (session) =>
+          await Message.deleteMany({ conversationId: message.conversationId }, { session }),
+      );
+      await Message.deleteFromMeili([messageId]);
+    } finally {
+      releaseWrite();
+      await pendingIndex;
+    }
+
+    expect(mockDeleteDocuments.mock.calls).toEqual([[[messageId]], [[messageId]], [[messageId]]]);
+    expect(mockWaitForTask.mock.calls.map(([taskUid]) => taskUid)).toEqual([1, 2, 3]);
+    expect(indexedMessages.has(messageId)).toBe(false);
   });
 
   test('saving messages with expiredAt=null indexes w/ meilisearch', async () => {
@@ -335,6 +410,74 @@ describe('Meilisearch Mongoose plugin', () => {
     await conversationModel.syncWithMeili();
 
     expect(mockAddDocuments).not.toHaveBeenCalled();
+  });
+
+  test('transactional deletions leave search untouched until committed cleanup', async () => {
+    const conversationModel = createConversationModel(mongoose) as ReturnType<
+      typeof createConversationModel
+    > &
+      Pick<SchemaWithMeiliMethods, 'deleteFromMeili'>;
+    const messageModel = createMessageModel(mongoose) as ReturnType<typeof createMessageModel> &
+      Pick<SchemaWithMeiliMethods, 'deleteFromMeili'>;
+    const conversationId = new mongoose.Types.ObjectId().toString();
+    const messageId = new mongoose.Types.ObjectId().toString();
+    const user = new mongoose.Types.ObjectId().toString();
+    await conversationModel.create({ conversationId, user, endpoint: EModelEndpoint.openAI });
+    await messageModel.create({ messageId, conversationId, user, text: 'Searchable message' });
+
+    const session = await mongoose.startSession();
+    const remove = async () => {
+      await conversationModel.deleteMany({ conversationId, user }, { session });
+      await messageModel.deleteMany({ conversationId, user }, { session });
+      expect(mockDeleteDocument).not.toHaveBeenCalled();
+      expect(mockDeleteDocuments).not.toHaveBeenCalled();
+    };
+    try {
+      const rollback = new Error('outbox rejected');
+      await expect(
+        session.withTransaction(async () => {
+          await remove();
+          throw rollback;
+        }),
+      ).rejects.toThrow(rollback);
+      expect(await conversationModel.exists({ conversationId, user })).toBeTruthy();
+      expect(await messageModel.exists({ messageId, user })).toBeTruthy();
+      await session.withTransaction(remove);
+    } finally {
+      await session.endSession();
+    }
+
+    expect(await conversationModel.exists({ conversationId, user })).toBeNull();
+    expect(await messageModel.exists({ messageId, user })).toBeNull();
+    await conversationModel.deleteFromMeili([conversationId]);
+    await messageModel.deleteFromMeili([messageId]);
+    expect(mockDeleteDocuments.mock.calls).toEqual([[[conversationId]], [[messageId]]]);
+  });
+
+  test('bulk deletion removes ordinary and legacy conversations using their indexed keys', async () => {
+    const Conversation = createConversationModel(mongoose);
+    createMessageModel(mongoose);
+    const db = createConversationMethods(mongoose, createMessageMethods(mongoose));
+    const user = new mongoose.Types.ObjectId().toString();
+    const conversationIds = ['ordinary-chat', 'legacy|chat|id'];
+    const indexedKeys = ['ordinary-chat', 'legacy--chat--id'];
+    for (const conversationId of conversationIds) {
+      await Conversation.create({ conversationId, user, endpoint: EModelEndpoint.openAI });
+    }
+    expect(mockAddDocuments.mock.calls.map(([docs]) => docs[0].conversationId)).toEqual(
+      indexedKeys,
+    );
+
+    const result = await mongoose.connection.transaction((session) =>
+      db.deleteConvos(user, {}, session),
+    );
+
+    expect(result.deletedCount).toBe(2);
+    expect(result.conversationIds).toEqual(expect.arrayContaining(conversationIds));
+    expect(mockDeleteDocuments).not.toHaveBeenCalled();
+    await result.cleanupSearch();
+    expect(mockDeleteDocuments).toHaveBeenCalledTimes(1);
+    expect(mockDeleteDocuments).toHaveBeenCalledWith(expect.arrayContaining(indexedKeys));
   });
 
   test('sync w/ meili excludes legacy temporary conversations without isTemporary', async () => {
@@ -652,6 +795,121 @@ describe('Meilisearch Mongoose plugin', () => {
   });
 
   describe('New batch processing and retry functionality', () => {
+    test('aborts a stalled HTTP response body while polling a deletion task', async () => {
+      const realMeiliSearch = jest.requireActual<typeof import('meilisearch')>('meilisearch');
+      let statusRequested = false;
+      const server = createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/tasks/1') {
+          statusRequested = true;
+          res.flushHeaders();
+          const fallback = setTimeout(() => res.end('{"status":"succeeded"}'), 2_000);
+          res.on('close', () => clearTimeout(fallback));
+        } else if (req.method === 'POST') {
+          res.writeHead(202).end('{"taskUid":1}');
+        } else {
+          res.end('{}');
+        }
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      try {
+        if (!address || typeof address === 'string') throw new Error('HTTP server has no port');
+        const schema = new mongoose.Schema({ docId: String });
+        schema.plugin(mongoMeili, {
+          mongoose,
+          host: `http://127.0.0.1:${address.port}`,
+          apiKey: 'test-key',
+          indexName: 'cleanup_deadline',
+          primaryKey: 'docId',
+        });
+        const model = mongoose.model<DocumentWithMeiliIndex, SchemaWithMeiliMethods>(
+          'CleanupDeadline',
+          schema,
+        );
+
+        const timeout = AbortSignal.timeout;
+        const deadline = jest
+          .spyOn(AbortSignal, 'timeout')
+          .mockImplementationOnce(() => timeout(500));
+        try {
+          jest
+            .mocked(MeiliSearch)
+            .mockImplementationOnce((config) => new realMeiliSearch.MeiliSearch(config));
+          await expect(model.deleteFromMeili(['deleted-message'])).rejects.toThrow();
+          expect(statusRequested).toBe(true);
+          expect(deadline).toHaveBeenCalledWith(10_000);
+        } finally {
+          deadline.mockRestore();
+          mongoose.deleteModel('CleanupDeadline');
+        }
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+      }
+    });
+
+    test.each(['failed', 'canceled'])(
+      'reports a %s deletion task after submission',
+      async (status) => {
+        const Message = createMessageModel(mongoose) as unknown as SchemaWithMeiliMethods;
+        mockWaitForTask.mockResolvedValueOnce({ status });
+
+        await expect(Message.deleteFromMeili(['deleted-message'])).rejects.toThrow(
+          `Meili cleanup task 1 ended with ${status}`,
+        );
+        expect(mockDeleteDocuments).toHaveBeenCalledWith(['deleted-message']);
+        expect(mockWaitForTask).toHaveBeenCalledWith(1, { timeOutMs: 10000, intervalMs: 100 });
+      },
+    );
+
+    test('removes messages from a deleted conversation after an in-flight sync batch', async () => {
+      const Message = createMessageModel(mongoose) as unknown as SchemaWithMeiliMethods;
+      const user = new mongoose.Types.ObjectId().toString();
+      const conversationId = new mongoose.Types.ObjectId().toString();
+      const [removed, kept] = ['removed', 'kept'].map((label) => ({
+        _id: new mongoose.Types.ObjectId(),
+        messageId: `${conversationId}-${label}`,
+        conversationId: `${conversationId}-${label}`,
+        user,
+      }));
+      await Message.collection.insertMany([removed, kept]);
+
+      const indexedMessages = new Set([removed.messageId, kept.messageId]);
+      const removeIndexed = async (ids: string[]) => {
+        ids.forEach((id) => indexedMessages.delete(id));
+        return { taskUid: 1 };
+      };
+      mockDeleteDocuments
+        .mockImplementationOnce(removeIndexed)
+        .mockImplementationOnce(removeIndexed);
+
+      // Commit deletion and finish its cleanup before the stale batch reaches MeiliSearch.
+      mockAddDocumentsInBatches.mockImplementationOnce(async () => {
+        await mongoose.connection.transaction(async (session) => {
+          await Message.deleteMany({ conversationId: removed.conversationId, user }, { session });
+        });
+        await Message.deleteFromMeili([removed.messageId]);
+        indexedMessages.add(removed.messageId);
+      });
+      try {
+        await Message.processSyncBatch(mockIndex(), [removed, kept]);
+
+        expect(mockDeleteDocuments.mock.calls).toEqual([
+          [[removed.messageId]],
+          [[removed.messageId]],
+        ]);
+        expect([...indexedMessages]).toEqual([kept.messageId]);
+        expect(await Message.collection.findOne({ _id: kept._id })).toMatchObject({
+          _meiliIndex: true,
+        });
+      } finally {
+        await Message.collection.deleteMany({ _id: { $in: [removed._id, kept._id] } });
+      }
+    });
+
     test('processSyncBatch uses addDocumentsInBatches', async () => {
       const conversationModel = createConversationModel(
         mongoose,

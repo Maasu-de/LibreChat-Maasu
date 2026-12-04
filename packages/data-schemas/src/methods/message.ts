@@ -1,10 +1,12 @@
 import { RetentionMode } from 'librechat-data-provider';
-import type { DeleteResult, FilterQuery, Model, PipelineStage } from 'mongoose';
+import type { ClientSession, DeleteResult, FilterQuery, Model, PipelineStage } from 'mongoose';
 import type { TMinimalFeedback } from 'librechat-data-provider';
-import type { AppConfig, IMessage } from '~/types';
+import type { AppConfig, IConversation, IMessage } from '~/types';
+import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { createFallbackRetentionDate } from '~/utils/retention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { deletedConversations } from './deletedConversation';
 import logger from '~/config/winston';
 
 /** Simple UUID v4 regex to replace zod validation */
@@ -13,6 +15,7 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 interface MessageQueryOptions {
   limit?: number;
   sort?: Record<string, 1 | -1> | false;
+  session?: ClientSession;
 }
 
 interface MessageTextStatsOptions {
@@ -84,10 +87,52 @@ export interface MessageMethods {
     searchOptions: Partial<IMessage>,
     hydrate?: boolean,
   ): Promise<unknown>;
-  deleteMessages(filter: FilterQuery<IMessage>): Promise<DeleteResult>;
+  deleteMessages(filter: FilterQuery<IMessage>, session?: ClientSession): Promise<DeleteResult>;
 }
 
-export function createMessageMethods(mongoose: typeof import('mongoose')): MessageMethods {
+export function createMessageMethods(
+  mongoose: typeof import('mongoose'),
+  coordinateConversationDeletion?: () => boolean,
+): MessageMethods {
+  async function saveCoordinatedMessage(
+    user: string,
+    conversationId: string,
+    messageId: string | undefined,
+    update: Record<string, unknown>,
+  ) {
+    const Message = mongoose.models.Message as Model<IMessage> &
+      Partial<Pick<SchemaWithMeiliMethods, 'indexAfterCommit'>>;
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const message = await mongoose.connection.transaction(async (session) => {
+      // Writing the conversation serializes message saves with conversation deletion.
+      const conversation = await Conversation.findOneAndUpdate(
+        { user, conversationId },
+        { $inc: { __v: 1 } },
+        { session, timestamps: false },
+      )
+        .select({ _id: 1 })
+        .lean();
+
+      if (
+        !conversation &&
+        (await deletedConversations(mongoose).findOne(
+          { _id: { user, conversationId } },
+          { session },
+        ))
+      ) {
+        return null;
+      }
+
+      return Message.findOneAndUpdate({ messageId, user }, update, {
+        session,
+        upsert: true,
+        new: true,
+      });
+    });
+    if (message) await Message.indexAfterCommit?.(message);
+    return message;
+  }
+
   /**
    * Saves a message in the database.
    */
@@ -156,11 +201,13 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         logger.info(`---\`saveMessage\` context: ${metadata?.context}`);
         update.tokenCount = 0;
       }
-      const message = await Message.findOneAndUpdate(
-        { messageId: params.messageId, user: userId },
-        update,
-        { upsert: true, new: true },
-      );
+      const message = coordinateConversationDeletion?.()
+        ? await saveCoordinatedMessage(userId, conversationId, params.messageId, update)
+        : await Message.findOneAndUpdate({ messageId: params.messageId, user: userId }, update, {
+            upsert: true,
+            new: true,
+          });
+      if (!message) return null;
 
       if (
         interfaceConfig?.retentionMode === RetentionMode.ALL &&
@@ -409,7 +456,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   ) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      const query = Message.find(filter);
+      const query = Message.find(filter, null, { session: options.session });
       if (select) {
         query.select(select);
       }
@@ -530,10 +577,10 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   /**
    * Deletes messages from the database.
    */
-  async function deleteMessages(filter: FilterQuery<IMessage>) {
+  async function deleteMessages(filter: FilterQuery<IMessage>, session?: ClientSession) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      return await Message.deleteMany(filter);
+      return await Message.deleteMany(filter, { session });
     } catch (err) {
       logger.error('Error deleting messages:', err);
       throw err;

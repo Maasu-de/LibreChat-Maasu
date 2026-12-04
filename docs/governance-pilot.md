@@ -73,6 +73,18 @@ different internal endpoint, set `GOVERNANCE_AUDIT_URL`, for example
 An unavailable audit service leaves durable pending events for retry; a missing
 audit endpoint or credential prevents group mutations.
 
+Governed chat history deletions use the same durable delivery worker. Set
+`GOVERNANCE_CHAT_DELETION_AUDIT_URL` to use an explicit receiver. Otherwise, the
+worker replaces the terminal `/group-audit` path segment in `GOVERNANCE_AUDIT_URL`
+with `/chat-deletion-audit`, preserving the audit host and path prefix. A custom
+group route requires the explicit deletion URL. When neither audit URL is set,
+the worker derives the receiver from `GOVERNANCE_API_BASE_URL` by replacing
+`/v1` with `/api/v1/internal/chat-deletion-audit`. Enable the receiver before
+rolling out the deletion routes.
+A failed cleanup of related data is reported separately from the committed
+deletion. As with group events, rejected deliveries can be replayed after the
+configuration or receiver is corrected.
+
 MongoDB must support transactions so group writes and their audit outbox entries
 commit together. Both `docker-compose.yml` and `deploy-compose.yml` configure a
 single-member replica set named `rs0`. Their health check initializes an unconfigured
@@ -156,3 +168,25 @@ node scripts/replay-governance-audit.js <mutation-uuid> [more-mutation-uuids]
 Replay resets the selected quarantined records to pending with immediate retry.
 It preserves mutation IDs, actor/resource, and occurrence time. There is no
 browser-facing replay endpoint.
+
+## Conversation deletion audit delivery
+
+Deploy a Gateway version that serves the conversation-deletion audit endpoint
+before deploying this LibreChat version. The dedicated
+`governance_chat_deletion_audit_outbox` retries HTTP 404 with backoff so it can
+recover when the receiver becomes available. Delivery requires a direct HTTP 204
+acknowledgement. HTTP 401 quarantines the entry for operator replay after the
+credential or endpoint configuration is corrected.
+
+The audit event records the committed deletion. Post-commit cleanup failures
+are reported through `cleanupFailures` in the deletion response, a user-facing
+notification, and the LibreChat log. Repeating a committed single-conversation
+deletion retries tool-call and shared-link cleanup without creating another
+deletion event.
+
+`governance_deleted_conversations` stores one marker per deleted conversation
+in the same transaction as the deletion. Each marker contains only the owner
+ID and conversation ID. Governed saves check it to prevent a delayed generation
+from recreating deleted history. Retain these markers for the lifetime of the
+governed chat database. There is no expiration, because pending saves have no
+enforced maximum age.
