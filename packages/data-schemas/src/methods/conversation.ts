@@ -358,7 +358,11 @@ export function createConversationMethods(
         return null;
       }
 
-      if (coordinated) await Conversation.indexAfterCommit?.(conversation);
+      if (coordinated) {
+        void Conversation.indexAfterCommit?.(conversation).catch((error) => {
+          logger.error('[saveConvo] Post-commit search indexing failed:', error);
+        });
+      }
 
       if (
         interfaceConfig?.retentionMode === RetentionMode.ALL &&

@@ -1,9 +1,11 @@
 import mongoose from 'mongoose';
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { MeiliSearch } from 'meilisearch';
 import { EModelEndpoint } from 'librechat-data-provider';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import type { DocumentWithMeiliIndex, SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import type { IConversation, IMessage } from '~/types';
 import { createConversationMethods } from '~/methods/conversation';
 import { createMessageMethods } from '~/methods/message';
 import mongoMeili from '~/models/plugins/mongoMeili';
@@ -194,6 +196,88 @@ describe('Meilisearch Mongoose plugin', () => {
       [expect.objectContaining({ messageId: expect.anything() })],
       { primaryKey: 'messageId' },
     );
+  });
+
+  test('governed chat saves return while search writes are pending and reconcile after deletion', async () => {
+    const Conversation = createConversationModel(mongoose) as mongoose.Model<IConversation> &
+      Pick<SchemaWithMeiliMethods, 'indexAfterCommit'>;
+    const Message = createMessageModel(mongoose) as mongoose.Model<IMessage> &
+      Pick<SchemaWithMeiliMethods, 'indexAfterCommit'>;
+    const indexConversation = jest.spyOn(Conversation, 'indexAfterCommit');
+    const indexMessage = jest.spyOn(Message, 'indexAfterCommit');
+    const messages = createMessageMethods(mongoose, () => true);
+    const conversations = createConversationMethods(mongoose, messages, () => true);
+    const user = new mongoose.Types.ObjectId().toString();
+    const conversationId = randomUUID();
+    const messageId = randomUUID();
+    const indexedIds = new Set<string>();
+    const { promise: messageWriteStarted, resolve: startMessageWrite } =
+      Promise.withResolvers<void>();
+    const { promise: conversationWriteStarted, resolve: startConversationWrite } =
+      Promise.withResolvers<void>();
+    const { promise: writesReleased, resolve: releaseWrites } = Promise.withResolvers<void>();
+    mockAddDocuments
+      .mockImplementationOnce(async () => {
+        startMessageWrite();
+        await writesReleased;
+        indexedIds.add(messageId);
+      })
+      .mockImplementationOnce(async () => {
+        startConversationWrite();
+        await writesReleased;
+        indexedIds.add(conversationId);
+      });
+
+    const saveChat = async () => {
+      const ctx = { userId: user };
+      const message = await messages.saveMessage(ctx, { conversationId, messageId, text: 'Test' });
+      const conversation = await conversations.saveConvo(ctx, {
+        conversationId,
+        endpoint: EModelEndpoint.openAI,
+      });
+      return { message, conversation };
+    };
+    const pendingSave = saveChat();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const [saved] = await Promise.race([
+        Promise.all([pendingSave, messageWriteStarted, conversationWriteStarted]),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Chat save waited for search writes')), 3000);
+        }),
+      ]);
+      expect(saved.message).toMatchObject({ messageId });
+      expect(saved.conversation).toMatchObject({ conversationId });
+      const deletion = await mongoose.connection.transaction((session) =>
+        conversations.deleteConvos(user, { conversationId }, session),
+      );
+      expect(deletion).toMatchObject({ deletedCount: 1, messages: { deletedCount: 1 } });
+      await deletion.cleanupSearch();
+
+      const removeIndexedId = async ([id]: string[]) => {
+        indexedIds.delete(id);
+        return { taskUid: 2 };
+      };
+      mockDeleteDocuments
+        .mockClear()
+        .mockImplementationOnce(removeIndexedId)
+        .mockImplementationOnce(removeIndexedId);
+    } finally {
+      clearTimeout(timeout);
+      releaseWrites();
+      await pendingSave;
+      await Promise.all([
+        indexMessage.mock.results[0]?.value,
+        indexConversation.mock.results[0]?.value,
+      ]);
+    }
+
+    expect(indexedIds.size).toBe(0);
+    expect(mockDeleteDocuments).toHaveBeenCalledTimes(2);
+    expect(mockDeleteDocuments).toHaveBeenCalledWith([messageId]);
+    expect(mockDeleteDocuments).toHaveBeenCalledWith([conversationId]);
+    expect(await Message.exists({ messageId })).toBeNull();
+    expect(await Conversation.exists({ conversationId })).toBeNull();
   });
 
   test('retries a failed removal task after a late post-commit index write', async () => {

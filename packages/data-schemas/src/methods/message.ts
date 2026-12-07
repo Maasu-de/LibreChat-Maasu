@@ -132,7 +132,11 @@ export function createMessageMethods(
       },
       { readPreference: 'primary' },
     );
-    if (message) await Message.indexAfterCommit?.(message);
+    if (message) {
+      void Message.indexAfterCommit?.(message).catch((error) => {
+        logger.error('[saveCoordinatedMessage] Post-commit search indexing failed:', error);
+      });
+    }
     return message;
   }
 
