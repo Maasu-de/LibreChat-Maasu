@@ -572,6 +572,53 @@ it('retries owned single-conversation cleanup without auditing the no-op', async
   });
 });
 
+it('retries bulk shared-link and permission cleanup without auditing the no-op', async () => {
+  await runAsSystem(async () => {
+    const user = actor.id;
+    const conversationId = 'mine';
+    await seedHistory(conversationId, user, 'owned-message');
+    const links = await models.SharedLink.create([
+      { conversationId, user },
+      { conversationId: 'orphan', user },
+      { conversationId, user: new mongoose.Types.ObjectId().toString() },
+    ]);
+    const linkIds = links.map((link) => link._id);
+    const permissions = {
+      resourceType: ResourceType.SHARED_LINK,
+      resourceId: { $in: linkIds },
+    };
+    await models.AclEntry.create(
+      linkIds.map((resourceId) => ({
+        principalType: PrincipalType.PUBLIC,
+        resourceType: ResourceType.SHARED_LINK,
+        resourceId,
+      })),
+    );
+    jest
+      .spyOn(models.AclEntry, 'deleteMany')
+      .mockRejectedValueOnce(new Error('ACL cleanup failed'));
+
+    const result = await deleteGovernanceConversations({ user: actor }, methods);
+
+    expect(result).toMatchObject({ deletedCount: 1, cleanupFailures: ['shared_links'] });
+    expect(await models.Conversation.exists({ user, conversationId })).toBeNull();
+    expect(await models.SharedLink.countDocuments({ _id: { $in: linkIds } })).toBe(3);
+    expect(await models.AclEntry.countDocuments(permissions)).toBe(3);
+
+    const retry = await deleteGovernanceConversations({ user: actor }, methods);
+
+    expect(retry.deletedCount).toBe(0);
+    expect(retry.cleanupFailures).toBeUndefined();
+    expect(await models.SharedLink.find({ _id: { $in: linkIds } }).distinct('_id')).toEqual([
+      links[2]._id,
+    ]);
+    expect(await models.AclEntry.find(permissions).distinct('resourceId')).toEqual([links[2]._id]);
+    expect(await deletionOutbox().find().toArray()).toMatchObject([
+      { payload: { resource: { conversation_ids: [conversationId], deleted_count: 1 } } },
+    ]);
+  });
+});
+
 it('reports bookmark write failure without changing the committed deletion outcome', async () => {
   await runAsSystem(async () => {
     await seedHistory('mine', actor.id, 'owned-message');
