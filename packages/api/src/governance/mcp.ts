@@ -47,7 +47,7 @@ import {
 import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '~/mcp/registry/binding';
 import { isOAuthServer } from '~/mcp/utils';
 import { mcpRevocationStore } from '~/mcp/revocationStore';
-import { allowedRoutingQueryParameters } from './routing';
+import { allowedRoutingQueryParameters, isNonSecretRoutingParameter } from './routing';
 
 function isGovernanceMCPUrl(
   value: string,

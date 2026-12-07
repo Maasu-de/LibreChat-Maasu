@@ -1,6 +1,6 @@
 const routingQueryParameters = ['tenant', 'api-version', 'toolset'];
 
-function isNonSecretRoutingParameter(name: string): boolean {
+export function isNonSecretRoutingParameter(name: string): boolean {
   if (!/^[a-z][a-z0-9_.-]*$/i.test(name)) return false;
   const normalized = name.toLowerCase().replace(/[_.-]/g, '');
   return (
