@@ -7,6 +7,8 @@ import type { MCPProviderRevocation } from 'librechat-data-provider';
 import type { ServerRequest } from '~/types/http';
 import { isGovernancePilotEnabled } from './mode';
 
+type ConversationDeletionScope = 'single' | 'all';
+
 export type GroupMutationAction =
   | 'group.created'
   | 'group.updated'
@@ -36,16 +38,23 @@ interface GroupAuditDelivery {
   lastError?: { kind: 'http' | 'network'; status?: number };
   quarantinedAt?: Date;
   payload: {
-    mutation_id: string;
+    mutation_id?: string;
     occurred_at: string;
-    action: GroupMutationAction | MCPAuditAction;
+    action: GroupMutationAction | MCPAuditAction | 'conversation.deleted';
     outcome: 'success' | 'failure';
     reason?: MCPProviderRevocation['reason'];
     http_status?: number;
     actor: { issuer: string; user_id: string };
     resource:
       | { type: 'group'; id: string; affected_user_id?: string }
-      | { type: 'mcp_connection'; id: string };
+      | { type: 'mcp_connection'; id: string }
+      | {
+          type: 'conversation_deletion';
+          id: string;
+          scope: ConversationDeletionScope;
+          conversation_ids: string[];
+          deleted_count: number;
+        };
   };
 }
 
@@ -54,9 +63,20 @@ function outbox() {
   return mongoose.connection.db.collection<GroupAuditDelivery>('governance_group_audit_outbox');
 }
 
-function getGovernanceAuditUrl(kind: 'group' | 'mcp' = 'group'): string | undefined {
-  const explicit =
-    process.env[kind === 'mcp' ? 'GOVERNANCE_MCP_AUDIT_URL' : 'GOVERNANCE_AUDIT_URL']?.trim();
+const auditUrlVariables = {
+  group: 'GOVERNANCE_AUDIT_URL',
+  mcp: 'GOVERNANCE_MCP_AUDIT_URL',
+  conversation: 'GOVERNANCE_CONVERSATION_AUDIT_URL',
+};
+const auditKinds = ['group', 'mcp', 'conversation'] as const;
+const auditKindByResource = {
+  group: 'group',
+  mcp_connection: 'mcp',
+  conversation_deletion: 'conversation',
+} as const;
+
+function getGovernanceAuditUrl(kind: keyof typeof auditUrlVariables = 'group'): string | undefined {
+  const explicit = process.env[auditUrlVariables[kind]]?.trim();
   const configured = explicit || process.env.GOVERNANCE_API_BASE_URL?.trim();
   if (!configured) return;
   try {
@@ -78,6 +98,46 @@ function getGovernanceAuditUrl(kind: 'group' | 'mcp' = 'group'): string | undefi
   } catch {
     return;
   }
+}
+
+export function createConversationDeletionAudit(
+  actor: NonNullable<ServerRequest['user']>,
+  scope: ConversationDeletionScope,
+): (session: ClientSession, conversationIds: string[]) => Promise<void> {
+  if (!getGovernanceAuditUrl('conversation') || !process.env.LIBRECHAT_SERVICE_CREDENTIAL) {
+    throw new Error('Governance conversation audit is not configured');
+  }
+  const identity =
+    actor.openidIssuer && actor.openidId
+      ? { issuer: actor.openidIssuer, user_id: actor.openidId }
+      : { issuer: 'urn:librechat:local', user_id: actor.id };
+  const occurredAt = new Date();
+  const operationId = randomUUID();
+  return async (session: ClientSession, conversationIds: string[]) => {
+    await outbox().insertOne(
+      {
+        _id: operationId,
+        createdAt: occurredAt,
+        status: 'pending',
+        retryCount: 0,
+        nextAttemptAt: occurredAt,
+        payload: {
+          occurred_at: occurredAt.toISOString(),
+          action: 'conversation.deleted',
+          outcome: 'success',
+          actor: identity,
+          resource: {
+            type: 'conversation_deletion',
+            id: operationId,
+            scope,
+            conversation_ids: conversationIds,
+            deleted_count: conversationIds.length,
+          },
+        },
+      },
+      { session },
+    );
+  };
 }
 
 export function isGovernanceGroupAuditConfigured(req: ServerRequest): boolean {
@@ -335,7 +395,7 @@ let lastQuarantineAlert = 0;
 async function deliverPendingAudit(): Promise<void> {
   const credential = process.env.LIBRECHAT_SERVICE_CREDENTIAL;
   if (
-    (!getGovernanceAuditUrl() && !getGovernanceAuditUrl('mcp')) ||
+    !auditKinds.some((kind) => getGovernanceAuditUrl(kind)) ||
     !credential ||
     mongoose.connection.readyState !== 1
   )
@@ -358,17 +418,16 @@ async function deliverPendingAudit(): Promise<void> {
     const filter = { _id: record._id, leaseId };
     let status: number | undefined;
     try {
-      const endpoint = getGovernanceAuditUrl(
-        record.payload.resource.type === 'mcp_connection' ? 'mcp' : 'group',
-      );
+      const { payload } = record;
+      const endpoint = getGovernanceAuditUrl(auditKindByResource[payload.resource.type]);
       if (!endpoint) throw new Error('Governance audit endpoint unavailable');
       const response = await fetch(endpoint, {
         method: 'POST',
         signal: AbortSignal.timeout(5000),
         headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
         body: JSON.stringify({
-          ...record.payload,
-          occurred_at: record.payload.occurred_at ?? record.createdAt.toISOString(),
+          ...payload,
+          occurred_at: payload.occurred_at ?? record.createdAt.toISOString(),
         }),
       });
       status = response.status;

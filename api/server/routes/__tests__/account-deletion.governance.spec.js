@@ -1,7 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const request = require('supertest');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { SystemRoles } = require('librechat-data-provider');
 
 jest.mock('~/cache', () => ({ getLogStores: require('~/cache/getLogStores') }));
@@ -49,6 +49,8 @@ let mongo;
 const originalEnv = {
   ALLOW_ACCOUNT_DELETION: process.env.ALLOW_ACCOUNT_DELETION,
   GOVERNANCE_PILOT_ENABLED: process.env.GOVERNANCE_PILOT_ENABLED,
+  GOVERNANCE_CONVERSATION_AUDIT_URL: process.env.GOVERNANCE_CONVERSATION_AUDIT_URL,
+  LIBRECHAT_SERVICE_CREDENTIAL: process.env.LIBRECHAT_SERVICE_CREDENTIAL,
 };
 
 app.use(express.json());
@@ -61,7 +63,10 @@ app.use('/api/messages', require('../messages'));
 app.use('/api/convos', require('../convos'));
 
 beforeAll(async () => {
-  mongo = await MongoMemoryServer.create({ binary: { runtimeDownload: false } });
+  mongo = await MongoMemoryReplSet.create({
+    binary: { runtimeDownload: false },
+    replSet: { count: 1 },
+  });
   await mongoose.connect(mongo.getUri());
 });
 
@@ -69,6 +74,8 @@ beforeEach(async () => {
   await mongoose.connection.dropDatabase();
   process.env.ALLOW_ACCOUNT_DELETION = 'false';
   process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+  process.env.GOVERNANCE_CONVERSATION_AUDIT_URL = 'https://gateway.example/conversation-audit';
+  process.env.LIBRECHAT_SERVICE_CREDENTIAL = 'test-credential';
   user = await User.create({ email: 'employee@example.test', provider: 'openid', role: 'USER' });
   await Conversation.create({
     conversationId: 'owned-conversation',
@@ -130,4 +137,6 @@ it('still deletes an owned conversation and its messages while account deletion 
   expect(await Conversation.countDocuments({ user: user.id })).toBe(0);
   expect(await Message.countDocuments({ user: user.id })).toBe(0);
   expect(await User.exists({ _id: user.id })).not.toBeNull();
+  const event = await mongoose.connection.db.collection('governance_group_audit_outbox').findOne();
+  expect(event.payload.actor).toEqual({ issuer: 'urn:librechat:local', user_id: user.id });
 });

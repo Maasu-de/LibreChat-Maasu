@@ -25,6 +25,8 @@ describe('Convos Routes', () => {
   const {
     deleteAllSharedLinksWithCleanup,
     deleteConvoSharedLinksWithCleanup,
+    deleteGovernedConversations,
+    isGovernancePilotEnabled,
   } = require('@librechat/api');
 
   beforeAll(() => {
@@ -44,6 +46,49 @@ describe('Convos Routes', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  describe('governed deletion', () => {
+    beforeEach(() => {
+      isGovernancePilotEnabled.mockReturnValue(true);
+      deleteGovernedConversations.mockResolvedValue({ deletedCount: 1 });
+    });
+
+    afterEach(() => {
+      isGovernancePilotEnabled.mockReturnValue(false);
+    });
+
+    it('uses the audited operation on both existing routes', async () => {
+      const single = await request(app)
+        .delete('/api/convos')
+        .send({ arg: { conversationId: 'chat-1', source: 'button' } });
+      const bulk = await request(app).delete('/api/convos/all');
+
+      expect(single.status).toBe(201);
+      expect(bulk.status).toBe(201);
+      expect(deleteGovernedConversations).toHaveBeenNthCalledWith(
+        1,
+        { id: 'test-user-123' },
+        'chat-1',
+        expect.any(Object),
+      );
+      expect(deleteGovernedConversations).toHaveBeenNthCalledWith(
+        2,
+        { id: 'test-user-123' },
+        undefined,
+        expect.any(Object),
+      );
+      expect(deleteConvos).not.toHaveBeenCalled();
+    });
+
+    it('rejects query objects and implicit bulk deletion on the single route', async () => {
+      for (const arg of [{ conversationId: { $ne: null } }, { source: 'invalid' }]) {
+        const response = await request(app).delete('/api/convos').send({ arg });
+        expect(response.status).toBe(400);
+      }
+      expect(deleteGovernedConversations).not.toHaveBeenCalled();
+      expect(deleteConvos).not.toHaveBeenCalled();
+    });
   });
 
   describe('DELETE /all', () => {

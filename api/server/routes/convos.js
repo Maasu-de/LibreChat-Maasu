@@ -3,6 +3,8 @@ const express = require('express');
 const { sleep } = require('@librechat/agents');
 const {
   isEnabled,
+  isGovernancePilotEnabled,
+  deleteGovernedConversations,
   resolveImportMaxFileSize,
   restoreTenantContextFromReq,
   deleteAllSharedLinksWithCleanup,
@@ -114,6 +116,7 @@ router.get('/gen_title/:conversationId', async (req, res) => {
 router.delete('/', async (req, res) => {
   let filter = {};
   const { conversationId, source, thread_id, endpoint } = req.body?.arg ?? {};
+  const governed = isGovernancePilotEnabled();
 
   // Prevent deletion of all conversations
   if (!conversationId && !source && !thread_id && !endpoint) {
@@ -126,6 +129,10 @@ router.delete('/', async (req, res) => {
     filter = { conversationId };
   } else if (source === 'button') {
     return res.status(200).send('No conversationId provided');
+  }
+
+  if (governed && (typeof conversationId !== 'string' || !conversationId.trim())) {
+    return res.status(400).json({ error: 'conversationId is required' });
   }
 
   if (
@@ -143,6 +150,9 @@ router.delete('/', async (req, res) => {
   }
 
   try {
+    if (governed) {
+      return res.status(201).json(await deleteGovernedConversations(req.user, conversationId, db));
+    }
     const dbResponse = await db.deleteConvos(req.user.id, filter);
     if (filter.conversationId) {
       await db.deleteToolCalls(req.user.id, filter.conversationId);
@@ -157,6 +167,9 @@ router.delete('/', async (req, res) => {
 
 router.delete('/all', async (req, res) => {
   try {
+    if (isGovernancePilotEnabled()) {
+      return res.status(201).json(await deleteGovernedConversations(req.user, undefined, db));
+    }
     const dbResponse = await db.deleteConvos(req.user.id, {});
     await db.deleteToolCalls(req.user.id);
     await deleteAllSharedLinksWithCleanup(req.user.id);

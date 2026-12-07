@@ -86,6 +86,14 @@ outside Docker, use an address reachable from that host and configure replica-se
 member addresses accordingly; the bundled member advertises `mongodb:27017` on
 the Compose network.
 
+In governed mode, deleting a conversation or clearing all chats commits the
+history deletion and its audit record in the same MongoDB transaction. The
+shared audit worker retries delivery using `LIBRECHAT_SERVICE_CREDENTIAL`.
+Set `GOVERNANCE_CONVERSATION_AUDIT_URL` to override the default endpoint derived
+by replacing the trailing `/v1` on `GOVERNANCE_API_BASE_URL` with
+`/api/v1/internal/conversation-audit`. The destination must support conversation
+deletion events before rolling out the audit producer.
+
 The [capability inventory and deployment baseline](https://github.com/Maasu-de/ai-governance-gateway/blob/main/docs/librechat-pilot-features.md)
 classifies supported text chat and the integrations excluded from the pilot.
 Only the server-configured **AI Governance Gateway** endpoint and its fetched

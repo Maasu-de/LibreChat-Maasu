@@ -82,6 +82,7 @@ export {
   getGovernanceMCPPermissions,
 } from './governance/authorization';
 export { startGovernanceGroupAuditDelivery, replayGovernanceGroupAudit } from './governance/audit';
+export { deleteGovernedConversations } from './governance/conversations';
 export { createReviewEvent, createApprovalRetryEvent } from './governance/review';
 /* Files */
 export * from './files';
