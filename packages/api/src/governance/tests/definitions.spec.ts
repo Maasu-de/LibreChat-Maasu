@@ -426,6 +426,29 @@ it.each([{ format: 'password' }, { writeOnly: true }])(
   },
 );
 
+it.each([{ format: 'password' }, { writeOnly: true }])(
+  'redacts sample array items governed by unevaluatedItems (%j)',
+  (annotation) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: {
+        values: {
+          type: 'array',
+          prefixItems: [{ type: 'string' }],
+          unevaluatedItems: { type: 'string', ...annotation },
+        },
+      },
+      examples: [{ values: ['public', 'private-example'] }],
+      default: { values: ['public', 'private-default'] },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      examples: [{ values: ['public', '[redacted]'] }],
+      default: { values: ['public', '[redacted]'] },
+    });
+  },
+);
+
 it.each(['#sample', './value', './value#sample'])(
   'redacts a credential target behind a Draft-04 identifier (%s)',
   (id) => {

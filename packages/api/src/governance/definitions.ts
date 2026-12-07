@@ -509,7 +509,7 @@ function redactSchemaLiteral(
           const child = Array.isArray(positional)
             ? (positional[index] ?? (schema.prefixItems ? schema.items : schema.additionalItems))
             : positional;
-          return references.scope(child, root);
+          return references.scope(child ?? schema.unevaluatedItems, root);
         }),
         references,
         redactWriteOnly,
