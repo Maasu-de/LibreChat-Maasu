@@ -830,7 +830,6 @@ interface ConnectionObservation extends OAuthDiscovery {
   instructions?: string;
   previous?: MCPGovernanceConnectionDefinition;
   previousConfig?: MCPOptions & { oauthMetadata?: Record<string, unknown> | null };
-  unchangedFields?: Set<keyof MCPGovernanceConnectionDefinition>;
 }
 
 export function connectionDefinition(
@@ -871,7 +870,6 @@ export function connectionDefinition(
       previous.authorizationServer &&
       definition.authorizationServer === undefined
     ) {
-      observation?.unchangedFields?.add('authorizationServer');
       baseline.authorizationServer = definition.authorizationServer = redact(
         previous.authorizationServer,
       );
@@ -886,7 +884,6 @@ export function connectionDefinition(
       sameRouting
     ) {
       if (previous.authorizationScope) {
-        observation?.unchangedFields?.add('authorizationScope');
         baseline.authorizationScope = definition.authorizationScope = orderedSet(
           previous.authorizationScope.map(redact),
         );
@@ -902,7 +899,6 @@ export function connectionDefinition(
         previous[key] !== undefined &&
         canonical(raw[key]) === canonical(prior[key])
       ) {
-        observation?.unchangedFields?.add(key);
         baseline[key] = definition[key] = preserveRedaction(
           raw[key],
           definition[key],
@@ -919,7 +915,6 @@ export function connectionDefinition(
       raw.authorizationScope &&
       definition.authorizationScope
     ) {
-      observation?.unchangedFields?.add('authorizationScope');
       baseline.authorizationScope = definition.authorizationScope = preserveRedaction(
         raw.authorizationScope,
         definition.authorizationScope,
@@ -932,9 +927,6 @@ export function connectionDefinition(
   const tokenUrl = observedTokenUrl ?? retainedTokenUrl ?? configuredTokenUrl;
   if (discoversTokenEndpoint && (definition.oauth || tokenUrl)) {
     definition.oauth = { ...definition.oauth, token_url: tokenUrl };
-    if (retainedTokenUrl === undefined && tokenUrl !== previous?.oauth?.token_url) {
-      observation?.unchangedFields?.delete('oauth');
-    }
   }
 
   let instructions: string | true | undefined = observation?.instructions;
@@ -947,16 +939,10 @@ export function connectionDefinition(
     ) {
       instructions =
         typeof serverInstructions === 'string' ? redact(serverInstructions) : serverInstructions;
-      if (typeof config.serverInstructions !== 'string' && config.serverInstructions !== false) {
-        observation.unchangedFields?.add('serverInstructions');
-      }
     }
   }
   const configured = config.serverInstructions;
   if (configured !== false) {
-    if (typeof configured === 'string' && configured === previousConfig?.serverInstructions) {
-      observation?.unchangedFields?.add('serverInstructions');
-    }
     const serverInstructions =
       typeof configured === 'string' ? redact(configured) : (instructions ?? configured);
     if (serverInstructions != null) {
@@ -1079,22 +1065,20 @@ function stabilizeObservation<T extends object>(
   observed: ObservedDefinition<T>,
   previous?: T,
   previousTags?: DefinitionTags<T>,
-): { definition: T; tags: DefinitionTags<T>; unchangedFields: (keyof T)[] } {
+): { definition: T; tags: DefinitionTags<T> } {
   const tags = observed.tags(id);
   const definition = { ...observed.definition };
-  const unchangedFields: (keyof T)[] = [];
-  if (!previous) return { definition, tags, unchangedFields };
+  if (!previous) return { definition, tags };
   let redactedPrevious: T | undefined;
   for (const field of Object.keys(tags) as (keyof T)[]) {
     const priorTag = previousTags?.[field] ?? comparisonTag(id, String(field), previous[field]);
     if (priorTag !== tags[field]) continue;
-    unchangedFields.push(field);
     if (canonical(definition[field]) === canonical(previous[field])) continue;
     // If the unmasked field is unchanged, keep old masks and apply any new ones.
     redactedPrevious ??= observed.redactPrevious(previous);
     definition[field] = redactedPrevious[field];
   }
-  return { definition, tags, unchangedFields };
+  return { definition, tags };
 }
 
 export function observeMCPDefinitions(
@@ -1186,19 +1170,17 @@ function canonicalDefinition<T>(
 function withSchemaReferenceStatus(
   definition: MCPGovernanceToolDefinition | undefined,
   fields: readonly MCPGovernanceToolSchemaField[] = [],
-  parts?: MCPDefinitionFingerprintParts,
+  references: SchemaReferenceDigests = {},
 ): MCPDefinitionFingerprintParts | undefined {
-  if (!fields.length || !definition) return parts;
-  const result = { ...parts };
+  if (!fields.length || !definition) return undefined;
+  const result: MCPDefinitionFingerprintParts = {};
   for (const field of fields) {
     const schema = definition[field];
     if (schema === undefined) continue;
-    // Compose with retained redaction digests, but never persist the omitted query values.
-    const references = parts?.[referenceDigestKey(field)];
     result[field] = hash([
       'unverified-schema-references',
-      parts?.[field] ?? canonicalDefinition(schema).fingerprint,
-      ...(references ? [references] : []),
+      canonicalDefinition(schema).fingerprint,
+      ...(references[field] ? [references[field]] : []),
     ]);
   }
   return result;
@@ -1219,10 +1201,9 @@ function readReferenceDigests(parts?: MCPDefinitionFingerprintParts): SchemaRefe
 
 function saveReferenceDigests(
   digests: SchemaReferenceDigests,
-  parts?: MCPDefinitionFingerprintParts,
 ): MCPDefinitionFingerprintParts | undefined {
-  if (!Object.keys(digests).length) return parts;
-  const result: MCPDefinitionFingerprintParts = { ...parts, version: toolPartsVersion };
+  if (!Object.keys(digests).length) return undefined;
+  const result: MCPDefinitionFingerprintParts = { version: toolPartsVersion };
   for (const field of schemaFields) {
     const digest = digests[field];
     if (digest) result[referenceDigestKey(field)] = digest;
@@ -1237,13 +1218,13 @@ function unverifiedFields(
   return schemaFields.filter((field) => references[field] != null || previous.includes(field));
 }
 
-/** Normalize legacy schemas without discarding the current digest of a re-masked field. */
+/** Normalize saved projections and derive fingerprints from the visible definitions. */
 export function safeMCPDefinitionSnapshot(
   snapshot: MCPGovernanceDefinitions,
   toolParts?: Record<string, MCPDefinitionFingerprintParts>,
 ): MCPGovernanceDefinitions {
   return {
-    connection: snapshot.connection,
+    connection: { ...snapshot.connection, ...canonicalDefinition(snapshot.connection.definition) },
     tools: snapshot.tools.map((tool) => {
       const projection = schemaProjection();
       const definition = normalizeToolDefinition(
@@ -1256,7 +1237,6 @@ export function safeMCPDefinitionSnapshot(
         ...unverifiedReferenceDigests(definition, projection),
       };
       const fields = unverifiedFields(references, tool.unverifiedSchemaFields);
-      const parts = canonical(definition) === canonical(tool.definition) ? storedParts : undefined;
       return {
         ...tool,
         ...(fields.length && {
@@ -1265,7 +1245,7 @@ export function safeMCPDefinitionSnapshot(
         }),
         ...canonicalDefinition(
           definition,
-          withSchemaReferenceStatus(definition, fields, saveReferenceDigests(references, parts)),
+          withSchemaReferenceStatus(definition, fields, references),
         ),
       };
     }),
@@ -1298,17 +1278,10 @@ export function liveOAuthToolDefinitions(
       canonical(readReferenceDigests(savedParts?.[id])) === canonical(tool.unverifiedReferences);
     return {
       id,
-      definition,
-      fingerprint: matchesSaved
-        ? prior.fingerprint
-        : canonicalDefinition(
-            definition,
-            withSchemaReferenceStatus(
-              definition,
-              fields,
-              saveReferenceDigests(tool.unverifiedReferences),
-            ),
-          ).fingerprint,
+      ...canonicalDefinition(
+        definition,
+        withSchemaReferenceStatus(definition, fields, tool.unverifiedReferences),
+      ),
       changedFields: matchesSaved ? prior.changedFields : [],
       available: true,
       ...(fields.length && {
@@ -1331,36 +1304,13 @@ function fieldFingerprint(value: unknown, field: string, parts?: MCPDefinitionFi
 }
 
 const toolPartsVersion = 'tool-redaction-v1';
-const connectionPartsVersion = 'connection-redaction-v2';
 
 export function currentMCPToolFingerprintParts(
   parts?: MCPDefinitionFingerprintParts,
 ): MCPDefinitionFingerprintParts | undefined {
-  return parts?.version === toolPartsVersion ? parts : undefined;
-}
-
-/** Retain only the current field digests that differ from the redacted representation. */
-function retainRedactionFingerprintParts<T extends object>(
-  projected: T,
-  previous: T | undefined,
-  previousParts: MCPDefinitionFingerprintParts | undefined,
-  unchanged: ReadonlySet<keyof T>,
-  version: string,
-): MCPDefinitionFingerprintParts | undefined {
-  if (!previous) return undefined;
-  const parts: MCPDefinitionFingerprintParts = {};
-  for (const field of Object.keys(projected) as (keyof T & string)[]) {
-    if (projected[field] === undefined || previous[field] === undefined) continue;
-    const sameProjection = canonical(projected[field]) === canonical(previous[field]);
-    let prior = previousParts?.[field];
-    if (!sameProjection) {
-      if (!unchanged.has(field)) continue;
-      prior ??= fingerprintDefinition(previous[field]);
-      if (prior === fingerprintDefinition(projected[field])) continue;
-    }
-    if (prior) parts[field] = prior;
-  }
-  return Object.keys(parts).length ? { ...parts, version } : undefined;
+  return parts?.version === toolPartsVersion
+    ? saveReferenceDigests(readReferenceDigests(parts))
+    : undefined;
 }
 
 function current<T extends object>(
@@ -1400,11 +1350,9 @@ export function reconcileMCPDefinitions(
   previous?: MCPGovernanceDefinitions,
   observation?: {
     previousTags?: MCPDefinitionComparisonTags;
-    previousConnectionParts?: MCPDefinitionFingerprintParts;
     previousToolParts?: Record<string, MCPDefinitionFingerprintParts>;
     canUpdateTool?: (toolId: string) => boolean;
     authoritativeInventory?: boolean;
-    unchangedConnectionFields?: ReadonlySet<keyof MCPGovernanceConnectionDefinition>;
     instructions?: MCPDefinitionObservation['instructions'];
     config?: MCPOptions;
   },
@@ -1412,7 +1360,6 @@ export function reconcileMCPDefinitions(
   definitions: MCPGovernanceDefinitions;
   changes: MCPDefinitionChange[];
   comparisonTags?: MCPDefinitionComparisonTags;
-  connectionParts?: MCPDefinitionFingerprintParts;
   toolParts?: Record<string, MCPDefinitionFingerprintParts>;
 } {
   const changes: MCPDefinitionChange[] = [];
@@ -1420,7 +1367,6 @@ export function reconcileMCPDefinitions(
     ...observation?.previousTags,
     tools: { ...observation?.previousTags?.tools },
   };
-  const unchangedConnectionFields = new Set(observation?.unchangedConnectionFields);
   if (observation?.instructions) {
     const stable = stabilizeObservation(
       id,
@@ -1429,9 +1375,6 @@ export function reconcileMCPDefinitions(
       { serverInstructions: comparisonTags.serverInstructions },
     );
     definition = { ...definition, ...stable.definition };
-    if (stable.unchangedFields.includes('serverInstructions')) {
-      unchangedConnectionFields.add('serverInstructions');
-    }
     if (stable.tags.serverInstructions) {
       comparisonTags.serverInstructions = stable.tags.serverInstructions;
     } else {
@@ -1440,26 +1383,7 @@ export function reconcileMCPDefinitions(
   } else if (definition.serverInstructions === undefined || (discovered != null && observation)) {
     delete comparisonTags.serverInstructions;
   }
-  if (definition.serverInstructions === previous?.connection.definition.serverInstructions) {
-    unchangedConnectionFields.add('serverInstructions');
-  }
-  const previousConnectionParts =
-    observation?.previousConnectionParts?.version === connectionPartsVersion
-      ? observation.previousConnectionParts
-      : undefined;
-  // Public digests are independent of CREDS_KEY. Only retain an existing public
-  // digest when the same field was re-masked, never hash the newly hidden value.
-  const connectionParts = retainRedactionFingerprintParts(
-    definition,
-    previous?.connection.definition,
-    previousConnectionParts,
-    unchangedConnectionFields,
-    connectionPartsVersion,
-  );
-  const connection = current(id, definition, previous?.connection, changes, false, true, {
-    parts: connectionParts,
-    previousParts: previousConnectionParts,
-  });
+  const connection = current(id, definition, previous?.connection, changes);
   const tools = new Map(previous?.tools.map((tool) => [tool.id, tool]));
   const config = observation?.config;
   const redact = redactStrings([config?.apiKey?.key, config?.oauth?.client_secret]);
@@ -1468,30 +1392,20 @@ export function reconcileMCPDefinitions(
     toolId: string,
     projected: MCPGovernanceToolDefinition,
     prior: MCPGovernanceDefinitions['tools'][number] | undefined,
-    unchanged: readonly (keyof MCPGovernanceToolDefinition)[],
     available: boolean,
     references: SchemaReferenceDigests,
     legacyFields?: MCPGovernanceToolSchemaField[],
     legacyWarning?: true,
   ) => {
     const previousParts = observation?.previousToolParts?.[toolId];
-    const parts = saveReferenceDigests(
-      references,
-      retainRedactionFingerprintParts(
-        projected,
-        prior?.definition,
-        previousParts,
-        new Set(unchanged),
-        toolPartsVersion,
-      ),
-    );
+    const parts = saveReferenceDigests(references);
     if (parts) toolParts[toolId] = parts;
     const fields = unverifiedFields(references, legacyFields);
-    const statusParts = withSchemaReferenceStatus(projected, fields, parts);
+    const statusParts = withSchemaReferenceStatus(projected, fields, references);
     const previousStatusParts = withSchemaReferenceStatus(
       prior?.definition,
       prior?.unverifiedSchemaFields,
-      previousParts,
+      readReferenceDigests(previousParts),
     );
     const {
       hasUnverifiedSchemaReferences: _previousStatus,
@@ -1532,14 +1446,7 @@ export function reconcileMCPDefinitions(
       prior?.definition as MCPObservedTool['definition'] | undefined,
       comparisonTags.tools[toolId],
     );
-    reconcileTool(
-      toolId,
-      stable.definition,
-      prior,
-      stable.unchangedFields,
-      true,
-      observed.unverifiedReferences,
-    );
+    reconcileTool(toolId, stable.definition, prior, true, observed.unverifiedReferences);
     if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
   for (const [toolId, tool] of tools) {
@@ -1550,17 +1457,10 @@ export function reconcileMCPDefinitions(
       redact,
       projection,
     );
-    const normalized = normalizeToolDefinition(tool.definition as MCPObservedTool['definition']);
-    // A newly masked field in an unobserved tool is not evidence of a remote change.
-    const unchanged =
-      canonical(normalized) === canonical(tool.definition)
-        ? (Object.keys(projected) as (keyof MCPGovernanceToolDefinition)[])
-        : [];
     reconcileTool(
       toolId,
       projected,
       tool,
-      unchanged,
       (discovered == null || observation?.authoritativeInventory === false) && tool.available,
       {
         ...readReferenceDigests(observation?.previousToolParts?.[toolId]),
@@ -1573,7 +1473,6 @@ export function reconcileMCPDefinitions(
   return {
     definitions: { connection, tools: [...tools.values()] },
     changes,
-    ...(connectionParts && { connectionParts }),
     ...(Object.keys(toolParts).length && { toolParts }),
     ...(observation && { comparisonTags }),
   };

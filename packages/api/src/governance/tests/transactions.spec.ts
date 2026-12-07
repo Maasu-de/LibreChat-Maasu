@@ -1749,7 +1749,7 @@ it.each([
   ['route-marker', 'different-key'],
   ['different-key', 'route-marker'],
 ] as const)(
-  'keeps the endpoint masked without fingerprinting credential rotation (%s → %s)',
+  'fingerprints the endpoint again only if rotation changes the visible endpoint (%s → %s)',
   async (key, rotatedKey) => {
     const url = 'https://mcp.example/search/route-marker';
     const connectionConfig = { ...config, url, apiKey: { ...config.apiKey, key } };
@@ -1769,13 +1769,23 @@ it.each([
       .get(path + '/inspect')
       .expect(200);
     const after = (await read()).connection;
+    const newlyMasked = rotatedKey === 'route-marker';
     expect(after).toMatchObject({
-      changedFields: [],
+      changedFields: newlyMasked ? ['endpoint'] : [],
       definition: { endpoint: 'https://mcp.example/search/[redacted]' },
     });
-    expect(after.fingerprint).toBe(before.fingerprint);
+    expect(after.fingerprint === before.fingerprint).toBe(!newlyMasked);
     const changes = () => outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
-    expect(await changes()).toEqual([]);
+    const rotationEvents = newlyMasked
+      ? [
+          {
+            previous_fingerprint: before.fingerprint,
+            current_fingerprint: after.fingerprint,
+            changed_fields: ['endpoint'],
+          },
+        ]
+      : [];
+    expect((await changes()).map(({ payload }) => payload.definition_change)).toEqual(rotationEvents);
 
     await request(app)
       .patch(path)
@@ -1790,8 +1800,9 @@ it.each([
     const edited = (await read()).connection;
     expect(edited.fingerprint).not.toBe(before.fingerprint);
     expect((await changes()).map(({ payload }) => payload.definition_change)).toEqual([
+      ...rotationEvents,
       {
-        previous_fingerprint: before.fingerprint,
+        previous_fingerprint: after.fingerprint,
         current_fingerprint: edited.fingerprint,
         changed_fields: ['endpoint'],
       },
@@ -1803,7 +1814,7 @@ it.each([
   ['workspace', 'rotated-test-key', false],
   ['initial-test-key', 'workspace', true],
 ] as const)(
-  'masks the safe snapshot without auditing credential rotation (%s → %s)',
+  'fingerprints remasked snapshots only when their visible content changes (%s → %s)',
   async (key, rotatedKey, newlyMasked) => {
     const original = { ...config, apiKey: { ...config.apiKey, key } };
     const field = rotatedKey === 'workspace' ? 'workspace' : 'collection';
@@ -1848,20 +1859,20 @@ it.each([
       .expect(200);
     // Saving can re-mask already saved tools before another complete discovery.
     const saved = await read();
-    expect(saved.tools[0].fingerprint).toBe(initial.tools[0].fingerprint);
+    expect(saved.tools[0].fingerprint === initial.tools[0].fingerprint).toBe(!newlyMasked);
     await inspect();
     const rotated = await read();
     expect(rotated.connection).toMatchObject({
       definition: { serverInstructions: 'Use [redacted] records' },
-      changedFields: initial.connection.changedFields,
+      changedFields: newlyMasked ? ['serverInstructions'] : initial.connection.changedFields,
     });
-    expect(rotated.connection.fingerprint).toBe(initial.connection.fingerprint);
+    expect(rotated.connection.fingerprint === initial.connection.fingerprint).toBe(!newlyMasked);
     expect(rotated.tools[0]).toMatchObject({
       id: initial.tools[0].id,
       definition: { description: 'Look up [redacted] records' },
-      changedFields: [],
+      changedFields: newlyMasked ? ['description', 'inputSchema', 'name'] : [],
     });
-    expect(rotated.tools[0].fingerprint).toBe(initial.tools[0].fingerprint);
+    expect(rotated.tools[0].fingerprint).toBe(saved.tools[0].fingerprint);
     const stored = await schemas.runAsSystem(() =>
       models.MCPServer.findById(dbId).select('+governanceInstructionComparisonTag').lean(),
     );
@@ -1872,12 +1883,7 @@ it.each([
       .lean();
     expect(storedTool?.comparisonTags?.description).toMatch(/^[a-f0-9]{64}$/);
     expect(JSON.stringify(rotated)).not.toContain(storedTool!.comparisonTags!.description!);
-    if (newlyMasked) {
-      expect(storedTool?.fingerprintParts?.description).toMatch(/^[a-f0-9]{64}$/);
-      expect(JSON.stringify(rotated)).not.toContain(storedTool!.fingerprintParts!.description);
-    } else {
-      expect(storedTool?.fingerprintParts).toBeUndefined();
-    }
+    expect(storedTool?.fingerprintParts).toBeUndefined();
     expect(JSON.stringify(stored?.governanceConnectionDefinition)).not.toContain(
       'example-only-value',
     );
@@ -1885,7 +1891,24 @@ it.each([
     expect(JSON.stringify(storedTool)).not.toContain('example-only-');
     const definitionChanges = () =>
       outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
-    expect(await definitionChanges()).toEqual([]);
+    const rotationEvents = newlyMasked
+      ? [
+          {
+            previous_fingerprint: initial.connection.fingerprint,
+            current_fingerprint: rotated.connection.fingerprint,
+            changed_fields: ['serverInstructions'],
+          },
+          {
+            tool_id: initial.tools[0].id,
+            previous_fingerprint: initial.tools[0].fingerprint,
+            current_fingerprint: rotated.tools[0].fingerprint,
+            changed_fields: ['description', 'inputSchema', 'name'],
+          },
+        ]
+      : [];
+    expect((await definitionChanges()).map(({ payload }) => payload.definition_change)).toEqual(
+      rotationEvents,
+    );
 
     await inspect(true);
     const edited = await read();
@@ -1893,12 +1916,11 @@ it.each([
     await inspect();
     const restored = await read();
     expect(restored.tools[0].definition).toEqual(rotated.tools[0].definition);
-    if (!newlyMasked) {
-      expect(restored.tools[0].fingerprint).toBe(rotated.tools[0].fingerprint);
-    }
+    expect(restored.tools[0].fingerprint).toBe(rotated.tools[0].fingerprint);
     await inspect();
     expect(await read()).toEqual(restored);
     expect((await definitionChanges()).map(({ payload }) => payload.definition_change)).toEqual([
+      ...rotationEvents,
       {
         tool_id: initial.tools[0].id,
         changed_fields: ['inputSchema'],

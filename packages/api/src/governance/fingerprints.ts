@@ -41,7 +41,6 @@ type StoredConnection = Pick<
   | '_id'
   | 'config'
   | 'governanceConnectionDefinition'
-  | 'governanceConnectionFingerprintParts'
   | 'governanceInstructionComparisonTag'
   | 'updatedAt'
   | 'governanceInspectionSeq'
@@ -145,7 +144,6 @@ async function persist(
   appliedSeq: number,
   previousConfig: ParsedServerConfig | undefined,
   previousInstructionTag: string | undefined,
-  previousConnectionParts: StoredConnection['governanceConnectionFingerprintParts'],
   inspection?: { sequence: number; lastAppliedSeq: number; oauthContext?: string },
 ): Promise<MCPGovernanceDefinitions> {
   const connectionId = new mongoose.Types.ObjectId(id);
@@ -162,9 +160,6 @@ async function persist(
       ),
     ),
   };
-  const unchangedConnectionFields = new Set<
-    keyof MCPGovernanceDefinitions['connection']['definition']
-  >();
   const definition = connectionDefinition(config, {
     previous: previous?.connection.definition,
     previousConfig,
@@ -172,7 +167,6 @@ async function persist(
     authorizationScope: observation?.authorizationScope,
     authorizationServer: observation?.authorizationServer,
     tokenEndpoint: observation?.tokenEndpoint,
-    unchangedFields: unchangedConnectionFields,
   });
   const byId = new Map(rows.map((row) => [row._id, row]));
   const oauth = definition.authentication.mode === 'oauth';
@@ -186,7 +180,7 @@ async function persist(
       observedSeq >= (existing.observedAtSeq ?? inspection?.lastAppliedSeq ?? 0)
     );
   };
-  const { definitions, changes, comparisonTags, connectionParts, toolParts } =
+  const { definitions, changes, comparisonTags, toolParts } =
     reconcileMCPDefinitions(
       id,
       updateConnection ? definition : previousConnection!.definition,
@@ -194,12 +188,10 @@ async function persist(
       previous,
       {
         previousTags,
-        previousConnectionParts,
         previousToolParts: savedToolParts(rows),
         canUpdateTool,
         // Administrator OAuth observations can add tools, but cannot prove global removal.
         authoritativeInventory: !oauth,
-        unchangedConnectionFields,
         config,
         instructions:
           updateConnection &&
@@ -220,7 +212,6 @@ async function persist(
         }),
         ...(updateConnection && {
           governanceConnectionDefinition: definitions.connection,
-          ...(connectionParts && { governanceConnectionFingerprintParts: connectionParts }),
           ...(comparisonTags?.serverInstructions && {
             governanceInstructionComparisonTag: comparisonTags.serverInstructions,
           }),
@@ -229,7 +220,7 @@ async function persist(
       $unset: {
         ...(updateConnection &&
           !comparisonTags?.serverInstructions && { governanceInstructionComparisonTag: 1 }),
-        ...(updateConnection && !connectionParts && { governanceConnectionFingerprintParts: 1 }),
+        ...(updateConnection && { governanceConnectionFingerprintParts: 1 }),
         ...(!inspection &&
           previousConfig &&
           !sameMCPDiscoveryConfig(previousConfig, config) && {
@@ -294,7 +285,7 @@ export function createMCPDefinitionMutation(
         const previous = update
           ? await servers()
               .findOne(managedConnection(update.connectionId))
-              .select('+governanceInstructionComparisonTag +governanceConnectionFingerprintParts')
+              .select('+governanceInstructionComparisonTag')
               .session(session)
               .lean<StoredConnection>()
           : null;
@@ -327,7 +318,6 @@ export function createMCPDefinitionMutation(
           observation && update ? Math.max(update.inspectionSeq, appliedSeq) : appliedSeq,
           previous?.config,
           previous?.governanceInstructionComparisonTag,
-          previous?.governanceConnectionFingerprintParts,
         );
         return result;
       },
@@ -382,7 +372,7 @@ export async function recordMCPDefinitionInspection(
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
           .select(
-            '+governanceInstructionComparisonTag +governanceConnectionFingerprintParts +governanceOAuthInspectionSeqs',
+            '+governanceInstructionComparisonTag +governanceOAuthInspectionSeqs',
           )
           .session(session)
           .lean<StoredConnection>();
@@ -411,7 +401,6 @@ export async function recordMCPDefinitionInspection(
                 Math.max(seq, lastAppliedSeq),
                 config,
                 server.governanceInstructionComparisonTag,
-                server.governanceConnectionFingerprintParts,
                 { sequence: seq, lastAppliedSeq, oauthContext },
               )
             : await snapshot(server, session, config);

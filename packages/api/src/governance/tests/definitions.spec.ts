@@ -694,11 +694,18 @@ it.each([
   ]);
 });
 
-it('keeps the saved fingerprint and redaction digests when an older observation is skipped', () => {
+it('keeps the saved fingerprint and schema reference digests when an older observation is skipped', () => {
   jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
   const initial = apiKeyConfig('synthetic-old-key');
   const rotated = apiKeyConfig('workspace');
-  const tool = { ...lookup, description: 'Read workspace records' };
+  const tool = {
+    ...lookup,
+    description: 'Read workspace records',
+    inputSchema: {
+      ...lookup.inputSchema,
+      properties: { value: { $ref: './schema?selector=opaque' } },
+    },
+  };
   const before = reconcileMCPDefinitions(
     'connection',
     connectionDefinition(initial),
@@ -751,7 +758,6 @@ it('does not depend on the application encryption key to fingerprint a connectio
   expect(
     reconcileMCPDefinitions('connection', connection, null, first.definitions, {
       config: remote,
-      previousConnectionParts: first.connectionParts,
     }),
   ).toEqual(first);
 });
@@ -763,9 +769,7 @@ it('replaces an older key-dependent digest without auditing an unchanged definit
     ...before.definitions,
     connection: { ...before.definitions.connection, fingerprint: 'a'.repeat(64) },
   };
-  const after = reconcileMCPDefinitions('connection', connection, null, legacy, {
-    previousConnectionParts: { version: '1', endpoint: 'b'.repeat(64) },
-  });
+  const after = reconcileMCPDefinitions('connection', connection, null, legacy);
   expect(after.definitions).toEqual(before.definitions);
   expect(after.changes).toEqual([]);
 });
@@ -788,11 +792,9 @@ it('fingerprints the same current routing on fresh creation and after credential
     undefined,
     { config: initial },
   );
-  const unchangedConnectionFields = new Set<keyof typeof first.definitions.connection.definition>();
   const projected = connectionDefinition(rotated, {
     previous: first.definitions.connection.definition,
     previousConfig: initial,
-    unchangedFields: unchangedConnectionFields,
   });
   const afterRotation = reconcileMCPDefinitions(
     'connection',
@@ -802,8 +804,6 @@ it('fingerprints the same current routing on fresh creation and after credential
     {
       config: rotated,
       previousTags: first.comparisonTags,
-      previousConnectionParts: first.connectionParts,
-      unchangedConnectionFields,
     },
   );
   const fresh = reconcileMCPDefinitions(
@@ -816,13 +816,12 @@ it('fingerprints the same current routing on fresh creation and after credential
   expect(afterRotation.definitions.connection.definition).toEqual(
     fresh.definitions.connection.definition,
   );
-  expect(afterRotation.definitions.connection.fingerprint).toBe(
+  expect(afterRotation.definitions.connection.fingerprint).not.toBe(
     first.definitions.connection.fingerprint,
   );
   expect(afterRotation.definitions.connection.fingerprint).toBe(
     fresh.definitions.connection.fingerprint,
   );
-  expect(afterRotation.changes.filter(({ tool_id }) => !tool_id)).toEqual([]);
   expect(safeMCPDefinitionSnapshot(afterRotation.definitions, afterRotation.toolParts)).toEqual(
     afterRotation.definitions,
   );
@@ -830,9 +829,21 @@ it('fingerprints the same current routing on fresh creation and after credential
     fresh.definitions.tools[0].definition,
   );
   expect(afterRotation.definitions.tools[0].fingerprint).toBe(
-    first.definitions.tools[0].fingerprint,
+    fresh.definitions.tools[0].fingerprint,
   );
-  expect(afterRotation.changes).toEqual([]);
+  expect(afterRotation.changes).toEqual([
+    {
+      changed_fields: ['endpoint'],
+      previous_fingerprint: first.definitions.connection.fingerprint,
+      current_fingerprint: fresh.definitions.connection.fingerprint,
+    },
+    {
+      tool_id: fresh.definitions.tools[0].id,
+      changed_fields: ['description'],
+      previous_fingerprint: first.definitions.tools[0].fingerprint,
+      current_fingerprint: fresh.definitions.tools[0].fingerprint,
+    },
+  ]);
 });
 
 it('canonicalizes schema keys that collapse to the same redacted name', () => {
