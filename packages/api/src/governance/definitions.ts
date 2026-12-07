@@ -140,7 +140,7 @@ const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$re
 const legacySchemaUri = /^https?:\/\/json-schema\.org\/draft-(04|07)\/schema#?$/i;
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
-  /^(?:\(\?[:=!]|[.^$*+?()|]|[-:]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
+  /^(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
 const schemaVersionQueryKeys = new Set(['v', 'version', 'api-version']);
 const schemaValues = new Set([
   'format',
