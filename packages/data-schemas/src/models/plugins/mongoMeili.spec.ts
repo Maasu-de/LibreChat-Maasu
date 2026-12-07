@@ -346,60 +346,83 @@ describe('Meilisearch Mongoose plugin', () => {
     expect(indexedMessages.has(messageId)).toBe(false);
   });
 
-  test('removes a late message edit from search after its conversation is deleted', async () => {
-    const Conversation = createConversationModel(mongoose);
-    const Message = createMessageModel(mongoose);
-    const messages = createMessageMethods(mongoose);
-    const conversations = createConversationMethods(mongoose, messages);
-    const user = new mongoose.Types.ObjectId().toString();
-    const conversationId = new mongoose.Types.ObjectId().toString();
-    const messageId = new mongoose.Types.ObjectId().toString();
-    const text = 'Edited synthetic message';
-    await Conversation.create({ conversationId, user, endpoint: EModelEndpoint.openAI });
-    await Message.create({ messageId, conversationId, user, text: 'Original synthetic message' });
-
-    const indexedMessages = new Set([messageId]);
-    const { promise: writeStarted, resolve: startWrite } = Promise.withResolvers<void>();
-    const { promise: writeReleased, resolve: releaseWrite } = Promise.withResolvers<void>();
-    mockAddDocuments.mockImplementationOnce(async () => {
-      startWrite();
-      await writeReleased;
-      indexedMessages.add(messageId);
-    });
-    mockDeleteDocuments.mockImplementation(async (ids: string[]) => {
-      for (const id of ids) {
-        indexedMessages.delete(id);
+  test.each(['ordinary save', 'governed edit'])(
+    'returns a message %s during stalled indexing and removes the stale search entry',
+    async (operation) => {
+      const Conversation = createConversationModel(mongoose);
+      const Message = createMessageModel(mongoose) as mongoose.Model<IMessage> &
+        Pick<SchemaWithMeiliMethods, 'indexAfterCommit'>;
+      const isEdit = operation === 'governed edit';
+      const messages = createMessageMethods(mongoose, () => isEdit);
+      const conversations = createConversationMethods(mongoose, messages);
+      const user = new mongoose.Types.ObjectId().toString();
+      const conversationId = randomUUID();
+      const messageId = randomUUID();
+      const text = 'Synthetic message';
+      await Conversation.create({ conversationId, user, endpoint: EModelEndpoint.openAI });
+      if (isEdit) {
+        await Message.create({
+          messageId,
+          conversationId,
+          user,
+          text: 'Original synthetic message',
+        });
       }
-      return { taskUid: 1 };
-    });
 
-    const pendingEdit = messages.updateMessage(user, { messageId, text });
-    try {
-      await Promise.race([
-        writeStarted,
-        pendingEdit.then(() => {
-          throw new Error('The edit completed without submitting a search write');
-        }),
-      ]);
-      expect(await Message.findOne({ messageId })).toMatchObject({ text });
-      const result = await mongoose.connection.transaction((session) =>
-        conversations.deleteConvos(user, {}, session),
-      );
-      expect(result.deletedCount).toBe(1);
-      await result.cleanupSearch();
-      expect(indexedMessages.has(messageId)).toBe(false);
-    } finally {
-      releaseWrite();
+      const indexMessage = jest.spyOn(Message, 'indexAfterCommit');
+      const indexedMessages = new Set<string>(isEdit ? [messageId] : []);
+      const { promise: writeStarted, resolve: startWrite } = Promise.withResolvers<void>();
+      const { promise: writeReleased, resolve: releaseWrite } = Promise.withResolvers<void>();
+      mockAddDocuments.mockImplementationOnce(async () => {
+        startWrite();
+        await writeReleased;
+        indexedMessages.add(messageId);
+      });
+      mockDeleteDocuments.mockImplementation(async (ids: string[]) => {
+        for (const id of ids) {
+          indexedMessages.delete(id);
+        }
+        return { taskUid: 1 };
+      });
+
+      const pendingWrite = isEdit
+        ? messages.updateMessage(user, { messageId, text })
+        : messages.saveMessage({ userId: user }, { conversationId, messageId, text });
+      let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
-        await pendingEdit;
+        const [saved] = await Promise.race([
+          Promise.all([pendingWrite, writeStarted]),
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Message write waited for search')), 3000);
+          }),
+        ]);
+        expect(saved).toMatchObject({ messageId, text });
+        expect(await Message.findOne({ messageId })).toMatchObject({ text });
+        const result = await mongoose.connection.transaction((session) =>
+          conversations.deleteConvos(user, {}, session),
+        );
+        expect(result.deletedCount).toBe(1);
+        await result.cleanupSearch();
+        expect(indexedMessages.has(messageId)).toBe(false);
       } finally {
-        mockDeleteDocuments.mockResolvedValue({ taskUid: 1 });
+        clearTimeout(timeout);
+        releaseWrite();
+        try {
+          await pendingWrite;
+          await indexMessage.mock.results[0]?.value;
+        } finally {
+          indexMessage.mockRestore();
+          mockDeleteDocuments.mockResolvedValue({ taskUid: 1 });
+        }
       }
-    }
 
-    expect(await Message.exists({ messageId })).toBeNull();
-    expect(indexedMessages.has(messageId)).toBe(false);
-  });
+      expect(await Message.exists({ messageId })).toBeNull();
+      expect(indexedMessages.has(messageId)).toBe(false);
+      expect(
+        mockDeleteDocuments.mock.calls.filter(([ids]) => ids.includes(messageId)),
+      ).toHaveLength(2);
+    },
+  );
 
   test('saving messages with expiredAt=null indexes w/ meilisearch', async () => {
     await createMessageModel(mongoose).create({

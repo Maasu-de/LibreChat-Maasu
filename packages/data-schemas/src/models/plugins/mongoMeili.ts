@@ -883,6 +883,8 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
       return;
     }
 
-    await (this.model as SchemaWithMeiliMethods).indexAfterCommit(doc);
+    void (this.model as SchemaWithMeiliMethods).indexAfterCommit(doc).catch((error) => {
+      logger.error('[mongoMeili] Post-update search indexing failed:', error);
+    });
   });
 }
