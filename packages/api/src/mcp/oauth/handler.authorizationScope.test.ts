@@ -138,4 +138,25 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
       expect(result?.authorizationScope).toBeUndefined();
     },
   );
+
+  it('keeps the authorization server unknown when a failed metadata lookup falls back to 404', async () => {
+    const fetchMetadata = jest
+      .fn<Promise<Response>, []>()
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(fetchMetadata);
+    jest
+      .mocked(discoverOAuthProtectedResourceMetadata)
+      .mockImplementationOnce(async (_serverUrl, _options, fetchFn) => {
+        await fetchFn!('https://mcp.example/.well-known/oauth-protected-resource/mcp');
+        await fetchFn!('https://mcp.example/.well-known/oauth-protected-resource');
+        throw new Error('Protected resource metadata unavailable');
+      });
+    jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce(authorizationMetadata);
+
+    await expect(
+      MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example']),
+    ).resolves.toBeUndefined();
+    expect(fetchMetadata).toHaveBeenCalledTimes(2);
+  });
 });

@@ -226,7 +226,8 @@ export class MCPOAuthHandler {
     }
 
     let resourceDiscoveryComplete = true;
-    let resourceStatus: number | undefined;
+    let resourceRequests = 0;
+    let resourcesNotFound = 0;
     try {
       logger.debug(
         `[MCPOAuth] Attempting to discover protected resource metadata from ${sanitizeUrlForLogging(serverUrl)}`,
@@ -235,15 +236,15 @@ export class MCPOAuthHandler {
         serverUrl,
         { resourceMetadataUrl: hintUrl },
         async (url, init) => {
-          resourceStatus = undefined;
+          resourceRequests += 1;
           const response = await fetchFn(url, init);
-          resourceStatus = response.status;
+          if (response.status === 404) resourcesNotFound += 1;
           return response;
         },
       );
     } catch (error) {
       // The SDK throws for an absent document as well as for request failures.
-      resourceDiscoveryComplete = resourceStatus === 404;
+      resourceDiscoveryComplete = resourceRequests > 0 && resourcesNotFound === resourceRequests;
       logger.debug('[MCPOAuth] Resource metadata discovery failed, continuing with server URL', {
         error: sanitizeMCPErrorForLogging(error),
       });
