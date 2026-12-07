@@ -6,6 +6,7 @@ const {
   resolveUsageLabels,
   testGovernanceConnection,
   readMCPGovernanceDefinitions,
+  readMCPGovernanceSnapshot,
   preAuthTenantMiddleware,
 } = require('@librechat/api');
 const { Permissions, PermissionTypes } = require('librechat-data-provider');
@@ -23,6 +24,12 @@ router.get(
   governanceGroups.requireGovernanceGatewayService,
   preAuthTenantMiddleware,
   readMCPGovernanceDefinitions,
+);
+router.get(
+  '/mcp-definition-snapshots/:kind/:resourceId/:fingerprint',
+  governanceGroups.requireGovernanceGatewayService,
+  preAuthTenantMiddleware,
+  readMCPGovernanceSnapshot,
 );
 
 router.post('/usage-labels', governanceGroups.requireGovernanceGatewayService, async (req, res) => {

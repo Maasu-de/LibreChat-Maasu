@@ -94,6 +94,7 @@ beforeAll(async () => {
   await models.AclEntry.init();
   await schemas.createMethods(mongoose).seedDefaultRoles();
   await mongoose.connection.db!.createCollection('governance_group_audit_outbox');
+  await mongoose.connection.db!.createCollection('governance_mcp_definition_snapshots');
   const controllers = await import('../../../../../api/server/controllers/mcp');
   const { createGovernanceMCPHandlers, requireGovernanceMCPAdministrator } = await import('../mcp');
   app.get('/servers', requireGovernanceMCPAdministrator, controllers.getMCPServersList);
@@ -135,6 +136,12 @@ beforeAll(async () => {
     preAuthTenantMiddleware,
     readMCPGovernanceDefinitions,
   );
+  const { readMCPGovernanceSnapshot } = await import('../snapshots');
+  app.get(
+    '/definitions/snapshot/:kind/:resourceId/:fingerprint',
+    preAuthTenantMiddleware,
+    readMCPGovernanceSnapshot,
+  );
 
   app.post('/servers/:serverName/revoke', requireGovernanceMCPAdministrator, revoke);
 }, 120000);
@@ -156,6 +163,7 @@ beforeEach(async () => {
   await schemas.runAsSystem(async () => {
     await models.MCPServer.deleteMany({});
     await models.MCPGovernanceTool.deleteMany({});
+    await mongoose.connection.db!.collection('governance_mcp_definition_snapshots').deleteMany({});
     await models.AclEntry.deleteMany({});
     await models.User.deleteMany({});
     await models.Token.deleteMany({});
@@ -1401,6 +1409,62 @@ it('denies shared local cleanup to a regular user', async () => {
 
   expect(await schemas.runAsSystem(() => models.Token.countDocuments())).toBeGreaterThan(0);
   expect(mockDisconnectUserConnection).not.toHaveBeenCalled();
+});
+
+it('retains exact connection and tool snapshots after refresh and deletion', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const inspect = async (description: string) => {
+    mockDiscover.mockResolvedValueOnce({
+      tools: [
+        {
+          name: 'lookup',
+          description,
+          inputSchema: { type: 'object', properties: { value: {} } },
+        },
+      ],
+    });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    return body.governance as MCPGovernanceDefinitions;
+  };
+  const before = await inspect('Lookup A');
+  await request(app)
+    .patch(`/servers/${serverName}`)
+    .send({ config: { ...config, url: 'https://mcp.example/new-server' } })
+    .expect(200);
+  const after = await inspect('Lookup B');
+  expect(await inspect('Lookup B')).toEqual(after);
+  expect((await request(app).get(`/definitions/${dbId}`).expect(200)).body).toEqual(after);
+  expect(after.connection.fingerprint).not.toBe(before.connection.fingerprint);
+  expect(after.tools[0].fingerprint).not.toBe(before.tools[0].fingerprint);
+
+  const verify = async (
+    kind: 'MCP_CONNECTION' | 'MCP_TOOL',
+    entry: MCPGovernanceDefinitions['connection'] | MCPGovernanceDefinitions['tools'][number],
+  ) => {
+    const fingerprint = `sha256:${entry.fingerprint}`;
+    const path = `/definitions/snapshot/${kind}/${entry.id}/${encodeURIComponent(fingerprint)}`;
+    const { body } = await request(app).get(path).expect('Cache-Control', 'no-store').expect(200);
+    expect(body).toEqual({
+      status: 'FOUND',
+      snapshot: { kind, resource_id: entry.id, fingerprint, definition: entry.definition },
+    });
+    expect(JSON.stringify(body)).not.toContain(config.apiKey.key);
+    const tenant = '00000000-0000-0000-0000-000000000001';
+    await request(app).get(path).set('X-Tenant-Id', tenant).expect(200, {
+      status: 'MISSING',
+      reference: { tenant_id: tenant, kind, resource_id: entry.id, fingerprint },
+    });
+  };
+
+  await verify('MCP_CONNECTION', before.connection);
+  await verify('MCP_TOOL', before.tools[0]);
+  await verify('MCP_CONNECTION', after.connection);
+  await verify('MCP_TOOL', after.tools[0]);
+  await request(app).delete(`/servers/${serverName}`).expect(200);
+  await request(app).get(`/definitions/${dbId}`).expect(404);
+  await verify('MCP_CONNECTION', before.connection);
+  await verify('MCP_TOOL', before.tools[0]);
 });
 
 it('stores current definitions, reconciles complete refreshes, and audits only fingerprint changes', async () => {

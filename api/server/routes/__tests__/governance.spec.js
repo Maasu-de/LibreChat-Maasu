@@ -6,6 +6,7 @@ const mockGetGovernanceUsage = jest.fn();
 const mockTestGovernanceConnection = jest.fn();
 const mockResolveUsageLabels = jest.fn();
 const mockReadMCPGovernanceDefinitions = jest.fn();
+const mockReadMCPGovernanceSnapshot = jest.fn();
 let mockUser = { id: 'user-123', role: 'USER' };
 
 jest.mock('@librechat/api', () => ({
@@ -24,6 +25,7 @@ jest.mock('@librechat/api', () => ({
   resolveUsageLabels: (...args) => mockResolveUsageLabels(...args),
   preAuthTenantMiddleware: (_req, _res, next) => next(),
   readMCPGovernanceDefinitions: (...args) => mockReadMCPGovernanceDefinitions(...args),
+  readMCPGovernanceSnapshot: (...args) => mockReadMCPGovernanceSnapshot(...args),
 }));
 
 jest.mock('../governanceGroups', () => {
@@ -165,20 +167,25 @@ describe('GET /api/governance/health', () => {
   });
 });
 
-it.each(['/mcp-connections', '/mcp-connections/' + 'a'.repeat(24)])(
+it.each([
+  ['/mcp-connections', mockReadMCPGovernanceDefinitions],
+  ['/mcp-connections/' + 'a'.repeat(24), mockReadMCPGovernanceDefinitions],
+  [
+    '/mcp-definition-snapshots/MCP_CONNECTION/' + 'a'.repeat(24) + '/sha256:' + 'b'.repeat(64),
+    mockReadMCPGovernanceSnapshot,
+  ],
+])(
   'requires the Gateway service credential on %s',
-  async (path) => {
-    mockReadMCPGovernanceDefinitions
-      .mockClear()
-      .mockImplementation((_req, res) => res.sendStatus(200));
+  async (path, handler) => {
+    handler.mockClear().mockImplementation((_req, res) => res.sendStatus(200));
     await request(app)
       .get('/api/governance' + path)
       .expect(401);
-    expect(mockReadMCPGovernanceDefinitions).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
     await request(app)
       .get('/api/governance' + path)
       .set('Authorization', 'Bearer gateway-service-secret')
       .expect(200);
-    expect(mockReadMCPGovernanceDefinitions).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledTimes(1);
   },
 );

@@ -27,6 +27,7 @@ import {
 } from './definitions';
 import { mutateGovernanceMCP, queueGovernanceMCPAudit } from './audit';
 import { isGovernancePilotEnabled } from './mode';
+import { retainMCPDefinitionSnapshots } from './snapshots';
 
 function tools(): Model<MCPGovernanceToolRecord> {
   return mongoose.models.MCPGovernanceTool as Model<MCPGovernanceToolRecord>;
@@ -40,6 +41,7 @@ type StoredConnection = Pick<
   MCPServerDocument,
   | '_id'
   | 'config'
+  | 'tenantId'
   | 'governanceConnectionDefinition'
   | 'governanceInstructionComparisonTag'
   | 'updatedAt'
@@ -137,6 +139,7 @@ function managedConnection(id: string) {
 async function persist(
   req: ServerRequest,
   id: string,
+  tenantId: string | null,
   config: ParsedServerConfig,
   session: ClientSession,
   observation: MCPDefinitionObservation | undefined,
@@ -260,6 +263,11 @@ async function persist(
   if (changesToTools.length) {
     await tools().bulkWrite(changesToTools, { session });
   }
+  await retainMCPDefinitionSnapshots(
+    tenantId,
+    safeMCPDefinitionSnapshot(definitions, toolParts),
+    session,
+  );
   for (const change of changes) {
     if (!updateConnection && !change.tool_id) continue;
     await queueGovernanceMCPAudit(req, 'mcp.definition.changed', id, 'success', session, change);
@@ -311,6 +319,7 @@ export function createMCPDefinitionMutation(
         await persist(
           req,
           id,
+          server.tenantId ?? null,
           metadata.config,
           session,
           observation,
@@ -394,6 +403,7 @@ export async function recordMCPDefinitionInspection(
             ? await persist(
                 req,
                 String(server._id),
+                server.tenantId ?? null,
                 config,
                 session,
                 observation,
