@@ -1,12 +1,12 @@
 import { RetentionMode } from 'librechat-data-provider';
 import type { ClientSession, DeleteResult, FilterQuery, Model, PipelineStage } from 'mongoose';
 import type { TMinimalFeedback } from 'librechat-data-provider';
-import type { AppConfig, IConversation, IMessage } from '~/types';
+import type { AppConfig, IMessage } from '~/types';
 import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { createFallbackRetentionDate } from '~/utils/retention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
-import { deletedConversations } from './deletedConversation';
+import { lockLiveConversationWrites } from './deletedConversation';
 import logger from '~/config/winston';
 
 /** Simple UUID v4 regex to replace zod validation */
@@ -102,25 +102,9 @@ export function createMessageMethods(
   ) {
     const Message = mongoose.models.Message as Model<IMessage> &
       Partial<Pick<SchemaWithMeiliMethods, 'indexAfterCommit'>>;
-    const Conversation = mongoose.models.Conversation as Model<IConversation>;
     const message = await mongoose.connection.transaction(
       async (session) => {
-        // Writing the conversation serializes message saves with conversation deletion.
-        const conversation = await Conversation.findOneAndUpdate(
-          { user, conversationId },
-          { $inc: { __v: 1 } },
-          { session, timestamps: false },
-        )
-          .select({ _id: 1 })
-          .lean();
-
-        if (
-          !conversation &&
-          (await deletedConversations(mongoose).findOne(
-            { _id: { user, conversationId } },
-            { session },
-          ))
-        ) {
+        if (!(await lockLiveConversationWrites(mongoose, user, [conversationId], session))) {
           return null;
         }
 

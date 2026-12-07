@@ -12,7 +12,11 @@ import { buildRetentionVisibilityFilter, createFallbackRetentionDate } from '~/u
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { isValidObjectIdString } from '~/utils/objectId';
-import { deletedConversations } from './deletedConversation';
+import {
+  deletedConversations,
+  lockConversationWrites,
+  lockLiveConversationWrites,
+} from './deletedConversation';
 import { decrementTagCounts } from './conversationTag';
 import logger from '~/config/winston';
 
@@ -311,23 +315,14 @@ export function createConversationMethods(
       }
 
       const save = async (session?: ClientSession) => {
-        if (
-          session &&
-          (await deletedConversations(mongoose).findOne(
-            {
-              _id: {
-                $in: [
-                  { user: userId, conversationId },
-                  ...(newConversationId
-                    ? [{ user: userId, conversationId: newConversationId }]
-                    : []),
-                ],
-              },
-            },
-            { session },
-          ))
-        ) {
-          return null;
+        if (session) {
+          const ids =
+            newConversationId && newConversationId !== conversationId
+              ? [conversationId, newConversationId]
+              : [conversationId];
+          if (!(await lockLiveConversationWrites(mongoose, userId, ids, session))) {
+            return null;
+          }
         }
         const filter = { conversationId, user: userId };
         const messages = session
@@ -859,6 +854,9 @@ export function createConversationMethods(
         };
       }
 
+      if (session) {
+        await lockConversationWrites(mongoose, user, conversationIds, session);
+      }
       const deleteConvoResult = await Conversation.deleteMany(
         session
           ? { ...userFilter, _id: { $in: conversations.map((convo) => convo._id) } }

@@ -68,10 +68,14 @@ beforeAll(async () => {
     replSet: { count: 1 },
   });
   await mongoose.connect(replica.getUri());
+  await models.Conversation.init();
+  await models.Message.init();
   await models.Group.createCollection();
   await models.User.createCollection();
   await mongoose.connection.db!.createCollection('governance_group_audit_outbox');
   await mongoose.connection.db!.createCollection('governance_chat_deletion_audit_outbox');
+  await mongoose.connection.db!.createCollection('governance_deleted_conversations');
+  await mongoose.connection.db!.createCollection('governance_conversation_writes');
 }, 60000);
 afterAll(async () => {
   await mongoose.disconnect();
@@ -494,6 +498,51 @@ it.each(['single', 'bulk'])('blocks late generation saves after %s deletion', as
     });
   });
 });
+
+it.each(['single', 'bulk'])(
+  'serializes a first message with conversation creation and %s deletion',
+  async (scope) => {
+    await runAsSystem(async () => {
+      const user = actor.id;
+      const conversationId = randomUUID();
+      const ctx = { userId: user };
+      const transaction = mongoose.connection.transaction.bind(mongoose.connection);
+      let interleaved = false;
+      jest.spyOn(mongoose.connection, 'transaction').mockImplementationOnce((work, options) =>
+        transaction(async (session) => {
+          if (!interleaved) {
+            interleaved = true;
+            // Establish the message transaction's snapshot before creation and deletion commit.
+            expect(
+              await models.Conversation.exists({ user, conversationId }).session(session),
+            ).toBeNull();
+            expect(await methods.saveConvo(ctx, { conversationId, title: 'Chat' })).toMatchObject({
+              conversationId,
+            });
+            const deletion = await deleteGovernanceConversations(
+              { user: actor },
+              methods,
+              scope === 'single' ? conversationId : undefined,
+            );
+            expect(deletion.deletedCount).toBe(1);
+          }
+          return work(session);
+        }, options),
+      );
+
+      const saved = await methods.saveMessage(ctx, {
+        conversationId,
+        messageId: randomUUID(),
+        text: 'First message',
+      });
+
+      expect(saved).toBeNull();
+      expect(await models.Conversation.exists({ user, conversationId })).toBeNull();
+      expect(await models.Message.exists({ user, conversationId })).toBeNull();
+      expect(await deletionOutbox().countDocuments()).toBe(1);
+    });
+  },
+);
 
 it.each(['single', 'bulk'])(
   'saves chats and completes %s audited deletion with secondaryPreferred',
