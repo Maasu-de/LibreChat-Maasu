@@ -781,7 +781,7 @@ it('fingerprints the same current routing on fresh creation and after credential
     url: 'https://mcp.example/workspace',
   } satisfies MCPOptions;
   const rotated = {
-    ...apiKeyConfig('rotated-test-key'),
+    ...apiKeyConfig('workspace'),
     url: initial.url,
   } satisfies MCPOptions;
   const tool = { ...lookup, description: 'Find workspace records' };
@@ -815,6 +815,9 @@ it('fingerprints the same current routing on fresh creation and after credential
   );
   expect(afterRotation.definitions.connection.definition).toEqual(
     fresh.definitions.connection.definition,
+  );
+  expect(afterRotation.definitions.connection.definition.endpoint).toBe(
+    'https://mcp.example/[redacted]',
   );
   expect(afterRotation.definitions.connection.fingerprint).not.toBe(
     first.definitions.connection.fingerprint,
