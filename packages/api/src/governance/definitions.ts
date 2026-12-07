@@ -15,6 +15,7 @@ import type {
 } from 'librechat-data-provider';
 import { getForcedTokenEndpointAuthMethod } from '~/mcp/oauth/methods';
 import { isOAuthServer } from '~/mcp/utils';
+import { allowedRoutingQueryParameters } from './routing';
 
 export interface MCPDefinitionChange {
   tool_id?: string;
@@ -1147,7 +1148,11 @@ export function observeMCPDefinitions(
   const publicOAuthUrl = (value?: string): string | undefined => {
     if (!value) return;
     const url = new URL(value);
-    url.username = url.password = url.search = url.hash = '';
+    url.username = url.password = url.hash = '';
+    const allowed = allowedRoutingQueryParameters();
+    for (const name of new Set(url.searchParams.keys())) {
+      if (!allowed.has(name)) url.searchParams.delete(name);
+    }
     return redact(url.href);
   };
   const publicAuthorizationServer = publicOAuthUrl(authorizationServer);

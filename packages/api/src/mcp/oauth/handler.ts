@@ -201,7 +201,17 @@ export class MCPOAuthHandler {
      * required to reach the MCP endpoint at all) are attached to the probe — without
      * them, the probe would 401 for the wrong reason and never see the real challenge.
      */
-    const hint = await probeResourceMetadataHint(serverUrl, fetchFn);
+    let challengeProbeFailed = false;
+    const hint = await probeResourceMetadataHint(serverUrl, async (url, init) => {
+      try {
+        const response = await fetchFn(url, init);
+        challengeProbeFailed ||= response.status >= 500 || [403, 408, 429].includes(response.status);
+        return response;
+      } catch (error) {
+        challengeProbeFailed = true;
+        throw error;
+      }
+    });
     /**
      * The hint URL is attacker-controlled (it comes from the MCP server's own 401
      * challenge). Validate it through the same SSRF/allowedDomains gate used for the
@@ -249,7 +259,11 @@ export class MCPOAuthHandler {
       );
     } catch (error) {
       // The SDK throws for an absent document as well as for request failures.
-      resourceDiscoveryComplete = resourceRequests > 0 && resourcesNotFound === resourceRequests;
+      const challengeChecked =
+        hintUrl != null ||
+        (hint != null && hint.resourceMetadataUrl == null && !challengeProbeFailed);
+      resourceDiscoveryComplete =
+        challengeChecked && resourceRequests > 0 && resourcesNotFound === resourceRequests;
       logger.debug('[MCPOAuth] Resource metadata discovery failed, continuing with server URL', {
         error: sanitizeMCPErrorForLogging(error),
       });

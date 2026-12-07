@@ -1,4 +1,5 @@
 import { TokenExchangeMethodEnum } from 'librechat-data-provider';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { MCPOptions } from 'librechat-data-provider';
 import {
   connectionDefinition,
@@ -7,7 +8,28 @@ import {
   reconcileMCPDefinitions,
   safeMCPDefinitionSnapshot,
 } from '../definitions';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+
+it('fingerprints approved discovered token routing without retaining private query fields', () => {
+  const config = {
+    type: 'streamable-http',
+    url: 'https://mcp.example/mcp',
+    oauth: {},
+  } satisfies MCPOptions;
+  const observe = (tenant: string, privateValue: string) => {
+    const observation = observeMCPDefinitions([], config, undefined, [], {
+      tokenEndpoint: `https://issuer.example/token?tenant=${tenant}&client_secret=${privateValue}`,
+    });
+    return reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(config, observation),
+      null,
+    ).definitions.connection;
+  };
+  const first = observe('one', 'private-one');
+  expect(first.definition.oauth?.token_url).toBe('https://issuer.example/token?tenant=one');
+  expect(observe('one', 'private-two')).toEqual(first);
+  expect(observe('two', 'private-one').fingerprint).not.toBe(first.fingerprint);
+});
 
 it('normalizes authorization scopes and excludes OAuth credentials from the connection definition', () => {
   const config = {

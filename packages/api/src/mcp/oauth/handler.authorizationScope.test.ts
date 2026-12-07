@@ -4,6 +4,7 @@ import {
 } from '@modelcontextprotocol/sdk/client/auth.js';
 import * as hardenedFetch from './hardenedFetch';
 import { MCPOAuthHandler } from './handler';
+import { probeResourceMetadataHint } from './resourceHint';
 
 jest.mock('@modelcontextprotocol/sdk/client/auth.js', () => ({
   ...jest.requireActual('@modelcontextprotocol/sdk/client/auth.js'),
@@ -24,6 +25,11 @@ const discoverScope = async (url: string, allowedDomains?: string[]) =>
   (await MCPOAuthHandler.discoverAuthorizationDefinition(url, allowedDomains))?.authorizationScope;
 
 describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
+  const noHint = { bearerChallenge: false, headAuthChallenge: false };
+
+  beforeEach(() => jest.mocked(probeResourceMetadataHint).mockResolvedValue(noHint));
+  afterEach(() => jest.restoreAllMocks());
+
   it.each([[undefined], [[]]])(
     'treats resource scopes %j as unknown if the authorization server fallback was not discovered',
     async (scopes_supported) => {
@@ -165,4 +171,34 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     ).resolves.toBeUndefined();
     expect(fetchMetadata).toHaveBeenCalledTimes(2);
   });
+
+  it.each(['unreachable', 'unavailable'] as const)(
+    'keeps the authorization server unknown after an %s challenge probe and default 404s',
+    async (probe) => {
+      const sdk = jest.requireActual<typeof import('@modelcontextprotocol/sdk/client/auth.js')>(
+        '@modelcontextprotocol/sdk/client/auth.js',
+      );
+      jest
+        .mocked(discoverOAuthProtectedResourceMetadata)
+        .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata);
+      const fetchMetadata = jest.fn(async () => new Response(null, { status: 404 }));
+      if (probe === 'unreachable') {
+        jest.mocked(probeResourceMetadataHint).mockResolvedValueOnce(null);
+      } else {
+        fetchMetadata.mockResolvedValueOnce(new Response(null, { status: 503 }));
+        jest
+          .mocked(probeResourceMetadataHint)
+          .mockImplementationOnce(async (url, fetchFn) => {
+            await fetchFn!(url);
+            return noHint;
+          });
+      }
+      jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(fetchMetadata);
+      jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce(authorizationMetadata);
+
+      await expect(
+        MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example']),
+      ).resolves.toBeUndefined();
+    },
+  );
 });
