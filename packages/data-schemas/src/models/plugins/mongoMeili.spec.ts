@@ -1,9 +1,10 @@
 import mongoose from 'mongoose';
 import { EModelEndpoint } from 'librechat-data-provider';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoMeili, { type SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
 import { createConversationModel } from '~/models/convo';
 import { createMessageModel } from '~/models/message';
+import { createMethods } from '~/methods';
 
 interface DynamicMeiliDocument extends mongoose.Document {
   docId: string;
@@ -75,6 +76,7 @@ jest.mock('meilisearch', () => {
     MeiliSearch: jest.fn().mockImplementation(() => {
       return {
         index: mockIndex,
+        waitForTask: jest.fn().mockResolvedValue({ status: 'succeeded' }),
       };
     }),
   };
@@ -83,7 +85,7 @@ jest.mock('meilisearch', () => {
 describe('Meilisearch Mongoose plugin', () => {
   const OLD_ENV = process.env;
 
-  let mongoServer: MongoMemoryServer;
+  let mongoServer: MongoMemoryReplSet;
 
   beforeAll(async () => {
     process.env = {
@@ -91,9 +93,10 @@ describe('Meilisearch Mongoose plugin', () => {
       // Set a fake meilisearch host/key so that we activate the meilisearch plugin
       MEILI_HOST: 'foo',
       MEILI_MASTER_KEY: 'bar',
+      SEARCH: 'true',
     };
 
-    mongoServer = await MongoMemoryServer.create();
+    mongoServer = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
     const mongoUri = mongoServer.getUri();
     await mongoose.connect(mongoUri);
   });
@@ -112,6 +115,35 @@ describe('Meilisearch Mongoose plugin', () => {
     await mongoServer.stop();
 
     process.env = OLD_ENV;
+  });
+
+  test('removes conversation and message search documents only after a history deletion commits', async () => {
+    const Conversation = createConversationModel(mongoose);
+    const Message = createMessageModel(mongoose);
+    const { deleteConversationHistory } = createMethods(mongoose);
+    const user = new mongoose.Types.ObjectId().toHexString();
+    const conversationId = 'legacy|chat';
+    const messageId = 'history-message';
+    await Conversation.create({ user, conversationId, endpoint: EModelEndpoint.openAI });
+    await Message.create({ user, conversationId, messageId });
+    mockDeleteDocuments.mockResolvedValueOnce({ taskUid: 1 }).mockResolvedValueOnce({ taskUid: 2 });
+
+    await expect(
+      deleteConversationHistory(user, conversationId, async () => {
+        throw new Error('outbox unavailable');
+      }),
+    ).rejects.toThrow('outbox unavailable');
+    expect(mockDeleteDocument).not.toHaveBeenCalled();
+    expect(mockDeleteDocuments).not.toHaveBeenCalled();
+    expect(await Conversation.exists({ user, conversationId })).not.toBeNull();
+
+    await deleteConversationHistory(user, conversationId, async () => {
+      expect(mockDeleteDocuments).not.toHaveBeenCalled();
+    });
+    expect(await Conversation.exists({ user, conversationId })).toBeNull();
+    expect(await Message.exists({ user, messageId })).toBeNull();
+    expect(mockDeleteDocuments).toHaveBeenCalledWith(['legacy--chat']);
+    expect(mockDeleteDocuments).toHaveBeenCalledWith([messageId]);
   });
 
   test('saving conversation indexes w/ meilisearch', async () => {

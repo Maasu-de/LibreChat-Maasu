@@ -12,6 +12,7 @@ import type {
   Model,
 } from 'mongoose';
 import type { IConversation, IMessage } from '~/types';
+import { isHistorySession } from '~/methods/history';
 import logger from '~/config/meiliLogger';
 import { buildRetentionVisibilityFilter, legacyPermanentExpirationFilter } from '~/utils/retention';
 
@@ -52,6 +53,11 @@ interface _DocumentWithMeiliIndex extends Document {
 
 export type DocumentWithMeiliIndex = _DocumentWithMeiliIndex & IConversation & Partial<IMessage>;
 
+export interface HistorySearchMethods {
+  indexHistoryDocument(doc: DocumentWithMeiliIndex): Promise<void>;
+  deleteHistorySearchDocuments(ids: string[]): Promise<void>;
+}
+
 export interface SchemaWithMeiliMethods extends Model<DocumentWithMeiliIndex> {
   syncWithMeili(): Promise<void>;
   getSyncProgress(): Promise<SyncProgress>;
@@ -72,18 +78,6 @@ export interface SchemaWithMeiliMethods extends Model<DocumentWithMeiliIndex> {
     populate?: boolean,
   ): Promise<SearchResponse<MeiliIndexable, Record<string, unknown>>>;
 }
-
-// Environment flags
-/**
- * Flag to indicate if search is enabled based on environment variables.
- */
-const searchEnabled = process.env.SEARCH != null && process.env.SEARCH.toLowerCase() === 'true';
-
-/**
- * Flag to indicate if MeiliSearch is enabled based on required environment variables.
- */
-const meiliEnabled =
-  process.env.MEILI_HOST != null && process.env.MEILI_MASTER_KEY != null && searchEnabled;
 
 /**
  * Get sync configuration from environment variables
@@ -634,6 +628,10 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
   });
 
   const { host, apiKey, indexName, primaryKey } = options;
+  const meiliEnabled =
+    process.env.MEILI_HOST != null &&
+    process.env.MEILI_MASTER_KEY != null &&
+    process.env.SEARCH?.toLowerCase() === 'true';
   const syncOptions = {
     batchSize: options.syncBatchSize || getSyncConfig().batchSize,
     delayMs: options.syncDelayMs || getSyncConfig().delayMs,
@@ -738,7 +736,7 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
 
   // Pre-deleteMany hook: remove corresponding documents from MeiliSearch when multiple documents are deleted.
   schema.pre('deleteMany', async function (next) {
-    if (!meiliEnabled) {
+    if (!meiliEnabled || isHistorySession(this.getOptions().session)) {
       return next();
     }
 
@@ -791,15 +789,8 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
     }
   });
 
-  // Post-findOneAndUpdate hook
-  schema.post('findOneAndUpdate', async function (doc: DocumentWithMeiliIndex, next) {
-    if (!meiliEnabled) {
-      return next();
-    }
-
-    if (doc.unfinished) {
-      return next();
-    }
+  async function indexHistoryDocument(doc: DocumentWithMeiliIndex): Promise<void> {
+    if (doc.unfinished) return;
 
     let meiliDoc: Record<string, unknown> | undefined;
     if (doc.messages) {
@@ -815,9 +806,35 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
     }
 
     if (meiliDoc && meiliDoc.title === doc.title) {
-      return next();
+      return;
     }
 
-    doc.postSaveHook?.(next);
+    if (doc.postSaveHook) {
+      await new Promise<void>((resolve, reject) =>
+        doc.postSaveHook!((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  }
+
+  if (meiliEnabled) {
+    const historySearch: HistorySearchMethods = {
+      indexHistoryDocument,
+      async deleteHistorySearchDocuments(ids) {
+        const { batchSize, delayMs } = syncOptions;
+        const indexIds =
+          primaryKey === 'conversationId' ? ids.map((id) => id.replace(/\|/g, '--')) : ids;
+        await processBatch(indexIds, batchSize, delayMs, async (batch) => {
+          const enqueued = await index.deleteDocuments(batch);
+          const task = await client.waitForTask(enqueued.taskUid, { timeOutMs: 5000 });
+          if (task.status !== 'succeeded') throw new Error('Search index deletion failed');
+        });
+      },
+    };
+    Object.assign(schema.statics, historySearch);
+  }
+
+  schema.post('findOneAndUpdate', async function (doc: DocumentWithMeiliIndex | null) {
+    if (!meiliEnabled || !doc || isHistorySession(this.getOptions().session)) return;
+    await indexHistoryDocument(doc);
   });
 }

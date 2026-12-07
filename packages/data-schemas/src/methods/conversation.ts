@@ -1,7 +1,6 @@
 import { RetentionMode } from 'librechat-data-provider';
-import type { FilterQuery, Model, SortOrder } from 'mongoose';
-import type { DeleteResult } from 'mongoose';
-import type { AppConfig, IChatProjectDocument, IConversation } from '~/types';
+import type { ClientSession, DeleteResult, FilterQuery, Model, SortOrder } from 'mongoose';
+import type { AppConfig, IChatProjectDocument, IConversation, IMessage } from '~/types';
 import type { MessageMethods } from './message';
 import {
   refreshChatProjectStatsForUser,
@@ -12,7 +11,16 @@ import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { isValidObjectIdString } from '~/utils/objectId';
 import { decrementTagCounts } from './conversationTag';
+import {
+  getHistorySearch,
+  indexHistoryDocument,
+  markHistoryDeleted,
+  transactHistory,
+  withHistoryWrite,
+} from './history';
 import logger from '~/config/winston';
+
+type ConversationDeleteResult = DeleteResult & { messages: DeleteResult };
 
 export interface ConversationMethods {
   getConvoFiles(conversationId: string): Promise<string[]>;
@@ -61,15 +69,30 @@ export interface ConversationMethods {
     conversationId: string,
   ): Promise<Pick<IConversation, 'expiredAt'> | null>;
   getConvoTitle(user: string, conversationId: string): Promise<string | null>;
-  deleteConvos(
+  deleteConvos(user: string, filter: FilterQuery<IConversation>): Promise<ConversationDeleteResult>;
+  deleteConversationHistory(
     user: string,
-    filter: FilterQuery<IConversation>,
-  ): Promise<DeleteResult & { messages: DeleteResult }>;
+    conversationId: string | undefined,
+    recordAudit: (session: ClientSession, conversationIds: string[]) => Promise<void>,
+  ): Promise<ConversationDeleteResult>;
+}
+
+function getDeletedConversationStats(
+  conversations: Pick<IConversation, 'chatProjectId' | 'tags'>[],
+) {
+  const projectIds = new Set<string>();
+  const tagDecrements: string[] = [];
+  for (const { chatProjectId, tags } of conversations) {
+    if (chatProjectId) projectIds.add(chatProjectId);
+    if (tags?.length) tagDecrements.push(...new Set(tags));
+  }
+  return { projectIds, tagDecrements };
 }
 
 export function createConversationMethods(
   mongoose: typeof import('mongoose'),
   messageMethods?: Pick<MessageMethods, 'getMessages' | 'deleteMessages'>,
+  protectConversationHistory?: () => boolean,
 ): ConversationMethods {
   function getMessageMethods() {
     if (!messageMethods) {
@@ -294,33 +317,30 @@ export function createConversationMethods(
         updateOperation.$setOnInsert = { createdAt: createdAtOnInsert };
       }
 
-      const conversationResult = (await Conversation.findOneAndUpdate(
-        { conversationId, user: userId },
-        updateOperation,
-        {
+      const save = async (session?: ClientSession) =>
+        await Conversation.findOneAndUpdate({ conversationId, user: userId }, updateOperation, {
           new: true,
           upsert: metadata?.noUpsert !== true,
           includeResultMetadata: true,
           ...(createdAtOnInsert ? { timestamps: false } : {}),
-        },
-      )) as unknown as {
-        value:
-          | (IConversation & {
-              _id: unknown;
-              $isDefault: (path: string) => boolean;
-              toObject: () => IConversation;
-            })
-          | null;
-        lastErrorObject?: {
-          updatedExisting?: boolean;
-        };
-      };
-      const conversation = conversationResult.value;
+          session,
+        });
+      const protectHistory = protectConversationHistory?.();
+      const conversationResult = protectHistory
+        ? await withHistoryWrite(
+            mongoose,
+            userId,
+            newConversationId ? [conversationId, newConversationId] : [conversationId],
+            save,
+          )
+        : await save();
+      const conversation = conversationResult?.value;
 
       if (!conversation) {
         logger.debug('[saveConvo] Conversation not found, skipping update');
         return null;
       }
+      if (protectHistory) await indexHistoryDocument(mongoose, Conversation, userId, conversation);
 
       if (
         interfaceConfig?.retentionMode === RetentionMode.ALL &&
@@ -384,7 +404,7 @@ export function createConversationMethods(
             userId,
             conversation.chatProjectId,
             conversation,
-            conversationResult.lastErrorObject?.updatedExisting === false,
+            conversationResult?.lastErrorObject?.updatedExisting === false,
           );
         }
       }
@@ -752,26 +772,7 @@ export function createConversationMethods(
         'conversationId chatProjectId tags',
       );
       const conversationIds = conversations.map((c) => c.conversationId);
-      const projectIds = new Set(
-        conversations
-          .map((conversation) => conversation.chatProjectId)
-          .filter((projectId): projectId is string => Boolean(projectId)),
-      );
-
-      /**
-       * One entry per (conversation, tag) association: each conversation's tags are
-       * deduped so a duplicate tag entry within a single conversation only decrements
-       * the bookmark count once.
-       */
-      const tagDecrements: string[] = [];
-      for (const conversation of conversations) {
-        if (!conversation.tags?.length) {
-          continue;
-        }
-        for (const tag of new Set(conversation.tags)) {
-          tagDecrements.push(tag);
-        }
-      }
+      const { projectIds, tagDecrements } = getDeletedConversationStats(conversations);
 
       if (!conversationIds.length) {
         throw new Error('Conversation not found or already deleted.');
@@ -818,6 +819,78 @@ export function createConversationMethods(
     }
   }
 
+  async function deleteConversationHistory(
+    user: string,
+    conversationId: string | undefined,
+    recordAudit: (session: ClientSession, conversationIds: string[]) => Promise<void>,
+  ): Promise<ConversationDeleteResult> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const conversationSearch = getHistorySearch(Conversation);
+    const messageSearch = getHistorySearch(Message);
+    const { deleteMessages } = getMessageMethods();
+    const userFilter = conversationId === undefined ? { user } : { user, conversationId };
+    const committed = await transactHistory(mongoose, async (session) => {
+      const conversations = await Conversation.find(userFilter)
+        .select('conversationId chatProjectId tags')
+        .session(session)
+        .lean();
+      if (!conversations.length) return null;
+
+      const conversationIds = conversations.map((conversation) => conversation.conversationId);
+      await markHistoryDeleted(mongoose, session, user, conversationIds);
+      const messageFilter = { conversationId: { $in: conversationIds }, user };
+      const indexedMessages = messageSearch.deleteHistorySearchDocuments
+        ? await Message.find(messageFilter).select('messageId').session(session).lean()
+        : [];
+      const deleted = await Conversation.deleteMany(
+        { ...userFilter, _id: { $in: conversations.map((conversation) => conversation._id) } },
+        { session },
+      );
+      if (deleted.deletedCount !== conversationIds.length) {
+        throw new Error('Conversation deletion did not match the selected history');
+      }
+      const messages = await deleteMessages(messageFilter, session);
+      await recordAudit(session, conversationIds);
+      return {
+        conversations,
+        conversationIds,
+        messageIds: indexedMessages.map((message) => message.messageId),
+        result: { ...deleted, messages },
+      };
+    });
+    if (!committed) {
+      const empty = { acknowledged: true, deletedCount: 0 };
+      return { ...empty, messages: empty };
+    }
+
+    const { projectIds, tagDecrements } = getDeletedConversationStats(committed.conversations);
+    const cleanup = [
+      [
+        'conversation search',
+        conversationSearch.deleteHistorySearchDocuments?.(committed.conversationIds),
+      ],
+      ['message search', messageSearch.deleteHistorySearchDocuments?.(committed.messageIds)],
+      ['bookmarks', decrementTagCounts(mongoose, user, tagDecrements)],
+      [
+        'projects',
+        Promise.all(
+          [...projectIds].map((id) => refreshChatProjectStatsForUser(mongoose, user, id)),
+        ),
+      ],
+    ] as const;
+    await Promise.all(
+      cleanup.map(async ([name, task]) => {
+        try {
+          await task;
+        } catch (error) {
+          logger.error(`[Conversation deletion] Post-commit ${name} cleanup failed`, error);
+        }
+      }),
+    );
+    return committed.result;
+  }
+
   return {
     getConvoFiles,
     searchConversation,
@@ -830,5 +903,6 @@ export function createConversationMethods(
     getConvoRetention,
     getConvoTitle,
     deleteConvos,
+    deleteConversationHistory,
   };
 }

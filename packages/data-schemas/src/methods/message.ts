@@ -1,10 +1,11 @@
 import { RetentionMode } from 'librechat-data-provider';
-import type { DeleteResult, FilterQuery, Model, PipelineStage } from 'mongoose';
+import type { ClientSession, DeleteResult, FilterQuery, Model, PipelineStage } from 'mongoose';
 import type { TMinimalFeedback } from 'librechat-data-provider';
 import type { AppConfig, IMessage } from '~/types';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { createFallbackRetentionDate } from '~/utils/retention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { indexHistoryDocument, withHistoryWrite } from './history';
 import logger from '~/config/winston';
 
 /** Simple UUID v4 regex to replace zod validation */
@@ -84,10 +85,13 @@ export interface MessageMethods {
     searchOptions: Partial<IMessage>,
     hydrate?: boolean,
   ): Promise<unknown>;
-  deleteMessages(filter: FilterQuery<IMessage>): Promise<DeleteResult>;
+  deleteMessages(filter: FilterQuery<IMessage>, session?: ClientSession): Promise<DeleteResult>;
 }
 
-export function createMessageMethods(mongoose: typeof import('mongoose')): MessageMethods {
+export function createMessageMethods(
+  mongoose: typeof import('mongoose'),
+  protectConversationHistory?: () => boolean,
+): MessageMethods {
   /**
    * Saves a message in the database.
    */
@@ -156,11 +160,18 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         logger.info(`---\`saveMessage\` context: ${metadata?.context}`);
         update.tokenCount = 0;
       }
-      const message = await Message.findOneAndUpdate(
-        { messageId: params.messageId, user: userId },
-        update,
-        { upsert: true, new: true },
-      );
+      const save = async (session?: ClientSession) =>
+        await Message.findOneAndUpdate({ messageId: params.messageId, user: userId }, update, {
+          upsert: true,
+          new: true,
+          session,
+        });
+      const protectHistory = protectConversationHistory?.();
+      const message = protectHistory
+        ? await withHistoryWrite(mongoose, userId, [conversationId], save)
+        : await save();
+      if (!message) return;
+      if (protectHistory) await indexHistoryDocument(mongoose, Message, userId, message);
 
       if (
         interfaceConfig?.retentionMode === RetentionMode.ALL &&
@@ -262,10 +273,16 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         ...rest,
       };
 
-      return await Message.findOneAndUpdate({ user, messageId }, message, {
-        upsert: true,
-        new: true,
-      });
+      const save = async (session?: ClientSession) =>
+        await Message.findOneAndUpdate({ user, messageId }, message, {
+          upsert: true,
+          new: true,
+          session,
+        });
+      if (!conversationId || !protectConversationHistory?.()) return await save();
+      const saved = await withHistoryWrite(mongoose, user, [conversationId], save);
+      if (saved) await indexHistoryDocument(mongoose, Message, user, saved);
+      return saved;
     } catch (err) {
       logger.error('Error recording message:', err);
       throw err;
@@ -530,10 +547,10 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   /**
    * Deletes messages from the database.
    */
-  async function deleteMessages(filter: FilterQuery<IMessage>) {
+  async function deleteMessages(filter: FilterQuery<IMessage>, session?: ClientSession) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      return await Message.deleteMany(filter);
+      return await Message.deleteMany(filter, { session });
     } catch (err) {
       logger.error('Error deleting messages:', err);
       throw err;

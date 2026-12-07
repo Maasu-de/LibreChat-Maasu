@@ -3,6 +3,8 @@ module.exports = {
 
   api: (overrides = {}) => ({
     isEnabled: jest.fn(),
+    isGovernancePilotEnabled: jest.fn(() => false),
+    deleteGovernedConversations: jest.fn(),
     resolveImportMaxFileSize: jest.fn(() => 262144000),
     createAxiosInstance: jest.fn(() => ({
       get: jest.fn(),
