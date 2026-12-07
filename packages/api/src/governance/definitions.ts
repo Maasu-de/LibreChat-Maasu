@@ -143,7 +143,7 @@ const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$re
 const legacySchemaUri = /^https?:\/\/json-schema\.org\/draft-(04|07)\/schema#?$/i;
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
-  /^(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
+  /^(?:\^0(?:[xX]|\[xX\]|\[Xx\]))?(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
 const schemaVersionQueryKeys = new Set(['v', 'version', 'api-version']);
 const schemaValues = new Set([
   'format',
@@ -524,7 +524,11 @@ function redactSchemaLiteral(
           const child = Array.isArray(positional)
             ? (positional[index] ?? (schema.prefixItems ? schema.items : schema.additionalItems))
             : positional;
-          return references.scope(child ?? schema.unevaluatedItems, root);
+          // Any element may match contains. Classify conservatively without evaluating the schema.
+          return [
+            ...references.scope(child ?? schema.unevaluatedItems, root),
+            ...references.scope(schema.contains, root),
+          ];
         }),
         references,
         redactWriteOnly,

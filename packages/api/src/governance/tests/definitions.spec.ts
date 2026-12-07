@@ -449,6 +449,29 @@ it.each([{ format: 'password' }, { writeOnly: true }])(
   },
 );
 
+it('redacts array sample fields classified by the contains schema', () => {
+  const inputSchema = {
+    type: 'object' as const,
+    properties: {
+      values: {
+        type: 'array',
+        items: { type: 'object' },
+        contains: {
+          type: 'object',
+          properties: { value: { format: 'password' } },
+        },
+        examples: [[{ label: 'public', value: 'synthetic-private-sample' }]],
+      },
+    },
+  };
+  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  expect(tools[0].definition.inputSchema).toMatchObject({
+    properties: {
+      values: { examples: [[{ label: 'public', value: '[redacted]' }]] },
+    },
+  });
+});
+
 it.each([
   ['04', 'id', '#sample'],
   ['04', 'id', './value'],
@@ -662,6 +685,7 @@ it.each([
 
 it.each([
   ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
+  ['^0[xX][0-9a-fA-F]{32}$', '^0[xX][0-9a-fA-F]{64}$'],
   ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
   ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
