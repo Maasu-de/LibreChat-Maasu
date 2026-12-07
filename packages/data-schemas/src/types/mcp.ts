@@ -26,6 +26,7 @@ export interface MCPServerDocument
   governanceInstructionComparisonTag?: string;
   governanceInspectionSeq?: number;
   governanceAppliedInspectionSeq?: number;
+  governanceAdminObservationId?: string;
   governanceOAuthInspectionSeqs?: Record<string, number>;
   tenantId?: string;
 }

@@ -20,6 +20,7 @@ import type {
 import { observeMCPDefinitions } from './definitions';
 import {
   beginMCPDefinitionInspection,
+  createMCPAdminReviewReader,
   createMCPGovernanceDefinitionsReader,
   readMCPDefinitionSnapshot,
   recordMCPDefinitionInspection,
@@ -149,6 +150,9 @@ export function isGovernanceStoredRemoteMCP(
 
 export const readMCPGovernanceDefinitions: RequestHandler<{ connectionId?: string }> =
   createMCPGovernanceDefinitionsReader(isGovernanceStoredRemoteMCP);
+
+export const recheckMCPAdminObservation: RequestHandler =
+  createMCPAdminReviewReader(isGovernanceStoredRemoteMCP);
 
 export function preserveGovernanceMCPSecrets(
   config: ParsedServerConfig,
@@ -286,7 +290,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         sequence == null
           ? undefined
           : await recordInspection(request, config, sequence, observation, true);
-      const { governance, liveTools } = recorded ?? {};
+      const { governance, liveTools, adminObservationId } = recorded ?? {};
       const reportedTools =
         liveTools?.map(({ definition }) => definition) ??
         (success && governance
@@ -296,6 +300,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
           : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []));
       res.json({
         success,
+        ...(adminObservationId && { adminObservationId }),
         ...(result.oauthRequired && isOAuthServer(config) && { oauthRequired: true }),
         ...(governance && {
           governance: liveTools ? { ...governance, tools: liveTools } : governance,

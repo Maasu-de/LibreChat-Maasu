@@ -120,6 +120,7 @@ export interface MCPGovernanceDefinitions {
 }
 
 export interface MCPInspectionResponse {
+  adminObservationId?: string;
   success: boolean;
   oauthRequired?: boolean;
   incomplete?: boolean;

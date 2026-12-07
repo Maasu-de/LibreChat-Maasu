@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import mongoose from 'mongoose';
+import { z } from 'zod';
 import { Constants } from 'librechat-data-provider';
 import { decryptV2, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import type { MCPGovernanceDefinitions, MCPOptions } from 'librechat-data-provider';
@@ -30,6 +31,8 @@ import {
 import { mutateGovernanceMCP, queueGovernanceMCPAudit } from './audit';
 import { isGovernancePilotEnabled } from './mode';
 import { retainMCPDefinitionSnapshots } from './snapshots';
+import { adminInspections, recordAdminInspection } from './adminObservations';
+import { isGovernanceMCPOAuthAuthorized } from './oauth';
 
 function tools(): Model<MCPGovernanceToolRecord> {
   return mongoose.models.MCPGovernanceTool as Model<MCPGovernanceToolRecord>;
@@ -50,6 +53,7 @@ type StoredConnection = Pick<
   | 'updatedAt'
   | 'governanceInspectionSeq'
   | 'governanceAppliedInspectionSeq'
+  | 'governanceAdminObservationId'
   | 'governanceOAuthInspectionSeqs'
 >;
 
@@ -243,6 +247,7 @@ async function persist(
         ...(updateConnection &&
           !comparisonTags?.serverInstructions && { governanceInstructionComparisonTag: 1 }),
         ...(updateConnection && { governanceConnectionFingerprintParts: 1 }),
+        ...(!inspection && { governanceAdminObservationId: 1 }),
         ...(!inspection &&
           previousConfig &&
           !sameMCPDiscoveryConfig(previousConfig, config) && {
@@ -384,6 +389,7 @@ export async function recordMCPDefinitionInspection(
 ): Promise<{
   governance: MCPGovernanceDefinitions;
   liveTools?: MCPGovernanceDefinitions['tools'];
+  adminObservationId?: string;
 }> {
   const session = await mongoose.startSession();
   try {
@@ -392,7 +398,7 @@ export async function recordMCPDefinitionInspection(
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
           .select(
-            '+governanceInstructionComparisonTag +governanceOAuthInspectionSeqs',
+            '+governanceInstructionComparisonTag +governanceOAuthInspectionSeqs +governanceAdminObservationId',
           )
           .session(session)
           .lean<StoredConnection>();
@@ -409,8 +415,9 @@ export async function recordMCPDefinitionInspection(
         const lastComparableSeq = oauthContext
           ? (server.governanceOAuthInspectionSeqs?.[oauthContext] ?? 0)
           : lastAppliedSeq;
+        const applies = observation != null && seq > lastComparableSeq;
         const governance =
-          observation && seq > lastComparableSeq
+          applies
             ? await persist(
                 req,
                 String(server._id),
@@ -423,6 +430,41 @@ export async function recordMCPDefinitionInspection(
                 { sequence: seq, lastAppliedSeq, oauthContext },
               )
             : await snapshot(server, session, config);
+        let adminObservationId: string | undefined;
+        if (applies && seq > lastAppliedSeq) {
+          adminObservationId = await recordAdminInspection(
+            req,
+            server.tenantId ?? null,
+            config,
+            observation,
+            governance,
+            session,
+          );
+          await servers().updateOne(
+            managedConnection(String(server._id)),
+            adminObservationId
+              ? { $set: { governanceAdminObservationId: adminObservationId } }
+              : { $unset: { governanceAdminObservationId: 1 } },
+            { session, timestamps: false },
+          );
+        } else if (!observation && seq > lastAppliedSeq && server.governanceAdminObservationId) {
+          const wasInspectingAdministrator = await adminInspections().findOne(
+            {
+              _id: server.governanceAdminObservationId,
+              tenantId: server.tenantId ?? null,
+              'administrator.issuer': req.user?.openidIssuer,
+              'administrator.user_id': req.user?.openidId,
+            },
+            { session },
+          );
+          if (wasInspectingAdministrator) {
+            await servers().updateOne(
+              managedConnection(String(server._id)),
+              { $unset: { governanceAdminObservationId: 1 } },
+              { session, timestamps: false },
+            );
+          }
+        }
         await queueGovernanceMCPAudit(
           req,
           'mcp.inspected',
@@ -431,7 +473,7 @@ export async function recordMCPDefinitionInspection(
           session,
         );
         if (!includeLiveTools || !observation || config.apiKey || !isOAuthServer(config)) {
-          return { governance };
+          return { governance, adminObservationId };
         }
         const rows = await storedTools(server._id, session, true);
         const tags = Object.fromEntries(
@@ -452,7 +494,7 @@ export async function recordMCPDefinitionInspection(
             session,
           );
         }
-        return { governance, liveTools };
+        return { governance, liveTools, adminObservationId };
       },
       { writeConcern: { w: 'majority' } },
     );
@@ -485,14 +527,21 @@ export function deleteMCPDefinitionMutation(
 async function readSnapshot(
   filter: ReturnType<typeof managedScope> & { _id: string },
   isStoredRemote?: (config: MCPOptions) => boolean,
-): Promise<MCPGovernanceDefinitions | undefined> {
+): Promise<{ definitions: MCPGovernanceDefinitions; adminObservationId?: string } | undefined> {
   const session = await mongoose.startSession();
   try {
     return await session.withTransaction(
       async () => {
-        const server = await servers().findOne(filter).session(session).lean<StoredConnection>();
+        const server = await servers()
+          .findOne(filter)
+          .select('+governanceAdminObservationId')
+          .session(session)
+          .lean<StoredConnection>();
         if (server && (!isStoredRemote || isStoredRemote(server.config))) {
-          return snapshot(server, session);
+          return {
+            definitions: await snapshot(server, session),
+            adminObservationId: server.governanceAdminObservationId,
+          };
         }
       },
       { readConcern: { level: 'snapshot' }, readPreference: 'primary' },
@@ -502,10 +551,10 @@ async function readSnapshot(
   }
 }
 
-export function readMCPDefinitionSnapshot(
+export async function readMCPDefinitionSnapshot(
   connectionId: string,
 ): Promise<MCPGovernanceDefinitions | undefined> {
-  return readSnapshot(managedConnection(connectionId));
+  return (await readSnapshot(managedConnection(connectionId)))?.definitions;
 }
 
 export const createMCPGovernanceDefinitionsReader =
@@ -541,8 +590,144 @@ export const createMCPGovernanceDefinitionsReader =
         res.sendStatus(404);
         return;
       }
-      res.json(current);
+      if (current.adminObservationId) {
+        res.set('X-MCP-Admin-Observation-Id', current.adminObservationId);
+      }
+      res.json(current.definitions);
     } catch {
       res.status(503).json({ message: 'MCP governance definitions are unavailable' });
+    }
+  };
+
+const reviewReference = z.object({
+  administrator: z.object({ issuer: z.string().url().max(2048), user_id: z.string().min(1).max(512) }),
+  kind: z.enum(['MCP_CONNECTION', 'MCP_TOOL']),
+  resource_id: z.string().regex(/^(?:[a-f0-9]{24}|[a-f0-9]{64})$/),
+  fingerprint: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  observation_id: z.string().uuid(),
+});
+
+export const createMCPAdminReviewReader =
+  (isStoredRemote: (config: MCPOptions) => boolean): RequestHandler =>
+  async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isGovernancePilotEnabled()) {
+      res.sendStatus(404);
+      return;
+    }
+    const tenantHeader = req.headers['x-tenant-id'];
+    if (
+      tenantHeader !== undefined &&
+      (typeof tenantHeader !== 'string' || !isPreAuthTenantId(tenantHeader.trim()))
+    ) {
+      res.status(400).json({ message: 'Invalid X-Tenant-Id' });
+      return;
+    }
+    const parsed = reviewReference.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ message: 'Invalid MCP review reference' });
+      return;
+    }
+    const { administrator, kind, resource_id, fingerprint, observation_id } = parsed.data;
+    const tenantId = getTenantId() ?? null;
+    const resource = { tenant_id: tenantId, kind, resource_id };
+    const unavailable = (reason: 'MISSING' | 'STALE' | 'UNAVAILABLE' | 'UNVERIFIED') => ({
+      status: 'UNAVAILABLE',
+      resource,
+      reason,
+    });
+    const scope = {
+      tenantId,
+      'administrator.issuer': administrator.issuer,
+      'administrator.user_id': administrator.user_id,
+    };
+    const session = await mongoose.startSession();
+    try {
+      const result = await session.withTransaction(
+        async () => {
+          const inspections = adminInspections();
+          const displayed = await inspections.findOne({ ...scope, _id: observation_id }, { session });
+          const displayedFingerprint =
+            kind === 'MCP_CONNECTION'
+              ? displayed?.connectionId === resource_id && displayed.connectionFingerprint
+              : displayed?.toolFingerprints[resource_id];
+          if (
+            !displayed ||
+            !displayedFingerprint ||
+            `sha256:${displayedFingerprint}` !== fingerprint
+          ) {
+            return unavailable('MISSING');
+          }
+          const server = await servers()
+            .findOne({ managedByGovernance: true, tenantId, _id: displayed.connectionId })
+            .select('+governanceAdminObservationId')
+            .session(session)
+            .lean<StoredConnection>();
+          if (!server || !isStoredRemote(server.config)) return unavailable('MISSING');
+          const currentId = server.governanceAdminObservationId;
+          if (!currentId) return unavailable('STALE');
+          const current =
+            currentId === observation_id
+              ? displayed
+              : await inspections.findOne(
+                  { ...scope, connectionId: displayed.connectionId, _id: currentId },
+                  { session },
+                );
+          if (!current || server.updatedAt?.getTime() !== current.configUpdatedAt) {
+            return unavailable('STALE');
+          }
+          if (
+            current.grant &&
+            !(await isGovernanceMCPOAuthAuthorized(
+              current.libreChatUserId,
+              current.connectionId,
+              current.grant.binding,
+              current.grant.generation,
+            ))
+          ) {
+            return unavailable('STALE');
+          }
+          const definitions = await snapshot(server, session);
+          const entry =
+            kind === 'MCP_CONNECTION'
+              ? definitions.connection
+              : definitions.tools.find((tool) => tool.id === resource_id);
+          if (!entry?.available) return unavailable('UNAVAILABLE');
+          if ('hasUnverifiedSchemaReferences' in entry && entry.hasUnverifiedSchemaReferences) {
+            return unavailable('UNVERIFIED');
+          }
+          const recordedFingerprint =
+            kind === 'MCP_CONNECTION'
+              ? current.connectionFingerprint
+              : current.toolFingerprints[resource_id];
+          if (recordedFingerprint !== entry.fingerprint) return unavailable('STALE');
+          const currentFingerprint = `sha256:${entry.fingerprint}`;
+          if (currentId === observation_id && currentFingerprint === fingerprint) {
+            return { status: 'MATCHED', reference: { ...resource, observation_id, fingerprint } };
+          }
+          return {
+            status: 'CHANGED',
+            current: {
+              observation_id: currentId,
+              verified: true,
+              observation: {
+                available: true,
+                snapshot: {
+                  kind,
+                  resource_id,
+                  fingerprint: currentFingerprint,
+                  definition: entry.definition,
+                },
+              },
+            },
+          };
+        },
+        { readConcern: { level: 'snapshot' }, readPreference: 'primary' },
+      );
+      res.json(result);
+    } catch {
+      res.status(503).json({ message: 'MCP administrator observations are unavailable' });
+    } finally {
+      await session.endSession();
     }
   };

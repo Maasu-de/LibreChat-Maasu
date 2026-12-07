@@ -70,6 +70,7 @@ export interface MCPDefinitionObservation extends OAuthDiscovery {
   serverInstructions?: string;
   instructions?: ObservedDefinition<Instructions>;
   oauthGrant?: string;
+  oauthGrantGeneration?: number;
 }
 
 const REDACTED = '[redacted]';
@@ -1175,6 +1176,7 @@ export function observeMCPDefinitions(
     ...(publicAuthorizationServer && { authorizationServer: publicAuthorizationServer }),
     ...(publicTokenEndpoint && { tokenEndpoint: publicTokenEndpoint }),
     ...(grant && {
+      oauthGrantGeneration: grant.generation,
       oauthGrant: hash([
         grant.generation,
         orderedSet(grant.scope?.trim().split(/\s+/).filter(Boolean) ?? []),

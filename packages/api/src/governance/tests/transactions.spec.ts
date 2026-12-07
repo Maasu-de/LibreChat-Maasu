@@ -95,6 +95,7 @@ beforeAll(async () => {
   await schemas.createMethods(mongoose).seedDefaultRoles();
   await mongoose.connection.db!.createCollection('governance_group_audit_outbox');
   await mongoose.connection.db!.createCollection('governance_mcp_definition_snapshots');
+  await mongoose.connection.db!.createCollection('governance_mcp_admin_inspections');
   const controllers = await import('../../../../../api/server/controllers/mcp');
   const { createGovernanceMCPHandlers, requireGovernanceMCPAdministrator } = await import('../mcp');
   app.get('/servers', requireGovernanceMCPAdministrator, controllers.getMCPServersList);
@@ -142,6 +143,8 @@ beforeAll(async () => {
     preAuthTenantMiddleware,
     readMCPGovernanceSnapshot,
   );
+  const { recheckMCPAdminObservation } = await import('../mcp');
+  app.post('/definitions/review', preAuthTenantMiddleware, recheckMCPAdminObservation);
 
   app.post('/servers/:serverName/revoke', requireGovernanceMCPAdministrator, revoke);
 }, 120000);
@@ -164,6 +167,7 @@ beforeEach(async () => {
     await models.MCPServer.deleteMany({});
     await models.MCPGovernanceTool.deleteMany({});
     await mongoose.connection.db!.collection('governance_mcp_definition_snapshots').deleteMany({});
+    await mongoose.connection.db!.collection('governance_mcp_admin_inspections').deleteMany({});
     await models.AclEntry.deleteMany({});
     await models.User.deleteMany({});
     await models.Token.deleteMany({});
@@ -1465,6 +1469,102 @@ it('retains exact connection and tool snapshots after refresh and deletion', asy
   await request(app).get(`/definitions/${dbId}`).expect(404);
   await verify('MCP_CONNECTION', before.connection);
   await verify('MCP_TOOL', before.tools[0]);
+});
+
+it('rechecks the exact administrator observation and rejects unrelated or unverified evidence', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  const inspect = async (inputSchema: object = { type: 'object' }) => {
+    mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    return {
+      observation_id: body.adminObservationId,
+      tool: (body.governance as MCPGovernanceDefinitions).tools[0],
+    };
+  };
+  const original = await inspect();
+  expect(original.observation_id).toMatch(/^[a-f0-9-]{36}$/);
+  await request(app)
+    .get(`/definitions/${dbId}`)
+    .expect('X-MCP-Admin-Observation-Id', original.observation_id)
+    .expect(200);
+  const reference = {
+    kind: 'MCP_TOOL',
+    resource_id: original.tool.id,
+    fingerprint: `sha256:${original.tool.fingerprint}`,
+    observation_id: original.observation_id,
+  };
+  const administrator = { issuer: actor.openidIssuer, user_id: actor.openidId };
+  const recheck = (requested = reference, admin = administrator) =>
+    request(app).post('/definitions/review').send({ ...requested, administrator: admin });
+  const { body: matched } = await recheck().expect(200);
+  expect(matched).toEqual({
+    status: 'MATCHED',
+    reference: { tenant_id: null, ...reference },
+  });
+  expect(
+    (await recheck(reference, { ...administrator, user_id: 'another-admin' })).body.reason,
+  ).toBe('MISSING');
+  expect((await recheck().set('X-Tenant-Id', 'another-tenant')).body.reason).toBe('MISSING');
+
+  const next = await inspect();
+  expect(next.tool.fingerprint).toBe(original.tool.fingerprint);
+  expect(next.observation_id).not.toBe(original.observation_id);
+  expect((await recheck().expect(200)).body).toMatchObject({
+    status: 'CHANGED',
+    current: { observation_id: next.observation_id, verified: true },
+  });
+
+  const opaque = await inspect({
+    type: 'object',
+    properties: { result: { $ref: '/schema?selector=opaque' } },
+  });
+  const opaqueReference = {
+    ...reference,
+    observation_id: opaque.observation_id,
+    fingerprint: `sha256:${opaque.tool.fingerprint}`,
+  };
+  expect((await recheck(opaqueReference).expect(200)).body).toMatchObject({
+    status: 'UNAVAILABLE',
+    reason: 'UNVERIFIED',
+  });
+  await request(app).patch(`/servers/${serverName}`).send({ config }).expect(200);
+  expect((await recheck(opaqueReference).expect(200)).body.reason).toBe('STALE');
+});
+
+it('marks an exact administrator observation stale when its OAuth grant is revoked', async () => {
+  const connection = await createOAuthConnection();
+  await connection.grant(actor);
+  const { getGovernanceMCPOAuthGeneration } = await import('../oauth');
+  const { observeMCPDefinitions } = await import('../definitions');
+  const generation = await schemas.runAsSystem(() =>
+    getGovernanceMCPOAuthGeneration(actor.id, connection.dbId),
+  );
+  mockDiscover.mockImplementationOnce(async ({ serverConfig }) => {
+    const tools = [{ name: 'lookup', inputSchema: { type: 'object' as const } }];
+    return {
+      tools,
+      governanceObservation: observeMCPDefinitions(tools, serverConfig, undefined, [], {
+        grant: { generation, scope: 'read' },
+      }),
+    };
+  });
+  const { body } = await request(app).get(`/servers/${connection.serverName}/inspect`).expect(200);
+  const tool = (body.governance as MCPGovernanceDefinitions).tools[0];
+  const recheck = () =>
+    request(app)
+      .post('/definitions/review')
+      .send({
+        administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+        kind: 'MCP_TOOL',
+        resource_id: tool.id,
+        fingerprint: `sha256:${tool.fingerprint}`,
+        observation_id: body.adminObservationId,
+      })
+      .expect(200);
+  expect((await recheck()).body.status).toBe('MATCHED');
+  await connection.revoke(actor);
+  expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
 });
 
 it('preserves pre-upgrade tool identities until verified definitions are discovered', async () => {
