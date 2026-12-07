@@ -694,6 +694,37 @@ it.each([
   ]);
 });
 
+it('marks a schema unverified when redaction conceals a validation constraint', () => {
+  const firstObservation = (pattern: string) =>
+    observeMCPDefinitions(
+      [
+        {
+          ...lookup,
+          inputSchema: {
+            type: 'object',
+            properties: { token: { type: 'string', pattern } },
+          },
+        },
+      ],
+      remote,
+    ).tools;
+  const connection = connectionDefinition(remote);
+  const first = reconcileMCPDefinitions('connection', connection, firstObservation('^123456$'));
+  const second = reconcileMCPDefinitions(
+    'connection',
+    connection,
+    firstObservation('^654321$'),
+    first.definitions,
+  );
+  expect(first.definitions.tools[0]).toMatchObject({
+    unverifiedSchemaFields: ['inputSchema'],
+    unverifiedSchemaReasons: { inputSchema: ['redacted-constraint'] },
+    definition: { inputSchema: { properties: { token: { pattern: '[redacted]' } } } },
+  });
+  expect(second.definitions).toEqual(first.definitions);
+  expect(safeMCPDefinitionSnapshot(first.definitions, first.toolParts)).toEqual(first.definitions);
+});
+
 it('keeps the saved fingerprint and schema reference digests when an older observation is skipped', () => {
   jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
   const initial = apiKeyConfig('synthetic-old-key');

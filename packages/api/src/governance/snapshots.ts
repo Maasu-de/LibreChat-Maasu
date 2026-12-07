@@ -18,6 +18,8 @@ type Snapshot =
       resource_id: string;
       fingerprint: string;
       definition: MCPGovernanceDefinitions['tools'][number]['definition'];
+      unverified_schema_fields?: MCPGovernanceDefinitions['tools'][number]['unverifiedSchemaFields'];
+      unverified_schema_reasons?: MCPGovernanceDefinitions['tools'][number]['unverifiedSchemaReasons'];
     };
 
 function snapshots() {
@@ -49,12 +51,16 @@ export async function retainMCPDefinitionSnapshots(
       fingerprint: `sha256:${connection.fingerprint}`,
       definition: connection.definition,
     },
-    ...tools.map(({ id, fingerprint, definition }) => ({
-      kind: 'MCP_TOOL' as const,
-      resource_id: id,
-      fingerprint: `sha256:${fingerprint}`,
-      definition,
-    })),
+    ...tools.map(
+      ({ id, fingerprint, definition, unverifiedSchemaFields, unverifiedSchemaReasons }) => ({
+        kind: 'MCP_TOOL' as const,
+        resource_id: id,
+        fingerprint: `sha256:${fingerprint}`,
+        definition,
+        ...(unverifiedSchemaFields && { unverified_schema_fields: unverifiedSchemaFields }),
+        ...(unverifiedSchemaReasons && { unverified_schema_reasons: unverifiedSchemaReasons }),
+      }),
+    ),
   ];
   await snapshots().bulkWrite(
     retained.map((snapshot) => ({

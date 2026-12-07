@@ -2453,12 +2453,26 @@ it('persists and audits schema reference verification without storing the omitte
     id: before.id,
     hasUnverifiedSchemaReferences: true,
     unverifiedSchemaFields: ['outputSchema'],
+    unverifiedSchemaReasons: { outputSchema: ['redacted-reference'] },
     changedFields: ['outputSchema'],
   });
   expect(live.fingerprint).not.toBe(before.fingerprint);
   const stored = await models.MCPGovernanceTool.findById(live.id).lean();
   expect(JSON.stringify(stored)).not.toMatch(/reference-secret|signed-secret/);
   expect(saved.body.tools).toEqual([live]);
+  const fingerprint = `sha256:${live.fingerprint}`;
+  const { body: retained } = await request(app)
+    .get(`/definitions/snapshot/MCP_TOOL/${live.id}/${encodeURIComponent(fingerprint)}`)
+    .expect(200);
+  expect(retained).toMatchObject({
+    status: 'FOUND',
+    snapshot: {
+      fingerprint,
+      unverified_schema_fields: ['outputSchema'],
+      unverified_schema_reasons: { outputSchema: ['redacted-reference'] },
+    },
+  });
+  expect(JSON.stringify(retained)).not.toMatch(/reference-secret|signed-secret/);
   const changes = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
   expect(changes.map(({ payload }) => payload.definition_change)).toEqual([
     {

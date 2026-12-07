@@ -100,11 +100,18 @@ export interface MCPGovernanceDefinition<T> {
 }
 
 export type MCPGovernanceToolSchemaField = 'inputSchema' | 'outputSchema';
+export type MCPGovernanceToolSchemaReason =
+  | 'redacted-reference'
+  | 'redacted-constraint'
+  | 'legacy-inventory';
 
 export interface MCPGovernanceTool extends MCPGovernanceDefinition<MCPGovernanceToolDefinition> {
   /** Redacted URL parameters may select a different schema at the same public URL. */
   hasUnverifiedSchemaReferences?: true;
   unverifiedSchemaFields?: MCPGovernanceToolSchemaField[];
+  unverifiedSchemaReasons?: Partial<
+    Record<MCPGovernanceToolSchemaField, MCPGovernanceToolSchemaReason[]>
+  >;
 }
 
 export interface MCPGovernanceDefinitions {

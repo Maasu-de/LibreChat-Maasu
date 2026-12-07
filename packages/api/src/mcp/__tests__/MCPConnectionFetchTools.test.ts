@@ -554,7 +554,10 @@ describe('observeToolForDispatch', () => {
     );
     await expect(connection.observeToolForDispatch('lookup')).resolves.toMatchObject({
       status: 'unverified',
-      tool: { unverifiedSchemaFields: ['inputSchema'] },
+      tool: {
+        unverifiedSchemaFields: ['inputSchema'],
+        unverifiedSchemaReasons: { inputSchema: ['redacted-reference'] },
+      },
     });
   });
 });

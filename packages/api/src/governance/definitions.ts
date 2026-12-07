@@ -8,6 +8,7 @@ import type {
   MCPGovernanceConnectionDefinition,
   MCPGovernanceDefinition,
   MCPGovernanceDefinitions,
+  MCPGovernanceTool,
   MCPGovernanceToolDefinition,
   MCPGovernanceToolSchemaField,
   MCPOptions,
@@ -55,6 +56,7 @@ export interface MCPObservedTool
   > {
   idForConnection: (connectionId: string) => string;
   unverifiedReferences: SchemaReferenceDigests;
+  unverifiedConstraints: MCPGovernanceToolSchemaField[];
 }
 
 interface OAuthDiscovery {
@@ -197,11 +199,16 @@ function redactSchemaUri(
   unverified?: () => void,
 ): string {
   const withoutUserInfo = uri.replace(/^((?:[a-z][a-z\d+.-]*:)?\/\/)[^/?#]*@/i, '$1');
+  const project = (value: string) => {
+    const result = redact(value);
+    if (withoutUserInfo !== uri || result !== value) unverified?.();
+    return result;
+  };
   const fragmentStart = withoutUserInfo.indexOf('#');
   const resource = fragmentStart < 0 ? withoutUserInfo : withoutUserInfo.slice(0, fragmentStart);
   const fragment = fragmentStart < 0 ? '' : withoutUserInfo.slice(fragmentStart);
   const queryStart = resource.indexOf('?');
-  if (queryStart < 0) return redact(withoutUserInfo);
+  if (queryStart < 0) return project(withoutUserInfo);
   const parameters = resource
     .slice(queryStart + 1)
     .split('&')
@@ -216,7 +223,7 @@ function redactSchemaUri(
   });
   if (safeParameters.length !== parameters.length) unverified?.();
   const query = safeParameters.join('&');
-  return redact(resource.slice(0, queryStart) + (query ? '?' + query : '') + fragment);
+  return project(resource.slice(0, queryStart) + (query ? '?' + query : '') + fragment);
 }
 
 function isCredentialProperty(name: string): boolean {
@@ -254,12 +261,18 @@ type SchemaReferenceDigests = Partial<Record<MCPGovernanceToolSchemaField, strin
 
 interface SchemaProjection {
   opaque: WeakMap<object, Set<string>>;
+  redactedConstraints: WeakSet<object>;
   unordered: WeakSet<object>;
   hasOpaque: boolean;
 }
 
 function schemaProjection(): SchemaProjection {
-  return { opaque: new WeakMap(), unordered: new WeakSet(), hasOpaque: false };
+  return {
+    opaque: new WeakMap(),
+    redactedConstraints: new WeakSet(),
+    unordered: new WeakSet(),
+    hasOpaque: false,
+  };
 }
 
 function markOpaque(projection: SchemaProjection | undefined, object: object, marks: Set<string>) {
@@ -602,6 +615,11 @@ function schemaDefinition(
   const projection = references.projection;
   const previousMarks = projection?.opaque.get(schema);
   const marks = new Set<string>();
+  let hasRedactedConstraint = projection?.redactedConstraints.has(schema) ?? false;
+  const recordConstraint = <T>(raw: unknown, safe: T): T => {
+    if (canonical(raw) !== canonical(safe)) hasRedactedConstraint = true;
+    return safe;
+  };
   const projected = redactedObject(
     Object.entries(schema).flatMap(([key, entry]): [string, unknown][] => {
       const literal = (item: unknown) =>
@@ -613,13 +631,15 @@ function schemaDefinition(
           ? []
           : [[key, key === 'examples' && Array.isArray(entry) ? entry.map(sample) : sample(entry)]];
       }
-      if (key === 'const') return [[key, literal(entry)]];
-      if (sensitive && key === 'pattern') {
-        const pattern =
-          typeof entry === 'string' && genericCredentialPattern.test(entry)
-            ? redact(entry)
-            : REDACTED;
-        return [[key, pattern]];
+      if (key === 'const') {
+        if (sensitive) hasRedactedConstraint = true;
+        return [[key, recordConstraint(entry, literal(entry))]];
+      }
+      if (key === 'pattern') {
+        const unsafePattern =
+          sensitive && (typeof entry !== 'string' || !genericCredentialPattern.test(entry));
+        if (unsafePattern) hasRedactedConstraint = true;
+        return [[key, recordConstraint(entry, unsafePattern ? REDACTED : redactData(entry, redact))]];
       }
       if (sensitive && sensitiveSchemaText.has(key)) return [[key, REDACTED]];
       if (key === 'type') {
@@ -655,7 +675,9 @@ function schemaDefinition(
       }
       if (schemaValues.has(key)) return [[key, redactData(entry, redact)]];
       if (key === 'required' || key === 'enum') {
-        const project = key === 'enum' ? literal : (item: unknown) => redactData(item, redact);
+        if (key === 'enum' && sensitive) hasRedactedConstraint = true;
+        const project = (item: unknown) =>
+          recordConstraint(item, key === 'enum' ? literal(item) : redactData(item, redact));
         return [[key, Array.isArray(entry) ? orderedSet(entry.map(project)) : project(entry)]];
       }
       if (
@@ -669,7 +691,7 @@ function schemaDefinition(
             key,
             redactedObject(
               Object.entries(entry).map(([name, child]) => [
-                redact(name),
+                recordConstraint(name, redact(name)),
                 (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
                   ? orderedSet(child.map((item) => redactData(item, redact)))
                   : schemaDefinition(
@@ -714,6 +736,7 @@ function schemaDefinition(
     }),
   );
   markOpaque(projection, projected, marks);
+  if (hasRedactedConstraint) projection?.redactedConstraints.add(projected);
   return projected;
 }
 
@@ -1000,6 +1023,22 @@ function projectToolDefinition(
 
 const schemaFields = ['inputSchema', 'outputSchema'] as const;
 
+function unverifiedConstraintFields(
+  definition: MCPGovernanceToolDefinition,
+  projection: SchemaProjection,
+): MCPGovernanceToolSchemaField[] {
+  const hasRedactedConstraint = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.some(hasRedactedConstraint);
+    const object = asObject(value);
+    return (
+      object != null &&
+      (projection.redactedConstraints.has(object) ||
+        Object.values(object).some(hasRedactedConstraint))
+    );
+  };
+  return schemaFields.filter((field) => hasRedactedConstraint(definition[field]));
+}
+
 function unverifiedReferenceDigests(
   definition: MCPGovernanceToolDefinition,
   projection: SchemaProjection,
@@ -1127,6 +1166,7 @@ export function observeMCPDefinitions(
         idForConnection: (connectionId) => hash([connectionId, tool.name]),
         ...observed,
         unverifiedReferences: unverifiedReferenceDigests(observed.definition, projection),
+        unverifiedConstraints: unverifiedConstraintFields(observed.definition, projection),
       };
     }),
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
@@ -1169,18 +1209,21 @@ function canonicalDefinition<T>(
 
 function withSchemaReferenceStatus(
   definition: MCPGovernanceToolDefinition | undefined,
-  fields: readonly MCPGovernanceToolSchemaField[] = [],
+  status: ToolSchemaStatus = {},
   references: SchemaReferenceDigests = {},
 ): MCPDefinitionFingerprintParts | undefined {
-  if (!fields.length || !definition) return undefined;
+  if (!status.unverifiedSchemaFields?.length || !definition) return undefined;
   const result: MCPDefinitionFingerprintParts = {};
-  for (const field of fields) {
+  for (const field of status.unverifiedSchemaFields) {
     const schema = definition[field];
     if (schema === undefined) continue;
     result[field] = hash([
       'unverified-schema-references',
       canonicalDefinition(schema).fingerprint,
       ...(references[field] ? [references[field]] : []),
+      ...(status.unverifiedSchemaReasons?.[field]?.includes('redacted-constraint')
+        ? ['redacted-constraint']
+        : []),
     ]);
   }
   return result;
@@ -1211,11 +1254,52 @@ function saveReferenceDigests(
   return result;
 }
 
-function unverifiedFields(
+type ToolSchemaStatus = Pick<
+  MCPGovernanceTool,
+  'hasUnverifiedSchemaReferences' | 'unverifiedSchemaFields' | 'unverifiedSchemaReasons'
+>;
+
+function schemaVerification(
   references: SchemaReferenceDigests,
-  previous: readonly MCPGovernanceToolSchemaField[] = [],
+  constraints: readonly MCPGovernanceToolSchemaField[],
+  previous: ToolSchemaStatus = {},
+): ToolSchemaStatus {
+  const reasons: NonNullable<ToolSchemaStatus['unverifiedSchemaReasons']> = {};
+  const fields = schemaFields.filter((field) => {
+    const previousReasons = previous.unverifiedSchemaReasons?.[field] ?? [];
+    const fieldReasons: NonNullable<(typeof reasons)[typeof field]> = [];
+    if (references[field] || previousReasons.includes('redacted-reference')) {
+      fieldReasons.push('redacted-reference');
+    }
+    if (constraints.includes(field) || previousReasons.includes('redacted-constraint')) {
+      fieldReasons.push('redacted-constraint');
+    }
+    if (!fieldReasons.length && previous.unverifiedSchemaFields?.includes(field)) {
+      fieldReasons.push('legacy-inventory');
+    }
+    if (fieldReasons.length) reasons[field] = fieldReasons;
+    return fieldReasons.length > 0;
+  });
+  return {
+    ...(fields.length || previous.hasUnverifiedSchemaReferences
+      ? { hasUnverifiedSchemaReferences: true }
+      : {}),
+    ...(fields.length && { unverifiedSchemaFields: fields, unverifiedSchemaReasons: reasons }),
+  };
+}
+
+function liveConstraintFields(
+  observed: MCPObservedTool,
+  definition: MCPGovernanceToolDefinition,
+  prior?: MCPGovernanceTool,
 ): MCPGovernanceToolSchemaField[] {
-  return schemaFields.filter((field) => references[field] != null || previous.includes(field));
+  return schemaFields.filter(
+    (field) =>
+      observed.unverifiedConstraints.includes(field) ||
+      (prior?.unverifiedSchemaReasons?.[field]?.includes('redacted-constraint') === true &&
+        canonical(definition[field]) === canonical(prior.definition[field]) &&
+        canonical(definition[field]) !== canonical(observed.definition[field])),
+  );
 }
 
 /** Normalize saved projections and derive fingerprints from the visible definitions. */
@@ -1236,16 +1320,17 @@ export function safeMCPDefinitionSnapshot(
         ...readReferenceDigests(storedParts),
         ...unverifiedReferenceDigests(definition, projection),
       };
-      const fields = unverifiedFields(references, tool.unverifiedSchemaFields);
+      const status = schemaVerification(
+        references,
+        unverifiedConstraintFields(definition, projection),
+        tool,
+      );
       return {
         ...tool,
-        ...(fields.length && {
-          hasUnverifiedSchemaReferences: true,
-          unverifiedSchemaFields: fields,
-        }),
+        ...status,
         ...canonicalDefinition(
           definition,
-          withSchemaReferenceStatus(definition, fields, references),
+          withSchemaReferenceStatus(definition, status, references),
         ),
       };
     }),
@@ -1270,24 +1355,25 @@ export function liveOAuthToolDefinitions(
       prior?.definition as MCPObservedTool['definition'] | undefined,
       tags?.[id],
     );
-    const fields = unverifiedFields(tool.unverifiedReferences);
+    const status = schemaVerification(
+      tool.unverifiedReferences,
+      liveConstraintFields(tool, definition, prior),
+    );
     const matchesSaved =
       prior &&
       canonical(prior.definition) === canonical(definition) &&
-      canonical(prior.unverifiedSchemaFields ?? []) === canonical(fields) &&
+      canonical(prior.unverifiedSchemaReasons ?? {}) ===
+        canonical(status.unverifiedSchemaReasons ?? {}) &&
       canonical(readReferenceDigests(savedParts?.[id])) === canonical(tool.unverifiedReferences);
     return {
       id,
       ...canonicalDefinition(
         definition,
-        withSchemaReferenceStatus(definition, fields, tool.unverifiedReferences),
+        withSchemaReferenceStatus(definition, status, tool.unverifiedReferences),
       ),
       changedFields: matchesSaved ? prior.changedFields : [],
       available: true,
-      ...(fields.length && {
-        hasUnverifiedSchemaReferences: true,
-        unverifiedSchemaFields: fields,
-      }),
+      ...status,
     };
   });
 }
@@ -1394,22 +1480,23 @@ export function reconcileMCPDefinitions(
     prior: MCPGovernanceDefinitions['tools'][number] | undefined,
     available: boolean,
     references: SchemaReferenceDigests,
-    legacyFields?: MCPGovernanceToolSchemaField[],
-    legacyWarning?: true,
+    constraints: readonly MCPGovernanceToolSchemaField[],
+    previousStatus?: ToolSchemaStatus,
   ) => {
     const previousParts = observation?.previousToolParts?.[toolId];
     const parts = saveReferenceDigests(references);
     if (parts) toolParts[toolId] = parts;
-    const fields = unverifiedFields(references, legacyFields);
-    const statusParts = withSchemaReferenceStatus(projected, fields, references);
+    const status = schemaVerification(references, constraints, previousStatus);
+    const statusParts = withSchemaReferenceStatus(projected, status, references);
     const previousStatusParts = withSchemaReferenceStatus(
       prior?.definition,
-      prior?.unverifiedSchemaFields,
+      prior,
       readReferenceDigests(previousParts),
     );
     const {
       hasUnverifiedSchemaReferences: _previousStatus,
       unverifiedSchemaFields: _previousFields,
+      unverifiedSchemaReasons: _previousReasons,
       ...definition
     } = current(
       toolId,
@@ -1422,11 +1509,7 @@ export function reconcileMCPDefinitions(
         ? { parts: statusParts, previousParts: previousStatusParts }
         : undefined,
     ) as MCPGovernanceDefinitions['tools'][number];
-    tools.set(toolId, {
-      ...definition,
-      ...((fields.length > 0 || legacyWarning) && { hasUnverifiedSchemaReferences: true }),
-      ...(fields.length && { unverifiedSchemaFields: fields }),
-    });
+    tools.set(toolId, { ...definition, ...status });
   };
   const observedIds = new Set<string>();
   for (const observed of discovered ?? []) {
@@ -1445,7 +1528,14 @@ export function reconcileMCPDefinitions(
       comparisonTags.tools[toolId],
     );
     const available = observation?.refreshAdminAvailability !== false;
-    reconcileTool(toolId, stable.definition, prior, available, observed.unverifiedReferences);
+    reconcileTool(
+      toolId,
+      stable.definition,
+      prior,
+      available,
+      observed.unverifiedReferences,
+      liveConstraintFields(observed, stable.definition, prior),
+    );
     if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
   for (const [toolId, tool] of tools) {
@@ -1465,8 +1555,8 @@ export function reconcileMCPDefinitions(
         ...readReferenceDigests(observation?.previousToolParts?.[toolId]),
         ...unverifiedReferenceDigests(projected, projection),
       },
-      tool.unverifiedSchemaFields,
-      tool.hasUnverifiedSchemaReferences,
+      unverifiedConstraintFields(projected, projection),
+      tool,
     );
   }
   return {
