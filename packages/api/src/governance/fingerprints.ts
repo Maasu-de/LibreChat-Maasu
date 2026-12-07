@@ -171,6 +171,7 @@ async function persist(
     ...(observation && { instructions: observation.serverInstructions }),
     authorizationScope: observation?.authorizationScope,
     authorizationServer: observation?.authorizationServer,
+    tokenEndpoint: observation?.tokenEndpoint,
     unchangedFields: unchangedConnectionFields,
   });
   const byId = new Map(rows.map((row) => [row._id, row]));

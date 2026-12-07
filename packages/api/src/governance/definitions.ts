@@ -60,6 +60,7 @@ export interface MCPObservedTool
 interface OAuthDiscovery {
   authorizationScope?: string[];
   authorizationServer?: string;
+  tokenEndpoint?: string;
 }
 
 export interface MCPDefinitionObservation extends OAuthDiscovery {
@@ -837,6 +838,13 @@ export function connectionDefinition(
 ): MCPGovernanceConnectionDefinition {
   const redact = redactStrings([config.apiKey?.key, config.oauth?.client_secret]);
   const definition = connectionConfig(config, redact, observation);
+  const oauth = config.oauth;
+  const discoversTokenEndpoint =
+    definition.authentication.mode === 'oauth' &&
+    !(oauth?.authorization_url && oauth.token_url && oauth.client_id);
+  const configuredTokenUrl = definition.oauth?.token_url;
+  const observedTokenUrl = discoversTokenEndpoint ? observation?.tokenEndpoint : undefined;
+  let retainedTokenUrl: string | undefined;
   const { previous, previousConfig } = observation ?? {};
   const baseline = previous && { ...previous };
   if (previous && previousConfig && baseline) {
@@ -850,6 +858,13 @@ export function connectionDefinition(
       ...fields
     }: MCPGovernanceConnectionDefinition) => fields;
     const sameRouting = canonical(routing(raw)) === canonical(routing(prior));
+    if (discoversTokenEndpoint && sameRouting && observedTokenUrl === undefined) {
+      const previousTokenUrl = previous.oauth?.token_url;
+      if (previousTokenUrl !== undefined) {
+        retainedTokenUrl = redact(previousTokenUrl);
+        baseline.oauth = { ...baseline.oauth, token_url: retainedTokenUrl };
+      }
+    }
     if (
       sameRouting &&
       previous.authorizationServer &&
@@ -910,6 +925,14 @@ export function connectionDefinition(
         previous.authorizationScope,
         redact,
       );
+    }
+  }
+
+  const tokenUrl = observedTokenUrl ?? retainedTokenUrl ?? configuredTokenUrl;
+  if (discoversTokenEndpoint && (definition.oauth || tokenUrl)) {
+    definition.oauth = { ...definition.oauth, token_url: tokenUrl };
+    if (retainedTokenUrl === undefined && tokenUrl !== previous?.oauth?.token_url) {
+      observation?.unchangedFields?.delete('oauth');
     }
   }
 
@@ -1081,6 +1104,7 @@ export function observeMCPDefinitions(
   {
     authorizationScope,
     authorizationServer,
+    tokenEndpoint,
     grant,
   }: OAuthDiscovery & {
     grant?: { generation: number; scope?: string };
@@ -1091,12 +1115,14 @@ export function observeMCPDefinitions(
     config.oauth?.client_secret,
     ...additionalSecrets,
   ]);
-  let publicAuthorizationServer: string | undefined;
-  if (authorizationServer) {
-    const url = new URL(authorizationServer);
+  const publicOAuthUrl = (value?: string): string | undefined => {
+    if (!value) return;
+    const url = new URL(value);
     url.username = url.password = url.search = url.hash = '';
-    publicAuthorizationServer = redact(url.href);
-  }
+    return redact(url.href);
+  };
+  const publicAuthorizationServer = publicOAuthUrl(authorizationServer);
+  const publicTokenEndpoint = publicOAuthUrl(tokenEndpoint);
   const instructions =
     serverInstructions == null
       ? undefined
@@ -1122,6 +1148,7 @@ export function observeMCPDefinitions(
     instructions,
     authorizationScope: authorizationScope?.map(redact),
     ...(publicAuthorizationServer && { authorizationServer: publicAuthorizationServer }),
+    ...(publicTokenEndpoint && { tokenEndpoint: publicTokenEndpoint }),
     ...(grant && {
       oauthGrant: hash([
         grant.generation,

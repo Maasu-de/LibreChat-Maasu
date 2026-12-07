@@ -134,12 +134,15 @@ export class MCPOAuthHandler {
     };
   }
 
-  /** Observe the selected server and advertised scopes using authorization's own discovery. */
+  /** Observe the selected OAuth destinations and advertised scopes. */
   static async discoverAuthorizationDefinition(
     serverUrl: string,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
-  ): Promise<{ authorizationServer?: string; authorizationScope?: string[] } | undefined> {
+  ): Promise<
+    | { authorizationServer?: string; authorizationScope?: string[]; tokenEndpoint?: string }
+    | undefined
+  > {
     const { metadata, resourceMetadata, authServerUrl, discovered, resourceDiscoveryComplete } =
       await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses);
     const resourceScopes = resourceMetadata?.scopes_supported;
@@ -151,9 +154,11 @@ export class MCPOAuthHandler {
     // Complete resource discovery establishes the selected server, even when it selects
     // the MCP URL as a fallback and that server has no separate authorization metadata.
     const authorizationServer = resourceDiscoveryComplete ? authServerUrl.href : undefined;
+    const tokenEndpoint =
+      resourceDiscoveryComplete && discovered ? metadata.token_endpoint : undefined;
     return authorizationScope === undefined && authorizationServer === undefined
       ? undefined
-      : { authorizationScope, authorizationServer };
+      : { authorizationScope, authorizationServer, ...(tokenEndpoint && { tokenEndpoint }) };
   }
 
   /**

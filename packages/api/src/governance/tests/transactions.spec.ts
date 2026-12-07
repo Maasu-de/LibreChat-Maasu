@@ -2172,7 +2172,7 @@ it('keeps unavailable tools readable across large refreshes and deletes them wit
   expect(await models.MCPGovernanceTool.countDocuments({ connectionId: dbId })).toBe(0);
 }, 30000);
 
-it('audits discovered scope and server changes and retains them when metadata is unavailable', async () => {
+it('audits OAuth scope and destination changes and retains them when metadata is unavailable', async () => {
   const { observeMCPDefinitions } = await import('../definitions');
   const { dbId, serverName } = (
     await request(app)
@@ -2187,13 +2187,14 @@ it('audits discovered scope and server changes and retains them when metadata is
       })
       .expect(201)
   ).body;
-  const inspect = async (scope?: string[], authorizationServer?: string) => {
+  const inspect = async (scope?: string[], authorizationServer?: string, tokenEndpoint?: string) => {
     const options = { type: 'sse' as const, url: 'https://mcp.example/oauth-scope', oauth: {} };
     mockDiscover.mockResolvedValueOnce({
       tools: [],
       governanceObservation: observeMCPDefinitions([], options, undefined, [], {
         authorizationScope: scope,
         authorizationServer,
+        tokenEndpoint,
       }),
     });
     return (await request(app).get(`/servers/${serverName}/inspect`).expect(200)).body.governance
@@ -2258,6 +2259,39 @@ it('audits discovered scope and server changes and retains them when metadata is
     previous_fingerprint: cleared.fingerprint,
     current_fingerprint: moved.fingerprint,
     changed_fields: ['authorizationServer'],
+  });
+
+  const originalTokenEndpoint = await inspect(
+    [],
+    'https://id-two.example/tenant',
+    'https://id-two.example/tenant/token?credential=synthetic',
+  );
+  expect(originalTokenEndpoint.definition.oauth.token_url).toBe(
+    'https://id-two.example/tenant/token',
+  );
+  expect(await inspect()).toEqual(originalTokenEndpoint);
+  const movedTokenEndpoint = await inspect(
+    [],
+    'https://id-two.example/tenant',
+    'https://id-two.example/tenant/tokens-v2',
+  );
+  expect(movedTokenEndpoint.definition.oauth.token_url).toBe(
+    'https://id-two.example/tenant/tokens-v2',
+  );
+  expect(movedTokenEndpoint.fingerprint).not.toBe(originalTokenEndpoint.fingerprint);
+  expect(movedTokenEndpoint.changedFields).toEqual(['oauth']);
+  expect((await request(app).get(`/definitions/${dbId}`).expect(200)).body.connection).toEqual(
+    movedTokenEndpoint,
+  );
+  const tokenEndpointAudit = await outbox().findOne({
+    'payload.resource.id': dbId,
+    'payload.action': 'mcp.definition.changed',
+    'payload.definition_change.previous_fingerprint': originalTokenEndpoint.fingerprint,
+  });
+  expect(tokenEndpointAudit?.payload.definition_change).toEqual({
+    previous_fingerprint: originalTokenEndpoint.fingerprint,
+    current_fingerprint: movedTokenEndpoint.fingerprint,
+    changed_fields: ['oauth'],
   });
 });
 

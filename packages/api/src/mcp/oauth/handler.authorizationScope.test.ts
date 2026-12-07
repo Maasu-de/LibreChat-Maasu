@@ -100,7 +100,7 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     },
   );
 
-  it('observes the selected authorization server independently of the advertised scope', async () => {
+  it('observes the selected authorization server and token endpoint', async () => {
     for (const host of ['first.example', 'second.example']) {
       const issuer = `https://${host}/tenant`;
       jest.mocked(discoverOAuthProtectedResourceMetadata).mockResolvedValueOnce({
@@ -111,10 +111,15 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
       jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce({
         ...authorizationMetadata,
         issuer,
+        token_endpoint: `${issuer}/token`,
       });
       await expect(
         MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example', host]),
-      ).resolves.toEqual({ authorizationServer: issuer, authorizationScope: ['read'] });
+      ).resolves.toEqual({
+        authorizationServer: issuer,
+        authorizationScope: ['read'],
+        tokenEndpoint: `${issuer}/token`,
+      });
     }
   });
 
@@ -136,6 +141,7 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
       ]);
       expect(result?.authorizationServer).toBe(status === 404 ? serverUrl : undefined);
       expect(result?.authorizationScope).toBeUndefined();
+      expect(result?.tokenEndpoint).toBeUndefined();
     },
   );
 
