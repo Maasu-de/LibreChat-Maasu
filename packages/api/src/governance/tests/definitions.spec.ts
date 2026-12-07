@@ -449,29 +449,39 @@ it.each([{ format: 'password' }, { writeOnly: true }])(
   },
 );
 
-it.each(['#sample', './value', './value#sample'])(
-  'redacts a credential target behind a Draft-04 identifier (%s)',
-  (id) => {
-    const inputSchema = {
-      type: 'object' as const,
-      $schema: 'http://json-schema.org/draft-04/schema#',
-      id: 'https://schemas.example/tool',
-      properties: { password: { $ref: id } },
-      definitions: {
-        value: { id, type: 'string', default: 'private-default', examples: ['private-example'] },
-        publicValue: { type: 'string', default: 'public-default' },
+it.each([
+  ['04', 'id', '#sample'],
+  ['04', 'id', './value'],
+  ['04', 'id', './value#sample'],
+  ['07', '$id', '#sample'],
+])('redacts a credential target behind a Draft-%s identifier (%s, %s)', (draft, key, id) => {
+  const inputSchema = {
+    type: 'object' as const,
+    $schema: `http://json-schema.org/draft-${draft}/schema#`,
+    [key]: 'https://schemas.example/tool',
+    properties: { password: { $ref: id } },
+    definitions: {
+      value: {
+        [key]: id,
+        type: 'string',
+        default: 'private-default',
+        examples: ['private-example'],
       },
-    };
-    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
-    expect(JSON.stringify(tools[0].definition.inputSchema)).not.toMatch(
-      /private-default|private-example/,
-    );
-    expect(tools[0].definition.inputSchema).toMatchObject({
-      properties: { password: { $ref: id } },
-      definitions: { value: { id, type: 'string' }, publicValue: { default: 'public-default' } },
-    });
-  },
-);
+      publicValue: { type: 'string', default: 'public-default' },
+    },
+  };
+  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  expect(JSON.stringify(tools[0].definition.inputSchema)).not.toMatch(
+    /private-default|private-example/,
+  );
+  expect(tools[0].definition.inputSchema).toMatchObject({
+    properties: { password: { $ref: id } },
+    definitions: {
+      value: { [key]: id, type: 'string' },
+      publicValue: { default: 'public-default' },
+    },
+  });
+});
 
 it.each(['dependentSchemas', 'dependencies'])(
   'redacts sample credentials only when the %s trigger is present',

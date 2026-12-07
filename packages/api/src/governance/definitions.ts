@@ -137,7 +137,7 @@ const nestedSchemas = new Set([
 const schemaTypes = new Set(['null', 'boolean', 'object', 'array', 'number', 'string', 'integer']);
 const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
 const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
-const draft04SchemaUri = /^https?:\/\/json-schema\.org\/draft-04\/schema#?$/i;
+const legacySchemaUri = /^https?:\/\/json-schema\.org\/draft-(04|07)\/schema#?$/i;
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
   /^(?:\(\?[:=!]|[.^$*+?()|]|[-:]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
@@ -313,7 +313,7 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
   };
   const children = new Map<SchemaObject, ScopedSchema[]>();
-  const draft04 = new Set<SchemaObject>();
+  const legacyDrafts = new Map<SchemaObject, string>();
   const credentialSources: ScopedSchema[] = [];
   const sampleSources: ScopedSchema[] = [];
   const add = (index: Map<string, ScopedSchema[]>, key: string, node: ScopedSchema) => {
@@ -325,21 +325,21 @@ function schemaReferences(value: unknown): SchemaReferences {
     const schema = asObject(value);
     return schema ? [{ schema, root: roots.get(schema) ?? root }] : [];
   };
-  const indexSchema = (value: unknown, parentRoot: unknown, inheritedDraft04 = false) => {
+  const indexSchema = (value: unknown, parentRoot: unknown, inheritedDraft?: string) => {
     const schema = asObject(value);
     if (!schema) return [];
-    const legacy =
-      typeof schema.$schema === 'string' ? draft04SchemaUri.test(schema.$schema) : inheritedDraft04;
-    if (legacy) draft04.add(schema);
-    const id = legacy ? schema.id : schema.$id;
-    const localAlias = legacy && typeof id === 'string' && id.startsWith('#');
+    const draft =
+      typeof schema.$schema === 'string' ? legacySchemaUri.exec(schema.$schema)?.[1] : inheritedDraft;
+    if (draft) legacyDrafts.set(schema, draft);
+    const id = draft === '04' ? schema.id : schema.$id;
+    const localAlias = draft != null && typeof id === 'string' && id.startsWith('#');
     const root = typeof id === 'string' && !localAlias ? schema : parentRoot;
     roots.set(schema, root);
     const node = { schema, root };
     if (typeof id !== 'string') return [node];
     const identifier = resolveUri(id, bases.get(parentRoot));
     if (!identifier) return [node];
-    if (legacy && identifier.hash) add(legacyIdentifiers, identifier.href, node);
+    if (draft && identifier.hash) add(legacyIdentifiers, identifier.href, node);
     if (!localAlias) {
       identifier.hash = '';
       bases.set(root, identifier.href);
@@ -361,17 +361,18 @@ function schemaReferences(value: unknown): SchemaReferences {
       anchors.set(root, index);
     }
     if (typeof schema.$dynamicAnchor === 'string') add(dynamicAnchors, schema.$dynamicAnchor, node);
+    const draft = legacyDrafts.get(schema);
     const direct = Object.entries(schema).flatMap(([key, entry]) => {
       if (schemaMaps.has(key)) {
         return Object.entries(asObject(entry) ?? {}).flatMap(([name, child]) => {
-          const nodes = indexSchema(child, root, draft04.has(schema));
+          const nodes = indexSchema(child, root, draft);
           if (isCredentialProperty(name)) credentialSources.push(...nodes);
           return nodes;
         });
       }
       if (!nestedSchemas.has(key) && !unorderedSchemaArrays.has(key)) return [];
       const entries = Array.isArray(entry) ? entry : [entry];
-      return entries.flatMap((child) => indexSchema(child, root, draft04.has(schema)));
+      return entries.flatMap((child) => indexSchema(child, root, draft));
     });
     children.set(schema, direct);
     pending.push(...direct);
@@ -433,7 +434,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   return {
     isCredential: (schema) => credentials.has(schema),
     hidesSamples: (schema) => hiddenSamples.has(schema),
-    isDraft04: (schema) => draft04.has(schema),
+    isDraft04: (schema) => legacyDrafts.get(schema) === '04',
     scope,
     resolve,
   };
