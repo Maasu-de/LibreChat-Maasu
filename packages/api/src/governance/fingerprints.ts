@@ -117,7 +117,7 @@ async function storedTools(
     .select('+fingerprintParts')
     .sort({ position: 1 })
     .session(session);
-  if (includeTags) query.select('+comparisonTags +observedAtSeq');
+  if (includeTags) query.select('+comparisonTags');
   return query.lean<MCPGovernanceToolRecord[]>();
 }
 
@@ -199,17 +199,8 @@ async function persist(
     tokenEndpoint: observation?.tokenEndpoint,
   });
   const byId = new Map(rows.map((row) => [row._id, row]));
-  const oauth = definition.authentication.mode === 'oauth';
   const updateConnection = !inspection || inspection.sequence > inspection.lastAppliedSeq;
-  const observedSeq = inspection?.sequence ?? appliedSeq;
-  const canUpdateTool = (toolId: string) => {
-    const existing = byId.get(toolId);
-    return (
-      updateConnection ||
-      !existing ||
-      observedSeq >= (existing.observedAtSeq ?? inspection?.lastAppliedSeq ?? 0)
-    );
-  };
+  const canUpdateTool = (toolId: string) => updateConnection || !byId.has(toolId);
   const { definitions, changes, comparisonTags, toolParts } =
     reconcileMCPDefinitions(
       id,
@@ -220,8 +211,7 @@ async function persist(
         previousTags,
         previousToolParts: savedToolParts(rows),
         canUpdateTool,
-        // Administrator OAuth observations can add tools, but cannot prove global removal.
-        authoritativeInventory: !oauth,
+        refreshAdminAvailability: updateConnection,
         config,
         instructions:
           updateConnection &&
@@ -260,20 +250,15 @@ async function persist(
     },
     { session, timestamps: false },
   );
-  const observedIds = new Set(observation?.tools.map((tool) => tool.idForConnection(id)));
   const changesToTools = definitions.tools.flatMap((tool, position) => {
     const existing = byId.get(tool.id);
     const tags = comparisonTags?.tools?.[tool.id];
     const parts = toolParts?.[tool.id];
-    const observed = observedIds.has(tool.id);
-    let observedAtSeq = oauth ? existing?.observedAtSeq : undefined;
-    if (oauth && observed && canUpdateTool(tool.id)) observedAtSeq = observedSeq;
     if (
       existing &&
       isDeepStrictEqual(existing.tool, tool) &&
       isDeepStrictEqual(existing.fingerprintParts, parts) &&
-      isDeepStrictEqual(existing.comparisonTags, tags) &&
-      existing.observedAtSeq === observedAtSeq
+      isDeepStrictEqual(existing.comparisonTags, tags)
     )
       return [];
     const replacement: MCPGovernanceToolRecord = {
@@ -283,7 +268,6 @@ async function persist(
       tool,
       ...(parts && { fingerprintParts: parts }),
       ...(tags && { comparisonTags: tags }),
-      ...(observedAtSeq != null && { observedAtSeq }),
     };
     return [{ replaceOne: { filter: { _id: tool.id, connectionId }, replacement, upsert: true } }];
   });
@@ -451,16 +435,22 @@ export async function recordMCPDefinitionInspection(
         const tags = Object.fromEntries(
           rows.map(({ _id, comparisonTags }) => [_id, comparisonTags]),
         );
-        return {
-          governance,
-          liveTools: liveOAuthToolDefinitions(
-            String(server._id),
-            observation.tools,
-            governance.tools,
-            tags,
-            savedToolParts(rows),
-          ),
-        };
+        const liveTools = liveOAuthToolDefinitions(
+          String(server._id),
+          observation.tools,
+          governance.tools,
+          tags,
+          savedToolParts(rows),
+        );
+        if (seq < lastAppliedSeq) {
+          // A late inspection may still report a definition absent from the latest admin view.
+          await retainMCPDefinitionSnapshots(
+            server.tenantId ?? null,
+            { connection: governance.connection, tools: liveTools },
+            session,
+          );
+        }
+        return { governance, liveTools };
       },
       { writeConcern: { w: 'majority' } },
     );

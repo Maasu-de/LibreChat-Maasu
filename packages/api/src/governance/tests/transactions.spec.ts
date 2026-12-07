@@ -2471,7 +2471,7 @@ it('persists and audits schema reference verification without storing the omitte
   expect(JSON.stringify(changes)).not.toMatch(/reference-secret|signed-secret/);
 });
 
-it('does not treat a narrower OAuth grant as loss of shared tool availability', async () => {
+it('retains shared catalog entries when a narrower grant omits tools', async () => {
   const { observeMCPDefinitions } = await import('../definitions');
   const firstAdmin = actor;
   const secondAdmin = await schemas.runAsSystem(() =>
@@ -2521,15 +2521,15 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
     read: true,
     export: true,
   });
-  expect(await inspect(secondAdmin, ['read'])).toEqual({ read: true, export: true });
-  expect(await inspect(firstAdmin, ['read'], 2, 'read')).toEqual({ read: true, export: true });
+  expect(await inspect(secondAdmin, ['read'])).toEqual({ read: true, export: false });
+  expect(await inspect(firstAdmin, ['read'], 2, 'read')).toEqual({ read: true, export: false });
   expect(await inspect(firstAdmin, ['export'], 2, 'read export')).toEqual({
-    read: true,
+    read: false,
     export: true,
   });
-  expect(await inspect(firstAdmin, [], 2, 'read')).toEqual({ read: true, export: true });
-  expect(await inspect(firstAdmin, [], 2, 'read export')).toEqual({ read: true, export: true });
-  expect(await inspect(secondAdmin, [])).toEqual({ read: true, export: true });
+  expect(await inspect(firstAdmin, [], 2, 'read')).toEqual({ read: false, export: false });
+  expect(await inspect(firstAdmin, [], 2, 'read export')).toEqual({ read: false, export: false });
+  expect(await inspect(secondAdmin, [])).toEqual({ read: false, export: false });
 
   await request(app)
     .patch(`/servers/${serverName}`)
@@ -2541,10 +2541,10 @@ it('does not treat a narrower OAuth grant as loss of shared tool availability', 
     tools: [{ name: 'read', inputSchema: { type: 'object' } }],
   });
   await request(app).get(`/servers/${serverName}/inspect`).expect(200);
-  const authoritative = (await request(app).get(`/definitions/${dbId}`).expect(200))
+  const currentAdminView = (await request(app).get(`/definitions/${dbId}`).expect(200))
     .body as MCPGovernanceDefinitions;
   expect(
-    Object.fromEntries(authoritative.tools.map((tool) => [tool.definition.name, tool.available])),
+    Object.fromEntries(currentAdminView.tools.map((tool) => [tool.definition.name, tool.available])),
   ).toEqual({ read: true, export: false });
 });
 
@@ -2639,6 +2639,22 @@ it.each(['different owner', 'different scope', 'same context'] as const)(
         ({ definition }: MCPGovernanceDefinitions['tools'][number]) => definition,
       ),
     ).toEqual(expected);
+    const lateSharedTool = (late.governance as MCPGovernanceDefinitions).tools[0];
+    const fingerprint = `sha256:${lateSharedTool.fingerprint}`;
+    await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${lateSharedTool.id}/${encodeURIComponent(fingerprint)}`)
+      .expect(200, {
+        status: 'FOUND',
+        snapshot: {
+          kind: 'MCP_TOOL',
+          resource_id: lateSharedTool.id,
+          fingerprint,
+          definition: lateSharedTool.definition,
+        },
+      });
+    if (comparison !== 'same context') {
+      expect(saved.body.tools[1].available).toBe(false);
+    }
   },
 );
 

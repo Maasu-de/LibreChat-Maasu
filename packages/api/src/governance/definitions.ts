@@ -1352,7 +1352,7 @@ export function reconcileMCPDefinitions(
     previousTags?: MCPDefinitionComparisonTags;
     previousToolParts?: Record<string, MCPDefinitionFingerprintParts>;
     canUpdateTool?: (toolId: string) => boolean;
-    authoritativeInventory?: boolean;
+    refreshAdminAvailability?: boolean;
     instructions?: MCPDefinitionObservation['instructions'];
     config?: MCPOptions;
   },
@@ -1435,8 +1435,6 @@ export function reconcileMCPDefinitions(
     if (observation?.canUpdateTool?.(toolId) === false) {
       const parts = observation.previousToolParts?.[toolId];
       if (parts) toolParts[toolId] = parts;
-      const prior = tools.get(toolId);
-      if (prior && !prior.available) tools.set(toolId, { ...prior, available: true });
       continue;
     }
     const prior = tools.get(toolId);
@@ -1446,7 +1444,8 @@ export function reconcileMCPDefinitions(
       prior?.definition as MCPObservedTool['definition'] | undefined,
       comparisonTags.tools[toolId],
     );
-    reconcileTool(toolId, stable.definition, prior, true, observed.unverifiedReferences);
+    const available = observation?.refreshAdminAvailability !== false;
+    reconcileTool(toolId, stable.definition, prior, available, observed.unverifiedReferences);
     if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
   for (const [toolId, tool] of tools) {
@@ -1461,7 +1460,7 @@ export function reconcileMCPDefinitions(
       toolId,
       projected,
       tool,
-      (discovered == null || observation?.authoritativeInventory === false) && tool.available,
+      (discovered == null || observation?.refreshAdminAvailability === false) && tool.available,
       {
         ...readReferenceDigests(observation?.previousToolParts?.[toolId]),
         ...unverifiedReferenceDigests(projected, projection),
