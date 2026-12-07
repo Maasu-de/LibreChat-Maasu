@@ -516,7 +516,10 @@ export class MCPConnectionFactory {
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
-      ...(governedOAuth && { getOAuthGeneration: () => this.oauthGeneration }),
+      ...(governedOAuth && {
+        getOAuthGeneration: () => this.oauthGeneration,
+        assertOAuthGeneration: (generation: number) => this.assertOAuthGeneration(generation),
+      }),
       useSSRFProtection: this.useSSRFProtection,
       allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,

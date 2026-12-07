@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { EventEmitter } from 'events';
 import { logger } from '@librechat/data-schemas';
 import { fetch as undiciFetch, Agent, ProxyAgent } from 'undici';
@@ -12,6 +13,7 @@ import {
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { MCPDefinitionObservation } from '~/governance/definitions';
+import type { MCPGovernanceTool } from 'librechat-data-provider';
 import type {
   RequestInit as UndiciRequestInit,
   RequestInfo as UndiciRequestInfo,
@@ -23,7 +25,7 @@ import type { MCPOAuthTokens } from './oauth/types';
 import type * as t from './types';
 import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { runOutsideTracing } from '~/utils/tracing';
-import { observeMCPDefinitions } from '~/governance/definitions';
+import { liveOAuthToolDefinitions, observeMCPDefinitions } from '~/governance/definitions';
 import { MCPOAuthHandler } from './oauth/handler';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
@@ -1120,6 +1122,7 @@ interface MCPConnectionParams {
   userId?: string;
   oauthTokens?: MCPOAuthTokens | null;
   getOAuthGeneration?: () => number | undefined;
+  assertOAuthGeneration?: (generation: number) => Promise<void>;
   useSSRFProtection?: boolean;
   allowedDomains?: string[] | null;
   allowedAddresses?: string[] | null;
@@ -1128,6 +1131,15 @@ interface MCPConnectionParams {
 
 /** Result of an MCP `tools/list` request: one page of tools plus an optional pagination cursor. */
 type MCPListToolsResult = Awaited<ReturnType<Client['listTools']>>;
+
+export type MCPToolDispatchObservation =
+  | {
+      status: 'verified';
+      tool: MCPGovernanceTool;
+      assertSameCredentials: (connection: MCPConnection) => Promise<void>;
+    }
+  | { status: 'unverified'; tool: MCPGovernanceTool }
+  | { status: 'missing' | 'unavailable' };
 
 export class MCPConnection extends EventEmitter {
   public client: Client;
@@ -1148,6 +1160,7 @@ export class MCPConnection extends EventEmitter {
   private lastConnectionCheckAt: number = 0;
   private oauthTokens?: MCPOAuthTokens | null;
   private readonly getOAuthGeneration?: () => number | undefined;
+  private readonly assertOAuthGeneration?: (generation: number) => Promise<void>;
   private requestHeaders?: Record<string, string> | null;
   private oauthRequired = false;
   private oauthRecovery = false;
@@ -1270,6 +1283,7 @@ export class MCPConnection extends EventEmitter {
     this.serverName = params.serverName;
     this.userId = params.userId;
     this.getOAuthGeneration = params.getOAuthGeneration;
+    this.assertOAuthGeneration = params.assertOAuthGeneration;
     this.useSSRFProtection = params.useSSRFProtection === true;
     this.allowedDomains = params.allowedDomains;
     this.allowedAddresses = params.allowedAddresses ?? null;
@@ -2305,6 +2319,74 @@ export class MCPConnection extends EventEmitter {
       serverInstructions: governanceObservation.serverInstructions,
       governanceObservation,
     };
+  }
+
+  /** Obtain a fresh observation on the connection selected for immediate dispatch. */
+  public async observeToolForDispatch(
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<MCPToolDispatchObservation> {
+    const connectionId = (this.options as t.ParsedServerConfig).dbId;
+    const transport = this.transport;
+    if (
+      !isGovernancePilotEnabled() ||
+      !connectionId ||
+      !transport ||
+      this.connectionState !== 'connected'
+    ) {
+      return { status: 'unavailable' };
+    }
+    const client = this.client;
+    const tokens = this.oauthTokens;
+    const generation = this.getOAuthGeneration?.();
+    const accessToken = tokens?.access_token;
+    if (
+      !this.options.apiKey &&
+      isOAuthServer(this.options) &&
+      (!accessToken || generation === undefined || !this.assertOAuthGeneration)
+    ) {
+      return { status: 'unavailable' };
+    }
+    const scope = tokens?.scope;
+    const headers = { ...this.requestHeaders };
+    const bindingUnchanged = () =>
+      this.connectionState === 'connected' &&
+      this.transport === transport &&
+      this.client === client &&
+      this.getOAuthGeneration?.() === generation &&
+      this.oauthTokens === tokens &&
+      this.oauthTokens?.access_token === accessToken &&
+      this.oauthTokens?.scope === scope &&
+      isDeepStrictEqual(this.requestHeaders ?? {}, headers);
+    const assertSameCredentials = async (connection: MCPConnection) => {
+      signal?.throwIfAborted();
+      if (connection !== this || !bindingUnchanged()) {
+        throw new Error('MCP dispatch credentials changed');
+      }
+      if (generation !== undefined) await this.assertOAuthGeneration?.(generation);
+      signal?.throwIfAborted();
+      if (!bindingUnchanged()) throw new Error('MCP dispatch credentials changed');
+    };
+
+    try {
+      await assertSameCredentials(this);
+      const tools = await this.fetchTools(true, () => assertSameCredentials(this));
+      await assertSameCredentials(this);
+      const matches = tools.filter((tool) => tool.name === name);
+      if (matches.length === 0) return { status: 'missing' };
+      if (matches.length !== 1) return { status: 'unavailable' };
+      const observation = observeMCPDefinitions(matches, this.options, undefined, [
+        accessToken,
+        tokens?.refresh_token,
+        tokens?.id_token,
+      ]);
+      const [tool] = liveOAuthToolDefinitions(connectionId, observation.tools, [], {});
+      return tool.unverifiedSchemaFields?.length
+        ? { status: 'unverified', tool }
+        : { status: 'verified', tool, assertSameCredentials };
+    } catch {
+      return { status: 'unavailable' };
+    }
   }
 
   /**

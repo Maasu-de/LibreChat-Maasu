@@ -13,6 +13,7 @@ import { MCPConnection } from '~/mcp/connection';
 import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { MCPOAuthHandler } from '~/mcp/oauth/handler';
 import { mcpConfig } from '~/mcp/mcpConfig';
+import type { ParsedServerConfig } from '~/mcp/types';
 
 jest.mock('@librechat/data-schemas', () => ({
   logger: {
@@ -447,4 +448,113 @@ it('observes the discovered OAuth server when scopes are configured but endpoint
   const { governanceObservation } = await connection.governanceInspection([]);
   expect(discover).toHaveBeenCalledTimes(1);
   expect(governanceObservation.authorizationServer).toEqual('https://identity.example/');
+});
+
+describe('observeToolForDispatch', () => {
+  beforeEach(() => {
+    jest.replaceProperty(process, 'env', { ...process.env, GOVERNANCE_PILOT_ENABLED: 'true' });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function dispatchConnection(listTools: jest.Mock, assertOAuthGeneration = jest.fn()) {
+    const serverConfig: ParsedServerConfig = {
+      type: 'streamable-http',
+      url: 'https://mcp.example/tools',
+      dbId: 'a'.repeat(24),
+      requiresOAuth: true,
+    };
+    const connection = new MCPConnection({
+      serverName: 'dispatch',
+      serverConfig,
+      oauthTokens: {
+        access_token: 'synthetic-dispatch-token',
+        token_type: 'Bearer',
+        obtained_at: Date.now(),
+      },
+      getOAuthGeneration: () => 1,
+      assertOAuthGeneration,
+    });
+    Object.assign(connection, { transport: {}, connectionState: 'connected' });
+    connection.client = {
+      listTools,
+      getServerCapabilities: () => ({ tools: {} }),
+    } as unknown as MCPConnection['client'];
+    return connection;
+  }
+
+  it('projects each grant independently and binds the observation to its connection', async () => {
+    const first = dispatchConnection(jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }));
+    const second = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [{ ...makeTool('lookup'), description: 'Different' }] }),
+    );
+    const approved = await first.observeToolForDispatch('lookup');
+    const other = await second.observeToolForDispatch('lookup');
+    expect(approved.status).toBe('verified');
+    expect(other.status).toBe('verified');
+    if (approved.status !== 'verified' || other.status !== 'verified') {
+      throw new Error('Expected verified observations');
+    }
+    expect(approved.tool.id).toBe(other.tool.id);
+    expect(approved.tool.fingerprint).not.toBe(other.tool.fingerprint);
+    await expect(approved.assertSameCredentials(first)).resolves.toBeUndefined();
+    await expect(approved.assertSameCredentials(second)).rejects.toThrow('credentials changed');
+    first.setOAuthTokens({
+      access_token: 'synthetic-rotated-token',
+      token_type: 'Bearer',
+      obtained_at: Date.now(),
+    });
+    await expect(approved.assertSameCredentials(first)).rejects.toThrow('credentials changed');
+  });
+
+  it('reports missing only after a complete discovery with the same credentials', async () => {
+    const listTools = jest
+      .fn()
+      .mockResolvedValueOnce({ tools: [], nextCursor: 'second' })
+      .mockResolvedValueOnce({ tools: [] })
+      .mockResolvedValueOnce({ tools: [], nextCursor: 'second' })
+      .mockRejectedValueOnce(new Error('Inventory unavailable'));
+    const connection = dispatchConnection(listTools);
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({ status: 'missing' });
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
+      status: 'unavailable',
+    });
+  });
+
+  it('rejects an observation when the authorization is revoked during discovery', async () => {
+    const assertOAuthGeneration = jest
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Grant revoked'));
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+      assertOAuthGeneration,
+    );
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
+      status: 'unavailable',
+    });
+  });
+
+  it('reports affected fields when the definition cannot be verified', async () => {
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({
+        tools: [
+          {
+            ...makeTool('lookup'),
+            inputSchema: {
+              type: 'object',
+              properties: { value: { $ref: '/schema?selector=opaque' } },
+            },
+          },
+        ],
+      }),
+    );
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toMatchObject({
+      status: 'unverified',
+      tool: { unverifiedSchemaFields: ['inputSchema'] },
+    });
+  });
 });
