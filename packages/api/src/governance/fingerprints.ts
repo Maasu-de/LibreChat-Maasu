@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import mongoose from 'mongoose';
+import { Constants } from 'librechat-data-provider';
 import { decryptV2, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import type { MCPGovernanceDefinitions, MCPOptions } from 'librechat-data-provider';
 import type {
@@ -21,6 +22,7 @@ import {
   connectionDefinition,
   currentMCPToolFingerprintParts,
   liveOAuthToolDefinitions,
+  observeMCPDefinitions,
   reconcileMCPDefinitions,
   sameMCPDiscoveryConfig,
   safeMCPDefinitionSnapshot,
@@ -41,6 +43,7 @@ type StoredConnection = Pick<
   MCPServerDocument,
   | '_id'
   | 'config'
+  | 'serverName'
   | 'tenantId'
   | 'governanceConnectionDefinition'
   | 'governanceInstructionComparisonTag'
@@ -63,8 +66,10 @@ function oauthDiscoveryContext(
   }
 }
 
-async function connectionSnapshot(server: StoredConnection, decrypted?: ParsedServerConfig) {
-  if (server.governanceConnectionDefinition) return server.governanceConnectionDefinition;
+async function legacyInventory(
+  server: StoredConnection,
+  decrypted?: ParsedServerConfig,
+): Promise<MCPGovernanceDefinitions> {
   // Connections saved before issue #268 have no snapshot yet. Use the actual credentials
   // for redaction if known values also occur in the non-secret projection.
   const { apiKey, oauth } = server.config;
@@ -75,15 +80,31 @@ async function connectionSnapshot(server: StoredConnection, decrypted?: ParsedSe
       oauth: { ...oauth, client_secret: await decryptV2(oauth.client_secret) },
     }),
   };
-  return reconcileMCPDefinitions(
+  const legacy = server.config as ParsedServerConfig;
+  const suffix = `${Constants.mcp_delimiter}${server.serverName}`;
+  const names = new Set([
+    ...(typeof legacy.tools === 'string' ? legacy.tools.split(', ').filter(Boolean) : []),
+    ...Object.keys(legacy.toolFunctions ?? {})
+      .filter((name) => name.endsWith(suffix) && name.length > suffix.length)
+      .map((name) => name.slice(0, -suffix.length)),
+  ]);
+  // Legacy metadata identifies tools but cannot establish a complete definition.
+  const observed = observeMCPDefinitions(
+    [...names].map((name) => ({ name, inputSchema: { type: 'object' as const } })),
+    config,
+  );
+  const { definitions } = reconcileMCPDefinitions(
     String(server._id),
     connectionDefinition(config),
-    null,
-    undefined,
-    {
-      config,
-    },
-  ).definitions.connection;
+    observed.tools,
+  );
+  return safeMCPDefinitionSnapshot({
+    connection: definitions.connection,
+    tools: definitions.tools.map((tool) => ({
+      ...tool,
+      unverifiedSchemaFields: ['inputSchema', 'outputSchema'],
+    })),
+  });
 }
 
 async function storedTools(
@@ -113,11 +134,13 @@ async function snapshot(
   server: StoredConnection,
   session: ClientSession,
   decrypted?: ParsedServerConfig,
+  saved?: MCPGovernanceToolRecord[],
 ): Promise<MCPGovernanceDefinitions> {
-  const rows = await storedTools(server._id, session);
+  const rows = saved ?? (await storedTools(server._id, session));
+  if (!server.governanceConnectionDefinition) return legacyInventory(server, decrypted);
   return safeMCPDefinitionSnapshot(
     {
-      connection: await connectionSnapshot(server, decrypted),
+      connection: server.governanceConnectionDefinition,
       tools: rows.map(({ tool }) => tool),
     },
     savedToolParts(rows),
@@ -143,20 +166,24 @@ async function persist(
   config: ParsedServerConfig,
   session: ClientSession,
   observation: MCPDefinitionObservation | undefined,
-  previousConnection: MCPGovernanceDefinitions['connection'] | undefined,
+  previousServer: StoredConnection | undefined,
   appliedSeq: number,
-  previousConfig: ParsedServerConfig | undefined,
-  previousInstructionTag: string | undefined,
   inspection?: { sequence: number; lastAppliedSeq: number; oauthContext?: string },
 ): Promise<MCPGovernanceDefinitions> {
   const connectionId = new mongoose.Types.ObjectId(id);
-  const rows = previousConnection ? await storedTools(connectionId, session, true) : [];
-  const previous = previousConnection && {
-    connection: previousConnection,
-    tools: rows.map(({ tool }) => tool),
-  };
+  const rows = previousServer ? await storedTools(connectionId, session, true) : [];
+  let previous: MCPGovernanceDefinitions | undefined;
+  if (previousServer) {
+    const saved = snapshot(previousServer, session, inspection ? config : undefined, rows);
+    // An administrator can re-enter credentials when a legacy configuration cannot be decrypted.
+    previous =
+      inspection || previousServer.governanceConnectionDefinition
+        ? await saved
+        : await saved.catch(() => undefined);
+  }
+  const previousConfig = previousServer?.config;
   const previousTags: MCPDefinitionComparisonTags = {
-    serverInstructions: previousInstructionTag,
+    serverInstructions: previousServer?.governanceInstructionComparisonTag,
     tools: Object.fromEntries(
       rows.flatMap(({ tool, comparisonTags }) =>
         comparisonTags ? [[tool.id, comparisonTags]] : [],
@@ -186,7 +213,7 @@ async function persist(
   const { definitions, changes, comparisonTags, toolParts } =
     reconcileMCPDefinitions(
       id,
-      updateConnection ? definition : previousConnection!.definition,
+      updateConnection ? definition : previous!.connection.definition,
       observation?.tools ?? null,
       previous,
       {
@@ -204,7 +231,7 @@ async function persist(
             : undefined,
       },
     );
-  if (!updateConnection) definitions.connection = previousConnection!;
+  if (!updateConnection) definitions.connection = previous!.connection;
   await servers().updateOne(
     managedConnection(id),
     {
@@ -323,10 +350,8 @@ export function createMCPDefinitionMutation(
           metadata.config,
           session,
           observation,
-          previous ? await connectionSnapshot(previous).catch(() => undefined) : undefined,
+          previous ?? undefined,
           observation && update ? Math.max(update.inspectionSeq, appliedSeq) : appliedSeq,
-          previous?.config,
-          previous?.governanceInstructionComparisonTag,
         );
         return result;
       },
@@ -407,10 +432,8 @@ export async function recordMCPDefinitionInspection(
                 config,
                 session,
                 observation,
-                await connectionSnapshot(server, config),
+                server,
                 Math.max(seq, lastAppliedSeq),
-                config,
-                server.governanceInstructionComparisonTag,
                 { sequence: seq, lastAppliedSeq, oauthContext },
               )
             : await snapshot(server, session, config);

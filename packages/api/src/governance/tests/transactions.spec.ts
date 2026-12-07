@@ -1467,6 +1467,48 @@ it('retains exact connection and tool snapshots after refresh and deletion', asy
   await verify('MCP_TOOL', before.tools[0]);
 });
 
+it('preserves pre-upgrade tool identities until verified definitions are discovered', async () => {
+  const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+    .body;
+  await schemas.runAsSystem(() =>
+    models.MCPServer.updateOne(
+      { _id: dbId },
+      {
+        $unset: { governanceConnectionDefinition: 1 },
+        $set: {
+          'config.tools': 'lookup',
+          'config.toolFunctions': {
+            [`old_tool${Constants.mcp_delimiter}${serverName}`]: {
+              type: 'function',
+              function: { description: 'Unverified legacy description' },
+            },
+          },
+        },
+      },
+    ),
+  );
+  const read = async () =>
+    ((await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions)
+      .tools;
+
+  const legacy = await read();
+  expect(legacy.map(({ definition }) => definition.name)).toEqual(['lookup', 'old_tool']);
+  expect(
+    legacy.every(({ unverifiedSchemaFields }) => unverifiedSchemaFields?.includes('inputSchema')),
+  ).toBe(true);
+  expect(JSON.stringify(legacy)).not.toContain('Unverified legacy description');
+
+  mockDiscover.mockResolvedValueOnce({
+    tools: [{ name: 'lookup', description: 'Verified definition', inputSchema: { type: 'object' } }],
+  });
+  await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const refreshed = await read();
+  expect(refreshed.map(({ id }) => id)).toEqual(legacy.map(({ id }) => id));
+  expect(refreshed[0].definition.description).toBe('Verified definition');
+  expect(refreshed[0].unverifiedSchemaFields).toBeUndefined();
+  expect(refreshed[1].unverifiedSchemaFields).toContain('inputSchema');
+});
+
 it('stores current definitions, reconciles complete refreshes, and audits only fingerprint changes', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;
