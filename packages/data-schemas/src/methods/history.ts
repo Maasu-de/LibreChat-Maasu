@@ -68,6 +68,7 @@ export async function markHistoryDeleted(
   conversationIds: string[],
 ): Promise<void> {
   try {
+    // eslint-disable-next-line no-restricted-syntax -- These native collection keys include the tenant and owner.
     await historyState(mongoose).bulkWrite(
       conversationIds.map((id) => ({
         updateOne: {
