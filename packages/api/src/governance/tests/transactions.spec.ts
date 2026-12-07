@@ -226,6 +226,7 @@ type TestOAuthConfig = typeof basicOAuthConfig & {
 async function createOAuthConnection(
   initialConfig: TestOAuthConfig = oauthConfig,
   discoveredRevocationEndpoint?: string,
+  runInGrantContext = schemas.runAsSystem,
 ) {
   const { getGovernanceMCPOAuthBinding } = await import('../authorization');
   const { storeGovernanceMCPOAuth } = await import('../mcp');
@@ -270,7 +271,7 @@ async function createOAuthConnection(
       return disconnectOAuthLocallyFor ? deletion.send({ disconnectOAuthLocallyFor }) : deletion;
     },
     grant: (owner: IUser, onLock?: () => Promise<void>) =>
-      schemas.runAsSystem(async () =>
+      runInGrantContext(async () =>
         storeGovernanceMCPOAuth(
           { user: owner } as ServerRequest,
           dbId,
@@ -300,7 +301,7 @@ async function createOAuthConnection(
         ),
       ),
     revoke: (owner: IUser) =>
-      schemas.runAsSystem(() =>
+      runInGrantContext(() =>
         disconnect(
           owner.id,
           `${Constants.mcp_prefix}${serverName}`,
@@ -1533,11 +1534,13 @@ it('rechecks the exact administrator observation and rejects unrelated or unveri
 });
 
 it('marks an exact administrator observation stale when its OAuth grant is revoked', async () => {
-  const connection = await createOAuthConnection();
+  const runInDefaultTenant = <T>(operation: () => Promise<T>) =>
+    schemas.tenantStorage.run({}, operation);
+  const connection = await createOAuthConnection(oauthConfig, undefined, runInDefaultTenant);
   await connection.grant(actor);
   const { getGovernanceMCPOAuthGeneration } = await import('../oauth');
   const { observeMCPDefinitions } = await import('../definitions');
-  const generation = await schemas.runAsSystem(() =>
+  const generation = await runInDefaultTenant(() =>
     getGovernanceMCPOAuthGeneration(actor.id, connection.dbId),
   );
   mockDiscover.mockImplementationOnce(async ({ serverConfig }) => {
@@ -1562,7 +1565,7 @@ it('marks an exact administrator observation stale when its OAuth grant is revok
         observation_id: body.adminObservationId,
       })
       .expect(200);
-  expect((await recheck()).body.status).toBe('MATCHED');
+  expect((await recheck()).body).toMatchObject({ status: 'MATCHED' });
   await connection.revoke(actor);
   expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
 });
