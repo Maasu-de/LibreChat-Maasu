@@ -857,13 +857,13 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
   });
 
   // Post-findOneAndUpdate hook
-  schema.post('findOneAndUpdate', async function (doc: DocumentWithMeiliIndex, next) {
+  schema.post('findOneAndUpdate', async function (doc: DocumentWithMeiliIndex | null) {
     if (!meiliEnabled || this.getOptions().session?.inTransaction()) {
-      return next();
+      return;
     }
 
-    if (doc.unfinished) {
-      return next();
+    if (!doc || doc.unfinished) {
+      return;
     }
 
     let meiliDoc: Record<string, unknown> | undefined;
@@ -880,9 +880,9 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
     }
 
     if (meiliDoc && meiliDoc.title === doc.title) {
-      return next();
+      return;
     }
 
-    doc.postSaveHook?.(next);
+    await (this.model as SchemaWithMeiliMethods).indexAfterCommit(doc);
   });
 }

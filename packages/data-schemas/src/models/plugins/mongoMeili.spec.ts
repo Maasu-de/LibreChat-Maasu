@@ -262,6 +262,61 @@ describe('Meilisearch Mongoose plugin', () => {
     expect(indexedMessages.has(messageId)).toBe(false);
   });
 
+  test('removes a late message edit from search after its conversation is deleted', async () => {
+    const Conversation = createConversationModel(mongoose);
+    const Message = createMessageModel(mongoose);
+    const messages = createMessageMethods(mongoose);
+    const conversations = createConversationMethods(mongoose, messages);
+    const user = new mongoose.Types.ObjectId().toString();
+    const conversationId = new mongoose.Types.ObjectId().toString();
+    const messageId = new mongoose.Types.ObjectId().toString();
+    const text = 'Edited synthetic message';
+    await Conversation.create({ conversationId, user, endpoint: EModelEndpoint.openAI });
+    await Message.create({ messageId, conversationId, user, text: 'Original synthetic message' });
+
+    const indexedMessages = new Set([messageId]);
+    const { promise: writeStarted, resolve: startWrite } = Promise.withResolvers<void>();
+    const { promise: writeReleased, resolve: releaseWrite } = Promise.withResolvers<void>();
+    mockAddDocuments.mockImplementationOnce(async () => {
+      startWrite();
+      await writeReleased;
+      indexedMessages.add(messageId);
+    });
+    mockDeleteDocuments.mockImplementation(async (ids: string[]) => {
+      for (const id of ids) {
+        indexedMessages.delete(id);
+      }
+      return { taskUid: 1 };
+    });
+
+    const pendingEdit = messages.updateMessage(user, { messageId, text });
+    try {
+      await Promise.race([
+        writeStarted,
+        pendingEdit.then(() => {
+          throw new Error('The edit completed without submitting a search write');
+        }),
+      ]);
+      expect(await Message.findOne({ messageId })).toMatchObject({ text });
+      const result = await mongoose.connection.transaction((session) =>
+        conversations.deleteConvos(user, {}, session),
+      );
+      expect(result.deletedCount).toBe(1);
+      await result.cleanupSearch();
+      expect(indexedMessages.has(messageId)).toBe(false);
+    } finally {
+      releaseWrite();
+      try {
+        await pendingEdit;
+      } finally {
+        mockDeleteDocuments.mockResolvedValue({ taskUid: 1 });
+      }
+    }
+
+    expect(await Message.exists({ messageId })).toBeNull();
+    expect(indexedMessages.has(messageId)).toBe(false);
+  });
+
   test('saving messages with expiredAt=null indexes w/ meilisearch', async () => {
     await createMessageModel(mongoose).create({
       messageId: new mongoose.Types.ObjectId(),
