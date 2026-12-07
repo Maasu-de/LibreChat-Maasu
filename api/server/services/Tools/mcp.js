@@ -222,7 +222,9 @@ async function reinitMCPServer({
       tools = await connection.fetchTools(isGovernancePilotEnabled());
     }
 
-    if (tools && tools.length > 0) {
+    const governedInspection = observeGovernance && isGovernancePilotEnabled();
+    // Governed inspection has its own persisted inventory and must not cache raw discovery.
+    if (!governedInspection && tools && tools.length > 0) {
       availableTools = await updateMCPServerTools({
         userId: user.id,
         serverName,
@@ -259,11 +261,7 @@ async function reinitMCPServer({
       oauthRequired,
       serverName,
       oauthUrl,
-      ...(observeGovernance &&
-      tools != null &&
-      connection &&
-      !oauthRequired &&
-      isGovernancePilotEnabled()
+      ...(governedInspection && tools != null && connection && !oauthRequired
         ? await connection.governanceInspection(tools)
         : { tools }),
     };

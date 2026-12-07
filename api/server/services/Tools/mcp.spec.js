@@ -86,6 +86,39 @@ describe('reinitMCPServer — customUserVars gating (issue #10969)', () => {
     },
   );
 
+  it('keeps governed inspection out of the general tool cache', async () => {
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      GOVERNANCE_PILOT_ENABLED: 'true',
+    });
+    const raw = [{ name: 'lookup', inputSchema: { type: 'object', examples: ['synthetic'] } }];
+    const projected = [{ name: 'lookup', inputSchema: { type: 'object' } }];
+    const governanceInspection = jest.fn().mockResolvedValue({ tools: projected });
+    mockGetConnection.mockResolvedValue({
+      fetchTools: jest.fn().mockResolvedValue(raw),
+      governanceInspection,
+    });
+    const params = {
+      user,
+      serverName,
+      serverConfig: { type: 'streamable-http', url: 'https://thingy.example.com/mcp' },
+    };
+
+    try {
+      const result = await reinitMCPServer({ ...params, observeGovernance: true });
+      expect(result.tools).toEqual(projected);
+      expect(governanceInspection).toHaveBeenCalledWith(raw);
+      expect(mockUpdateMCPServerTools).not.toHaveBeenCalled();
+
+      await reinitMCPServer(params);
+      expect(mockUpdateMCPServerTools).toHaveBeenCalledWith(
+        expect.objectContaining({ tools: raw }),
+      );
+    } finally {
+      env.restore();
+    }
+  });
+
   it('does not connect and exposes no tools when a required customUserVar is unset', async () => {
     const result = await reinitMCPServer({
       user,
