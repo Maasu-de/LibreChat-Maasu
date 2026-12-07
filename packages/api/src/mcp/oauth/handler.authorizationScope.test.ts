@@ -186,12 +186,10 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
         jest.mocked(probeResourceMetadataHint).mockResolvedValueOnce(null);
       } else {
         fetchMetadata.mockResolvedValueOnce(new Response(null, { status: 503 }));
-        jest
-          .mocked(probeResourceMetadataHint)
-          .mockImplementationOnce(async (url, fetchFn) => {
-            await fetchFn!(url);
-            return noHint;
-          });
+        jest.mocked(probeResourceMetadataHint).mockImplementationOnce(async (url, fetchFn) => {
+          await fetchFn!(url);
+          return noHint;
+        });
       }
       jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(fetchMetadata);
       jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce(authorizationMetadata);

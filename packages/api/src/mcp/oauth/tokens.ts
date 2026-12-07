@@ -95,9 +95,10 @@ function getTokenIdentifier(serverName: string, binding?: string): string {
 
 function storedScope(token: IToken | null | undefined): string | undefined {
   const metadata = token?.metadata;
-  const scope = metadata instanceof Map
-    ? metadata.get('scope')
-    : (metadata as Record<string, unknown> | undefined)?.scope;
+  const scope =
+    metadata instanceof Map
+      ? metadata.get('scope')
+      : (metadata as Record<string, unknown> | undefined)?.scope;
   return typeof scope === 'string' ? scope : undefined;
 }
 

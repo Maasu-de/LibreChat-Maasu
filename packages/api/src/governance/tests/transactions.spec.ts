@@ -201,7 +201,7 @@ async function create() {
 }
 
 const basicOAuthConfig = {
-  type: 'sse',
+  type: 'sse' as const,
   title: 'Managed OAuth',
   url: 'https://mcp.example/server',
   oauth: {
@@ -1456,10 +1456,13 @@ it('retains exact connection and tool snapshots after refresh and deletion', asy
     });
     expect(JSON.stringify(body)).not.toContain(config.apiKey.key);
     const tenant = '00000000-0000-0000-0000-000000000001';
-    await request(app).get(path).set('X-Tenant-Id', tenant).expect(200, {
-      status: 'MISSING',
-      reference: { tenant_id: tenant, kind, resource_id: entry.id, fingerprint },
-    });
+    await request(app)
+      .get(path)
+      .set('X-Tenant-Id', tenant)
+      .expect(200, {
+        status: 'MISSING',
+        reference: { tenant_id: tenant, kind, resource_id: entry.id, fingerprint },
+      });
   };
 
   await verify('MCP_CONNECTION', before.connection);
@@ -1497,7 +1500,9 @@ it('rechecks the exact administrator observation and rejects unrelated or unveri
   };
   const administrator = { issuer: actor.openidIssuer, user_id: actor.openidId };
   const recheck = (requested = reference, admin = administrator) =>
-    request(app).post('/definitions/review').send({ ...requested, administrator: admin });
+    request(app)
+      .post('/definitions/review')
+      .send({ ...requested, administrator: admin });
   const { body: matched } = await recheck().expect(200);
   expect(matched).toEqual({
     status: 'MATCHED',
@@ -1680,7 +1685,9 @@ it('preserves pre-upgrade tool identities until verified definitions are discove
   await exact();
 
   mockDiscover.mockResolvedValueOnce({
-    tools: [{ name: 'lookup', description: 'Verified definition', inputSchema: { type: 'object' } }],
+    tools: [
+      { name: 'lookup', description: 'Verified definition', inputSchema: { type: 'object' } },
+    ],
   });
   await request(app).get(`/servers/${serverName}/inspect`).expect(200);
   const refreshed = await read();
@@ -2073,7 +2080,9 @@ it.each([
           },
         ]
       : [];
-    expect((await changes()).map(({ payload }) => payload.definition_change)).toEqual(rotationEvents);
+    expect((await changes()).map(({ payload }) => payload.definition_change)).toEqual(
+      rotationEvents,
+    );
 
     await request(app)
       .patch(path)
@@ -2161,14 +2170,15 @@ it.each([
     });
     expect(rotated.tools[0].fingerprint).toBe(saved.tools[0].fingerprint);
     const { MCPConnection } = await import('~/mcp/connection');
+    const serverConfig: ParsedServerConfig = {
+      dbId,
+      type: 'sse',
+      url: original.url,
+      apiKey: { source: 'admin', authorization_type: 'bearer', key: rotatedKey },
+    };
     const dispatch = new MCPConnection({
       serverName,
-      serverConfig: {
-        dbId,
-        type: 'sse',
-        url: original.url,
-        apiKey: { source: 'admin', authorization_type: 'bearer', key: rotatedKey },
-      },
+      serverConfig,
       useSSRFProtection: false,
     });
     Object.assign(dispatch, { transport: {}, connectionState: 'connected' });
@@ -2182,7 +2192,9 @@ it.each([
         definition: rotated.tools[0].definition,
       },
     });
-    await expect(schemas.tenantStorage.run({ tenantId: 'another-tenant' }, observe)).resolves.toEqual({
+    await expect(
+      schemas.tenantStorage.run({ tenantId: 'another-tenant' }, observe),
+    ).resolves.toEqual({
       status: 'unavailable',
     });
 
@@ -2522,7 +2534,11 @@ it('audits OAuth scope and destination changes and retains them when metadata is
       })
       .expect(201)
   ).body;
-  const inspect = async (scope?: string[], authorizationServer?: string, tokenEndpoint?: string) => {
+  const inspect = async (
+    scope?: string[],
+    authorizationServer?: string,
+    tokenEndpoint?: string,
+  ) => {
     const options = { type: 'sse' as const, url: 'https://mcp.example/oauth-scope', oauth: {} };
     mockDiscover.mockResolvedValueOnce({
       tools: [],
@@ -2765,15 +2781,18 @@ it('retains shared catalog entries when a narrower grant omits tools', async () 
   const currentAdminView = (await request(app).get(`/definitions/${dbId}`).expect(200))
     .body as MCPGovernanceDefinitions;
   expect(
-    Object.fromEntries(currentAdminView.tools.map((tool) => [tool.definition.name, tool.available])),
+    Object.fromEntries(
+      currentAdminView.tools.map((tool) => [tool.definition.name, tool.available]),
+    ),
   ).toEqual({ read: true, export: false });
 });
 
 it.each(['different owner', 'different scope', 'same context', 'reinitialize'] as const)(
   'isolates live OAuth definitions and preserves the newer shared definition (%s)',
   async (comparison) => {
-    const { connectionDefinition, observeMCPDefinitions, reconcileMCPDefinitions } =
-      await import('../definitions');
+    const { connectionDefinition, observeMCPDefinitions, reconcileMCPDefinitions } = await import(
+      '../definitions'
+    );
     const firstAdmin = actor;
     const otherAdmin =
       comparison === 'different owner'
@@ -2820,7 +2839,10 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
     const discoverSlow = async ({ serverConfig }: { serverConfig: ParsedServerConfig }) => {
       start();
       await paused;
-      return { ...discovery(serverConfig, 'older', 'read export', 'unique-to-first'), success: true };
+      return {
+        ...discovery(serverConfig, 'older', 'read export', 'unique-to-first'),
+        success: true,
+      };
     };
     const reinitialize = comparison === 'reinitialize';
     if (reinitialize) mockReinitialize.mockImplementationOnce(discoverSlow);

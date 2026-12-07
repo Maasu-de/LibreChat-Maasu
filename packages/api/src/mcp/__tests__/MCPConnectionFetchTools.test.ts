@@ -525,7 +525,9 @@ describe('observeToolForDispatch', () => {
       .mockResolvedValueOnce({ tools: [], nextCursor: 'second' })
       .mockRejectedValueOnce(new Error('Inventory unavailable'));
     const connection = dispatchConnection(listTools);
-    await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({ status: 'missing' });
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
+      status: 'missing',
+    });
     await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
     });

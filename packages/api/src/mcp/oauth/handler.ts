@@ -205,7 +205,8 @@ export class MCPOAuthHandler {
     const hint = await probeResourceMetadataHint(serverUrl, async (url, init) => {
       try {
         const response = await fetchFn(url, init);
-        challengeProbeFailed ||= response.status >= 500 || [403, 408, 429].includes(response.status);
+        challengeProbeFailed ||=
+          response.status >= 500 || [403, 408, 429].includes(response.status);
         return response;
       } catch (error) {
         challengeProbeFailed = true;

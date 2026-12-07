@@ -344,7 +344,9 @@ function schemaReferences(value: unknown): SchemaReferences {
     const schema = asObject(value);
     if (!schema) return [];
     const draft =
-      typeof schema.$schema === 'string' ? legacySchemaUri.exec(schema.$schema)?.[1] : inheritedDraft;
+      typeof schema.$schema === 'string'
+        ? legacySchemaUri.exec(schema.$schema)?.[1]
+        : inheritedDraft;
     if (draft) legacyDrafts.set(schema, draft);
     const id = draft === '04' ? schema.id : schema.$id;
     const localAlias = draft != null && typeof id === 'string' && id.startsWith('#');
@@ -645,7 +647,9 @@ function schemaDefinition(
         const unsafePattern =
           sensitive && (typeof entry !== 'string' || !genericCredentialPattern.test(entry));
         if (unsafePattern) hasRedactedConstraint = true;
-        return [[key, recordConstraint(entry, unsafePattern ? REDACTED : redactData(entry, redact))]];
+        return [
+          [key, recordConstraint(entry, unsafePattern ? REDACTED : redactData(entry, redact))],
+        ];
       }
       if (sensitive && sensitiveSchemaText.has(key)) return [[key, REDACTED]];
       if (key === 'type') {

@@ -16,12 +16,12 @@ it('fingerprints approved discovered token routing without retaining private que
     oauth: {},
   } satisfies MCPOptions;
   const observe = (tenant: string, privateValue: string) => {
-    const observation = observeMCPDefinitions([], config, undefined, [], {
+    const { tokenEndpoint } = observeMCPDefinitions([], config, undefined, [], {
       tokenEndpoint: `https://issuer.example/token?tenant=${tenant}&client_secret=${privateValue}`,
     });
     return reconcileMCPDefinitions(
       'connection',
-      connectionDefinition(config, observation),
+      connectionDefinition(config, { tokenEndpoint }),
       null,
     ).definitions.connection;
   };

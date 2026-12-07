@@ -132,8 +132,9 @@ export function isGovernanceStoredRemoteMCP(
 export const readMCPGovernanceDefinitions: RequestHandler<{ connectionId?: string }> =
   createMCPGovernanceDefinitionsReader(isGovernanceStoredRemoteMCP);
 
-export const recheckMCPAdminObservation: RequestHandler =
-  createMCPAdminReviewReader(isGovernanceStoredRemoteMCP);
+export const recheckMCPAdminObservation: RequestHandler = createMCPAdminReviewReader(
+  isGovernanceStoredRemoteMCP,
+);
 
 export function preserveGovernanceMCPSecrets(
   config: ParsedServerConfig,

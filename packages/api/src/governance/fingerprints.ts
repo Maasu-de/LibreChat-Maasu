@@ -256,23 +256,22 @@ async function persist(
   const byId = new Map(rows.map((row) => [row._id, row]));
   const updateConnection = !inspection || inspection.sequence > inspection.lastAppliedSeq;
   const canUpdateTool = (toolId: string) => updateConnection || !byId.has(toolId);
-  const { definitions, changes, comparisonTags, toolParts } =
-    reconcileMCPDefinitions(
-      id,
-      updateConnection
-        ? observedConnection(config, observation, previous?.connection, previousConfig)
-        : previous!.connection.definition,
-      observation?.tools ?? null,
-      previous,
-      {
-        previousTags,
-        previousToolParts: savedToolParts(rows),
-        canUpdateTool,
-        refreshAdminAvailability: updateConnection,
-        config,
-        instructions: updateConnection ? observedInstructions(config, observation) : undefined,
-      },
-    );
+  const { definitions, changes, comparisonTags, toolParts } = reconcileMCPDefinitions(
+    id,
+    updateConnection
+      ? observedConnection(config, observation, previous?.connection, previousConfig)
+      : previous!.connection.definition,
+    observation?.tools ?? null,
+    previous,
+    {
+      previousTags,
+      previousToolParts: savedToolParts(rows),
+      canUpdateTool,
+      refreshAdminAvailability: updateConnection,
+      config,
+      instructions: updateConnection ? observedInstructions(config, observation) : undefined,
+    },
+  );
   if (!updateConnection) definitions.connection = previous!.connection;
   await servers().updateOne(
     managedConnection(id),
@@ -462,20 +461,19 @@ export async function recordMCPDefinitionInspection(
           ? (server.governanceOAuthInspectionSeqs?.[oauthContext] ?? 0)
           : lastAppliedSeq;
         const applies = observation != null && seq > lastComparableSeq;
-        const governance =
-          applies
-            ? await persist(
-                req,
-                String(server._id),
-                server.tenantId ?? null,
-                config,
-                session,
-                observation,
-                server,
-                Math.max(seq, lastAppliedSeq),
-                { sequence: seq, lastAppliedSeq, oauthContext },
-              )
-            : await snapshot(server, session, config);
+        const governance = applies
+          ? await persist(
+              req,
+              String(server._id),
+              server.tenantId ?? null,
+              config,
+              session,
+              observation,
+              server,
+              Math.max(seq, lastAppliedSeq),
+              { sequence: seq, lastAppliedSeq, oauthContext },
+            )
+          : await snapshot(server, session, config);
         let adminObservationId: string | undefined;
         const updatesReview = seq > Math.max(lastAppliedSeq, server.governanceAdminReviewSeq ?? 0);
         if (updatesReview && (applies || !observation)) {
@@ -663,7 +661,10 @@ export const createMCPGovernanceDefinitionsReader =
   };
 
 const reviewReference = z.object({
-  administrator: z.object({ issuer: z.string().url().max(2048), user_id: z.string().min(1).max(512) }),
+  administrator: z.object({
+    issuer: z.string().url().max(2048),
+    user_id: z.string().min(1).max(512),
+  }),
   kind: z.enum(['MCP_CONNECTION', 'MCP_TOOL']),
   resource_id: z.string().regex(/^(?:[a-f0-9]{24}|[a-f0-9]{64})$/),
   fingerprint: z.string().regex(/^sha256:[a-f0-9]{64}$/),
@@ -709,7 +710,10 @@ export const createMCPAdminReviewReader =
       const result = await session.withTransaction(
         async () => {
           const inspections = adminInspections();
-          const displayed = await inspections.findOne({ ...scope, _id: observation_id }, { session });
+          const displayed = await inspections.findOne(
+            { ...scope, _id: observation_id },
+            { session },
+          );
           const displayedFingerprint =
             kind === 'MCP_CONNECTION'
               ? displayed?.connectionId === resource_id && displayed.connectionFingerprint
