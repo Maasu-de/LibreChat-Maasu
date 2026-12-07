@@ -108,6 +108,9 @@ it('identifies changed and unavailable definitions from the governance snapshot'
           available: true,
           changedFields: ['outputSchema'],
           fingerprint: 'current',
+          hasUnverifiedSchemaReferences: true,
+          unverifiedSchemaFields: ['outputSchema'],
+          unverifiedSchemaReasons: { outputSchema: ['redacted-constraint'] },
           definition: {
             name: 'lookup',
             inputSchema: { type: 'object' },
@@ -134,6 +137,10 @@ it('identifies changed and unavailable definitions from the governance snapshot'
     'removed',
   );
   expect(screen.getByText(/"outputSchema"/)).toHaveTextContent('result');
+  expect(screen.getByText('com_ui_mcp_output_schema').parentElement).toHaveTextContent(
+    'com_ui_mcp_schema_redacted_constraint',
+  );
+  expect(screen.queryByText('com_ui_mcp_input_schema')).not.toBeInTheDocument();
 });
 
 it('shows only live OAuth tools until the administrator opens saved definitions', async () => {
@@ -191,6 +198,9 @@ it('shows only live OAuth tools until the administrator opens saved definitions'
       expect(client.getQueryData(mcpServerDefinitionsKey('remote'))).toEqual(snapshot),
     );
     expect(screen.getByText('com_ui_mcp_inspection_success')).toBeInTheDocument();
+    const connection = screen.getByText('com_ui_mcp_connection_definition');
+    fireEvent.click(connection);
+    expect(connection.parentElement).toHaveTextContent('https://mcp.example/');
     expect(screen.getByText('Live grant description')).toBeInTheDocument();
     expect(screen.getByText('com_ui_mcp_schema_reference_unverified')).toBeInTheDocument();
     expect(screen.queryByText('Shared snapshot description')).not.toBeInTheDocument();

@@ -12,6 +12,17 @@ import {
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 
+const schemaLabels = {
+  inputSchema: 'com_ui_mcp_input_schema',
+  outputSchema: 'com_ui_mcp_output_schema',
+} as const;
+
+const schemaReasonLabels = {
+  'redacted-reference': 'com_ui_mcp_schema_redacted_reference',
+  'redacted-constraint': 'com_ui_mcp_schema_redacted_constraint',
+  'legacy-inventory': 'com_ui_mcp_schema_legacy_inventory',
+} as const;
+
 export default function MCPInspection({ serverName }: { serverName: string }) {
   const localize = useLocalize();
   const queryClient = useQueryClient();
@@ -109,10 +120,14 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
         <div role="status" className="space-y-3">
           {inspection.data?.success && <p>{localize('com_ui_mcp_inspection_success')}</p>}
           {showSaved && <p>{localize('com_ui_mcp_inspection_saved')}</p>}
-          {connection && connectionChanged && (
+          {connection && (
             <details className="rounded border border-border-light p-3">
               <summary className="cursor-pointer font-medium">
-                {localize('com_ui_mcp_connection_definition_changed')}
+                {localize(
+                  connectionChanged
+                    ? 'com_ui_mcp_connection_definition_changed'
+                    : 'com_ui_mcp_connection_definition',
+                )}
               </summary>
               <pre className="overflow-auto whitespace-pre-wrap text-xs">
                 {JSON.stringify(connection.definition, null, 2)}
@@ -122,7 +137,15 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
           {(inspection.data?.success || (savedOpen && governance)) &&
             !tools.some((tool) => tool.available) && <p>{localize('com_ui_mcp_no_tools')}</p>}
           {tools.map(
-            ({ id, definition, available, changedFields, hasUnverifiedSchemaReferences }) => (
+            ({
+              id,
+              definition,
+              available,
+              changedFields,
+              hasUnverifiedSchemaReferences,
+              unverifiedSchemaFields,
+              unverifiedSchemaReasons,
+            }) => (
               <details key={id} className="rounded border border-border-light p-3">
                 <summary className="cursor-pointer font-medium">
                   {definition.name}
@@ -135,12 +158,23 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
                     </span>
                   )}
                 </summary>
-                {hasUnverifiedSchemaReferences && (
+                {hasUnverifiedSchemaReferences && !unverifiedSchemaFields?.length && (
                   <p className="my-2 text-sm">
                     {localize('com_ui_mcp_schema_reference_unverified')}
                   </p>
                 )}
                 {definition.description && <p className="my-2 text-sm">{definition.description}</p>}
+                {unverifiedSchemaFields?.map((field) => (
+                  <p key={field} className="my-2 text-sm">
+                    <strong>{localize(schemaLabels[field])}</strong>
+                    {' · '}
+                    {unverifiedSchemaReasons?.[field]?.length
+                      ? unverifiedSchemaReasons[field]
+                          .map((reason) => localize(schemaReasonLabels[reason]))
+                          .join(' ')
+                      : localize('com_ui_mcp_schema_reference_unverified')}
+                  </p>
+                ))}
                 <pre className="overflow-auto whitespace-pre-wrap text-xs">
                   {JSON.stringify(
                     definition.outputSchema || definition.annotations || definition.execution
