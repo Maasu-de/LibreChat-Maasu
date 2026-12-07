@@ -916,7 +916,7 @@ it('returns the same safe definition when a saved tool is read after inspection'
       },
     },
   };
-  const { definitions } = reconcileMCPDefinitions(
+  const { definitions, toolParts } = reconcileMCPDefinitions(
     'connection',
     connectionDefinition(config),
     observeMCPDefinitions([tool], config).tools,
@@ -924,7 +924,8 @@ it('returns the same safe definition when a saved tool is read after inspection'
   expect(definitions.tools[0].definition.inputSchema).toMatchObject({
     properties: { query: { $ref: '#/$defs/[redacted]', pattern: '^[a-z]+$' } },
   });
-  expect(safeMCPDefinitionSnapshot(definitions)).toEqual(definitions);
+  expect(definitions.tools[0].unverifiedSchemaReasons?.inputSchema).toContain('redacted-reference');
+  expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
 });
 
 it.each(['enum', 'const'] as const)(
