@@ -17,7 +17,7 @@ import type { ServerRequest } from '~/types/http';
 import { isPreAuthTenantId } from '~/middleware/preAuthTenant';
 import { MCPConnectionNotFoundError } from '~/mcp/errors';
 import { isOAuthServer } from '~/mcp/utils';
-import type { MCPDefinitionObservation } from './definitions';
+import type { MCPDefinitionObservation, MCPObservedTool } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
 import {
   connectionDefinition,
@@ -165,6 +165,32 @@ function managedScope() {
 
 function managedConnection(id: string) {
   return { ...managedScope(), _id: id };
+}
+
+/** Apply saved masks only when the freshly discovered provider field still matches its private tag. */
+export async function projectMCPDispatchTool(
+  connectionId: string,
+  observed: MCPObservedTool,
+): Promise<MCPGovernanceDefinitions['tools'][number]> {
+  const server = await servers().exists({
+    ...managedConnection(connectionId),
+    tenantId: getTenantId() ?? null,
+  });
+  if (!server) throw new MCPConnectionNotFoundError();
+
+  const id = observed.idForConnection(connectionId);
+  const saved = await tools()
+    .findOne({ _id: id, connectionId: server._id })
+    .select('+comparisonTags +fingerprintParts')
+    .lean<MCPGovernanceToolRecord>();
+  const [tool] = liveOAuthToolDefinitions(
+    connectionId,
+    [observed],
+    saved ? [saved.tool] : [],
+    saved?.comparisonTags ? { [id]: saved.comparisonTags } : {},
+    saved ? savedToolParts([saved]) : undefined,
+  );
+  return tool;
 }
 
 function observedConnection(

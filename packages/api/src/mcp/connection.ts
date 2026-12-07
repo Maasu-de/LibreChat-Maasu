@@ -25,7 +25,8 @@ import type { MCPOAuthTokens } from './oauth/types';
 import type * as t from './types';
 import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { runOutsideTracing } from '~/utils/tracing';
-import { liveOAuthToolDefinitions, observeMCPDefinitions } from '~/governance/definitions';
+import { observeMCPDefinitions } from '~/governance/definitions';
+import { projectMCPDispatchTool } from '~/governance/fingerprints';
 import { MCPOAuthHandler } from './oauth/handler';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
@@ -2380,7 +2381,8 @@ export class MCPConnection extends EventEmitter {
         tokens?.refresh_token,
         tokens?.id_token,
       ]);
-      const [tool] = liveOAuthToolDefinitions(connectionId, observation.tools, [], {});
+      const tool = await projectMCPDispatchTool(connectionId, observation.tools[0]);
+      await assertSameCredentials(this);
       return tool.unverifiedSchemaFields?.length
         ? { status: 'unverified', tool }
         : { status: 'verified', tool, assertSameCredentials };

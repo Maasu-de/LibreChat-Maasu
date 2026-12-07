@@ -2112,26 +2112,25 @@ it.each([
     const path = `/servers/${serverName}`;
     const read = async () =>
       (await request(app).get(`/definitions/${dbId}`).expect(200)).body as MCPGovernanceDefinitions;
+    const tool = (variant = false) => ({
+      name: 'lookup_workspace',
+      description: 'Look up workspace records',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          [field + 'AccessToken']: {
+            type: 'string',
+            default: 'example-only-value',
+            pattern: '^example-only-constraint$',
+          },
+          [field]: { type: 'string', minLength: variant ? 2 : 1 },
+        },
+      },
+    });
     const inspect = async (variant = false) => {
       mockDiscover.mockResolvedValueOnce({
         serverInstructions: 'Use workspace records',
-        tools: [
-          {
-            name: 'lookup_workspace',
-            description: 'Look up workspace records',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                [field + 'AccessToken']: {
-                  type: 'string',
-                  default: 'example-only-value',
-                  pattern: '^example-only-constraint$',
-                },
-                [field]: { type: 'string', minLength: variant ? 2 : 1 },
-              },
-            },
-          },
-        ],
+        tools: [tool(variant)],
       });
       await request(app)
         .get(path + '/inspect')
@@ -2161,6 +2160,32 @@ it.each([
       changedFields: newlyMasked ? ['description', 'inputSchema', 'name'] : [],
     });
     expect(rotated.tools[0].fingerprint).toBe(saved.tools[0].fingerprint);
+    const { MCPConnection } = await import('~/mcp/connection');
+    const dispatch = new MCPConnection({
+      serverName,
+      serverConfig: {
+        dbId,
+        type: 'sse',
+        url: original.url,
+        apiKey: { source: 'admin', authorization_type: 'bearer', key: rotatedKey },
+      },
+      useSSRFProtection: false,
+    });
+    Object.assign(dispatch, { transport: {}, connectionState: 'connected' });
+    jest.spyOn(dispatch, 'fetchTools').mockResolvedValue([tool()]);
+    const observe = () => dispatch.observeToolForDispatch('lookup_workspace');
+    const caller = await schemas.tenantStorage.run({}, observe);
+    expect(caller).toMatchObject({
+      status: 'unverified',
+      tool: {
+        fingerprint: rotated.tools[0].fingerprint,
+        definition: rotated.tools[0].definition,
+      },
+    });
+    await expect(schemas.tenantStorage.run({ tenantId: 'another-tenant' }, observe)).resolves.toEqual({
+      status: 'unavailable',
+    });
+
     const stored = await schemas.runAsSystem(() =>
       models.MCPServer.findById(dbId).select('+governanceInstructionComparisonTag').lean(),
     );

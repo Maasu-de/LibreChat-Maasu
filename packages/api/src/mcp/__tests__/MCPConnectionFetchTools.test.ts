@@ -9,6 +9,8 @@
  */
 
 import { logger } from '@librechat/data-schemas';
+import { liveOAuthToolDefinitions } from '~/governance/definitions';
+import { projectMCPDispatchTool } from '~/governance/fingerprints';
 import { MCPConnection } from '~/mcp/connection';
 import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { MCPOAuthHandler } from '~/mcp/oauth/handler';
@@ -23,6 +25,8 @@ jest.mock('@librechat/data-schemas', () => ({
     debug: jest.fn(),
   },
 }));
+
+jest.mock('~/governance/fingerprints', () => ({ projectMCPDispatchTool: jest.fn() }));
 
 jest.mock('~/auth', () => ({
   createSSRFSafeUndiciConnect: jest.fn(() => undefined),
@@ -453,6 +457,10 @@ it('observes the discovered OAuth server when scopes are configured but endpoint
 describe('observeToolForDispatch', () => {
   beforeEach(() => {
     jest.replaceProperty(process, 'env', { ...process.env, GOVERNANCE_PILOT_ENABLED: 'true' });
+    jest.mocked(projectMCPDispatchTool).mockImplementation(async (connectionId, observed) => {
+      const [tool] = liveOAuthToolDefinitions(connectionId, [observed], [], {});
+      return tool;
+    });
   });
 
   afterEach(() => {
@@ -536,6 +544,23 @@ describe('observeToolForDispatch', () => {
     await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
     });
+  });
+
+  it('rejects an observation when authorization changes while loading saved masks', async () => {
+    const assertOAuthGeneration = jest
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Grant revoked'));
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+      assertOAuthGeneration,
+    );
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
+      status: 'unavailable',
+    });
+    expect(projectMCPDispatchTool).toHaveBeenCalled();
   });
 
   it('reports affected fields when the definition cannot be verified', async () => {
