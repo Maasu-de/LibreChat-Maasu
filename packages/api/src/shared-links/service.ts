@@ -301,7 +301,9 @@ async function deleteSharedLinksAndPermissions(
     return result;
   };
   // Keep the link IDs available for a later retry if permission cleanup fails.
-  return awaitPermissions ? mongoose.connection.transaction(deleteLinks) : deleteLinks();
+  return awaitPermissions
+    ? mongoose.connection.transaction(deleteLinks, { readPreference: 'primary' })
+    : deleteLinks();
 }
 
 export async function deleteConvoSharedLinksWithCleanup(

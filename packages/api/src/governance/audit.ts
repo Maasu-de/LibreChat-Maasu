@@ -403,7 +403,7 @@ export async function commitAuditedChatDeletion<T>(
         }
         return result;
       },
-      { writeConcern: { w: 'majority' } },
+      { readPreference: 'primary', writeConcern: { w: 'majority' } },
     );
   } finally {
     await session.endSession();

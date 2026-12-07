@@ -347,7 +347,9 @@ export function createConversationMethods(
       };
       const coordinated = coordinateConversationDeletion?.() === true;
       const conversationResult = coordinated
-        ? await mongoose.connection.transaction((session) => save(session))
+        ? await mongoose.connection.transaction((session) => save(session), {
+            readPreference: 'primary',
+          })
         : await save();
       const conversation = conversationResult?.value;
 

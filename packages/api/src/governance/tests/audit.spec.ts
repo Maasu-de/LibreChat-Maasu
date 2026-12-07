@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { GOVERNANCE_ENDPOINT, PrincipalType, ResourceType } from 'librechat-data-provider';
@@ -493,6 +494,52 @@ it.each(['single', 'bulk'])('blocks late generation saves after %s deletion', as
     });
   });
 });
+
+it.each(['single', 'bulk'])(
+  'saves chats and completes %s audited deletion with secondaryPreferred',
+  async (scope) => {
+    await mongoose.disconnect();
+    try {
+      await mongoose.connect(replica.getUri(), { readPreference: 'secondaryPreferred' });
+      await runAsSystem(async () => {
+        const user = actor.id;
+        const conversationId = randomUUID();
+        const messageId = 'first-message';
+        const ctx = { userId: user };
+        expect(await methods.saveMessage(ctx, { conversationId, messageId })).toMatchObject({
+          messageId,
+        });
+        expect(await methods.saveConvo(ctx, { conversationId, title: 'Chat' })).toMatchObject({
+          conversationId,
+        });
+        const link = await models.SharedLink.create({ user, conversationId });
+        const permission = await models.AclEntry.create({
+          principalType: PrincipalType.PUBLIC,
+          resourceType: ResourceType.SHARED_LINK,
+          resourceId: link._id,
+        });
+
+        const result = await deleteGovernanceConversations(
+          { user: actor },
+          methods,
+          scope === 'single' ? conversationId : undefined,
+        );
+
+        expect(result).toMatchObject({ deletedCount: 1, messages: { deletedCount: 1 } });
+        expect(result.cleanupFailures).toBeUndefined();
+        expect(await models.Conversation.exists({ user, conversationId })).toBeNull();
+        expect(await models.Message.exists({ user, conversationId })).toBeNull();
+        expect(await models.SharedLink.exists({ _id: link._id })).toBeNull();
+        expect(await models.AclEntry.exists({ _id: permission._id })).toBeNull();
+        expect(await deletionOutbox().countDocuments()).toBe(1);
+        expect(mongoose.connection.getClient().readPreference.mode).toBe('secondaryPreferred');
+      });
+    } finally {
+      await mongoose.disconnect();
+      await mongoose.connect(replica.getUri());
+    }
+  },
+);
 
 it('audits one conversation and reports cleanup failure after commit', async () => {
   actor.role = 'USER';

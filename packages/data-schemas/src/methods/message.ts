@@ -103,32 +103,35 @@ export function createMessageMethods(
     const Message = mongoose.models.Message as Model<IMessage> &
       Partial<Pick<SchemaWithMeiliMethods, 'indexAfterCommit'>>;
     const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    const message = await mongoose.connection.transaction(async (session) => {
-      // Writing the conversation serializes message saves with conversation deletion.
-      const conversation = await Conversation.findOneAndUpdate(
-        { user, conversationId },
-        { $inc: { __v: 1 } },
-        { session, timestamps: false },
-      )
-        .select({ _id: 1 })
-        .lean();
+    const message = await mongoose.connection.transaction(
+      async (session) => {
+        // Writing the conversation serializes message saves with conversation deletion.
+        const conversation = await Conversation.findOneAndUpdate(
+          { user, conversationId },
+          { $inc: { __v: 1 } },
+          { session, timestamps: false },
+        )
+          .select({ _id: 1 })
+          .lean();
 
-      if (
-        !conversation &&
-        (await deletedConversations(mongoose).findOne(
-          { _id: { user, conversationId } },
-          { session },
-        ))
-      ) {
-        return null;
-      }
+        if (
+          !conversation &&
+          (await deletedConversations(mongoose).findOne(
+            { _id: { user, conversationId } },
+            { session },
+          ))
+        ) {
+          return null;
+        }
 
-      return Message.findOneAndUpdate({ messageId, user }, update, {
-        session,
-        upsert: true,
-        new: true,
-      });
-    });
+        return Message.findOneAndUpdate({ messageId, user }, update, {
+          session,
+          upsert: true,
+          new: true,
+        });
+      },
+      { readPreference: 'primary' },
+    );
     if (message) await Message.indexAfterCommit?.(message);
     return message;
   }
