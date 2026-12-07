@@ -93,6 +93,14 @@ function getTokenIdentifier(serverName: string, binding?: string): string {
   return binding ? `mcp:${serverName}:${binding}` : `mcp:${serverName}`;
 }
 
+function storedScope(token: IToken | null | undefined): string | undefined {
+  const metadata = token?.metadata;
+  const scope = metadata instanceof Map
+    ? metadata.get('scope')
+    : (metadata as Record<string, unknown> | undefined)?.scope;
+  return typeof scope === 'string' ? scope : undefined;
+}
+
 export class MCPTokenStorage {
   static getLogPrefix(userId: string, serverName: string): string {
     return isSystemUserId(userId)
@@ -178,6 +186,7 @@ export class MCPTokenStorage {
         identifier,
         token: encryptedAccessToken,
         expiresIn: expiresInSeconds > 0 ? expiresInSeconds : defaultTTL,
+        metadata: tokens.scope == null ? {} : { scope: tokens.scope },
       };
 
       // Check if token already exists and update if it does
@@ -413,11 +422,23 @@ export class MCPTokenStorage {
         resource,
       };
 
-      const newTokens = await refreshTokens(decryptedRefreshToken, metadata, signal);
+      const refreshed = await refreshTokens(decryptedRefreshToken, metadata, signal);
 
       if (signal?.aborted) {
         throw new Error('Token refresh aborted');
       }
+
+      // An omitted scope in a refresh response inherits the previous grant.
+      const previousScope =
+        refreshed.scope == null
+          ? storedScope(
+              existingAccessToken === undefined
+                ? await findToken({ userId, type: 'mcp_oauth', identifier })
+                : existingAccessToken,
+            )
+          : undefined;
+      const newTokens =
+        previousScope === undefined ? refreshed : { ...refreshed, scope: previousScope };
 
       logger.debug(`${logPrefix} Refresh completed`, {
         has_new_access_token: !!newTokens.access_token,
@@ -625,6 +646,8 @@ export class MCPTokenStorage {
         obtained_at: accessTokenData.createdAt.getTime(),
         expires_at: accessTokenData.expiresAt?.getTime(),
       };
+      const scope = storedScope(accessTokenData);
+      if (scope !== undefined) tokens.scope = scope;
 
       if (refreshTokenData) {
         tokens.refresh_token = await decryptV2(refreshTokenData.token);
