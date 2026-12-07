@@ -134,10 +134,9 @@ async function snapshot(
   server: StoredConnection,
   session: ClientSession,
   decrypted?: ParsedServerConfig,
-  saved?: MCPGovernanceToolRecord[],
 ): Promise<MCPGovernanceDefinitions> {
-  const rows = saved ?? (await storedTools(server._id, session));
   if (!server.governanceConnectionDefinition) return legacyInventory(server, decrypted);
+  const rows = await storedTools(server._id, session);
   return safeMCPDefinitionSnapshot(
     {
       connection: server.governanceConnectionDefinition,
@@ -173,13 +172,16 @@ async function persist(
   const connectionId = new mongoose.Types.ObjectId(id);
   const rows = previousServer ? await storedTools(connectionId, session, true) : [];
   let previous: MCPGovernanceDefinitions | undefined;
-  if (previousServer) {
-    const saved = snapshot(previousServer, session, inspection ? config : undefined, rows);
+  if (previousServer?.governanceConnectionDefinition) {
+    previous = {
+      connection: previousServer.governanceConnectionDefinition,
+      tools: rows.map(({ tool }) => tool),
+    };
+  } else if (previousServer) {
     // An administrator can re-enter credentials when a legacy configuration cannot be decrypted.
-    previous =
-      inspection || previousServer.governanceConnectionDefinition
-        ? await saved
-        : await saved.catch(() => undefined);
+    previous = inspection
+      ? await legacyInventory(previousServer, config)
+      : await legacyInventory(previousServer).catch(() => undefined);
   }
   const previousConfig = previousServer?.config;
   const previousTags: MCPDefinitionComparisonTags = {
