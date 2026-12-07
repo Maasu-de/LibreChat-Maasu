@@ -61,6 +61,15 @@ export function createGovernanceMCPReinitialization(
       let sequence: number | undefined;
       let result: InitializationResult | undefined;
       let oauthAttempt: MCPOAuthAttempt | undefined;
+      const recordFailure = async () => {
+        if (sequence != null) {
+          const recorded = await recordMCPDefinitionInspection(request, config, sequence).catch(
+            () => undefined,
+          );
+          if (recorded) return;
+        }
+        await deps.queueAudit(request, 'mcp.inspected', connectionId, 'failure');
+      };
       try {
         if (isGovernancePilotEnabled()) {
           sequence = await (deps.beginInspection ?? beginMCPDefinitionInspection)(config);
@@ -86,11 +95,11 @@ export function createGovernanceMCPReinitialization(
           oauthAttempt = { flowId, id };
         }
       } catch (error) {
-        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        await recordFailure();
         throw error;
       }
       if (!result) {
-        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        await recordFailure();
         res.status(500).json({ error: 'Failed to reinitialize MCP server for user' });
         return;
       }
@@ -105,12 +114,8 @@ export function createGovernanceMCPReinitialization(
             observeMCPDefinitions(result.tools, config, result.serverInstructions),
         );
       } else if (!oauthAttempt) {
-        await deps.queueAudit(
-          request,
-          'mcp.inspected',
-          config.dbId,
-          inspected ? 'success' : 'failure',
-        );
+        if (!inspected) await recordFailure();
+        else await deps.queueAudit(request, 'mcp.inspected', connectionId, 'success');
       }
       const inspectionMessage = inspected ? 'Connection inspected' : 'Connection inspection failed';
       res.json({

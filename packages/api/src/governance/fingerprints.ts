@@ -53,6 +53,7 @@ type StoredConnection = Pick<
   | 'updatedAt'
   | 'governanceInspectionSeq'
   | 'governanceAppliedInspectionSeq'
+  | 'governanceAdminReviewSeq'
   | 'governanceAdminObservationId'
   | 'governanceOAuthInspectionSeqs'
 >;
@@ -417,7 +418,7 @@ export async function recordMCPDefinitionInspection(
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
           .select(
-            '+governanceInstructionComparisonTag +governanceOAuthInspectionSeqs +governanceAdminObservationId',
+            '+governanceInstructionComparisonTag +governanceOAuthInspectionSeqs +governanceAdminObservationId +governanceAdminReviewSeq',
           )
           .session(session)
           .lean<StoredConnection>();
@@ -450,39 +451,45 @@ export async function recordMCPDefinitionInspection(
               )
             : await snapshot(server, session, config);
         let adminObservationId: string | undefined;
-        if (applies && seq > lastAppliedSeq) {
-          adminObservationId = await recordAdminInspection(
-            req,
-            server.tenantId ?? null,
-            config,
-            observation,
-            governance,
-            session,
-          );
-          await servers().updateOne(
-            managedConnection(String(server._id)),
-            adminObservationId
-              ? { $set: { governanceAdminObservationId: adminObservationId } }
-              : { $unset: { governanceAdminObservationId: 1 } },
-            { session, timestamps: false },
-          );
-        } else if (!observation && seq > lastAppliedSeq && server.governanceAdminObservationId) {
-          const wasInspectingAdministrator = await adminInspections().findOne(
-            {
-              _id: server.governanceAdminObservationId,
-              tenantId: server.tenantId ?? null,
-              'administrator.issuer': req.user?.openidIssuer,
-              'administrator.user_id': req.user?.openidId,
-            },
-            { session },
-          );
-          if (wasInspectingAdministrator) {
-            await servers().updateOne(
-              managedConnection(String(server._id)),
-              { $unset: { governanceAdminObservationId: 1 } },
-              { session, timestamps: false },
+        const updatesReview = seq > Math.max(lastAppliedSeq, server.governanceAdminReviewSeq ?? 0);
+        if (updatesReview && (applies || !observation)) {
+          if (applies) {
+            adminObservationId = await recordAdminInspection(
+              req,
+              server.tenantId ?? null,
+              config,
+              observation,
+              governance,
+              session,
             );
           }
+          const currentId = server.governanceAdminObservationId;
+          const issuer = req.user?.openidIssuer;
+          const userId = req.user?.openidId;
+          const priorOwned =
+            !applies && currentId && issuer && userId
+              ? await adminInspections().findOne(
+                  {
+                    _id: currentId,
+                    tenantId: server.tenantId ?? null,
+                    'administrator.issuer': issuer,
+                    'administrator.user_id': userId,
+                  },
+                  { session },
+                )
+              : null;
+          const invalidate = !adminObservationId && (applies || priorOwned != null);
+          await servers().updateOne(
+            managedConnection(String(server._id)),
+            {
+              $set: {
+                governanceAdminReviewSeq: seq,
+                ...(adminObservationId && { governanceAdminObservationId: adminObservationId }),
+              },
+              ...(invalidate && { $unset: { governanceAdminObservationId: 1 } }),
+            },
+            { session, timestamps: false },
+          );
         }
         await queueGovernanceMCPAudit(
           req,

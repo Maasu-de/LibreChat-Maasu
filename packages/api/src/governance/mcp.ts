@@ -294,23 +294,26 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         })),
       });
     } catch (error) {
-      if (error instanceof MCPToolDiscoveryIncompleteError && config?.dbId) {
-        try {
-          const recorded =
-            sequence == null ? undefined : await recordInspection(request, config, sequence);
-          const governance = recorded?.governance;
-          res.json({
-            success: false,
-            incomplete: true,
-            tools: [],
-            ...(governance && { governance }),
-          });
-          return;
-        } catch {
-          // An outdated inspection or unavailable metadata store is an inspection failure.
-        }
+      const recorded =
+        config?.dbId && sequence != null
+          ? await recordInspection(request, config, sequence).catch(() => undefined)
+          : undefined;
+      if (
+        error instanceof MCPToolDiscoveryIncompleteError &&
+        config?.dbId &&
+        (sequence == null || recorded)
+      ) {
+        res.json({
+          success: false,
+          incomplete: true,
+          tools: [],
+          ...(recorded && { governance: recorded.governance }),
+        });
+        return;
       }
-      await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
+      if (!recorded) {
+        await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
+      }
       res
         .status(500)
         .json({ success: false, tools: [], message: 'MCP connection inspection failed' });

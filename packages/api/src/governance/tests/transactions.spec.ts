@@ -1533,6 +1533,68 @@ it('rechecks the exact administrator observation and rejects unrelated or unveri
   expect((await recheck(opaqueReference).expect(200)).body.reason).toBe('STALE');
 });
 
+it.each(['inspection', 'reinitialization'] as const)(
+  'clears draft review evidence after a failed %s without losing the saved catalog',
+  async (entryPoint) => {
+    const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
+      .body;
+    const inspectPath = `/servers/${serverName}/inspect`;
+    const discovery = { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] };
+    mockDiscover.mockResolvedValueOnce(discovery);
+    const { body } = await request(app).get(inspectPath).expect(200);
+    const tool = (body.governance as MCPGovernanceDefinitions).tools[0];
+    const recheck = () =>
+      request(app)
+        .post('/definitions/review')
+        .send({
+          administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+          kind: 'MCP_TOOL',
+          resource_id: tool.id,
+          fingerprint: `sha256:${tool.fingerprint}`,
+          observation_id: body.adminObservationId,
+        })
+        .expect(200);
+    expect((await recheck()).body.status).toBe('MATCHED');
+
+    let started!: () => void;
+    let finish!: () => void;
+    const discovering = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const releaseDiscovery = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    mockDiscover.mockImplementationOnce(async () => {
+      started();
+      await releaseDiscovery;
+      return discovery;
+    });
+    const pending = request(app)
+      .get(inspectPath)
+      .expect(200)
+      .then(({ body }) => body);
+    await discovering;
+    try {
+      if (entryPoint === 'inspection') {
+        mockDiscover.mockRejectedValueOnce(new Error('Provider unavailable'));
+        await request(app).get(inspectPath).expect(500);
+      } else {
+        mockReinitialize.mockResolvedValueOnce(undefined);
+        await request(app).post(`/servers/${serverName}/reinitialize`).expect(500);
+      }
+      expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
+    } finally {
+      finish();
+      await pending;
+    }
+    expect((await pending).adminObservationId).toBeUndefined();
+    expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
+    const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+    expect(saved.body.tools).toEqual([tool]);
+    expect(saved.headers['x-mcp-admin-observation-id']).toBeUndefined();
+  },
+);
+
 it('marks an exact administrator observation stale when its OAuth grant is revoked', async () => {
   const runInDefaultTenant = <T>(operation: () => Promise<T>) =>
     schemas.tenantStorage.run({}, operation);

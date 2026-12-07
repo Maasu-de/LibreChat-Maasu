@@ -25,6 +25,7 @@ const mcpServerSchema: Schema<MCPServerDocument> = new Schema<MCPServerDocument>
     governanceInstructionComparisonTag: { type: String, select: false },
     governanceInspectionSeq: Number,
     governanceAppliedInspectionSeq: Number,
+    governanceAdminReviewSeq: { type: Number, select: false },
     governanceAdminObservationId: { type: String, select: false },
     governanceOAuthInspectionSeqs: { type: Schema.Types.Mixed, select: false },
     tenantId: {
