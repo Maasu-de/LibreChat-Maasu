@@ -1600,6 +1600,22 @@ it('preserves pre-upgrade tool identities until verified definitions are discove
     legacy.every(({ unverifiedSchemaFields }) => unverifiedSchemaFields?.includes('inputSchema')),
   ).toBe(true);
   expect(JSON.stringify(legacy)).not.toContain('Unverified legacy description');
+  const fingerprint = `sha256:${legacy[0].fingerprint}`;
+  const exact = () =>
+    request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${legacy[0].id}/${fingerprint}`)
+      .expect(200, {
+        status: 'FOUND',
+        snapshot: {
+          kind: 'MCP_TOOL',
+          resource_id: legacy[0].id,
+          fingerprint,
+          definition: legacy[0].definition,
+          unverified_schema_fields: legacy[0].unverifiedSchemaFields,
+          unverified_schema_reasons: legacy[0].unverifiedSchemaReasons,
+        },
+      });
+  await exact();
 
   mockDiscover.mockResolvedValueOnce({
     tools: [{ name: 'lookup', description: 'Verified definition', inputSchema: { type: 'object' } }],
@@ -1610,6 +1626,7 @@ it('preserves pre-upgrade tool identities until verified definitions are discove
   expect(refreshed[0].definition.description).toBe('Verified definition');
   expect(refreshed[0].unverifiedSchemaFields).toBeUndefined();
   expect(refreshed[1].unverifiedSchemaFields).toContain('inputSchema');
+  await exact();
 });
 
 it('stores current definitions, reconciles complete refreshes, and audits only fingerprint changes', async () => {
@@ -2665,10 +2682,11 @@ it('retains shared catalog entries when a narrower grant omits tools', async () 
   ).toEqual({ read: true, export: false });
 });
 
-it.each(['different owner', 'different scope', 'same context'] as const)(
+it.each(['different owner', 'different scope', 'same context', 'reinitialize'] as const)(
   'isolates live OAuth definitions and preserves the newer shared definition (%s)',
   async (comparison) => {
-    const { observeMCPDefinitions } = await import('../definitions');
+    const { connectionDefinition, observeMCPDefinitions, reconcileMCPDefinitions } =
+      await import('../definitions');
     const firstAdmin = actor;
     const otherAdmin =
       comparison === 'different owner'
@@ -2712,19 +2730,26 @@ it.each(['different owner', 'different scope', 'same context'] as const)(
     const paused = new Promise<void>((resolve) => {
       release = resolve;
     });
-    mockDiscover.mockImplementationOnce(async ({ serverConfig }) => {
+    const discoverSlow = async ({ serverConfig }: { serverConfig: ParsedServerConfig }) => {
       start();
       await paused;
-      return discovery(serverConfig, 'older', 'read export', 'unique-to-first');
-    });
-    const slow = request(app)
-      .get(inspectPath)
-      .expect(200)
-      .then(({ body }) => body);
+      return { ...discovery(serverConfig, 'older', 'read export', 'unique-to-first'), success: true };
+    };
+    const reinitialize = comparison === 'reinitialize';
+    if (reinitialize) mockReinitialize.mockImplementationOnce(discoverSlow);
+    else mockDiscover.mockImplementationOnce(discoverSlow);
+    const slowRequest = reinitialize
+      ? request(app).post(`/servers/${serverName}/reinitialize`)
+      : request(app).get(inspectPath);
+    const slow = slowRequest.expect(200).then(({ body }) => body);
     await started;
     actor = otherAdmin;
     mockDiscover.mockImplementationOnce(async ({ serverConfig }) =>
-      discovery(serverConfig, 'newer', comparison === 'different scope' ? 'read' : 'read export'),
+      discovery(
+        serverConfig,
+        'newer',
+        comparison === 'different scope' || reinitialize ? 'read' : 'read export',
+      ),
     );
     try {
       const fast = await request(app).get(inspectPath).expect(200);
@@ -2737,8 +2762,10 @@ it.each(['different owner', 'different scope', 'same context'] as const)(
     }
     const late = await slow;
     const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
-    expect(late.toolInventoryScope).toBe('oauth-grant');
-    expect(saved.body.connection).toEqual(late.governance.connection);
+    if (!reinitialize) {
+      expect(late.toolInventoryScope).toBe('oauth-grant');
+      expect(saved.body.connection).toEqual(late.governance.connection);
+    }
     expect(saved.body.connection.definition.serverInstructions).toBe('newer');
     const expected = [expect.objectContaining({ name: 'shared', description: 'newer' })];
     if (comparison !== 'same context') {
@@ -2747,16 +2774,26 @@ it.each(['different owner', 'different scope', 'same context'] as const)(
     const expectedLive = ['shared', 'unique-to-first'].map((name) =>
       expect.objectContaining({ name, description: 'older' }),
     );
-    expect(late.tools).toEqual(expectedLive);
-    expect(
-      (late.governance as MCPGovernanceDefinitions).tools.map(({ definition }) => definition),
-    ).toEqual(expectedLive);
+    if (!reinitialize) {
+      expect(late.tools).toEqual(expectedLive);
+      expect(
+        (late.governance as MCPGovernanceDefinitions).tools.map(({ definition }) => definition),
+      ).toEqual(expectedLive);
+    }
     expect(
       saved.body.tools.map(
         ({ definition }: MCPGovernanceDefinitions['tools'][number]) => definition,
       ),
     ).toEqual(expected);
-    const lateSharedTool = (late.governance as MCPGovernanceDefinitions).tools[0];
+    const lateObserved = reconcileMCPDefinitions(
+      dbId,
+      connectionDefinition(basicOAuthConfig, { instructions: 'older' }),
+      observeMCPDefinitions(
+        [{ name: 'shared', description: 'older', inputSchema: { type: 'object' } }],
+        basicOAuthConfig,
+      ).tools,
+    ).definitions;
+    const lateSharedTool = lateObserved.tools[0];
     const fingerprint = `sha256:${lateSharedTool.fingerprint}`;
     await request(app)
       .get(`/definitions/snapshot/MCP_TOOL/${lateSharedTool.id}/${encodeURIComponent(fingerprint)}`)
@@ -2767,6 +2804,18 @@ it.each(['different owner', 'different scope', 'same context'] as const)(
           resource_id: lateSharedTool.id,
           fingerprint,
           definition: lateSharedTool.definition,
+        },
+      });
+    const connectionFingerprint = `sha256:${lateObserved.connection.fingerprint}`;
+    await request(app)
+      .get(`/definitions/snapshot/MCP_CONNECTION/${dbId}/${connectionFingerprint}`)
+      .expect(200, {
+        status: 'FOUND',
+        snapshot: {
+          kind: 'MCP_CONNECTION',
+          resource_id: dbId,
+          fingerprint: connectionFingerprint,
+          definition: lateObserved.connection.definition,
         },
       });
     if (comparison !== 'same context') {

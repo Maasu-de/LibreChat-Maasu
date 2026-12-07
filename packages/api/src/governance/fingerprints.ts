@@ -139,7 +139,11 @@ async function snapshot(
   session: ClientSession,
   decrypted?: ParsedServerConfig,
 ): Promise<MCPGovernanceDefinitions> {
-  if (!server.governanceConnectionDefinition) return legacyInventory(server, decrypted);
+  if (!server.governanceConnectionDefinition) {
+    const definitions = await legacyInventory(server, decrypted);
+    await retainMCPDefinitionSnapshots(server.tenantId ?? null, definitions, session);
+    return definitions;
+  }
   const rows = await storedTools(server._id, session);
   return safeMCPDefinitionSnapshot(
     {
@@ -160,6 +164,31 @@ function managedScope() {
 
 function managedConnection(id: string) {
   return { ...managedScope(), _id: id };
+}
+
+function observedConnection(
+  config: ParsedServerConfig,
+  observation: MCPDefinitionObservation | undefined,
+  previous: MCPGovernanceDefinitions['connection'] | undefined,
+  previousConfig: StoredConnection['config'] | undefined,
+) {
+  return connectionDefinition(config, {
+    previous: previous?.definition,
+    previousConfig,
+    ...(observation && { instructions: observation.serverInstructions }),
+    authorizationScope: observation?.authorizationScope,
+    authorizationServer: observation?.authorizationServer,
+    tokenEndpoint: observation?.tokenEndpoint,
+  });
+}
+
+function observedInstructions(
+  config: ParsedServerConfig,
+  observation: MCPDefinitionObservation | undefined,
+) {
+  return config.serverInstructions !== false && typeof config.serverInstructions !== 'string'
+    ? observation?.instructions
+    : undefined;
 }
 
 async function persist(
@@ -186,6 +215,7 @@ async function persist(
     previous = inspection
       ? await legacyInventory(previousServer, config)
       : await legacyInventory(previousServer).catch(() => undefined);
+    if (previous) await retainMCPDefinitionSnapshots(tenantId, previous, session);
   }
   const previousConfig = previousServer?.config;
   const previousTags: MCPDefinitionComparisonTags = {
@@ -196,21 +226,15 @@ async function persist(
       ),
     ),
   };
-  const definition = connectionDefinition(config, {
-    previous: previous?.connection.definition,
-    previousConfig,
-    ...(observation && { instructions: observation.serverInstructions }),
-    authorizationScope: observation?.authorizationScope,
-    authorizationServer: observation?.authorizationServer,
-    tokenEndpoint: observation?.tokenEndpoint,
-  });
   const byId = new Map(rows.map((row) => [row._id, row]));
   const updateConnection = !inspection || inspection.sequence > inspection.lastAppliedSeq;
   const canUpdateTool = (toolId: string) => updateConnection || !byId.has(toolId);
   const { definitions, changes, comparisonTags, toolParts } =
     reconcileMCPDefinitions(
       id,
-      updateConnection ? definition : previous!.connection.definition,
+      updateConnection
+        ? observedConnection(config, observation, previous?.connection, previousConfig)
+        : previous!.connection.definition,
       observation?.tools ?? null,
       previous,
       {
@@ -219,12 +243,7 @@ async function persist(
         canUpdateTool,
         refreshAdminAvailability: updateConnection,
         config,
-        instructions:
-          updateConnection &&
-          config.serverInstructions !== false &&
-          typeof config.serverInstructions !== 'string'
-            ? observation?.instructions
-            : undefined,
+        instructions: updateConnection ? observedInstructions(config, observation) : undefined,
       },
     );
   if (!updateConnection) definitions.connection = previous!.connection;
@@ -472,7 +491,9 @@ export async function recordMCPDefinitionInspection(
           observation ? 'success' : 'failure',
           session,
         );
-        if (!includeLiveTools || !observation || config.apiKey || !isOAuthServer(config)) {
+        const showLiveTools = includeLiveTools && !config.apiKey && isOAuthServer(config);
+        const retainLateObservation = seq < lastAppliedSeq;
+        if (!observation || (!showLiveTools && !retainLateObservation)) {
           return { governance, adminObservationId };
         }
         const rows = await storedTools(server._id, session, true);
@@ -486,15 +507,24 @@ export async function recordMCPDefinitionInspection(
           tags,
           savedToolParts(rows),
         );
-        if (seq < lastAppliedSeq) {
-          // A late inspection may still report a definition absent from the latest admin view.
+        if (retainLateObservation) {
+          const { definitions } = reconcileMCPDefinitions(
+            String(server._id),
+            observedConnection(config, observation, governance.connection, server.config),
+            null,
+            { connection: governance.connection, tools: [] },
+            {
+              previousTags: { serverInstructions: server.governanceInstructionComparisonTag },
+              instructions: observedInstructions(config, observation),
+            },
+          );
           await retainMCPDefinitionSnapshots(
             server.tenantId ?? null,
-            { connection: governance.connection, tools: liveTools },
+            { connection: definitions.connection, tools: liveTools },
             session,
           );
         }
-        return { governance, liveTools, adminObservationId };
+        return { governance, ...(showLiveTools && { liveTools }), adminObservationId };
       },
       { writeConcern: { w: 'majority' } },
     );
