@@ -25,7 +25,7 @@ export type MCPAuditAction =
   | 'mcp.oauth.disconnected_locally'
   | 'mcp.oauth.provider_revocation';
 
-interface GroupAuditDelivery {
+interface AuditDeliveryState {
   _id: string;
   createdAt: Date;
   status?: 'pending' | 'quarantined';
@@ -35,6 +35,10 @@ interface GroupAuditDelivery {
   leaseId?: string;
   lastError?: { kind: 'http' | 'network'; status?: number };
   quarantinedAt?: Date;
+}
+
+interface GroupAuditDelivery extends AuditDeliveryState {
+  kind?: 'group';
   payload: {
     mutation_id: string;
     occurred_at: string;
@@ -49,15 +53,40 @@ interface GroupAuditDelivery {
   };
 }
 
-function outbox() {
-  if (!mongoose.connection.db) throw new Error('Governance audit database unavailable');
-  return mongoose.connection.db.collection<GroupAuditDelivery>('governance_group_audit_outbox');
+type ChatDeletionScope =
+  | { scope: 'conversation'; conversation_id: string }
+  | { scope: 'all_conversations'; conversation_ids: string[] };
+
+interface ChatDeletionDelivery extends AuditDeliveryState {
+  kind: 'chat_deletion';
+  payload: {
+    occurred_at: string;
+    outcome: 'success';
+    actor: { issuer: string; user_id: string };
+    resource: ChatDeletionScope & { type: 'chat_deletion'; id: string; deleted_count: number };
+  };
 }
 
-function getGovernanceAuditUrl(kind: 'group' | 'mcp' = 'group'): string | undefined {
-  const explicit =
-    process.env[kind === 'mcp' ? 'GOVERNANCE_MCP_AUDIT_URL' : 'GOVERNANCE_AUDIT_URL']?.trim();
-  const configured = explicit || process.env.GOVERNANCE_API_BASE_URL?.trim();
+type AuditDelivery = GroupAuditDelivery | ChatDeletionDelivery;
+const auditKinds = ['group', 'chat_deletion'] as const;
+type AuditKind = (typeof auditKinds)[number];
+
+function outbox(kind: AuditKind) {
+  if (!mongoose.connection.db) throw new Error('Governance audit database unavailable');
+  return mongoose.connection.db.collection<AuditDelivery>(`governance_${kind}_audit_outbox`);
+}
+
+const auditUrlEnv = {
+  group: 'GOVERNANCE_AUDIT_URL',
+  mcp: 'GOVERNANCE_MCP_AUDIT_URL',
+  chat_deletion: 'GOVERNANCE_CHAT_DELETION_AUDIT_URL',
+} as const;
+
+function getGovernanceAuditUrl(kind: AuditKind | 'mcp' = 'group'): string | undefined {
+  const chatDeletion = kind === 'chat_deletion';
+  const explicit = process.env[auditUrlEnv[kind]]?.trim();
+  const groupUrl = chatDeletion ? process.env.GOVERNANCE_AUDIT_URL?.trim() : undefined;
+  const configured = explicit || groupUrl || process.env.GOVERNANCE_API_BASE_URL?.trim();
   if (!configured) return;
   try {
     const url = new URL(configured);
@@ -69,11 +98,13 @@ function getGovernanceAuditUrl(kind: 'group' | 'mcp' = 'group'): string | undefi
       url.hash
     )
       return;
-    if (!explicit) {
-      const path = url.pathname.replace(/\/+$/, '');
-      if (!path.endsWith('/v1')) return;
-      url.pathname = path.replace(/\/v1$/, `/api/v1/internal/${kind}-audit`);
-    }
+    if (explicit) return url.href;
+
+    const path = url.pathname.replace(/\/+$/, '');
+    const suffix = groupUrl ? /\/group-audit$/ : /\/v1$/;
+    if (!suffix.test(path)) return;
+    const route = chatDeletion ? 'chat-deletion-audit' : `${kind}-audit`;
+    url.pathname = path.replace(suffix, groupUrl ? `/${route}` : `/api/v1/internal/${route}`);
     return url.href;
   } catch {
     return;
@@ -122,7 +153,7 @@ export async function queueGovernanceMCPAudit(
   }
   const occurredAt = new Date();
   const id = randomUUID();
-  await outbox().insertOne(
+  await outbox('group').insertOne(
     {
       _id: id,
       createdAt: occurredAt,
@@ -314,7 +345,7 @@ export async function mutateGovernanceGroup(
             },
           };
         });
-        await outbox().insertMany(deliveries, { session });
+        await outbox('group').insertMany(deliveries, { session });
         return group;
       },
       { writeConcern: { w: 'majority' } },
@@ -325,25 +356,77 @@ export async function mutateGovernanceGroup(
   }
 }
 
-let delivery: Promise<void> | undefined;
+export async function commitAuditedChatDeletion<T>(
+  req: Pick<ServerRequest, 'user'>,
+  operation: (session: ClientSession) => Promise<{
+    result: T;
+    resource: ChatDeletionScope;
+    deletedCount: number;
+  }>,
+): Promise<T> {
+  const actor = req.user;
+  if (
+    !getGovernanceAuditUrl('chat_deletion') ||
+    !process.env.LIBRECHAT_SERVICE_CREDENTIAL ||
+    !actor?.openidIssuer ||
+    !actor.openidId
+  ) {
+    throw new Error('Governance chat deletion audit is not configured');
+  }
+
+  const identity = { issuer: actor.openidIssuer, user_id: actor.openidId };
+  const id = randomUUID();
+  const occurredAt = new Date();
+  const session = await mongoose.startSession();
+  try {
+    return await session.withTransaction(
+      async () => {
+        const { result, resource, deletedCount } = await operation(session);
+        if (deletedCount > 0) {
+          await outbox('chat_deletion').insertOne(
+            {
+              _id: id,
+              kind: 'chat_deletion',
+              createdAt: occurredAt,
+              status: 'pending',
+              retryCount: 0,
+              nextAttemptAt: occurredAt,
+              payload: {
+                occurred_at: occurredAt.toISOString(),
+                outcome: 'success',
+                actor: identity,
+                resource: { ...resource, type: 'chat_deletion', id, deleted_count: deletedCount },
+              },
+            },
+            { session },
+          );
+        }
+        return result;
+      },
+      { readPreference: 'primary', writeConcern: { w: 'majority' } },
+    );
+  } finally {
+    await session.endSession();
+  }
+}
+
+const deliveries: Partial<Record<AuditKind, Promise<void>>> = {};
 
 const RETRY_BASE_MS = 5000;
 const RETRY_MAX_MS = 5 * 60 * 1000;
 const LEASE_MS = 30000;
-let lastQuarantineAlert = 0;
+const lastQuarantineAlert: Record<AuditKind, number> = { group: 0, chat_deletion: 0 };
 
-async function deliverPendingAudit(): Promise<void> {
+async function deliverPendingAudit(kind: AuditKind): Promise<void> {
+  const endpoint = getGovernanceAuditUrl(kind);
   const credential = process.env.LIBRECHAT_SERVICE_CREDENTIAL;
-  if (
-    (!getGovernanceAuditUrl() && !getGovernanceAuditUrl('mcp')) ||
-    !credential ||
-    mongoose.connection.readyState !== 1
-  )
-    return;
+  const mcpEndpoint = kind === 'group' ? getGovernanceAuditUrl('mcp') : undefined;
+  if ((!endpoint && !mcpEndpoint) || !credential || mongoose.connection.readyState !== 1) return;
+  const collection = outbox(kind);
   for (let i = 0; i < 100; i++) {
     const now = new Date();
     const leaseId = randomUUID();
-    const record = await outbox().findOneAndUpdate(
+    const record = await collection.findOneAndUpdate(
       {
         status: { $ne: 'quarantined' },
         $and: [
@@ -358,12 +441,12 @@ async function deliverPendingAudit(): Promise<void> {
     const filter = { _id: record._id, leaseId };
     let status: number | undefined;
     try {
-      const endpoint = getGovernanceAuditUrl(
-        record.payload.resource.type === 'mcp_connection' ? 'mcp' : 'group',
-      );
-      if (!endpoint) throw new Error('Governance audit endpoint unavailable');
-      const response = await fetch(endpoint, {
+      const destination =
+        record.payload.resource.type === 'mcp_connection' ? mcpEndpoint : endpoint;
+      if (!destination) throw new Error('Governance audit endpoint unavailable');
+      const response = await fetch(destination, {
         method: 'POST',
+        redirect: kind === 'chat_deletion' ? 'manual' : 'follow',
         signal: AbortSignal.timeout(5000),
         headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -372,19 +455,24 @@ async function deliverPendingAudit(): Promise<void> {
         }),
       });
       status = response.status;
-      if (response.ok) {
-        await outbox().deleteOne(filter);
+      if (kind === 'chat_deletion' ? status === 204 : response.ok) {
+        await collection.deleteOne(filter);
         continue;
       }
     } catch {
       // Store only a fixed error category; provider bodies and credentials stay out of the outbox.
     }
     const retryCount = (record.retryCount ?? 0) + 1;
+    // An older receiver may be missing the deletion route during rollout.
     const rejected =
-      status != null && status >= 400 && status < 500 && ![408, 425, 429].includes(status);
-    const lastError: NonNullable<GroupAuditDelivery['lastError']> =
+      status != null &&
+      status >= 400 &&
+      status < 500 &&
+      ![408, 425, 429].includes(status) &&
+      !(kind === 'chat_deletion' && status === 404);
+    const lastError: NonNullable<AuditDeliveryState['lastError']> =
       status == null ? { kind: 'network' } : { kind: 'http', status };
-    await outbox().updateOne(filter, {
+    await collection.updateOne(filter, {
       $set: {
         status: rejected ? 'quarantined' : 'pending',
         retryCount,
@@ -407,38 +495,47 @@ async function deliverPendingAudit(): Promise<void> {
         status,
       });
   }
-  if (Date.now() - lastQuarantineAlert >= 60000) {
-    const quarantined = await outbox().countDocuments({ status: 'quarantined' });
+  if (Date.now() - lastQuarantineAlert[kind] >= 60000) {
+    const quarantined = await collection.countDocuments({ status: 'quarantined' });
     if (quarantined)
-      logger.error('[Governance audit] Quarantined events require replay', { count: quarantined });
-    lastQuarantineAlert = Date.now();
+      logger.error('[Governance audit] Quarantined events require replay', {
+        kind,
+        count: quarantined,
+      });
+    lastQuarantineAlert[kind] = Date.now();
   }
 }
 
 /** Operator-only recovery after correcting the rejection; preserves identity and chronology. */
 export async function replayGovernanceGroupAudit(mutationIds: string[]): Promise<number> {
   if (!mutationIds.length) throw new Error('Specify quarantined mutation IDs to replay');
-  const result = await outbox().updateMany(
-    { _id: { $in: mutationIds }, status: 'quarantined' },
-    {
-      $set: { status: 'pending', retryCount: 0, nextAttemptAt: new Date() },
-      $unset: { quarantinedAt: '', lastError: '', leaseUntil: '', leaseId: '' },
-    },
+  const results = await Promise.all(
+    auditKinds.map((kind) =>
+      outbox(kind).updateMany(
+        { _id: { $in: mutationIds }, status: 'quarantined' },
+        {
+          $set: { status: 'pending', retryCount: 0, nextAttemptAt: new Date() },
+          $unset: { quarantinedAt: '', lastError: '', leaseUntil: '', leaseId: '' },
+        },
+      ),
+    ),
   );
-  return result.modifiedCount;
+  return results.reduce((count, result) => count + result.modifiedCount, 0);
+}
+
+function flushAuditQueue(kind: AuditKind): Promise<void> {
+  return (deliveries[kind] ??= deliverPendingAudit(kind)
+    .catch(() => {
+      logger.warn('[Governance audit] Delivery pending; durable events will be retried', { kind });
+    })
+    .finally(() => {
+      delete deliveries[kind];
+    }));
 }
 
 /** Retain pending events on network failures; duplicate deliveries are deduplicated by the Gateway. */
-export function flushGovernanceGroupAudit(): Promise<void> {
-  if (delivery) return delivery;
-  delivery = deliverPendingAudit()
-    .catch(() => {
-      logger.warn('[Governance audit] Delivery pending; durable events will be retried');
-    })
-    .finally(() => {
-      delivery = undefined;
-    });
-  return delivery;
+export async function flushGovernanceGroupAudit(): Promise<void> {
+  await Promise.all(auditKinds.map(flushAuditQueue));
 }
 
 let worker: ReturnType<typeof setInterval> | undefined;
