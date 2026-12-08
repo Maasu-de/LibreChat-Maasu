@@ -21,12 +21,15 @@ import { MCPTokenStorage } from '~/mcp/oauth/tokens';
 import type { MCPDefinitionObservation, MCPObservedTool } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
 import {
+  collectMCPRedactions,
   connectionDefinition,
   currentMCPToolFingerprintParts,
   fingerprintMCPGrant,
   liveOAuthToolDefinitions,
+  observationComparisonTags,
   observeMCPDefinitions,
   reconcileMCPDefinitions,
+  restoreMCPRedactionHistory,
   sameMCPDiscoveryConfig,
   safeMCPDefinitionSnapshot,
 } from './definitions';
@@ -35,6 +38,7 @@ import { isGovernancePilotEnabled } from './mode';
 import { retainMCPDefinitionSnapshots } from './snapshots';
 import { adminInspections, recordAdminInspection } from './adminObservations';
 import { isGovernanceMCPOAuthAuthorized } from './oauth';
+import { readMCPRedactions, retainMCPRedactions } from './redactions';
 
 function tools(): Model<MCPGovernanceToolRecord> {
   return mongoose.models.MCPGovernanceTool as Model<MCPGovernanceToolRecord>;
@@ -169,6 +173,19 @@ function managedConnection(id: string) {
   return { ...managedScope(), _id: id };
 }
 
+async function restoreObservation(
+  tenantId: string | null,
+  connectionId: string,
+  observation: MCPDefinitionObservation,
+  session?: ClientSession,
+) {
+  const tags = observationComparisonTags(connectionId, observation);
+  const keys = Object.values(tags.tools ?? {}).flatMap((tool) => Object.values(tool));
+  if (tags.serverInstructions) keys.push(tags.serverInstructions);
+  const history = await readMCPRedactions(tenantId, keys, session);
+  return restoreMCPRedactionHistory(connectionId, observation, tags, history);
+}
+
 /** Apply saved masks only when the freshly discovered provider field still matches its private tag. */
 export async function projectMCPDispatchTool(
   connectionId: string,
@@ -185,9 +202,12 @@ export async function projectMCPDispatchTool(
     .findOne({ _id: id, connectionId: server._id })
     .select('+comparisonTags +fingerprintParts')
     .lean<MCPGovernanceToolRecord>();
+  const { tools: projected } = await restoreObservation(getTenantId() ?? null, connectionId, {
+    tools: [observed],
+  });
   const [tool] = liveOAuthToolDefinitions(
     connectionId,
-    [observed],
+    projected,
     saved ? [saved.tool] : [],
     saved?.comparisonTags ? { [id]: saved.comparisonTags } : {},
     saved ? savedToolParts([saved]) : undefined,
@@ -258,6 +278,13 @@ async function persist(
   const byId = new Map(rows.map((row) => [row._id, row]));
   const updateConnection = !inspection || inspection.sequence > inspection.lastAppliedSeq;
   const canUpdateTool = (toolId: string) => updateConnection || !byId.has(toolId);
+  const observedIds = new Set(observation?.tools.map((tool) => tool.idForConnection(id)));
+  const savedTags = rows.flatMap((row) =>
+    observedIds.has(row._id) ? [] : Object.values(row.comparisonTags ?? {}),
+  );
+  const savedRedactions = savedTags.length
+    ? await readMCPRedactions(tenantId, savedTags, session)
+    : undefined;
   const { definitions, changes, comparisonTags, toolParts } = reconcileMCPDefinitions(
     id,
     updateConnection
@@ -268,6 +295,7 @@ async function persist(
     {
       previousTags,
       previousToolParts: savedToolParts(rows),
+      savedRedactions,
       canUpdateTool,
       refreshAdminAvailability: updateConnection,
       config,
@@ -333,6 +361,29 @@ async function persist(
     safeMCPDefinitionSnapshot(definitions, toolParts),
     session,
   );
+  const maskedDefinitions = {
+    connection: definitions.connection,
+    tools: definitions.tools.filter(
+      (tool) =>
+        canUpdateTool(tool.id) &&
+        (observedIds.has(tool.id) ||
+          !isDeepStrictEqual(byId.get(tool.id)?.tool.definition, tool.definition)),
+    ),
+  };
+  await retainMCPRedactions(
+    tenantId,
+    collectMCPRedactions(
+      maskedDefinitions,
+      comparisonTags && {
+        ...comparisonTags,
+        serverInstructions: observedInstructions(config, observation)
+          ? comparisonTags.serverInstructions
+          : undefined,
+      },
+      toolParts,
+    ),
+    session,
+  );
   for (const change of changes) {
     if (!updateConnection && !change.tool_id) continue;
     await queueGovernanceMCPAudit(req, 'mcp.definition.changed', id, 'success', session, change);
@@ -377,10 +428,13 @@ export function createMCPDefinitionMutation(
         // A newer inspection of the old configuration cannot supersede discovery for this edit.
         const newDiscoveryConfig =
           previous && !sameMCPDiscoveryConfig(previous.config, server.config);
-        const observation =
+        const discovered =
           !update || newDiscoveryConfig || update.inspectionSeq > appliedSeq
             ? metadata.observation
             : undefined;
+        const observation = discovered
+          ? await restoreObservation(server.tenantId ?? null, id, discovered, session)
+          : undefined;
         await persist(
           req,
           id,
@@ -431,7 +485,7 @@ export async function recordMCPDefinitionInspection(
   req: ServerRequest,
   config: ParsedServerConfig,
   seq: number,
-  observation?: MCPDefinitionObservation,
+  discovered?: MCPDefinitionObservation,
   includeLiveTools = false,
 ): Promise<{
   governance: MCPGovernanceDefinitions;
@@ -457,6 +511,14 @@ export async function recordMCPDefinitionInspection(
           throw new Error('MCP configuration changed during inspection');
         }
 
+        const observation = discovered
+          ? await restoreObservation(
+              server.tenantId ?? null,
+              String(server._id),
+              discovered,
+              session,
+            )
+          : undefined;
         const lastAppliedSeq = server.governanceAppliedInspectionSeq ?? 0;
         const oauthContext = oauthDiscoveryContext(req, config, observation);
         const lastComparableSeq = oauthContext
@@ -560,9 +622,13 @@ export async function recordMCPDefinitionInspection(
               instructions: observedInstructions(config, observation),
             },
           );
-          await retainMCPDefinitionSnapshots(
+          const late = { connection: definitions.connection, tools: liveTools };
+          const lateTags = observationComparisonTags(String(server._id), observation);
+          if (!observedInstructions(config, observation)) delete lateTags.serverInstructions;
+          await retainMCPDefinitionSnapshots(server.tenantId ?? null, late, session);
+          await retainMCPRedactions(
             server.tenantId ?? null,
-            { connection: definitions.connection, tools: liveTools },
+            collectMCPRedactions(late, lateTags, undefined, observation.tools),
             session,
           );
         }

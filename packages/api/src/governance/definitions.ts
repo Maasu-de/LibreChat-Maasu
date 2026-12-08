@@ -15,6 +15,8 @@ import type {
 } from 'librechat-data-provider';
 import { getForcedTokenEndpointAuthMethod } from '~/mcp/oauth/methods';
 import { isOAuthServer } from '~/mcp/utils';
+import type { MCPRedactedField } from './redactions';
+import { configuredMCPComparisonKey } from './redactions';
 import { allowedRoutingQueryParameters } from './routing';
 
 export interface MCPDefinitionChange {
@@ -44,8 +46,9 @@ type DefinitionTags<T> = Partial<Record<keyof T, string>>;
 
 interface ObservedDefinition<T> {
   definition: T;
-  tags: (id: string) => DefinitionTags<T>;
+  tags: (id: string, key?: string) => DefinitionTags<T>;
   redactPrevious: (definition: T) => T;
+  restoredFields?: ReadonlySet<keyof T>;
 }
 
 type Instructions = Pick<MCPGovernanceConnectionDefinition, 'serverInstructions'>;
@@ -1102,8 +1105,12 @@ function unverifiedReferenceDigests(
 }
 
 /** Private equality tags are keyed and bound to the current record. Never expose them as fingerprints. */
-function comparisonTag(id: string, field: string, value: unknown): string | undefined {
-  const key = process.env.CREDS_KEY;
+function comparisonTag(
+  id: string,
+  field: string,
+  value: unknown,
+  key = configuredMCPComparisonKey() ?? process.env.CREDS_KEY,
+): string | undefined {
   if (value === undefined || !key || !/^[a-f0-9]{64}$/i.test(key)) return undefined;
   return createHmac('sha256', Buffer.from(key, 'hex'))
     .update(canonical(['mcp-definition-comparison-v1', id, field, value])!)
@@ -1117,10 +1124,10 @@ function observeDefinition<T extends object>(
   const definition = project(raw);
   return {
     definition,
-    tags: (id) => {
+    tags: (id, key) => {
       const tags: DefinitionTags<T> = {};
       for (const field of Object.keys(raw) as (keyof T)[]) {
-        const tag = comparisonTag(id, String(field), raw[field]);
+        const tag = comparisonTag(id, String(field), raw[field], key);
         if (tag) tags[field] = tag;
       }
       return tags;
@@ -1139,15 +1146,115 @@ function stabilizeObservation<T extends object>(
   const definition = { ...observed.definition };
   if (!previous) return { definition, tags };
   let redactedPrevious: T | undefined;
+  let legacyTags: DefinitionTags<T> | undefined;
   for (const field of Object.keys(tags) as (keyof T)[]) {
+    if (observed.restoredFields?.has(field)) continue;
     const priorTag = previousTags?.[field] ?? comparisonTag(id, String(field), previous[field]);
-    if (priorTag !== tags[field]) continue;
     if (canonical(definition[field]) === canonical(previous[field])) continue;
+    if (priorTag !== tags[field]) {
+      if (!previousTags?.[field] || !configuredMCPComparisonKey()) continue;
+      legacyTags ??= observed.tags(id, process.env.CREDS_KEY);
+      if (priorTag !== legacyTags[field]) continue;
+    }
     // If the unmasked field is unchanged, keep old masks and apply any new ones.
     redactedPrevious ??= observed.redactPrevious(previous);
     definition[field] = redactedPrevious[field];
   }
   return { definition, tags };
+}
+
+function restoreMaskedFields<T extends object>(
+  projection: T,
+  tags: DefinitionTags<T> | undefined,
+  history: ReadonlyMap<string, MCPRedactedField>,
+) {
+  const definition = { ...projection };
+  const restored = new Set<keyof T>();
+  for (const field of Object.keys(tags ?? {}) as (keyof T)[]) {
+    const tag = tags?.[field];
+    const match = tag && history.get(tag);
+    if (!match) continue;
+    definition[field] = match.projection as T[typeof field];
+    restored.add(field);
+  }
+  return { definition, restoredFields: restored };
+}
+
+function restoreObservedFields<T extends object>(
+  observed: ObservedDefinition<T>,
+  tags: DefinitionTags<T> | undefined,
+  history: ReadonlyMap<string, MCPRedactedField>,
+): ObservedDefinition<T> {
+  const { definition, restoredFields } = restoreMaskedFields(observed.definition, tags, history);
+  if (!restoredFields.size) return observed;
+  return { ...observed, definition: observed.redactPrevious(definition), restoredFields };
+}
+
+export function observationComparisonTags(
+  connectionId: string,
+  observation: MCPDefinitionObservation,
+): MCPDefinitionComparisonTags {
+  return {
+    serverInstructions: observation.instructions?.tags(connectionId).serverInstructions,
+    tools: Object.fromEntries(
+      observation.tools.map((tool) => {
+        const id = tool.idForConnection(connectionId);
+        return [id, tool.tags(id)];
+      }),
+    ),
+  };
+}
+
+export function restoreMCPRedactionHistory(
+  connectionId: string,
+  observation: MCPDefinitionObservation,
+  tags: MCPDefinitionComparisonTags,
+  history: ReadonlyMap<string, MCPRedactedField>,
+): MCPDefinitionObservation {
+  if (!history.size) return observation;
+  const instructions =
+    observation.instructions &&
+    restoreObservedFields(
+      observation.instructions,
+      { serverInstructions: tags.serverInstructions },
+      history,
+    );
+  return {
+    ...observation,
+    ...(instructions && {
+      instructions,
+      serverInstructions:
+        typeof instructions.definition.serverInstructions === 'string'
+          ? instructions.definition.serverInstructions
+          : undefined,
+    }),
+    tools: observation.tools.map((tool) => {
+      const toolTags = tags.tools?.[tool.idForConnection(connectionId)];
+      const restored = restoreObservedFields(tool, toolTags, history);
+      if (!restored.restoredFields) return tool;
+      const references = { ...tool.unverifiedReferences };
+      const constraints = new Set(tool.unverifiedConstraints);
+      for (const field of schemaFields) {
+        const tag = toolTags?.[field];
+        const match = tag && history.get(tag);
+        if (!match) continue;
+        if (
+          match.referenceDigest &&
+          (!references[field] ||
+            canonical(restored.definition[field]) === canonical(match.projection))
+        ) {
+          references[field] = match.referenceDigest;
+        }
+        if (match.redactedConstraint) constraints.add(field);
+      }
+      return {
+        ...tool,
+        ...restored,
+        unverifiedReferences: references,
+        unverifiedConstraints: [...constraints],
+      };
+    }),
+  };
 }
 
 export function fingerprintMCPGrant(generation: number, scope?: string): string {
@@ -1291,6 +1398,50 @@ function saveReferenceDigests(
     if (digest) result[referenceDigestKey(field)] = digest;
   }
   return result;
+}
+
+export function collectMCPRedactions(
+  definitions: MCPGovernanceDefinitions,
+  tags: MCPDefinitionComparisonTags | undefined,
+  toolParts?: Record<string, MCPDefinitionFingerprintParts>,
+  liveTools?: readonly MCPObservedTool[],
+): Map<string, MCPRedactedField> {
+  const history = new Map<string, MCPRedactedField>();
+  const record = (
+    tag: string | undefined,
+    projection: MCPRedactedField['projection'] | undefined,
+    referenceDigest?: string,
+    redactedConstraint?: boolean,
+  ) => {
+    if (!tag || projection === undefined || !JSON.stringify(projection).includes(REDACTED)) return;
+    history.set(tag, {
+      projection,
+      ...(referenceDigest && { referenceDigest }),
+      ...(redactedConstraint && { redactedConstraint: true }),
+    });
+  };
+  record(tags?.serverInstructions, definitions.connection.definition.serverInstructions);
+  const observedReferences = new Map(
+    liveTools?.map((tool) => [
+      tool.idForConnection(definitions.connection.id),
+      tool.unverifiedReferences,
+    ]),
+  );
+  for (const tool of definitions.tools) {
+    const toolTags = tags?.tools?.[tool.id] ?? {};
+    const references =
+      observedReferences.get(tool.id) ?? readReferenceDigests(toolParts?.[tool.id]);
+    for (const field of Object.keys(toolTags) as (keyof MCPGovernanceToolDefinition)[]) {
+      const schemaField = field === 'inputSchema' || field === 'outputSchema';
+      record(
+        toolTags[field],
+        tool.definition[field],
+        schemaField ? references[field] : undefined,
+        schemaField && tool.unverifiedSchemaReasons?.[field]?.includes('redacted-constraint'),
+      );
+    }
+  }
+  return history;
 }
 
 type ToolSchemaStatus = Pick<
@@ -1476,6 +1627,7 @@ export function reconcileMCPDefinitions(
   observation?: {
     previousTags?: MCPDefinitionComparisonTags;
     previousToolParts?: Record<string, MCPDefinitionFingerprintParts>;
+    savedRedactions?: ReadonlyMap<string, MCPRedactedField>;
     canUpdateTool?: (toolId: string) => boolean;
     refreshAdminAvailability?: boolean;
     instructions?: MCPDefinitionObservation['instructions'];
@@ -1580,21 +1732,35 @@ export function reconcileMCPDefinitions(
   for (const [toolId, tool] of tools) {
     if (observedIds.has(toolId)) continue;
     const projection = schemaProjection();
+    const toolTags = comparisonTags.tools[toolId];
+    const history = observation?.savedRedactions;
+    const base = history?.size
+      ? restoreMaskedFields(tool.definition, toolTags, history).definition
+      : tool.definition;
     const projected = projectToolDefinition(
-      tool.definition as MCPObservedTool['definition'],
+      base as MCPObservedTool['definition'],
       redact,
       projection,
     );
+    const references = {
+      ...readReferenceDigests(observation?.previousToolParts?.[toolId]),
+      ...unverifiedReferenceDigests(projected, projection),
+    };
+    const constraints = new Set(unverifiedConstraintFields(projected, projection));
+    for (const field of schemaFields) {
+      const tag = toolTags?.[field];
+      const match = tag && history?.get(tag);
+      if (!match) continue;
+      if (match.referenceDigest) references[field] ??= match.referenceDigest;
+      if (match.redactedConstraint) constraints.add(field);
+    }
     reconcileTool(
       toolId,
       projected,
       tool,
       (discovered == null || observation?.refreshAdminAvailability === false) && tool.available,
-      {
-        ...readReferenceDigests(observation?.previousToolParts?.[toolId]),
-        ...unverifiedReferenceDigests(projected, projection),
-      },
-      unverifiedConstraintFields(projected, projection),
+      references,
+      [...constraints],
       tool,
     );
   }

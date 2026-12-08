@@ -161,12 +161,14 @@ beforeEach(async () => {
     ...process.env,
     GOVERNANCE_PILOT_ENABLED: 'true',
     GOVERNANCE_MCP_AUDIT_URL: 'https://gateway.example/api/v1/internal/mcp-audit',
+    GOVERNANCE_MCP_COMPARISON_KEY: '3'.repeat(64),
     LIBRECHAT_SERVICE_CREDENTIAL: 'audit-service-credential',
   };
   await schemas.runAsSystem(async () => {
     await models.MCPServer.deleteMany({});
     await models.MCPGovernanceTool.deleteMany({});
     await mongoose.connection.db!.collection('governance_mcp_definition_snapshots').deleteMany({});
+    await mongoose.connection.db!.collection('governance_mcp_redactions').deleteMany({});
     await mongoose.connection.db!.collection('governance_mcp_admin_inspections').deleteMany({});
     await models.AclEntry.deleteMany({});
     await models.User.deleteMany({});
@@ -2336,6 +2338,102 @@ it.each([
     ]);
   },
 );
+
+it('restores the same safe MCP definition after A returns through credential rotation', async () => {
+  const retired = 'retired-fixture-credential';
+  const currentKey = 'current-fixture-credential';
+  const original = { ...config, apiKey: { ...config.apiKey, key: retired } };
+  const rotated = { ...original, apiKey: { ...original.apiKey, key: currentKey } };
+  const { dbId, serverName } = (
+    await request(app).post('/servers').send({ config: original }).expect(201)
+  ).body;
+  const route = `/servers/${serverName}`;
+  const definitionA = {
+    name: 'lookup',
+    description: `Find records ${retired}`,
+    inputSchema: {
+      type: 'object' as const,
+      properties: { filter: { $ref: `https://schemas.example/${retired}#filter` } },
+    },
+  };
+  const definitionB = {
+    name: 'lookup',
+    description: 'Find archived records',
+    inputSchema: { type: 'object' as const, properties: {} },
+  };
+  const instructions = `Use the collection ${retired}`;
+  const inspect = async (
+    tool: typeof definitionA | typeof definitionB,
+    serverInstructions: string,
+  ) => {
+    mockDiscover.mockResolvedValueOnce({ tools: [tool], serverInstructions });
+    const { body } = await request(app)
+      .get(route + '/inspect')
+      .expect(200);
+    return body.governance as MCPGovernanceDefinitions;
+  };
+  const first = await inspect(definitionA, instructions);
+  expect(first.tools[0]).toMatchObject({
+    definition: { description: 'Find records [redacted]' },
+    unverifiedSchemaReasons: { inputSchema: ['redacted-reference'] },
+  });
+  await request(app).patch(route).send({ config: rotated }).expect(200);
+  const second = await inspect(definitionB, 'Use the archive');
+  expect(second.tools[0].fingerprint).not.toBe(first.tools[0].fingerprint);
+
+  process.env.CREDS_KEY = '5'.repeat(64);
+  const { MCPConnection } = await import('~/mcp/connection');
+  const serverConfig: ParsedServerConfig = {
+    dbId,
+    type: 'sse',
+    url: rotated.url,
+    apiKey: { source: 'admin', authorization_type: 'bearer', key: currentKey },
+  };
+  const dispatch = new MCPConnection({ serverName, serverConfig, useSSRFProtection: false });
+  Object.assign(dispatch, { transport: {}, connectionState: 'connected' });
+  jest.spyOn(dispatch, 'fetchTools').mockResolvedValue([definitionA]);
+  const observe = () =>
+    schemas.tenantStorage.run({}, () => dispatch.observeToolForDispatch('lookup'));
+  expect(await observe()).toMatchObject({
+    status: 'unverified',
+    tool: {
+      definition: first.tools[0].definition,
+      fingerprint: first.tools[0].fingerprint,
+      unverifiedSchemaReasons: first.tools[0].unverifiedSchemaReasons,
+    },
+  });
+
+  const returned = await inspect(definitionA, instructions);
+  expect(returned.connection).toMatchObject({
+    definition: first.connection.definition,
+    fingerprint: first.connection.fingerprint,
+  });
+  expect(returned.tools[0]).toMatchObject({
+    definition: first.tools[0].definition,
+    fingerprint: first.tools[0].fingerprint,
+    unverifiedSchemaReasons: first.tools[0].unverifiedSchemaReasons,
+  });
+  const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
+  expect(saved.body).toEqual(returned);
+  const fingerprint = `sha256:${first.tools[0].fingerprint}`;
+  const exact = await request(app)
+    .get(`/definitions/snapshot/MCP_TOOL/${first.tools[0].id}/${fingerprint}`)
+    .expect(200);
+  expect(exact.body).toMatchObject({
+    status: 'FOUND',
+    snapshot: { definition: first.tools[0].definition, fingerprint },
+  });
+  const privateRecords = await mongoose.connection
+    .db!.collection('governance_mcp_redactions')
+    .find()
+    .toArray();
+  expect(privateRecords.length).toBeGreaterThan(1);
+  const audit = await outbox().find().toArray();
+  expect(JSON.stringify([saved.body, exact.body, privateRecords, audit])).not.toContain(retired);
+
+  process.env.GOVERNANCE_MCP_COMPARISON_KEY = '7'.repeat(64);
+  await expect(observe()).resolves.toEqual({ status: 'unavailable' });
+});
 
 it('returns the newer definition when an older inspection finishes late and does not audit a reversal', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
