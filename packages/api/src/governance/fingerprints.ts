@@ -35,7 +35,7 @@ import {
 } from './definitions';
 import { mutateGovernanceMCP, queueGovernanceMCPAudit } from './audit';
 import { isGovernancePilotEnabled } from './mode';
-import { retainMCPDefinitionSnapshots } from './snapshots';
+import { retainMCPDefinitionSnapshots, retainMCPDispatchSnapshot } from './snapshots';
 import { adminInspections, recordAdminInspection } from './adminObservations';
 import { isGovernanceMCPOAuthAuthorized } from './oauth';
 import { readMCPRedactions, retainMCPRedactions } from './redactions';
@@ -191,18 +191,19 @@ export async function projectMCPDispatchTool(
   connectionId: string,
   observed: MCPObservedTool,
 ): Promise<MCPGovernanceDefinitions['tools'][number]> {
+  const tenantId = getTenantId() ?? null;
   const server = await servers().exists({
     ...managedConnection(connectionId),
-    tenantId: getTenantId() ?? null,
+    tenantId,
   });
   if (!server) throw new MCPConnectionNotFoundError();
 
   const id = observed.idForConnection(connectionId);
   const saved = await tools()
     .findOne({ _id: id, connectionId: server._id })
-    .select('+comparisonTags +fingerprintParts')
+    .select('+comparisonTags')
     .lean<MCPGovernanceToolRecord>();
-  const { tools: projected } = await restoreObservation(getTenantId() ?? null, connectionId, {
+  const { tools: projected } = await restoreObservation(tenantId, connectionId, {
     tools: [observed],
   });
   const [tool] = liveOAuthToolDefinitions(
@@ -212,6 +213,7 @@ export async function projectMCPDispatchTool(
     saved?.comparisonTags ? { [id]: saved.comparisonTags } : {},
     saved ? savedToolParts([saved]) : undefined,
   );
+  await retainMCPDispatchSnapshot(tenantId, tool);
   return tool;
 }
 

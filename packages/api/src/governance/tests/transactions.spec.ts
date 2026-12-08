@@ -2339,6 +2339,44 @@ it.each([
   },
 );
 
+it('retains a caller-only snapshot without publishing it as the administrator observation', async () => {
+  const serverName = await create();
+  const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
+  mockDiscover.mockResolvedValueOnce({ tools: [{ ...tool, description: 'Administrator view' }] });
+  const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const { connection, tools } = body.governance as MCPGovernanceDefinitions;
+  const { MCPConnection } = await import('~/mcp/connection');
+  const serverConfig: ParsedServerConfig = {
+    ...config,
+    type: 'sse',
+    dbId: connection.id,
+    apiKey: { ...config.apiKey, source: 'admin', authorization_type: 'bearer' },
+  };
+  const caller = new MCPConnection({
+    serverName,
+    serverConfig,
+    useSSRFProtection: false,
+  });
+  Object.assign(caller, { transport: {}, connectionState: 'connected' });
+  jest.spyOn(caller, 'fetchTools').mockResolvedValue([{ ...tool, description: 'Caller view' }]);
+  const observe = () =>
+    schemas.tenantStorage.run({}, () => caller.observeToolForDispatch('lookup'));
+  const result = await observe();
+  expect(result.status).toBe('verified');
+  if (result.status !== 'verified') throw new Error('Expected verified caller definition');
+  expect(result.tool.id).toBe(tools[0].id);
+  expect(result.tool.fingerprint).not.toBe(tools[0].fingerprint);
+  const exact = `/definitions/snapshot/MCP_TOOL/${result.tool.id}/sha256:${result.tool.fingerprint}`;
+  expect((await request(app).get(exact).expect(200)).body).toMatchObject({
+    status: 'FOUND',
+    snapshot: { definition: result.tool.definition },
+  });
+  expect((await request(app).get(`/definitions/${connection.id}`).expect(200)).body.tools).toEqual(
+    tools,
+  );
+  expect(await observe()).toMatchObject({ status: 'verified', tool: result.tool });
+});
+
 it('restores the same safe MCP definition after A returns through credential rotation', async () => {
   const retired = 'retired-fixture-credential';
   const currentKey = 'current-fixture-credential';

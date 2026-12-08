@@ -38,12 +38,46 @@ function snapshotKey(
   return JSON.stringify([tenantId, kind, resourceId, fingerprint]);
 }
 
+function toolSnapshot({
+  id,
+  fingerprint,
+  definition,
+  unverifiedSchemaFields,
+  unverifiedSchemaReasons,
+}: MCPGovernanceDefinitions['tools'][number]): Snapshot {
+  return {
+    kind: 'MCP_TOOL',
+    resource_id: id,
+    fingerprint: `sha256:${fingerprint}`,
+    definition,
+    ...(unverifiedSchemaFields && { unverified_schema_fields: unverifiedSchemaFields }),
+    ...(unverifiedSchemaReasons && { unverified_schema_reasons: unverifiedSchemaReasons }),
+  };
+}
+
+function snapshotUpsert(tenantId: string | null, snapshot: Snapshot) {
+  return {
+    filter: {
+      _id: snapshotKey(tenantId, snapshot.kind, snapshot.resource_id, snapshot.fingerprint),
+    },
+    update: { $setOnInsert: { snapshot } },
+    upsert: true as const,
+  };
+}
+
+export async function retainMCPDispatchSnapshot(
+  tenantId: string | null,
+  tool: MCPGovernanceDefinitions['tools'][number],
+): Promise<void> {
+  const { filter, update, upsert } = snapshotUpsert(tenantId, toolSnapshot(tool));
+  await snapshots().updateOne(filter, update, { upsert });
+}
+
 export async function retainMCPDefinitionSnapshots(
   tenantId: string | null,
-  definitions: MCPGovernanceDefinitions,
+  { connection, tools }: MCPGovernanceDefinitions,
   session: ClientSession,
 ): Promise<void> {
-  const { connection, tools } = definitions;
   const retained: Snapshot[] = [
     {
       kind: 'MCP_CONNECTION',
@@ -51,27 +85,10 @@ export async function retainMCPDefinitionSnapshots(
       fingerprint: `sha256:${connection.fingerprint}`,
       definition: connection.definition,
     },
-    ...tools.map(
-      ({ id, fingerprint, definition, unverifiedSchemaFields, unverifiedSchemaReasons }) => ({
-        kind: 'MCP_TOOL' as const,
-        resource_id: id,
-        fingerprint: `sha256:${fingerprint}`,
-        definition,
-        ...(unverifiedSchemaFields && { unverified_schema_fields: unverifiedSchemaFields }),
-        ...(unverifiedSchemaReasons && { unverified_schema_reasons: unverifiedSchemaReasons }),
-      }),
-    ),
+    ...tools.map(toolSnapshot),
   ];
   await snapshots().bulkWrite(
-    retained.map((snapshot) => ({
-      updateOne: {
-        filter: {
-          _id: snapshotKey(tenantId, snapshot.kind, snapshot.resource_id, snapshot.fingerprint),
-        },
-        update: { $setOnInsert: { snapshot } },
-        upsert: true,
-      },
-    })),
+    retained.map((snapshot) => ({ updateOne: snapshotUpsert(tenantId, snapshot) })),
     { session },
   );
 }
