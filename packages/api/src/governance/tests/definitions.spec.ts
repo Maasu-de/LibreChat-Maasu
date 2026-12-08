@@ -9,34 +9,47 @@ import {
   safeMCPDefinitionSnapshot,
 } from '../definitions';
 
-it('fingerprints approved discovered token routing without retaining private query fields', () => {
+it('fingerprints approved discovered token routing and rejects a private query field', () => {
   const config = {
     type: 'streamable-http',
     url: 'https://mcp.example/mcp',
     oauth: {},
   } satisfies MCPOptions;
-  const observe = (tenant: string, privateValue: string) => {
-    const { tokenEndpoint, unverifiedOAuthDestination } = observeMCPDefinitions(
-      [],
-      config,
-      undefined,
-      [],
-      {
-        tokenEndpoint: `https://issuer.example/token?tenant=${tenant}&client_secret=${privateValue}`,
-      },
-    );
-    expect(unverifiedOAuthDestination).toBe(true);
+  const observe = (tenant: string) => {
+    const observation = observeMCPDefinitions([], config, undefined, [], {
+      tokenEndpoint: `https://issuer.example/token?tenant=${tenant}`,
+    });
+    expect(observation.unverifiedOAuthDestination).toBeUndefined();
     return reconcileMCPDefinitions(
       'connection',
-      connectionDefinition(config, { tokenEndpoint }),
+      connectionDefinition(config, { tokenEndpoint: observation.tokenEndpoint }),
       null,
     ).definitions.connection;
   };
-  const first = observe('one', 'private-one');
+  const first = observe('one');
   expect(first.definition.oauth?.token_url).toBe('https://issuer.example/token?tenant=one');
-  expect(observe('one', 'private-two')).toEqual(first);
-  expect(observe('two', 'private-one').fingerprint).not.toBe(first.fingerprint);
+  expect(observe('two').fingerprint).not.toBe(first.fingerprint);
+  const observed = observeMCPDefinitions([], config, undefined, [], {
+    tokenEndpoint: 'https://issuer.example/token?tenant=one&client_secret=private-fixture',
+  });
+  expect(observed.unverifiedOAuthDestination).toBe(true);
+  expect(observed.tokenEndpoint).toBeUndefined();
 });
+
+it.each(['authorizationServer', 'tokenEndpoint'] as const)(
+  'rejects a discovered fragment on %s before producing a snapshot URL',
+  (field) => {
+    const observation = observeMCPDefinitions(
+      [],
+      { type: 'sse', url: 'https://mcp.example/mcp' },
+      undefined,
+      [],
+      { [field]: 'https://issuer.example/token#opaque-fixture' },
+    );
+    expect(observation.unverifiedOAuthDestination).toBe(true);
+    expect(observation[field]).toBeUndefined();
+  },
+);
 
 it('normalizes authorization scopes and excludes OAuth credentials from the connection definition', () => {
   const config = {

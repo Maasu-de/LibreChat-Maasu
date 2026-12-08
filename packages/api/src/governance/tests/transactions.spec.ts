@@ -2640,7 +2640,7 @@ it('rechecks the selected OAuth token endpoint against the current routing rules
   expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
 });
 
-it.each(['rejected destination', 'transient lookup failure'] as const)(
+it.each(['rejected destination', 'disallowed fragment', 'transient lookup failure'] as const)(
   'distinguishes a %s when deciding whether to publish an observation',
   async (failure) => {
     const { MCPConnection } = await import('~/mcp/connection');
@@ -2692,13 +2692,19 @@ it.each(['rejected destination', 'transient lookup failure'] as const)(
     expect((await recheck(original.adminObservationId)).body.status).toBe('MATCHED');
     discover.mockImplementationOnce(async () => {
       if (failure === 'transient lookup failure') throw new Error('Metadata unavailable');
+      if (failure === 'disallowed fragment') {
+        return {
+          authorizationServer: 'https://identity.example',
+          tokenEndpoint: 'https://identity.example/token#opaque-fixture',
+        };
+      }
       await MCPOAuthHandler.validateOAuthUrl('http://127.0.0.1/token', 'token_endpoint');
       throw new Error('Expected destination rejection');
     });
     mockDiscover.mockImplementationOnce(observe);
     const { body: next } = await inspect();
     expect(next.governance.connection).toEqual(entry);
-    if (failure === 'rejected destination') {
+    if (failure !== 'transient lookup failure') {
       expect(next).toMatchObject({ success: false, incomplete: true });
       expect(next.adminObservationId).toBeUndefined();
       expect((await recheck(original.adminObservationId)).body).toMatchObject({

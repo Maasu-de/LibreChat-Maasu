@@ -17,7 +17,7 @@ import { getForcedTokenEndpointAuthMethod } from '~/mcp/oauth/methods';
 import { isOAuthServer } from '~/mcp/utils';
 import type { MCPRedactedField } from './redactions';
 import { configuredMCPComparisonKey } from './redactions';
-import { allowedRoutingQueryParameters } from './routing';
+import { isGovernanceMCPRoutingUrl } from './routing';
 
 export interface MCPDefinitionChange {
   tool_id?: string;
@@ -1336,17 +1336,13 @@ export function observeMCPDefinitions(
   const oauthRouting = { unverified: false };
   const publicOAuthUrl = (value?: string): string | undefined => {
     if (!value) return;
-    const url = new URL(value);
-    if (url.username || url.password) oauthRouting.unverified = true;
-    url.username = url.password = url.hash = '';
-    const allowed = allowedRoutingQueryParameters();
-    for (const name of new Set(url.searchParams.keys())) {
-      if (allowed.has(name)) continue;
+    if (!isGovernanceMCPRoutingUrl(value)) {
       oauthRouting.unverified = true;
-      url.searchParams.delete(name);
+      return;
     }
-    const projected = redact(url.href);
-    if (projected !== url.href) oauthRouting.unverified = true;
+    const url = new URL(value).href;
+    const projected = redact(url);
+    if (projected !== url) oauthRouting.unverified = true;
     return projected;
   };
   const publicAuthorizationServer = publicOAuthUrl(authorizationServer);

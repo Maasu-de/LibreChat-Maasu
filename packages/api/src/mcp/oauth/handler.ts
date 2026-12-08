@@ -38,6 +38,7 @@ import { isGovernancePilotEnabled } from '~/governance/mode';
 import { MCPTokenStorage } from './tokens';
 import { getOAuthUrlPort } from './url';
 import { MCPOAuthDestinationRejectedError } from '~/mcp/errors';
+import { isGovernanceMCPRoutingUrl } from '~/governance/routing';
 
 /** Type for the OAuth metadata from the SDK */
 type SDKOAuthMetadata = Parameters<typeof registerClient>[1]['metadata'];
@@ -162,6 +163,9 @@ export class MCPOAuthHandler {
     | { authorizationServer?: string; authorizationScope?: string[]; tokenEndpoint?: string }
     | undefined
   > {
+    if (!isGovernanceMCPRoutingUrl(serverUrl)) {
+      throw new MCPOAuthDestinationRejectedError('Observed MCP endpoint has disallowed routing');
+    }
     const {
       metadata,
       resourceMetadata,
@@ -324,6 +328,11 @@ export class MCPOAuthHandler {
 
       if (resourceMetadata.authorization_servers?.length) {
         const discoveredAuthServer = resourceMetadata.authorization_servers[0];
+        if (validateObservedRouting && !isGovernanceMCPRoutingUrl(discoveredAuthServer)) {
+          throw new MCPOAuthDestinationRejectedError(
+            'Observed OAuth issuer has disallowed routing',
+          );
+        }
         await this.validateOAuthUrl(
           discoveredAuthServer,
           'authorization_server',
@@ -402,6 +411,11 @@ export class MCPOAuthHandler {
       );
     }
     if (metadata.token_endpoint) {
+      if (validateObservedRouting && !isGovernanceMCPRoutingUrl(metadata.token_endpoint)) {
+        throw new MCPOAuthDestinationRejectedError(
+          'Observed OAuth token endpoint has disallowed routing',
+        );
+      }
       endpointChecks.push(
         this.validateOAuthUrl(
           metadata.token_endpoint,

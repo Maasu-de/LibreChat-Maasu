@@ -48,30 +48,13 @@ import { isOAuthServer } from '~/mcp/utils';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { isMCPDomainAllowed } from '~/auth/domain';
 import { mcpRevocationStore } from '~/mcp/revocationStore';
-import { allowedRoutingQueryParameters, isNonSecretRoutingParameter } from './routing';
+import {
+  isGovernanceMCPRoutingUrl,
+  isGovernanceMCPUrl,
+  isNonSecretRoutingParameter,
+} from './routing';
 
-function isGovernanceMCPUrl(
-  value: string,
-  acceptsQueryParameter?: (name: string) => boolean,
-): boolean {
-  try {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash)
-      return false;
-    if (!url.search) return true;
-    return (
-      acceptsQueryParameter != null &&
-      Array.from(url.searchParams.keys()).every(acceptsQueryParameter)
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function isGovernanceMCPRoutingUrl(value: string): boolean {
-  const allowed = allowedRoutingQueryParameters();
-  return isGovernanceMCPUrl(value, (name) => allowed.has(name));
-}
+export { isGovernanceMCPRoutingUrl } from './routing';
 
 /** The administrative surface cannot expose execution, sharing, or token retrieval. */
 export function isGovernanceMCPApi(method: string, path: string): boolean {

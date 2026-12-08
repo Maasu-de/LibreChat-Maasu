@@ -9,11 +9,39 @@ export function isNonSecretRoutingParameter(name: string): boolean {
   );
 }
 
-export function allowedRoutingQueryParameters(): Set<string> {
+function allowedRoutingQueryParameters(): Set<string> {
   const allowed = new Set(routingQueryParameters);
   for (const entry of (process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS ?? '').split(',')) {
     const name = entry.trim();
     if (isNonSecretRoutingParameter(name)) allowed.add(name);
   }
   return allowed;
+}
+
+export function isGovernanceMCPUrl(
+  value: string,
+  acceptsQueryParameter?: (name: string) => boolean,
+): boolean {
+  try {
+    const url = new URL(value);
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.href.includes('#')
+    )
+      return false;
+    return (
+      !url.search ||
+      (acceptsQueryParameter != null &&
+        Array.from(url.searchParams.keys()).every(acceptsQueryParameter))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isGovernanceMCPRoutingUrl(value: string): boolean {
+  const allowed = allowedRoutingQueryParameters();
+  return isGovernanceMCPUrl(value, (name) => allowed.has(name));
 }

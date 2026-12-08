@@ -183,6 +183,28 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     ).rejects.toBeInstanceOf(MCPOAuthDestinationRejectedError);
   });
 
+  it.each(['authorization server', 'token endpoint'] as const)(
+    'rejects a raw fragment in the discovered %s',
+    async (destination) => {
+      const issuer = 'https://mcp.example';
+      jest.mocked(discoverOAuthProtectedResourceMetadata).mockResolvedValueOnce({
+        resource: serverUrl,
+        authorization_servers: [
+          destination === 'authorization server' ? issuer + '#fixture' : issuer,
+        ],
+      });
+      if (destination === 'token endpoint') {
+        jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce({
+          ...authorizationMetadata,
+          token_endpoint: issuer + '/token#fixture',
+        });
+      }
+      await expect(
+        MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example']),
+      ).rejects.toBeInstanceOf(MCPOAuthDestinationRejectedError);
+    },
+  );
+
   it('aborts a metadata probe that has its own timeout signal', async () => {
     const controller = new AbortController();
     const probeController = new AbortController();
