@@ -2378,6 +2378,7 @@ it('retains a caller-only snapshot without publishing it as the administrator ob
   });
   Object.assign(caller, { transport: {}, connectionState: 'connected' });
   jest.spyOn(caller, 'fetchTools').mockResolvedValue([{ ...tool, description: 'Caller view' }]);
+  const instructions = jest.spyOn(caller.client, 'getInstructions').mockReturnValue('Caller view');
   const observe = () =>
     schemas.tenantStorage.run({}, () => caller.observeToolForDispatch('lookup'));
   const result = await observe();
@@ -2385,15 +2386,38 @@ it('retains a caller-only snapshot without publishing it as the administrator ob
   if (result.status !== 'verified') throw new Error('Expected verified caller definition');
   expect(result.tool.id).toBe(tools[0].id);
   expect(result.tool.fingerprint).not.toBe(tools[0].fingerprint);
+  expect(result.connection.definition.serverInstructions).toBe('Caller view');
+  expect(result.connection.fingerprint).not.toBe(connection.fingerprint);
+  instructions.mockReturnValue('New caller instructions');
+  const next = await observe();
+  expect(next.status).toBe('verified');
+  if (next.status !== 'verified') throw new Error('Expected a verified changed connection');
+  expect(next.tool).toEqual(result.tool);
+  expect(next.connection.fingerprint).not.toBe(result.connection.fingerprint);
+  for (const observed of [result.connection, next.connection]) {
+    const fingerprint = `sha256:${observed.fingerprint}`;
+    const { body: retained } = await request(app)
+      .get(`/definitions/snapshot/MCP_CONNECTION/${observed.id}/${fingerprint}`)
+      .expect(200);
+    expect(retained).toMatchObject({
+      status: 'FOUND',
+      snapshot: { fingerprint, definition: observed.definition },
+    });
+  }
   const exact = `/definitions/snapshot/MCP_TOOL/${result.tool.id}/sha256:${result.tool.fingerprint}`;
   expect((await request(app).get(exact).expect(200)).body).toMatchObject({
     status: 'FOUND',
     snapshot: { definition: result.tool.definition },
   });
-  expect((await request(app).get(`/definitions/${connection.id}`).expect(200)).body.tools).toEqual(
+  expect((await request(app).get(`/definitions/${connection.id}`).expect(200)).body).toEqual({
+    connection,
     tools,
-  );
-  expect(await observe()).toMatchObject({ status: 'verified', tool: result.tool });
+  });
+  expect(await observe()).toMatchObject({
+    status: 'verified',
+    tool: result.tool,
+    connection: next.connection,
+  });
 });
 
 it('clears a resolved reference reason while keeping an unrelated credential masked', async () => {

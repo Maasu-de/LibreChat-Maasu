@@ -9,8 +9,12 @@
  */
 
 import { logger } from '@librechat/data-schemas';
-import { liveOAuthToolDefinitions } from '~/governance/definitions';
-import { projectMCPDispatchTool } from '~/governance/fingerprints';
+import {
+  connectionDefinition,
+  liveOAuthToolDefinitions,
+  reconcileMCPDefinitions,
+} from '~/governance/definitions';
+import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
 import { MCPConnection } from '~/mcp/connection';
 import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { MCPOAuthHandler } from '~/mcp/oauth/handler';
@@ -26,7 +30,7 @@ jest.mock('@librechat/data-schemas', () => ({
   },
 }));
 
-jest.mock('~/governance/fingerprints', () => ({ projectMCPDispatchTool: jest.fn() }));
+jest.mock('~/governance/fingerprints', () => ({ projectMCPDispatchDefinitions: jest.fn() }));
 
 jest.mock('~/auth', () => ({
   createSSRFSafeUndiciConnect: jest.fn(() => undefined),
@@ -457,9 +461,24 @@ it('observes the discovered OAuth server when scopes are configured but endpoint
 describe('observeToolForDispatch', () => {
   beforeEach(() => {
     jest.replaceProperty(process, 'env', { ...process.env, GOVERNANCE_PILOT_ENABLED: 'true' });
-    jest.mocked(projectMCPDispatchTool).mockImplementation(async (connectionId, observed) => {
-      const [tool] = liveOAuthToolDefinitions(connectionId, [observed], [], {});
-      return tool;
+    jest
+      .mocked(projectMCPDispatchDefinitions)
+      .mockClear()
+      .mockImplementation(async (connectionId, config, observation) => {
+        const [tool] = liveOAuthToolDefinitions(connectionId, observation.tools, [], {});
+        const { definitions } = reconcileMCPDefinitions(
+          connectionId,
+          connectionDefinition(config, {
+            ...observation,
+            instructions: observation.serverInstructions,
+          }),
+          null,
+        );
+        return { connection: definitions.connection, tool };
+      });
+    jest.spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition').mockResolvedValue({
+      authorizationServer: 'https://identity.example',
+      tokenEndpoint: 'https://identity.example/token',
     });
   });
 
@@ -489,6 +508,7 @@ describe('observeToolForDispatch', () => {
     connection.client = {
       listTools,
       getServerCapabilities: () => ({ tools: {} }),
+      getInstructions: () => 'Caller instructions',
     } as unknown as MCPConnection['client'];
     return connection;
   }
@@ -507,6 +527,10 @@ describe('observeToolForDispatch', () => {
     }
     expect(approved.tool.id).toBe(other.tool.id);
     expect(approved.tool.fingerprint).not.toBe(other.tool.fingerprint);
+    expect(approved.connection).toMatchObject({
+      id: 'a'.repeat(24),
+      definition: { serverInstructions: 'Caller instructions' },
+    });
     await expect(approved.assertSameCredentials(first)).resolves.toBeUndefined();
     await expect(approved.assertSameCredentials(second)).rejects.toThrow('credentials changed');
     first.setOAuthTokens({
@@ -554,6 +578,7 @@ describe('observeToolForDispatch', () => {
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error('Grant revoked'));
     const connection = dispatchConnection(
       jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
@@ -562,7 +587,18 @@ describe('observeToolForDispatch', () => {
     await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
     });
-    expect(projectMCPDispatchTool).toHaveBeenCalled();
+    expect(projectMCPDispatchDefinitions).toHaveBeenCalled();
+  });
+
+  it('requires current OAuth destinations for verified caller evidence', async () => {
+    jest.mocked(MCPOAuthHandler.discoverAuthorizationDefinition).mockResolvedValueOnce(undefined);
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+    );
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
+      status: 'unavailable',
+    });
+    expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
   });
 
   it('reports affected fields when the definition cannot be verified', async () => {

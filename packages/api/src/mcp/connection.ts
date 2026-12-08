@@ -13,7 +13,7 @@ import {
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { MCPDefinitionObservation } from '~/governance/definitions';
-import type { MCPGovernanceTool } from 'librechat-data-provider';
+import type { MCPGovernanceDefinitions, MCPGovernanceTool } from 'librechat-data-provider';
 import type {
   RequestInit as UndiciRequestInit,
   RequestInfo as UndiciRequestInfo,
@@ -26,7 +26,7 @@ import type * as t from './types';
 import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { runOutsideTracing } from '~/utils/tracing';
 import { observeMCPDefinitions } from '~/governance/definitions';
-import { projectMCPDispatchTool } from '~/governance/fingerprints';
+import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
 import { MCPOAuthHandler } from './oauth/handler';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
@@ -1136,6 +1136,7 @@ type MCPListToolsResult = Awaited<ReturnType<Client['listTools']>>;
 export type MCPToolDispatchObservation =
   | {
       status: 'verified';
+      connection: MCPGovernanceDefinitions['connection'];
       tool: MCPGovernanceTool;
       assertSameCredentials: (connection: MCPConnection) => Promise<void>;
     }
@@ -2337,7 +2338,8 @@ export class MCPConnection extends EventEmitter {
     name: string,
     signal?: AbortSignal,
   ): Promise<MCPToolDispatchObservation> {
-    const connectionId = (this.options as t.ParsedServerConfig).dbId;
+    const config = this.options as t.ParsedServerConfig;
+    const connectionId = config.dbId;
     const transport = this.transport;
     if (
       !isGovernancePilotEnabled() ||
@@ -2386,16 +2388,24 @@ export class MCPConnection extends EventEmitter {
       const matches = tools.filter((tool) => tool.name === name);
       if (matches.length === 0) return { status: 'missing' };
       if (matches.length !== 1) return { status: 'unavailable' };
-      const observation = observeMCPDefinitions(matches, this.options, undefined, [
-        accessToken,
-        tokens?.refresh_token,
-        tokens?.id_token,
-      ]);
-      const tool = await projectMCPDispatchTool(connectionId, observation.tools[0]);
+      const { governanceObservation } = await this.governanceInspection(matches);
+      if (
+        governanceObservation.unverifiedOAuthDestination ||
+        (this.requiresOAuthDefinitionDiscovery() &&
+          (!governanceObservation.authorizationServer || !governanceObservation.tokenEndpoint))
+      ) {
+        return { status: 'unavailable' };
+      }
+      await assertSameCredentials(this);
+      const { connection, tool } = await projectMCPDispatchDefinitions(
+        connectionId,
+        config,
+        governanceObservation,
+      );
       await assertSameCredentials(this);
       return tool.unverifiedSchemaFields?.length
         ? { status: 'unverified', tool }
-        : { status: 'verified', tool, assertSameCredentials };
+        : { status: 'verified', connection, tool, assertSameCredentials };
     } catch {
       return { status: 'unavailable' };
     }

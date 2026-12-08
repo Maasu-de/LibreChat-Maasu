@@ -1458,9 +1458,7 @@ function saveReferenceDigests(
 }
 
 export function collectMCPRedactions(
-  connectionId: string,
-  definitions: Pick<MCPGovernanceDefinitions, 'tools'> &
-    Partial<Pick<MCPGovernanceDefinitions, 'connection'>>,
+  definitions: MCPGovernanceDefinitions,
   tags: MCPDefinitionComparisonTags | undefined,
   toolParts?: Record<string, MCPDefinitionFingerprintParts>,
   liveTools?: readonly MCPObservedTool[],
@@ -1479,9 +1477,12 @@ export function collectMCPRedactions(
       ...(redactedConstraint && { redactedConstraint: true }),
     });
   };
-  record(tags?.serverInstructions, definitions.connection?.definition.serverInstructions);
+  record(tags?.serverInstructions, definitions.connection.definition.serverInstructions);
   const observedReferences = new Map(
-    liveTools?.map((tool) => [tool.idForConnection(connectionId), tool.unverifiedReferences]),
+    liveTools?.map((tool) => [
+      tool.idForConnection(definitions.connection.id),
+      tool.unverifiedReferences,
+    ]),
   );
   for (const tool of definitions.tools) {
     const toolTags = tags?.tools?.[tool.id] ?? {};
