@@ -171,7 +171,8 @@ export class MCPOAuthHandler {
     // A failed lookup is not evidence that an advertised scope was removed.
     let authorizationScope: string[] | undefined;
     if (resourceScopes?.length) authorizationScope = resourceScopes;
-    else if (discovered) authorizationScope = metadata.scopes_supported ?? [];
+    else if (discovered || authorizationMetadataAbsent)
+      authorizationScope = metadata.scopes_supported ?? [];
     // Complete resource discovery establishes the selected server, even when it selects
     // the MCP URL as a fallback and that server has no separate authorization metadata.
     const tokenEndpoint =
@@ -699,6 +700,7 @@ export class MCPOAuthHandler {
           serverUrl,
           state,
           codeVerifier,
+          requestedScope: authorizationUrl.searchParams.get('scope') ?? undefined,
           clientInfo,
           metadata,
           ...(allowedDomains !== undefined && { allowedDomains }),
@@ -881,6 +883,7 @@ export class MCPOAuthHandler {
         serverUrl,
         state,
         codeVerifier,
+        requestedScope: authorizationUrl.searchParams.get('scope') ?? undefined,
         clientInfo,
         metadata,
         resourceMetadata,
@@ -990,6 +993,10 @@ export class MCPOAuthHandler {
 
       const mcpTokens: MCPOAuthTokens = {
         ...tokens,
+        ...(tokens.scope == null &&
+          metadata.requestedScope != null && {
+            scope: metadata.requestedScope,
+          }),
         obtained_at: Date.now(),
         expires_at: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined,
       };

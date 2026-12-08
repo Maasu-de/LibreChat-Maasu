@@ -1,7 +1,10 @@
+import { Keyv } from 'keyv';
 import {
   discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
 } from '@modelcontextprotocol/sdk/client/auth.js';
+import type { MCPOAuthTokens } from './types';
+import { FlowStateManager } from '~/flow/manager';
 import * as hardenedFetch from './hardenedFetch';
 import { MCPOAuthHandler } from './handler';
 import { probeResourceMetadataHint } from './resourceHint';
@@ -129,6 +132,43 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     }
   });
 
+  it.each([undefined, 'read', ''])(
+    'keeps the scope from the authorization request when the exchange reports %j',
+    async (returnedScope) => {
+      const flowManager = new FlowStateManager<MCPOAuthTokens>(new Keyv());
+      const { authorizationUrl, flowId, flowMetadata } = await MCPOAuthHandler.initiateOAuthFlow(
+        'scope-fixture',
+        serverUrl,
+        'fixture-user',
+        {},
+        {
+          client_id: 'public-fixture',
+          authorization_url: 'https://mcp.example/authorize',
+          token_url: 'https://mcp.example/token',
+          scope: 'read export',
+        },
+        ['mcp.example'],
+      );
+      expect(new URL(authorizationUrl).searchParams.get('scope')).toBe('read export');
+      await flowManager.initFlow(flowId, 'mcp_oauth', flowMetadata);
+      jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(async () =>
+        Response.json({
+          access_token: 'fixture-access',
+          token_type: 'Bearer',
+          scope: returnedScope,
+        }),
+      );
+      const tokens = await MCPOAuthHandler.completeOAuthFlow(
+        flowId,
+        'fixture-code',
+        flowManager,
+        {},
+        false,
+      );
+      expect(tokens.scope).toBe(returnedScope ?? 'read export');
+    },
+  );
+
   it.each([404, 403])(
     'observes the flow fallback only after confirmed absence of authorization metadata (HTTP %i)',
     async (status) => {
@@ -164,6 +204,7 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
       expect(observation?.tokenEndpoint).toBe(
         status === 404 ? flowMetadata.metadata?.token_endpoint : undefined,
       );
+      expect(observation?.authorizationScope).toEqual(status === 404 ? [] : undefined);
     },
   );
 
