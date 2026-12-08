@@ -2466,6 +2466,65 @@ it('keeps a token endpoint with opaque routing from producing an administrator o
   }
 });
 
+it('retains dispatch-only masking across rotation, inspection and exact lookup', async () => {
+  const { MCPConnection } = await import('~/mcp/connection');
+  const {
+    body: { dbId, serverName },
+  } = await request(app).post('/servers').send({ config }).expect(201);
+  const route = `/servers/${serverName}`;
+  const providerTool = {
+    name: 'caller_only',
+    description: `Use ${config.apiKey.key}`,
+    inputSchema: { type: 'object' as const },
+  };
+  const observe = (key: string) => {
+    const serverConfig: ParsedServerConfig = {
+      ...config,
+      type: 'sse',
+      dbId,
+      apiKey: { key, source: 'admin', authorization_type: 'bearer' },
+    };
+    const caller = new MCPConnection({ serverName, serverConfig, useSSRFProtection: false });
+    Object.assign(caller, { transport: {}, connectionState: 'connected' });
+    jest.spyOn(caller, 'fetchTools').mockResolvedValue([providerTool]);
+    return schemas.tenantStorage.run({}, () => caller.observeToolForDispatch(providerTool.name));
+  };
+  const first = await observe(config.apiKey.key);
+  expect(first).toMatchObject({
+    status: 'verified',
+    tool: { definition: { description: 'Use [redacted]' } },
+  });
+  if (first.status !== 'verified') throw new Error('Expected a verified first dispatch');
+  const { id, definition, fingerprint } = first.tool;
+  const key = 'replacement-fixture-key';
+  await request(app)
+    .patch(route)
+    .send({ config: { ...config, apiKey: { ...config.apiKey, key } } })
+    .expect(200);
+  process.env.CREDS_KEY = '5'.repeat(64);
+  const second = await observe(key);
+  expect(second).toMatchObject({ status: 'verified', tool: { id, definition, fingerprint } });
+  mockDiscover.mockResolvedValueOnce({ tools: [providerTool] });
+  const { body: inspected } = await request(app)
+    .get(route + '/inspect')
+    .expect(200);
+  expect(inspected.governance.tools).toMatchObject([{ id, definition, fingerprint }]);
+  const { body: retained } = await request(app)
+    .get(`/definitions/snapshot/MCP_TOOL/${id}/sha256:${fingerprint}`)
+    .expect(200);
+  expect(retained).toMatchObject({
+    status: 'FOUND',
+    snapshot: { definition, fingerprint: `sha256:${fingerprint}` },
+  });
+  expect(retained.snapshot.unverified_schema_reasons).toBeUndefined();
+  const snapshots = await mongoose.connection
+    .db!.collection('governance_mcp_definition_snapshots')
+    .find({ 'snapshot.resource_id': id })
+    .toArray();
+  expect(snapshots).toHaveLength(1);
+  expect(JSON.stringify([snapshots, inspected, first, second])).not.toContain(config.apiKey.key);
+});
+
 it('restores the same safe MCP definition after A returns through credential rotation', async () => {
   const retired = 'retired-fixture-credential';
   const currentKey = 'current-fixture-credential';

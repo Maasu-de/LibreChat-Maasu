@@ -65,28 +65,25 @@ function snapshotUpsert(tenantId: string | null, snapshot: Snapshot) {
   };
 }
 
-export async function retainMCPDispatchSnapshot(
-  tenantId: string | null,
-  tool: MCPGovernanceDefinitions['tools'][number],
-): Promise<void> {
-  const { filter, update, upsert } = snapshotUpsert(tenantId, toolSnapshot(tool));
-  await snapshots().updateOne(filter, update, { upsert });
-}
-
 export async function retainMCPDefinitionSnapshots(
   tenantId: string | null,
-  { connection, tools }: MCPGovernanceDefinitions,
+  {
+    connection,
+    tools,
+  }: Pick<MCPGovernanceDefinitions, 'tools'> &
+    Partial<Pick<MCPGovernanceDefinitions, 'connection'>>,
   session: ClientSession,
 ): Promise<void> {
-  const retained: Snapshot[] = [
-    {
+  const retained = tools.map(toolSnapshot);
+  if (connection) {
+    retained.unshift({
       kind: 'MCP_CONNECTION',
       resource_id: connection.id,
       fingerprint: `sha256:${connection.fingerprint}`,
       definition: connection.definition,
-    },
-    ...tools.map(toolSnapshot),
-  ];
+    });
+  }
+  if (!retained.length) return;
   await snapshots().bulkWrite(
     retained.map((snapshot) => ({ updateOne: snapshotUpsert(tenantId, snapshot) })),
     { session },
