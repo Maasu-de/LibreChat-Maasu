@@ -129,6 +129,73 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     }
   });
 
+  it.each([404, 403])(
+    'observes the flow fallback only after confirmed absence of authorization metadata (HTTP %i)',
+    async (status) => {
+      const sdk = jest.requireActual<typeof import('@modelcontextprotocol/sdk/client/auth.js')>(
+        '@modelcontextprotocol/sdk/client/auth.js',
+      );
+      jest
+        .mocked(discoverOAuthProtectedResourceMetadata)
+        .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata)
+        .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata);
+      const discoverAuthorization = jest.mocked(discoverAuthorizationServerMetadata);
+      for (let lookup = 0; lookup < 4; lookup++) {
+        discoverAuthorization.mockImplementationOnce(sdk.discoverAuthorizationServerMetadata);
+      }
+      jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(async (input) => {
+        const { pathname } = new URL(input.toString());
+        const response = pathname.includes('oauth-protected-resource') ? 404 : status;
+        return new Response(null, { status: response });
+      });
+
+      const { flowMetadata } = await MCPOAuthHandler.initiateOAuthFlow(
+        'fixture',
+        serverUrl,
+        'fixture-user',
+        {},
+        { client_id: 'public-fixture-client' },
+        ['mcp.example'],
+      );
+      expect(flowMetadata.metadata?.token_endpoint).toBe('https://mcp.example/token');
+      const observation = await MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, [
+        'mcp.example',
+      ]);
+      expect(observation?.tokenEndpoint).toBe(
+        status === 404 ? flowMetadata.metadata?.token_endpoint : undefined,
+      );
+    },
+  );
+
+  it('leaves the prior authorization destination and scopes alone when the challenge is inconclusive', async () => {
+    const alternativeIssuer = 'https://default.example';
+    jest.mocked(probeResourceMetadataHint).mockImplementationOnce(async (url, fetchFn) => {
+      await fetchFn!(url);
+      return noHint;
+    });
+    jest
+      .spyOn(hardenedFetch, 'createHardenedOAuthFetch')
+      .mockReturnValue(async () => new Response(null, { status: 503 }));
+    jest.mocked(discoverOAuthProtectedResourceMetadata).mockResolvedValueOnce({
+      resource: serverUrl,
+      authorization_servers: [alternativeIssuer],
+      scopes_supported: ['default:read'],
+    });
+    jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce({
+      issuer: alternativeIssuer,
+      authorization_endpoint: `${alternativeIssuer}/authorize`,
+      token_endpoint: `${alternativeIssuer}/token`,
+      response_types_supported: ['code'],
+    });
+
+    await expect(
+      MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, [
+        'mcp.example',
+        'default.example',
+      ]),
+    ).resolves.toBeUndefined();
+  });
+
   it.each([404, 503])(
     'only reports the fallback authorization server when resource metadata is known absent (HTTP %i)',
     async (status) => {
