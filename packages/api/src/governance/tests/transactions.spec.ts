@@ -227,7 +227,9 @@ type TestOAuthConfig = typeof basicOAuthConfig & {
 };
 
 async function createOAuthConnection(
-  initialConfig: TestOAuthConfig = oauthConfig,
+  initialConfig: Omit<TestOAuthConfig, 'oauth'> & {
+    oauth: Partial<TestOAuthConfig['oauth']>;
+  } = oauthConfig,
   discoveredRevocationEndpoint?: string,
   runInGrantContext = schemas.runAsSystem,
 ) {
@@ -2421,29 +2423,42 @@ it('clears a resolved reference reason while keeping an unrelated credential mas
   expect(verified.fingerprint).not.toBe(opaque.fingerprint);
 });
 
-it('keeps an ambiguous inventory from producing an administrator observation', async () => {
-  const serverName = await create();
-  const route = `/servers/${serverName}/inspect`;
-  const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
-  mockDiscover.mockResolvedValueOnce({ tools: [tool] });
-  const { body: observed } = await request(app).get(route).expect(200);
-  mockDiscover.mockResolvedValueOnce({ tools: [tool, { ...tool, description: 'Conflicting' }] });
-  const { body } = await request(app).get(route).expect(200);
-  expect(body).toMatchObject({ success: false, incomplete: true, governance: observed.governance });
-  expect(body.adminObservationId).toBeUndefined();
-  const entry = (body.governance as MCPGovernanceDefinitions).tools[0];
-  const recheck = await request(app)
-    .post('/definitions/review')
-    .send({
-      administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
-      kind: 'MCP_TOOL',
-      resource_id: entry.id,
-      fingerprint: `sha256:${entry.fingerprint}`,
-      observation_id: observed.adminObservationId,
-    })
-    .expect(200);
-  expect(recheck.body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
-});
+it.each(['inspect', 'reinitialize'] as const)(
+  'invalidates previous administrator evidence after an ambiguous %s',
+  async (entryPoint) => {
+    const serverName = await create();
+    const route = `/servers/${serverName}/inspect`;
+    const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
+    mockDiscover.mockResolvedValueOnce({ tools: [tool] });
+    const { body: observed } = await request(app).get(route).expect(200);
+    const ambiguous = { tools: [tool, { ...tool, description: 'Conflicting' }] };
+    if (entryPoint === 'inspect') {
+      mockDiscover.mockResolvedValueOnce(ambiguous);
+      const { body } = await request(app).get(route).expect(200);
+      expect(body).toMatchObject({
+        success: false,
+        incomplete: true,
+        governance: observed.governance,
+      });
+      expect(body.adminObservationId).toBeUndefined();
+    } else {
+      mockReinitialize.mockResolvedValueOnce({ ...ambiguous, success: true });
+      await request(app).post(`/servers/${serverName}/reinitialize`).expect(500);
+    }
+    const entry = (observed.governance as MCPGovernanceDefinitions).tools[0];
+    const recheck = await request(app)
+      .post('/definitions/review')
+      .send({
+        administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+        kind: 'MCP_TOOL',
+        resource_id: entry.id,
+        fingerprint: `sha256:${entry.fingerprint}`,
+        observation_id: observed.adminObservationId,
+      })
+      .expect(200);
+    expect(recheck.body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
+  },
+);
 
 it('keeps a token endpoint with opaque routing from producing an administrator observation', async () => {
   const { observeMCPDefinitions } = await import('../definitions');
@@ -2523,6 +2538,46 @@ it('retains dispatch-only masking across rotation, inspection and exact lookup',
     .toArray();
   expect(snapshots).toHaveLength(1);
   expect(JSON.stringify([snapshots, inspected, first, second])).not.toContain(config.apiKey.key);
+});
+
+it('rechecks the selected OAuth token endpoint against the current routing rules', async () => {
+  const { observeMCPDefinitions } = await import('../definitions');
+  const { getGovernanceMCPOAuthGeneration } = await import('../oauth');
+  const inTenant = <T>(operation: () => Promise<T>) => schemas.tenantStorage.run({}, operation);
+  const connection = await createOAuthConnection(
+    { ...basicOAuthConfig, oauth: { client_id: 'mcp-client' } },
+    undefined,
+    inTenant,
+  );
+  await connection.grant(actor, undefined, 'read');
+  const generation = await inTenant(() =>
+    getGovernanceMCPOAuthGeneration(actor.id, connection.dbId),
+  );
+  process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'region';
+  const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
+  mockDiscover.mockImplementationOnce(async ({ serverConfig }) => ({
+    tools: [tool],
+    governanceObservation: observeMCPDefinitions([tool], serverConfig, undefined, [], {
+      tokenEndpoint: 'https://identity.example/token?region=west',
+      grant: { generation, scope: 'read' },
+    }),
+  }));
+  const { body } = await request(app).get(`/servers/${connection.serverName}/inspect`).expect(200);
+  const entry = (body.governance as MCPGovernanceDefinitions).tools[0];
+  const recheck = () =>
+    request(app)
+      .post('/definitions/review')
+      .send({
+        administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+        kind: 'MCP_TOOL',
+        resource_id: entry.id,
+        fingerprint: `sha256:${entry.fingerprint}`,
+        observation_id: body.adminObservationId,
+      })
+      .expect(200);
+  expect((await recheck()).body.status).toBe('MATCHED');
+  delete process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS;
+  expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
 });
 
 it('restores the same safe MCP definition after A returns through credential rotation', async () => {

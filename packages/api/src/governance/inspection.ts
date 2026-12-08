@@ -83,6 +83,15 @@ export function createGovernanceMCPReinitialization(
           userMCPAuthMap: undefined,
           observeGovernance: true,
         });
+        if (sequence != null && result?.success && !result.oauthRequired && result.tools != null) {
+          await recordMCPDefinitionInspection(
+            request,
+            config,
+            sequence,
+            result.governanceObservation ??
+              observeMCPDefinitions(result.tools, config, result.serverInstructions),
+          );
+        }
         if (result?.success && result.oauthRequired && result.oauthUrl) {
           const authorizationUrl = new URL(result.oauthUrl);
           if (!['http:', 'https:'].includes(authorizationUrl.protocol)) {
@@ -105,15 +114,7 @@ export function createGovernanceMCPReinitialization(
       }
       const { success, oauthRequired, oauthUrl } = result;
       const inspected = success && !oauthRequired;
-      if (sequence != null && inspected && result.tools != null) {
-        await recordMCPDefinitionInspection(
-          request,
-          config,
-          sequence,
-          result.governanceObservation ??
-            observeMCPDefinitions(result.tools, config, result.serverInstructions),
-        );
-      } else if (!oauthAttempt) {
+      if (!oauthAttempt && !(sequence != null && inspected && result.tools != null)) {
         if (!inspected) await recordFailure();
         else await deps.queueAudit(request, 'mcp.inspected', connectionId, 'success');
       }

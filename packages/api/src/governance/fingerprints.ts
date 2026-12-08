@@ -810,6 +810,7 @@ export const createMCPAdminReviewReader =
   (
     allowsCurrentRouting: (
       config: MCPOptions,
+      connection: MCPGovernanceDefinitions['connection']['definition'],
       administrator: { userId: string; role: string },
     ) => Promise<boolean>,
   ): RequestHandler =>
@@ -891,9 +892,10 @@ export const createMCPAdminReviewReader =
             .select('role')
             .session(session)
             .lean<{ role: string }>();
+          const definitions = await snapshot(server, session);
           if (
             actor?.role !== SystemRoles.GOVERNANCE_ADMIN ||
-            !(await allowsCurrentRouting(server.config, {
+            !(await allowsCurrentRouting(server.config, definitions.connection.definition, {
               userId: current.libreChatUserId,
               role: actor.role,
             }))
@@ -921,7 +923,6 @@ export const createMCPAdminReviewReader =
               return unavailable('STALE');
             }
           }
-          const definitions = await snapshot(server, session);
           const entry =
             kind === 'MCP_CONNECTION'
               ? definitions.connection

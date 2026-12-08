@@ -1162,7 +1162,7 @@ export class MCPOAuthHandler {
    * the only opt-in mechanism for permitting private OAuth endpoints, so it
    * is consulted normally.
    */
-  private static async validateOAuthUrl(
+  static async validateOAuthUrl(
     url: string,
     fieldName: string,
     allowedDomains?: string[] | null,

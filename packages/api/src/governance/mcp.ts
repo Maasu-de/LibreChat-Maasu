@@ -134,11 +134,28 @@ export const readMCPGovernanceDefinitions: RequestHandler<{ connectionId?: strin
   createMCPGovernanceDefinitionsReader(isGovernanceStoredRemoteMCP);
 
 export const recheckMCPAdminObservation: RequestHandler = createMCPAdminReviewReader(
-  async (config, administrator) => {
+  async (config, connection, administrator) => {
     if (!isGovernanceRemoteMCP(config)) return false;
+    const destinations = [
+      connection.authorizationServer,
+      connection.oauth?.authorization_url,
+      connection.oauth?.token_url,
+      connection.oauth?.revocation_endpoint,
+    ].filter((url): url is string => url != null);
+    if (!destinations.every(isGovernanceMCPRoutingUrl)) return false;
     const { allowedDomains, allowedAddresses } =
       await MCPServersRegistry.getInstance().resolveAllowlists(administrator);
-    return isMCPDomainAllowed(config, allowedDomains, allowedAddresses);
+    if (!(await isMCPDomainAllowed(config, allowedDomains, allowedAddresses))) return false;
+    try {
+      await Promise.all(
+        [...new Set(destinations)].map((url) =>
+          MCPOAuthHandler.validateOAuthUrl(url, 'destination', allowedDomains, allowedAddresses),
+        ),
+      );
+      return true;
+    } catch {
+      return false;
+    }
   },
 );
 
