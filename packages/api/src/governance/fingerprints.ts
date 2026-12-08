@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import mongoose from 'mongoose';
 import { z } from 'zod';
-import { Constants } from 'librechat-data-provider';
+import { Constants, SystemRoles } from 'librechat-data-provider';
 import { createMethods, decryptV2, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import type { MCPGovernanceDefinitions, MCPOptions } from 'librechat-data-provider';
 import type {
@@ -751,7 +751,12 @@ const reviewReference = z.object({
 });
 
 export const createMCPAdminReviewReader =
-  (allowsCurrentRouting: (config: MCPOptions) => boolean): RequestHandler =>
+  (
+    allowsCurrentRouting: (
+      config: MCPOptions,
+      administrator: { userId: string; role: string },
+    ) => Promise<boolean>,
+  ): RequestHandler =>
   async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!isGovernancePilotEnabled()) {
@@ -810,7 +815,6 @@ export const createMCPAdminReviewReader =
             .session(session)
             .lean<StoredConnection>();
           if (!server) return unavailable('MISSING');
-          if (!allowsCurrentRouting(server.config)) return unavailable('STALE');
           const currentId = server.governanceAdminObservationId;
           if (!currentId) return unavailable('STALE');
           const current =
@@ -821,6 +825,23 @@ export const createMCPAdminReviewReader =
                   { session },
                 );
           if (!current || server.updatedAt?.getTime() !== current.configUpdatedAt) {
+            return unavailable('STALE');
+          }
+          const actor = await mongoose.models.User.findOne({
+            _id: current.libreChatUserId,
+            openidIssuer: administrator.issuer,
+            openidId: administrator.user_id,
+          })
+            .select('role')
+            .session(session)
+            .lean<{ role: string }>();
+          if (
+            actor?.role !== SystemRoles.GOVERNANCE_ADMIN ||
+            !(await allowsCurrentRouting(server.config, {
+              userId: current.libreChatUserId,
+              role: actor.role,
+            }))
+          ) {
             return unavailable('STALE');
           }
           if (current.grant) {

@@ -189,7 +189,8 @@ beforeEach(async () => {
     .spyOn(MCPServerInspector, 'inspect')
     .mockImplementation(async (_name, input) => ({ ...input }));
   const { MCPServersRegistry } = await import('~/mcp/registry/MCPServersRegistry');
-  mockRegistry = new MCPServersRegistry(mongoose);
+  mockRegistry = new MCPServersRegistry(mongoose, ['mcp.example']);
+  jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue(mockRegistry);
 });
 afterEach(() => {
   process.env = environment;
@@ -508,7 +509,7 @@ it('revokes at the endpoint discovered from the authorization server metadata', 
     'access',
     expect.objectContaining({ revocationEndpoint: endpoint }),
     {},
-    undefined,
+    ['mcp.example'],
     undefined,
   );
 });
@@ -1623,34 +1624,50 @@ it.each(['inspection', 'reinitialization', 'overlapping inspection'] as const)(
   },
 );
 
-it('rejects review under changed routing rules and keeps saved definitions readable', async () => {
-  process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'workspace';
-  const withRouting = { ...config, url: config.url + '?workspace=team' };
-  const { dbId, serverName } = (
-    await request(app).post('/servers').send({ config: withRouting }).expect(201)
-  ).body;
-  mockDiscover.mockResolvedValueOnce({
-    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
-  });
-  const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
-  const tool = (body.governance as MCPGovernanceDefinitions).tools[0];
-  const recheck = () =>
-    request(app)
-      .post('/definitions/review')
-      .send({
-        administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
-        kind: 'MCP_TOOL',
-        resource_id: tool.id,
-        fingerprint: `sha256:${tool.fingerprint}`,
-        observation_id: body.adminObservationId,
-      })
-      .expect(200);
-  expect((await recheck()).body.status).toBe('MATCHED');
-  delete process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS;
-  await request(app).get(`/servers/${serverName}/inspect`).expect(400);
-  expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
-  expect((await request(app).get(`/definitions/${dbId}`).expect(200)).body.tools).toEqual([tool]);
-});
+it.each(['query parameter', 'administrator domain'] as const)(
+  'rejects review after removing an allowed %s and keeps saved definitions readable',
+  async (removed) => {
+    process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS = 'workspace';
+    const withRouting = { ...config, url: config.url + '?workspace=team' };
+    const { dbId, serverName } = (
+      await request(app).post('/servers').send({ config: withRouting }).expect(201)
+    ).body;
+    mockDiscover.mockResolvedValueOnce({
+      tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+    });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const tool = (body.governance as MCPGovernanceDefinitions).tools[0];
+    const recheck = () =>
+      request(app)
+        .post('/definitions/review')
+        .send({
+          administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+          kind: 'MCP_TOOL',
+          resource_id: tool.id,
+          fingerprint: `sha256:${tool.fingerprint}`,
+          observation_id: body.adminObservationId,
+        })
+        .expect(200);
+    expect((await recheck()).body.status).toBe('MATCHED');
+    if (removed === 'query parameter') {
+      delete process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS;
+      await request(app).get(`/servers/${serverName}/inspect`).expect(400);
+    } else {
+      jest.spyOn(mockRegistry, 'resolveAllowlists').mockResolvedValue({
+        allowedDomains: ['changed.example'],
+        useSSRFProtection: false,
+      });
+    }
+    expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
+    if (removed === 'administrator domain') {
+      expect(mockRegistry.resolveAllowlists).toHaveBeenCalledWith({
+        userId: actor.id,
+        role: actor.role,
+      });
+    }
+    expect((await request(app).get(`/definitions/${dbId}`).expect(200)).body.tools).toEqual([tool]);
+  },
+);
 
 it.each(['revoked', 'narrowed'] as const)(
   'marks an exact administrator observation stale when its OAuth grant is %s',

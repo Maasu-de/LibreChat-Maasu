@@ -2,7 +2,6 @@ import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
 import { Constants, SystemRoles } from 'librechat-data-provider';
 import mongoose from 'mongoose';
 import type { MCPManager } from '~/mcp/MCPManager';
-import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { AllMethods } from '@librechat/data-schemas';
 import type { createMCPOAuthDisconnect } from '~/mcp/disconnect';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
@@ -46,6 +45,8 @@ import {
 
 import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '~/mcp/registry/binding';
 import { isOAuthServer } from '~/mcp/utils';
+import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import { isMCPDomainAllowed } from '~/auth/domain';
 import { mcpRevocationStore } from '~/mcp/revocationStore';
 import { allowedRoutingQueryParameters, isNonSecretRoutingParameter } from './routing';
 
@@ -132,8 +133,14 @@ export function isGovernanceStoredRemoteMCP(
 export const readMCPGovernanceDefinitions: RequestHandler<{ connectionId?: string }> =
   createMCPGovernanceDefinitionsReader(isGovernanceStoredRemoteMCP);
 
-export const recheckMCPAdminObservation: RequestHandler =
-  createMCPAdminReviewReader(isGovernanceRemoteMCP);
+export const recheckMCPAdminObservation: RequestHandler = createMCPAdminReviewReader(
+  async (config, administrator) => {
+    if (!isGovernanceRemoteMCP(config)) return false;
+    const { allowedDomains, allowedAddresses } =
+      await MCPServersRegistry.getInstance().resolveAllowlists(administrator);
+    return isMCPDomainAllowed(config, allowedDomains, allowedAddresses);
+  },
+);
 
 export function preserveGovernanceMCPSecrets(
   config: ParsedServerConfig,
