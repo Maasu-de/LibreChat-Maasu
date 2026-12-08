@@ -31,7 +31,7 @@ import { MCPOAuthHandler } from './oauth/handler';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
 import { isOAuthServer, sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
-import { withTimeout } from '~/utils/promise';
+import { withAbort, withTimeout } from '~/utils/promise';
 import { MCPOAuthDestinationRejectedError, MCPToolDiscoveryIncompleteError } from './errors';
 import { mcpConfig } from './mcpConfig';
 
@@ -2295,7 +2295,10 @@ export class MCPConnection extends EventEmitter {
     );
   }
 
-  public async governanceInspection(tools: MCPTool[]): Promise<{
+  public async governanceInspection(
+    tools: MCPTool[],
+    signal?: AbortSignal,
+  ): Promise<{
     tools: MCPTool[];
     serverInstructions?: string;
     governanceObservation: MCPDefinitionObservation;
@@ -2305,11 +2308,17 @@ export class MCPConnection extends EventEmitter {
     const url = 'url' in this.options ? this.options.url : undefined;
     const discovery =
       url && this.requiresOAuthDefinitionDiscovery()
-        ? await MCPOAuthHandler.discoverAuthorizationDefinition(
-            url,
-            this.allowedDomains,
-            this.allowedAddresses,
+        ? await withAbort(
+            () =>
+              MCPOAuthHandler.discoverAuthorizationDefinition(
+                url,
+                this.allowedDomains,
+                this.allowedAddresses,
+                signal,
+              ),
+            signal,
           ).catch((error: unknown) => {
+            signal?.throwIfAborted();
             if (error instanceof MCPOAuthDestinationRejectedError) {
               throw new MCPToolDiscoveryIncompleteError();
             }
@@ -2388,7 +2397,7 @@ export class MCPConnection extends EventEmitter {
       const matches = tools.filter((tool) => tool.name === name);
       if (matches.length === 0) return { status: 'missing' };
       if (matches.length !== 1) return { status: 'unavailable' };
-      const { governanceObservation } = await this.governanceInspection(matches);
+      const { governanceObservation } = await this.governanceInspection(matches, signal);
       if (
         governanceObservation.unverifiedOAuthDestination ||
         (this.requiresOAuthDefinitionDiscovery() &&

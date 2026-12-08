@@ -72,6 +72,9 @@ export class MCPOAuthHandler {
     const hardenedFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
 
     return async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const requestSignal =
+        signal && init?.signal ? AbortSignal.any([signal, init.signal]) : (signal ?? init?.signal);
+      requestSignal?.throwIfAborted();
       const newHeaders = new Headers(init?.headers ?? {});
       for (const [key, value] of Object.entries(headers)) {
         newHeaders.set(key, value);
@@ -138,13 +141,13 @@ export class MCPOAuthHandler {
           ...init,
           body: params.toString(),
           headers: newHeaders,
-          signal: init?.signal ?? signal,
+          signal: requestSignal,
         });
       }
       return hardenedFetch(url, {
         ...init,
         headers: newHeaders,
-        signal: init?.signal ?? signal,
+        signal: requestSignal,
       });
     };
   }
@@ -154,6 +157,7 @@ export class MCPOAuthHandler {
     serverUrl: string,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    signal?: AbortSignal,
   ): Promise<
     | { authorizationServer?: string; authorizationScope?: string[]; tokenEndpoint?: string }
     | undefined
@@ -165,7 +169,11 @@ export class MCPOAuthHandler {
       discovered,
       resourceDiscoveryComplete,
       authorizationMetadataAbsent,
-    } = await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses, true);
+    } = await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses, {
+      validateObservedRouting: true,
+      signal,
+    });
+    signal?.throwIfAborted();
     if (!resourceDiscoveryComplete) return undefined;
 
     const resourceScopes = resourceMetadata?.scopes_supported;
@@ -193,7 +201,13 @@ export class MCPOAuthHandler {
     oauthHeaders: Record<string, string>,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
-    rejectUnsafeHint = false,
+    {
+      validateObservedRouting = false,
+      signal,
+    }: {
+      validateObservedRouting?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{
     metadata: OAuthMetadata;
     resourceMetadata?: OAuthProtectedResourceMetadata;
@@ -202,6 +216,7 @@ export class MCPOAuthHandler {
     resourceDiscoveryComplete: boolean;
     authorizationMetadataAbsent?: true;
   }> {
+    signal?.throwIfAborted();
     logger.debug(
       `[MCPOAuth] discoverMetadata called with serverUrl: ${sanitizeUrlForLogging(serverUrl)}`,
     );
@@ -214,6 +229,7 @@ export class MCPOAuthHandler {
       undefined,
       allowedDomains,
       allowedAddresses,
+      signal,
     );
 
     /**
@@ -239,6 +255,7 @@ export class MCPOAuthHandler {
         throw error;
       }
     });
+    signal?.throwIfAborted();
     /**
      * The hint URL is attacker-controlled (it comes from the MCP server's own 401
      * challenge). Validate it through the same SSRF/allowedDomains gate used for the
@@ -260,7 +277,8 @@ export class MCPOAuthHandler {
           `[MCPOAuth] Using resource_metadata URL from WWW-Authenticate: ${sanitizeUrlForLogging(hintUrl.toString())}`,
         );
       } catch (error) {
-        if (rejectUnsafeHint && error instanceof MCPOAuthDestinationRejectedError) throw error;
+        if (validateObservedRouting && error instanceof MCPOAuthDestinationRejectedError)
+          throw error;
         logger.warn(
           `[MCPOAuth] Rejecting untrusted resource_metadata hint from ${sanitizeUrlForLogging(serverUrl)}; falling back to path-aware discovery`,
           { error: sanitizeMCPErrorForLogging(error) },
@@ -283,12 +301,14 @@ export class MCPOAuthHandler {
         resourceLookup.fetch,
       );
     } catch (error) {
+      signal?.throwIfAborted();
       // The SDK throws for an absent document as well as for request failures.
       resourceDiscoveryComplete = challengeChecked && resourceLookup.absent();
       logger.debug('[MCPOAuth] Resource metadata discovery failed, continuing with server URL', {
         error: sanitizeMCPErrorForLogging(error),
       });
     }
+    signal?.throwIfAborted();
 
     if (resourceMetadata) {
       /**
@@ -327,6 +347,7 @@ export class MCPOAuthHandler {
     const rawMetadata = await this.discoverWithOriginFallback(
       authServerUrl,
       authorizationLookup.fetch,
+      signal,
     );
 
     if (!rawMetadata) {
@@ -412,11 +433,13 @@ export class MCPOAuthHandler {
   private static async discoverWithOriginFallback(
     serverUrl: URL,
     fetchFn: FetchLike,
+    signal?: AbortSignal,
   ): ReturnType<typeof discoverAuthorizationServerMetadata> {
     let metadata: Awaited<ReturnType<typeof discoverAuthorizationServerMetadata>>;
     try {
       metadata = await discoverAuthorizationServerMetadata(serverUrl, { fetchFn });
     } catch (err) {
+      signal?.throwIfAborted();
       if (serverUrl.pathname === '/') {
         throw err;
       }
@@ -427,6 +450,7 @@ export class MCPOAuthHandler {
       );
       return discoverAuthorizationServerMetadata(baseUrl, { fetchFn });
     }
+    signal?.throwIfAborted();
     if (!metadata && serverUrl.pathname !== '/') {
       const baseUrl = new URL(serverUrl.origin);
       logger.debug(

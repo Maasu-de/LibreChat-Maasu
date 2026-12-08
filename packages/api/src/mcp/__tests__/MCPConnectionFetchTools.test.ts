@@ -19,6 +19,7 @@ import { MCPConnection } from '~/mcp/connection';
 import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { MCPOAuthHandler } from '~/mcp/oauth/handler';
 import { mcpConfig } from '~/mcp/mcpConfig';
+import { withTimeout } from '~/utils/promise';
 import type { ParsedServerConfig } from '~/mcp/types';
 
 jest.mock('@librechat/data-schemas', () => ({
@@ -420,7 +421,12 @@ it('observes provider scopes and distinguishes reauthorization without exposing 
         description: 'Echo synthetic-token',
       },
     ]);
-    expect(discoverScope).toHaveBeenCalledWith('https://mcp.example/tools', ['mcp.example'], null);
+    expect(discoverScope).toHaveBeenCalledWith(
+      'https://mcp.example/tools',
+      ['mcp.example'],
+      null,
+      undefined,
+    );
     expect(result.governanceObservation.authorizationScope).toEqual(['write', 'read']);
     expect(result.governanceObservation.authorizationServer).toBe(
       'https://identity.example/realms/work',
@@ -599,6 +605,41 @@ describe('observeToolForDispatch', () => {
       status: 'unavailable',
     });
     expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
+  });
+
+  it('finishes dispatch observation on abort while OAuth metadata is still pending', async () => {
+    let release!: () => void;
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const metadata = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const discover = jest.mocked(MCPOAuthHandler.discoverAuthorizationDefinition);
+    discover.mockImplementationOnce(async () => {
+      start();
+      await metadata;
+      return {
+        authorizationServer: 'https://identity.example',
+        tokenEndpoint: 'https://identity.example/token',
+      };
+    });
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+    );
+    const controller = new AbortController();
+    const observation = connection.observeToolForDispatch('lookup', controller.signal);
+    try {
+      await withTimeout(started, 1000);
+      controller.abort();
+      expect(discover).toHaveBeenCalledWith(expect.any(String), undefined, null, controller.signal);
+      await expect(withTimeout(observation, 1000)).resolves.toEqual({ status: 'unavailable' });
+      expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await observation;
+    }
   });
 
   it('reports affected fields when the definition cannot be verified', async () => {

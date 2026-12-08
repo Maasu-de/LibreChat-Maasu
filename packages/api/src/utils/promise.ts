@@ -41,6 +41,21 @@ export async function withTimeout<T>(
   }
 }
 
+export async function withAbort<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation();
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([aborted, Promise.resolve().then(operation)]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 /**
  * Create an in-process concurrency limiter. Returns a `run` function that
  * wraps async tasks: at most `concurrency` invocations may execute at once;

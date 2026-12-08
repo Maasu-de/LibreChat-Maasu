@@ -183,6 +183,43 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     ).rejects.toBeInstanceOf(MCPOAuthDestinationRejectedError);
   });
 
+  it('aborts a metadata probe that has its own timeout signal', async () => {
+    const controller = new AbortController();
+    const probeController = new AbortController();
+    jest.mocked(probeResourceMetadataHint).mockImplementationOnce(async (url, fetchFn) => {
+      await fetchFn!(url, { signal: probeController.signal });
+      return noHint;
+    });
+    let start!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>((resolve) => {
+      start = resolve;
+    });
+    jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(
+      async (_url, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = init!.signal!;
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          start(signal);
+        }),
+    );
+    const observation = MCPOAuthHandler.discoverAuthorizationDefinition(
+      serverUrl,
+      ['mcp.example'],
+      undefined,
+      controller.signal,
+    );
+    const signal = await started;
+    try {
+      controller.abort(new Error('Cancelled by caller'));
+      expect(signal.aborted).toBe(true);
+      expect(probeController.signal.aborted).toBe(false);
+      await expect(observation).rejects.toThrow('Cancelled by caller');
+    } finally {
+      probeController.abort();
+      await observation.catch(() => undefined);
+    }
+  });
+
   it('does not accept fallback metadata after rejecting the advertised resource hint', async () => {
     jest.mocked(probeResourceMetadataHint).mockResolvedValueOnce({
       bearerChallenge: true,
