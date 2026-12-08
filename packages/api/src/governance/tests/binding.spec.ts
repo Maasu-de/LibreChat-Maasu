@@ -158,13 +158,21 @@ async function inspect(
   serverConfig: ParsedServerConfig,
   manager: InstanceType<typeof FlowManager<MCPOAuthTokens | null>>,
 ) {
-  const result = await Factory.discoverTools(
-    { serverName, serverConfig, dbSourced: true, useSSRFProtection: false },
-    { user: author, useOAuth: true, flowManager: manager, tokenMethods: methods },
-    true,
-  );
-  await result.connection?.disconnect();
-  return result;
+  const metadata = jest.spyOn(OAuth, 'discoverAuthorizationDefinition').mockResolvedValue({
+    authorizationServer: 'https://identity.example/',
+    tokenEndpoint: 'https://identity.example/token',
+  });
+  try {
+    const result = await Factory.discoverTools(
+      { serverName, serverConfig, dbSourced: true, useSSRFProtection: false },
+      { user: author, useOAuth: true, flowManager: manager, tokenMethods: methods },
+      true,
+    );
+    await result.connection?.disconnect();
+    return result;
+  } finally {
+    metadata.mockRestore();
+  }
 }
 
 it.each([false, true])(
