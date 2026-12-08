@@ -2580,6 +2580,90 @@ it('rechecks the selected OAuth token endpoint against the current routing rules
   expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
 });
 
+it.each(['rejected destination', 'transient lookup failure'] as const)(
+  'distinguishes a %s when deciding whether to publish an observation',
+  async (failure) => {
+    const { MCPConnection } = await import('~/mcp/connection');
+    const { MCPOAuthHandler } = await import('~/mcp/oauth');
+    const { getGovernanceMCPOAuthGeneration } = await import('../oauth');
+    const inTenant = <T>(operation: () => Promise<T>) => schemas.tenantStorage.run({}, operation);
+    const { dbId, serverName, grant } = await createOAuthConnection(
+      { ...basicOAuthConfig, oauth: { client_id: 'mcp-client' } },
+      undefined,
+      inTenant,
+    );
+    await grant(actor, undefined, 'read');
+    const generation = await inTenant(() => getGovernanceMCPOAuthGeneration(actor.id, dbId));
+    const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
+    const discover = jest
+      .spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition')
+      .mockResolvedValueOnce({
+        authorizationServer: 'https://identity.example',
+        tokenEndpoint: 'https://identity.example/token',
+      });
+    const observe = ({ serverConfig }: { serverConfig: ParsedServerConfig }) =>
+      new MCPConnection({
+        serverName,
+        serverConfig,
+        oauthTokens: {
+          access_token: 'personal-oauth-access',
+          token_type: 'Bearer',
+          obtained_at: Date.now(),
+          scope: 'read',
+        },
+        getOAuthGeneration: () => generation,
+      }).governanceInspection([tool]);
+    mockDiscover.mockImplementationOnce(observe);
+    const inspect = () => request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const { body: original } = await inspect();
+    const entry = (original.governance as MCPGovernanceDefinitions).connection;
+    const fingerprint = `sha256:${entry.fingerprint}`;
+    const recheck = (observation_id: string) =>
+      request(app)
+        .post('/definitions/review')
+        .send({
+          administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+          kind: 'MCP_CONNECTION',
+          resource_id: entry.id,
+          fingerprint,
+          observation_id,
+        })
+        .expect(200);
+    expect((await recheck(original.adminObservationId)).body.status).toBe('MATCHED');
+    discover.mockImplementationOnce(async () => {
+      if (failure === 'transient lookup failure') throw new Error('Metadata unavailable');
+      await MCPOAuthHandler.validateOAuthUrl('http://127.0.0.1/token', 'token_endpoint');
+      throw new Error('Expected destination rejection');
+    });
+    mockDiscover.mockImplementationOnce(observe);
+    const { body: next } = await inspect();
+    expect(next.governance.connection).toEqual(entry);
+    if (failure === 'rejected destination') {
+      expect(next).toMatchObject({ success: false, incomplete: true });
+      expect(next.adminObservationId).toBeUndefined();
+      expect((await recheck(original.adminObservationId)).body).toMatchObject({
+        status: 'UNAVAILABLE',
+        reason: 'STALE',
+      });
+    } else {
+      expect(next.success).toBe(true);
+      expect(next.adminObservationId).not.toBe(original.adminObservationId);
+      expect((await recheck(next.adminObservationId)).body.status).toBe('MATCHED');
+    }
+    await request(app)
+      .get(`/definitions/snapshot/MCP_CONNECTION/${dbId}/${fingerprint}`)
+      .expect(200, {
+        status: 'FOUND',
+        snapshot: {
+          kind: 'MCP_CONNECTION',
+          resource_id: dbId,
+          fingerprint,
+          definition: entry.definition,
+        },
+      });
+  },
+);
+
 it.each(['inputSchema', 'outputSchema'] as const)(
   'rejects review and dispatch for matching fingerprints with unsupported %s',
   async (field) => {

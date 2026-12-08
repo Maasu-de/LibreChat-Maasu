@@ -5,6 +5,7 @@ import {
 } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { MCPOAuthTokens } from './types';
 import { FlowStateManager } from '~/flow/manager';
+import { MCPOAuthDestinationRejectedError } from '~/mcp/errors';
 import * as hardenedFetch from './hardenedFetch';
 import { MCPOAuthHandler } from './handler';
 import { probeResourceMetadataHint } from './resourceHint';
@@ -168,6 +169,30 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
       expect(tokens.scope).toBe(returnedScope ?? 'read export');
     },
   );
+
+  it('distinguishes a rejected token endpoint from absent OAuth metadata', async () => {
+    jest
+      .mocked(discoverOAuthProtectedResourceMetadata)
+      .mockResolvedValueOnce({ resource: serverUrl });
+    jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce({
+      ...authorizationMetadata,
+      token_endpoint: 'http://127.0.0.1/token',
+    });
+    await expect(
+      MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example']),
+    ).rejects.toBeInstanceOf(MCPOAuthDestinationRejectedError);
+  });
+
+  it('does not accept fallback metadata after rejecting the advertised resource hint', async () => {
+    jest.mocked(probeResourceMetadataHint).mockResolvedValueOnce({
+      bearerChallenge: true,
+      headAuthChallenge: true,
+      resourceMetadataUrl: new URL('http://127.0.0.1/metadata'),
+    });
+    await expect(
+      MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example']),
+    ).rejects.toBeInstanceOf(MCPOAuthDestinationRejectedError);
+  });
 
   it.each([404, 403])(
     'observes the flow fallback only after confirmed absence of authorization metadata (HTTP %i)',

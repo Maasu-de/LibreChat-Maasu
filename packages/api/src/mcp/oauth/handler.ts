@@ -37,6 +37,7 @@ import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from '~/mcp/utils';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { MCPTokenStorage } from './tokens';
 import { getOAuthUrlPort } from './url';
+import { MCPOAuthDestinationRejectedError } from '~/mcp/errors';
 
 /** Type for the OAuth metadata from the SDK */
 type SDKOAuthMetadata = Parameters<typeof registerClient>[1]['metadata'];
@@ -164,7 +165,7 @@ export class MCPOAuthHandler {
       discovered,
       resourceDiscoveryComplete,
       authorizationMetadataAbsent,
-    } = await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses);
+    } = await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses, true);
     if (!resourceDiscoveryComplete) return undefined;
 
     const resourceScopes = resourceMetadata?.scopes_supported;
@@ -192,6 +193,7 @@ export class MCPOAuthHandler {
     oauthHeaders: Record<string, string>,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    rejectUnsafeHint = false,
   ): Promise<{
     metadata: OAuthMetadata;
     resourceMetadata?: OAuthProtectedResourceMetadata;
@@ -258,6 +260,7 @@ export class MCPOAuthHandler {
           `[MCPOAuth] Using resource_metadata URL from WWW-Authenticate: ${sanitizeUrlForLogging(hintUrl.toString())}`,
         );
       } catch (error) {
+        if (rejectUnsafeHint && error instanceof MCPOAuthDestinationRejectedError) throw error;
         logger.warn(
           `[MCPOAuth] Rejecting untrusted resource_metadata hint from ${sanitizeUrlForLogging(serverUrl)}; falling back to path-aware discovery`,
           { error: sanitizeMCPErrorForLogging(error) },
@@ -1124,7 +1127,7 @@ export class MCPOAuthHandler {
     resourceMetadata: OAuthProtectedResourceMetadata,
   ): void {
     if (!resourceMetadata.resource) {
-      throw new Error(
+      throw new MCPOAuthDestinationRejectedError(
         `[MCPOAuth] Protected Resource Metadata from ${sanitizeUrlForLogging(serverUrl)} is missing the required 'resource' identifier (RFC 9728 §2). Refusing OAuth flow.`,
       );
     }
@@ -1136,13 +1139,13 @@ export class MCPOAuthHandler {
         configuredResource: resourceMetadata.resource,
       });
     } catch (error) {
-      throw new Error(
+      throw new MCPOAuthDestinationRejectedError(
         `[MCPOAuth] Unable to validate Protected Resource Metadata 'resource' for ${sanitizeUrlForLogging(serverUrl)}: ${error instanceof Error ? error.message : String(error)}.`,
       );
     }
 
     if (!allowed) {
-      throw new Error(
+      throw new MCPOAuthDestinationRejectedError(
         `[MCPOAuth] Protected Resource Metadata 'resource' (${sanitizeUrlForLogging(resourceMetadata.resource)}) does not match server URL (${sanitizeUrlForLogging(serverUrl)}). Refusing OAuth flow (RFC 9728 §3.3).`,
       );
     }
@@ -1179,18 +1182,22 @@ export class MCPOAuthHandler {
       hostname = parsedUrl.hostname;
       port = getOAuthUrlPort(parsedUrl);
     } catch {
-      throw new Error(`Invalid OAuth ${fieldName}: ${sanitizeUrlForLogging(url)}`);
+      throw new MCPOAuthDestinationRejectedError(
+        `Invalid OAuth ${fieldName}: ${sanitizeUrlForLogging(url)}`,
+      );
     }
 
     const allowedDomainsActive = Array.isArray(allowedDomains) && allowedDomains.length > 0;
     const effectiveAddresses = allowedDomainsActive ? null : allowedAddresses;
 
     if (isSSRFTarget(hostname, effectiveAddresses, port)) {
-      throw new Error(`OAuth ${fieldName} targets a blocked address`);
+      throw new MCPOAuthDestinationRejectedError(`OAuth ${fieldName} targets a blocked address`);
     }
 
     if (await resolveHostnameSSRF(hostname, effectiveAddresses, port)) {
-      throw new Error(`OAuth ${fieldName} resolves to a private IP address`);
+      throw new MCPOAuthDestinationRejectedError(
+        `OAuth ${fieldName} resolves to a private IP address`,
+      );
     }
   }
 

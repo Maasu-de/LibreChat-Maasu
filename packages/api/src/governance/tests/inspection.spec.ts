@@ -72,6 +72,7 @@ it.each([false, true])(
           serverName,
           dbSourced: true,
           useSSRFProtection: false,
+          allowedDomains: [new URL(remote.url).origin],
           serverConfig: {
             type: 'streamable-http',
             url: remote.url,

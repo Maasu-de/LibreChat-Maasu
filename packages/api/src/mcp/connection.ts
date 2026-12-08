@@ -32,7 +32,7 @@ import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
 import { isOAuthServer, sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
 import { withTimeout } from '~/utils/promise';
-import { MCPToolDiscoveryIncompleteError } from './errors';
+import { MCPOAuthDestinationRejectedError, MCPToolDiscoveryIncompleteError } from './errors';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
@@ -2285,25 +2285,35 @@ export class MCPConnection extends EventEmitter {
     }
   }
 
+  private requiresOAuthDefinitionDiscovery(): boolean {
+    const { apiKey, oauth } = this.options;
+    return (
+      !apiKey &&
+      isOAuthServer(this.options) &&
+      !(oauth?.authorization_url && oauth.token_url && oauth.client_id)
+    );
+  }
+
   public async governanceInspection(tools: MCPTool[]): Promise<{
     tools: MCPTool[];
     serverInstructions?: string;
     governanceObservation: MCPDefinitionObservation;
   }> {
-    const oauth = this.options.oauth;
     const tokens = this.oauthTokens;
     const generation = this.getOAuthGeneration?.();
     const url = 'url' in this.options ? this.options.url : undefined;
     const discovery =
-      url &&
-      isOAuthServer(this.options) &&
-      !this.options.apiKey &&
-      !(oauth?.authorization_url && oauth.token_url && oauth.client_id)
+      url && this.requiresOAuthDefinitionDiscovery()
         ? await MCPOAuthHandler.discoverAuthorizationDefinition(
             url,
             this.allowedDomains,
             this.allowedAddresses,
-          ).catch(() => undefined)
+          ).catch((error: unknown) => {
+            if (error instanceof MCPOAuthDestinationRejectedError) {
+              throw new MCPToolDiscoveryIncompleteError();
+            }
+            return undefined;
+          })
         : undefined;
     const governanceObservation = observeMCPDefinitions(
       tools,
