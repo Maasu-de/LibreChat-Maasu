@@ -582,19 +582,21 @@ export async function recordMCPDefinitionInspection(
           ? (server.governanceOAuthInspectionSeqs?.[oauthContext] ?? 0)
           : lastAppliedSeq;
         const applies = observation != null && seq > lastComparableSeq;
-        const governance = applies
-          ? await persist(
-              req,
-              String(server._id),
-              server.tenantId ?? null,
-              config,
-              session,
-              observation,
-              server,
-              Math.max(seq, lastAppliedSeq),
-              { sequence: seq, lastAppliedSeq, oauthContext },
-            )
-          : await snapshot(server, session, config);
+        const retainLateObservation = seq < lastAppliedSeq;
+        const governance =
+          observation && (applies || retainLateObservation)
+            ? await persist(
+                req,
+                String(server._id),
+                server.tenantId ?? null,
+                config,
+                session,
+                observation,
+                server,
+                Math.max(seq, lastAppliedSeq),
+                { sequence: seq, lastAppliedSeq, oauthContext: applies ? oauthContext : undefined },
+              )
+            : await snapshot(server, session, config);
         let adminObservationId: string | undefined;
         const issuer = req.user?.openidIssuer;
         const userId = req.user?.openidId;
@@ -653,7 +655,6 @@ export async function recordMCPDefinitionInspection(
           session,
         );
         const showLiveTools = includeLiveTools && !config.apiKey && isOAuthServer(config);
-        const retainLateObservation = seq < lastAppliedSeq;
         if (!observation || (!showLiveTools && !retainLateObservation)) {
           return { governance, adminObservationId };
         }

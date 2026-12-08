@@ -3287,10 +3287,10 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
       expect(saved.body.connection).toEqual(late.governance.connection);
     }
     expect(saved.body.connection.definition.serverInstructions).toBe('newer');
-    const expected = [expect.objectContaining({ name: 'shared', description: 'newer' })];
-    if (comparison !== 'same context') {
-      expected.push(expect.objectContaining({ name: 'unique-to-first', description: 'older' }));
-    }
+    const expected = [
+      expect.objectContaining({ name: 'shared', description: 'newer' }),
+      expect.objectContaining({ name: 'unique-to-first', description: 'older' }),
+    ];
     const expectedLive = ['shared', 'unique-to-first'].map((name) =>
       expect.objectContaining({ name, description: 'older' }),
     );
@@ -3338,9 +3338,8 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
           definition: lateObserved.connection.definition,
         },
       });
-    if (comparison !== 'same context') {
-      expect(saved.body.tools[1].available).toBe(false);
-    }
+    expect(saved.body.tools[0].available).toBe(true);
+    expect(saved.body.tools[1].available).toBe(false);
   },
 );
 
