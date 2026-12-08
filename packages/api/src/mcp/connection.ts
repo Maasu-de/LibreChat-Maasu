@@ -32,7 +32,7 @@ import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
 import { isOAuthServer, sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
 import { withAbort, withTimeout } from '~/utils/promise';
-import { MCPOAuthDestinationRejectedError, MCPToolDiscoveryIncompleteError } from './errors';
+import { MCPToolDiscoveryIncompleteError } from './errors';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
@@ -2306,8 +2306,9 @@ export class MCPConnection extends EventEmitter {
     const tokens = this.oauthTokens;
     const generation = this.getOAuthGeneration?.();
     const url = 'url' in this.options ? this.options.url : undefined;
+    const requiresDiscovery = this.requiresOAuthDefinitionDiscovery();
     const discovery =
-      url && this.requiresOAuthDefinitionDiscovery()
+      url && requiresDiscovery
         ? await withAbort(
             () =>
               MCPOAuthHandler.discoverAuthorizationDefinition(
@@ -2317,14 +2318,14 @@ export class MCPConnection extends EventEmitter {
                 signal,
               ),
             signal,
-          ).catch((error: unknown) => {
+          ).catch(() => {
             signal?.throwIfAborted();
-            if (error instanceof MCPOAuthDestinationRejectedError) {
-              throw new MCPToolDiscoveryIncompleteError();
-            }
-            return undefined;
+            throw new MCPToolDiscoveryIncompleteError();
           })
         : undefined;
+    if (requiresDiscovery && (!discovery?.authorizationServer || !discovery.tokenEndpoint)) {
+      throw new MCPToolDiscoveryIncompleteError();
+    }
     const governanceObservation = observeMCPDefinitions(
       tools,
       this.options,

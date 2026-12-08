@@ -2640,8 +2640,14 @@ it('rechecks the selected OAuth token endpoint against the current routing rules
   expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
 });
 
-it.each(['rejected destination', 'disallowed fragment', 'transient lookup failure'] as const)(
-  'distinguishes a %s when deciding whether to publish an observation',
+it.each([
+  'rejected destination',
+  'disallowed fragment',
+  'transient lookup failure',
+  'inconclusive discovery',
+  'missing token endpoint',
+] as const)(
+  'keeps the saved definition and invalidates review after %s',
   async (failure) => {
     const { MCPConnection } = await import('~/mcp/connection');
     const { MCPOAuthHandler } = await import('~/mcp/oauth');
@@ -2655,12 +2661,13 @@ it.each(['rejected destination', 'disallowed fragment', 'transient lookup failur
     await grant(actor, undefined, 'read');
     const generation = await inTenant(() => getGovernanceMCPOAuthGeneration(actor.id, dbId));
     const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
+    const destinations = {
+      authorizationServer: 'https://identity.example',
+      tokenEndpoint: 'https://identity.example/token',
+    };
     const discover = jest
       .spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition')
-      .mockResolvedValueOnce({
-        authorizationServer: 'https://identity.example',
-        tokenEndpoint: 'https://identity.example/token',
-      });
+      .mockResolvedValueOnce(destinations);
     const observe = ({ serverConfig }: { serverConfig: ParsedServerConfig }) =>
       new MCPConnection({
         serverName,
@@ -2692,6 +2699,10 @@ it.each(['rejected destination', 'disallowed fragment', 'transient lookup failur
     expect((await recheck(original.adminObservationId)).body.status).toBe('MATCHED');
     discover.mockImplementationOnce(async () => {
       if (failure === 'transient lookup failure') throw new Error('Metadata unavailable');
+      if (failure === 'inconclusive discovery') return undefined;
+      if (failure === 'missing token endpoint') {
+        return { authorizationServer: destinations.authorizationServer };
+      }
       if (failure === 'disallowed fragment') {
         return {
           authorizationServer: 'https://identity.example',
@@ -2704,18 +2715,12 @@ it.each(['rejected destination', 'disallowed fragment', 'transient lookup failur
     mockDiscover.mockImplementationOnce(observe);
     const { body: next } = await inspect();
     expect(next.governance.connection).toEqual(entry);
-    if (failure !== 'transient lookup failure') {
-      expect(next).toMatchObject({ success: false, incomplete: true });
-      expect(next.adminObservationId).toBeUndefined();
-      expect((await recheck(original.adminObservationId)).body).toMatchObject({
-        status: 'UNAVAILABLE',
-        reason: 'STALE',
-      });
-    } else {
-      expect(next.success).toBe(true);
-      expect(next.adminObservationId).not.toBe(original.adminObservationId);
-      expect((await recheck(next.adminObservationId)).body.status).toBe('MATCHED');
-    }
+    expect(next).toMatchObject({ success: false, incomplete: true });
+    expect(next.adminObservationId).toBeUndefined();
+    expect((await recheck(original.adminObservationId)).body).toMatchObject({
+      status: 'UNAVAILABLE',
+      reason: 'STALE',
+    });
     await request(app)
       .get(`/definitions/snapshot/MCP_CONNECTION/${dbId}/${fingerprint}`)
       .expect(200, {
@@ -2727,6 +2732,15 @@ it.each(['rejected destination', 'disallowed fragment', 'transient lookup failur
           definition: entry.definition,
         },
       });
+
+    discover.mockResolvedValueOnce(destinations);
+    mockDiscover.mockImplementationOnce(observe);
+    const { body: recovered } = await inspect();
+    expect(recovered.success).toBe(true);
+    expect(recovered.governance.connection).toEqual(entry);
+    expect(recovered.adminObservationId).toEqual(expect.any(String));
+    expect(recovered.adminObservationId).not.toBe(original.adminObservationId);
+    expect((await recheck(recovered.adminObservationId)).body.status).toBe('MATCHED');
   },
 );
 

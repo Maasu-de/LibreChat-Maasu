@@ -396,6 +396,7 @@ it('observes provider scopes and distinguishes reauthorization without exposing 
     .mockResolvedValue({
       authorizationScope: ['write', 'read'],
       authorizationServer: 'https://identity.example/realms/work',
+      tokenEndpoint: 'https://identity.example/token',
     });
   try {
     let generation = 1;
@@ -449,7 +450,10 @@ it('observes provider scopes and distinguishes reauthorization without exposing 
 it('observes the discovered OAuth server when scopes are configured but endpoints are not pinned', async () => {
   const discover = jest
     .spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition')
-    .mockResolvedValue({ authorizationServer: 'https://identity.example/' });
+    .mockResolvedValue({
+      authorizationServer: 'https://identity.example/',
+      tokenEndpoint: 'https://identity.example/token',
+    });
   const connection = new MCPConnection({
     serverName: 'configured-scope',
     serverConfig: {
