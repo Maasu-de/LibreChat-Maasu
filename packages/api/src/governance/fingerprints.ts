@@ -552,7 +552,7 @@ export async function recordMCPDefinitionInspection(
   includeLiveTools = false,
 ): Promise<{
   governance: MCPGovernanceDefinitions;
-  liveTools?: MCPGovernanceDefinitions['tools'];
+  liveGovernance?: MCPGovernanceDefinitions;
   adminObservationId?: string;
 }> {
   requireComparableInventory(config.dbId!, discovered);
@@ -675,6 +675,7 @@ export async function recordMCPDefinitionInspection(
           governance.tools,
           tags,
         );
+        let liveConnection = governance.connection;
         if (retainLateObservation) {
           const { definitions } = reconcileMCPDefinitions(
             String(server._id),
@@ -686,18 +687,24 @@ export async function recordMCPDefinitionInspection(
               instructions: observedInstructions(config, observation),
             },
           );
-          const late = { connection: definitions.connection, tools: liveTools };
+          liveConnection = definitions.connection;
           const lateTags = observationComparisonTags(String(server._id), observation);
           if (!observedInstructions(config, observation)) delete lateTags.serverInstructions;
           await retainObservationEvidence(
             server.tenantId ?? null,
-            late,
+            { connection: liveConnection, tools: liveTools },
             lateTags,
             observation.tools,
             session,
           );
         }
-        return { governance, ...(showLiveTools && { liveTools }), adminObservationId };
+        return {
+          governance,
+          ...(showLiveTools && {
+            liveGovernance: { connection: liveConnection, tools: liveTools },
+          }),
+          adminObservationId,
+        };
       },
       { writeConcern: { w: 'majority' } },
     );

@@ -278,22 +278,20 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         sequence == null
           ? undefined
           : await recordInspection(request, config, sequence, observation, true);
-      const { governance, liveTools, adminObservationId } = recorded ?? {};
+      const { liveGovernance, adminObservationId } = recorded ?? {};
+      const governance = liveGovernance ?? recorded?.governance;
       const reportedTools =
-        liveTools?.map(({ definition }) => definition) ??
-        (success && governance
+        success && governance
           ? governance.tools
               .filter(({ available }) => available)
               .map(({ definition }) => definition)
-          : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []));
+          : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []);
       res.json({
         success,
         ...(adminObservationId && { adminObservationId }),
         ...(result.oauthRequired && isOAuthServer(config) && { oauthRequired: true }),
-        ...(governance && {
-          governance: liveTools ? { ...governance, tools: liveTools } : governance,
-        }),
-        ...(liveTools && { toolInventoryScope: 'oauth-grant' }),
+        ...(governance && { governance }),
+        ...(liveGovernance && { toolInventoryScope: 'oauth-grant' }),
         tools: reportedTools.map(({ name, description, inputSchema }) => ({
           name,
           description,

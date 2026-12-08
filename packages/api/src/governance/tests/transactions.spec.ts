@@ -3505,7 +3505,9 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
     const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
     if (!reinitialize) {
       expect(late.toolInventoryScope).toBe('oauth-grant');
-      expect(saved.body.connection).toEqual(late.governance.connection);
+      expect(late.adminObservationId).toBeUndefined();
+      expect(late.governance.connection.definition.serverInstructions).toBe('older');
+      expect(late.governance.connection.fingerprint).not.toBe(saved.body.connection.fingerprint);
     }
     expect(saved.body.connection.definition.serverInstructions).toBe('newer');
     const expected = [
@@ -3548,6 +3550,9 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
         },
       });
     const connectionFingerprint = `sha256:${lateObserved.connection.fingerprint}`;
+    if (!reinitialize) {
+      expect(`sha256:${late.governance.connection.fingerprint}`).toBe(connectionFingerprint);
+    }
     await request(app)
       .get(`/definitions/snapshot/MCP_CONNECTION/${dbId}/${connectionFingerprint}`)
       .expect(200, {
