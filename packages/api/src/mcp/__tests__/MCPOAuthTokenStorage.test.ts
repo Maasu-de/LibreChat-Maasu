@@ -50,6 +50,9 @@ describe('MCPTokenStorage', () => {
         scope: 'read export',
       });
 
+      const evictAccess = () =>
+        store.deleteTokens({ userId: 'u1', type: 'mcp_oauth', identifier: 'mcp:srv1' });
+      await evictAccess();
       const expected = scope ?? 'read export';
       await expect(
         MCPTokenStorage.forceRefreshTokens({
@@ -67,6 +70,19 @@ describe('MCPTokenStorage', () => {
         access_token: 'refreshed-access',
         scope: expected,
       });
+
+      await evictAccess();
+      await expect(
+        MCPTokenStorage.forceRefreshTokens({
+          ...options,
+          ...storage,
+          refreshTokens: async () => ({
+            access_token: 'next-access',
+            token_type: 'Bearer',
+            obtained_at: Date.now(),
+          }),
+        }),
+      ).resolves.toMatchObject({ scope: expected });
     },
   );
 

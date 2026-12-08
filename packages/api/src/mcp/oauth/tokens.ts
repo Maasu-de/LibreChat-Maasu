@@ -181,13 +181,14 @@ export class MCPTokenStorage {
         expiresInSeconds = defaultTTL;
       }
 
+      const scopeMetadata = tokens.scope == null ? {} : { scope: tokens.scope };
       const accessTokenData = {
         userId,
         type: 'mcp_oauth',
         identifier,
         token: encryptedAccessToken,
         expiresIn: expiresInSeconds > 0 ? expiresInSeconds : defaultTTL,
-        metadata: tokens.scope == null ? {} : { scope: tokens.scope },
+        metadata: scopeMetadata,
       };
 
       // Check if token already exists and update if it does
@@ -231,6 +232,7 @@ export class MCPTokenStorage {
           identifier: `${identifier}:refresh`,
           token: encryptedRefreshToken,
           expiresIn: refreshExpiresIn > 0 ? refreshExpiresIn : 365 * 24 * 60 * 60,
+          metadata: scopeMetadata,
         };
 
         // Check if refresh token already exists and update if it does
@@ -255,9 +257,10 @@ export class MCPTokenStorage {
           await createToken(refreshTokenData);
           logger.debug(`${logPrefix} Created refresh token (no update methods available)`);
         }
-      } else {
-        logger.debug(
-          `${logPrefix} No refresh token in response - OAuth server did not rotate refresh token (this is normal for some providers)`,
+      } else if (existingTokens?.refreshToken && updateToken) {
+        await updateToken(
+          { userId, type: 'mcp_oauth_refresh', identifier: `${identifier}:refresh` },
+          { metadata: scopeMetadata },
         );
       }
 
@@ -438,8 +441,8 @@ export class MCPTokenStorage {
                 : existingAccessToken,
             )
           : undefined;
-      const newTokens =
-        previousScope === undefined ? refreshed : { ...refreshed, scope: previousScope };
+      const scope = refreshed.scope ?? previousScope ?? storedScope(refreshTokenData);
+      const newTokens = scope === undefined ? refreshed : { ...refreshed, scope };
 
       logger.debug(`${logPrefix} Refresh completed`, {
         has_new_access_token: !!newTokens.access_token,
@@ -537,6 +540,31 @@ export class MCPTokenStorage {
       }
       return null;
     }
+  }
+
+  /** Inspect persisted grant metadata without exchanging or decrypting credentials. */
+  static async getStoredGrant({
+    userId,
+    serverName,
+    binding,
+    findToken,
+  }: Pick<GetTokensParams, 'userId' | 'serverName' | 'binding' | 'findToken'>): Promise<{
+    scope?: string;
+  } | null> {
+    const identifier = getTokenIdentifier(serverName, binding);
+    const access = await findToken({ userId, type: 'mcp_oauth', identifier });
+    const now = new Date();
+    if (access && (!access.expiresAt || access.expiresAt > now)) {
+      return { scope: storedScope(access) };
+    }
+    const refresh = await findToken({
+      userId,
+      type: 'mcp_oauth_refresh',
+      identifier: `${identifier}:refresh`,
+    });
+    return refresh && (!refresh.expiresAt || refresh.expiresAt > now)
+      ? { scope: storedScope(access) ?? storedScope(refresh) }
+      : null;
   }
 
   /** Read stored credentials for revocation without requiring usable access or refreshing it. */

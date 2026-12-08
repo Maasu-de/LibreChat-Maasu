@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import mongoose from 'mongoose';
 import { z } from 'zod';
 import { Constants } from 'librechat-data-provider';
-import { decryptV2, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
+import { createMethods, decryptV2, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import type { MCPGovernanceDefinitions, MCPOptions } from 'librechat-data-provider';
 import type {
   MCPDefinitionComparisonTags,
@@ -17,11 +17,13 @@ import type { ServerRequest } from '~/types/http';
 import { isPreAuthTenantId } from '~/middleware/preAuthTenant';
 import { MCPConnectionNotFoundError } from '~/mcp/errors';
 import { isOAuthServer } from '~/mcp/utils';
+import { MCPTokenStorage } from '~/mcp/oauth/tokens';
 import type { MCPDefinitionObservation, MCPObservedTool } from './definitions';
 import type { GovernanceMCPMutation } from './audit';
 import {
   connectionDefinition,
   currentMCPToolFingerprintParts,
+  fingerprintMCPGrant,
   liveOAuthToolDefinitions,
   observeMCPDefinitions,
   reconcileMCPDefinitions,
@@ -53,7 +55,7 @@ type StoredConnection = Pick<
   | 'updatedAt'
   | 'governanceInspectionSeq'
   | 'governanceAppliedInspectionSeq'
-  | 'governanceAdminReviewSeq'
+  | 'governanceAdminReviewSeqs'
   | 'governanceAdminObservationId'
   | 'governanceOAuthInspectionSeqs'
 >;
@@ -443,7 +445,7 @@ export async function recordMCPDefinitionInspection(
         const server = await servers()
           .findOne(managedConnection(config.dbId!))
           .select(
-            '+governanceInstructionComparisonTag +governanceOAuthInspectionSeqs +governanceAdminObservationId +governanceAdminReviewSeq',
+            '+governanceInstructionComparisonTag +governanceOAuthInspectionSeqs +governanceAdminObservationId +governanceAdminReviewSeqs',
           )
           .session(session)
           .lean<StoredConnection>();
@@ -475,9 +477,20 @@ export async function recordMCPDefinitionInspection(
             )
           : await snapshot(server, session, config);
         let adminObservationId: string | undefined;
-        const updatesReview = seq > Math.max(lastAppliedSeq, server.governanceAdminReviewSeq ?? 0);
-        if (updatesReview && (applies || !observation)) {
-          if (applies) {
+        const issuer = req.user?.openidIssuer;
+        const userId = req.user?.openidId;
+        const reviewer =
+          issuer && userId
+            ? createHash('sha256')
+                .update(JSON.stringify([issuer, userId]))
+                .digest('hex')
+            : undefined;
+        const newerForReviewer =
+          reviewer != null && seq > (server.governanceAdminReviewSeqs?.[reviewer] ?? 0);
+        const publishReview = applies && seq > lastAppliedSeq && (!reviewer || newerForReviewer);
+        const recordFailedReview = !observation && newerForReviewer;
+        if (publishReview || recordFailedReview) {
+          if (publishReview) {
             adminObservationId = await recordAdminInspection(
               req,
               server.tenantId ?? null,
@@ -488,10 +501,8 @@ export async function recordMCPDefinitionInspection(
             );
           }
           const currentId = server.governanceAdminObservationId;
-          const issuer = req.user?.openidIssuer;
-          const userId = req.user?.openidId;
           const priorOwned =
-            !applies && currentId && issuer && userId
+            recordFailedReview && currentId
               ? await adminInspections().findOne(
                   {
                     _id: currentId,
@@ -502,14 +513,14 @@ export async function recordMCPDefinitionInspection(
                   { session },
                 )
               : null;
-          const invalidate = !adminObservationId && (applies || priorOwned != null);
+          const invalidate = !adminObservationId && (publishReview || priorOwned != null);
           await servers().updateOne(
             managedConnection(String(server._id)),
             {
-              $set: {
-                governanceAdminReviewSeq: seq,
-                ...(adminObservationId && { governanceAdminObservationId: adminObservationId }),
-              },
+              ...(reviewer && { $max: { [`governanceAdminReviewSeqs.${reviewer}`]: seq } }),
+              ...(adminObservationId && {
+                $set: { governanceAdminObservationId: adminObservationId },
+              }),
               ...(invalidate && { $unset: { governanceAdminObservationId: 1 } }),
             },
             { session, timestamps: false },
@@ -672,7 +683,7 @@ const reviewReference = z.object({
 });
 
 export const createMCPAdminReviewReader =
-  (isStoredRemote: (config: MCPOptions) => boolean): RequestHandler =>
+  (allowsCurrentRouting: (config: MCPOptions) => boolean): RequestHandler =>
   async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (!isGovernancePilotEnabled()) {
@@ -730,7 +741,8 @@ export const createMCPAdminReviewReader =
             .select('+governanceAdminObservationId')
             .session(session)
             .lean<StoredConnection>();
-          if (!server || !isStoredRemote(server.config)) return unavailable('MISSING');
+          if (!server) return unavailable('MISSING');
+          if (!allowsCurrentRouting(server.config)) return unavailable('STALE');
           const currentId = server.governanceAdminObservationId;
           if (!currentId) return unavailable('STALE');
           const current =
@@ -743,16 +755,26 @@ export const createMCPAdminReviewReader =
           if (!current || server.updatedAt?.getTime() !== current.configUpdatedAt) {
             return unavailable('STALE');
           }
-          if (
-            current.grant &&
-            !(await isGovernanceMCPOAuthAuthorized(
+          if (current.grant) {
+            const { binding, generation, fingerprint: grantFingerprint } = current.grant;
+            const authorized = await isGovernanceMCPOAuthAuthorized(
               current.libreChatUserId,
               current.connectionId,
-              current.grant.binding,
-              current.grant.generation,
-            ))
-          ) {
-            return unavailable('STALE');
+              binding,
+              generation,
+              session,
+            );
+            if (!authorized || !grantFingerprint) return unavailable('STALE');
+            const { findToken } = createMethods(mongoose);
+            const grant = await MCPTokenStorage.getStoredGrant({
+              userId: current.libreChatUserId,
+              serverName: server.serverName,
+              binding,
+              findToken: (query) => findToken(query, { session }),
+            });
+            if (!grant || fingerprintMCPGrant(generation, grant.scope) !== grantFingerprint) {
+              return unavailable('STALE');
+            }
           }
           const definitions = await snapshot(server, session);
           const entry =

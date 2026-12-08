@@ -18,7 +18,7 @@ interface AdminInspection {
   configUpdatedAt: number;
   connectionFingerprint: string;
   toolFingerprints: Record<string, string>;
-  grant?: { binding: string; generation: number };
+  grant?: { binding: string; generation: number; fingerprint: string };
 }
 
 export function adminInspections() {
@@ -41,8 +41,13 @@ export async function recordAdminInspection(
   let grant: AdminInspection['grant'];
   if (definitions.connection.definition.authentication.mode === 'oauth') {
     const binding = getGovernanceMCPOAuthBinding(config);
-    if (!binding || observation.oauthGrantGeneration === undefined) return;
-    grant = { binding, generation: observation.oauthGrantGeneration };
+    if (!binding || observation.oauthGrantGeneration === undefined || !observation.oauthGrant)
+      return;
+    grant = {
+      binding,
+      generation: observation.oauthGrantGeneration,
+      fingerprint: observation.oauthGrant,
+    };
   }
   const id = randomUUID();
   await adminInspections().insertOne(

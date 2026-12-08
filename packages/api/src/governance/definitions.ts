@@ -1130,6 +1130,13 @@ function stabilizeObservation<T extends object>(
   return { definition, tags };
 }
 
+export function fingerprintMCPGrant(generation: number, scope?: string): string {
+  return hash([
+    generation,
+    scope == null ? null : orderedSet(scope.trim().split(/\s+/).filter(Boolean)),
+  ]);
+}
+
 export function observeMCPDefinitions(
   tools: readonly Tool[],
   config: MCPOptions,
@@ -1190,10 +1197,7 @@ export function observeMCPDefinitions(
     ...(publicTokenEndpoint && { tokenEndpoint: publicTokenEndpoint }),
     ...(grant && {
       oauthGrantGeneration: grant.generation,
-      oauthGrant: hash([
-        grant.generation,
-        orderedSet(grant.scope?.trim().split(/\s+/).filter(Boolean) ?? []),
-      ]),
+      oauthGrant: fingerprintMCPGrant(grant.generation, grant.scope),
     }),
   };
 }
