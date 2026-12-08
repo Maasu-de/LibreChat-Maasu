@@ -2420,7 +2420,7 @@ it('retains a caller-only snapshot without publishing it as the administrator ob
   });
 });
 
-it.each(['(0x)?', '(?:0x)?'])(
+it.each(['(0x)?', '(?:0x)?', '(?:0x|0X)?'])(
   'audits changed hexadecimal lengths with the %s prefix',
   async (prefix) => {
     const serverName = await create();

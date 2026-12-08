@@ -325,6 +325,7 @@ export class MCPOAuthHandler {
        * field on it are equally untrustworthy.
        */
       this.assertResourceBoundToServer(serverUrl, resourceMetadata);
+      resourceDiscoveryComplete = true;
 
       if (resourceMetadata.authorization_servers?.length) {
         const discoveredAuthServer = resourceMetadata.authorization_servers[0];

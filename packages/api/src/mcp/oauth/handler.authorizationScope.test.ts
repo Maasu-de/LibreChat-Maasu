@@ -292,25 +292,39 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     },
   );
 
-  it('leaves the prior authorization destination and scopes alone when the challenge is inconclusive', async () => {
+  it.each([403, 503])('uses bound OAuth metadata after an HTTP %i challenge probe', async (status) => {
     const alternativeIssuer = 'https://default.example';
+    const sdk = jest.requireActual<typeof import('@modelcontextprotocol/sdk/client/auth.js')>(
+      '@modelcontextprotocol/sdk/client/auth.js',
+    );
+    jest
+      .mocked(discoverOAuthProtectedResourceMetadata)
+      .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata);
+    jest
+      .mocked(discoverAuthorizationServerMetadata)
+      .mockImplementationOnce(sdk.discoverAuthorizationServerMetadata);
     jest.mocked(probeResourceMetadataHint).mockImplementationOnce(async (url, fetchFn) => {
       await fetchFn!(url);
       return noHint;
     });
-    jest
-      .spyOn(hardenedFetch, 'createHardenedOAuthFetch')
-      .mockReturnValue(async () => new Response(null, { status: 503 }));
-    jest.mocked(discoverOAuthProtectedResourceMetadata).mockResolvedValueOnce({
-      resource: serverUrl,
-      authorization_servers: [alternativeIssuer],
-      scopes_supported: ['default:read'],
-    });
-    jest.mocked(discoverAuthorizationServerMetadata).mockResolvedValueOnce({
-      issuer: alternativeIssuer,
-      authorization_endpoint: `${alternativeIssuer}/authorize`,
-      token_endpoint: `${alternativeIssuer}/token`,
-      response_types_supported: ['code'],
+    jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(async (input) => {
+      const { pathname } = new URL(input.toString());
+      if (pathname.startsWith('/.well-known/oauth-protected-resource')) {
+        return Response.json({
+          resource: serverUrl,
+          authorization_servers: [alternativeIssuer],
+          scopes_supported: ['default:read'],
+        });
+      }
+      if (pathname === '/.well-known/oauth-authorization-server') {
+        return Response.json({
+          issuer: alternativeIssuer,
+          authorization_endpoint: `${alternativeIssuer}/authorize`,
+          token_endpoint: `${alternativeIssuer}/token`,
+          response_types_supported: ['code'],
+        });
+      }
+      return new Response(null, { status });
     });
 
     await expect(
@@ -318,7 +332,11 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
         'mcp.example',
         'default.example',
       ]),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({
+      authorizationServer: `${alternativeIssuer}/`,
+      authorizationScope: ['default:read'],
+      tokenEndpoint: `${alternativeIssuer}/token`,
+    });
   });
 
   it.each([404, 503])(

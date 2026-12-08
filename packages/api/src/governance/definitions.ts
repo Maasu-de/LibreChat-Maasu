@@ -273,7 +273,7 @@ function isCredentialProperty(name: string): boolean {
 
 function isGenericCredentialPattern(pattern: string): boolean {
   const normalized = pattern
-    .replace(/^\^\((?:\?:)?0(?:[xX]|\[xX\]|\[Xx\])\)\?/, '^')
+    .replace(/^\^\((?:\?:)?(?:0(?:[xX]|\[xX\]|\[Xx\])|0x\|0X|0X\|0x)\)\?/, '^')
     .replace(
       /\[(\^?-?)((?:0-9|A-F|a-f|[0-9A-Fa-f])+)(-?)\]/g,
       (original, start: string, alphabet: string, end: string) => {
@@ -308,6 +308,7 @@ interface SchemaReferences {
   isCredential: (schema: SchemaObject) => boolean;
   hidesSamples: (schema: SchemaObject) => boolean;
   unsupportedDialect: boolean;
+  isUnsupported: (value: unknown) => boolean;
   scope: (value: unknown, root: unknown) => ScopedSchema[];
   resolve: (root: unknown, ref: string, keyword?: string) => ScopedSchema[] | undefined;
   projection?: SchemaProjection;
@@ -343,6 +344,7 @@ function resolveSchemaPointer(
   root: unknown,
   pointer: string,
   scope: SchemaReferences['scope'],
+  isUnsupported: SchemaReferences['isUnsupported'],
 ): ScopedSchema[] | undefined {
   if (!pointer) return scope(root, root);
   let target = root;
@@ -351,6 +353,7 @@ function resolveSchemaPointer(
     if (
       !target ||
       typeof target !== 'object' ||
+      isUnsupported(target) ||
       !Object.prototype.hasOwnProperty.call(target, key)
     ) {
       return undefined;
@@ -379,7 +382,8 @@ function schemaReferences(value: unknown): SchemaReferences {
   };
   const children = new Map<SchemaObject, ScopedSchema[]>();
   const draft07Schemas = new Set<SchemaObject>();
-  let unsupportedDialect = false;
+  const unsupportedSchemas = new Set<unknown>();
+  const isUnsupported = (node: unknown) => unsupportedSchemas.has(node);
   const credentialSources: ScopedSchema[] = [];
   const sampleSources: ScopedSchema[] = [];
   const add = (index: Map<string, ScopedSchema[]>, key: string, node: ScopedSchema) => {
@@ -401,7 +405,7 @@ function schemaReferences(value: unknown): SchemaReferences {
         typeof dialect !== 'string' ||
         (!draft07SchemaUri.test(dialect) && !currentSchemaUri.test(dialect))
       ) {
-        unsupportedDialect = true;
+        unsupportedSchemas.add(schema);
         return [];
       }
       draft07 = draft07SchemaUri.test(dialect);
@@ -455,7 +459,9 @@ function schemaReferences(value: unknown): SchemaReferences {
   const resolveFragment = (root: unknown, fragment: string) => {
     const decoded = decodeSchemaFragment(fragment);
     if (decoded === undefined) return;
-    if (!decoded || decoded.startsWith('/')) return resolveSchemaPointer(root, decoded, scope);
+    if (!decoded || decoded.startsWith('/')) {
+      return resolveSchemaPointer(root, decoded, scope, isUnsupported);
+    }
     return anchors.get(root)?.get(decoded);
   };
   const resolve: SchemaReferences['resolve'] = (root, ref, keyword = '$ref') => {
@@ -488,7 +494,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const propagate = (sources: ScopedSchema[]) => {
     const sensitive = new Set<SchemaObject>();
     for (const { schema, root } of sources) {
-      if (sensitive.has(schema)) continue;
+      if (isUnsupported(schema) || sensitive.has(schema)) continue;
       sensitive.add(schema);
       sources.push(...(children.get(schema) ?? []));
       for (const keyword of ['$ref', '$dynamicRef']) {
@@ -503,7 +509,8 @@ function schemaReferences(value: unknown): SchemaReferences {
   return {
     isCredential: (schema) => credentials.has(schema),
     hidesSamples: (schema) => hiddenSamples.has(schema),
-    unsupportedDialect,
+    unsupportedDialect: unsupportedSchemas.size > 0,
+    isUnsupported,
     scope,
     resolve,
   };
@@ -519,6 +526,7 @@ function schemaVariants(
   const variants: ScopedSchema[] = [];
   for (const candidate of pending) {
     const { schema, root } = candidate;
+    if (references.isUnsupported(schema)) return undefined;
     const atRoot = seen.get(root) ?? new Set<SchemaObject>();
     if (atRoot.has(schema)) continue;
     atRoot.add(schema);
@@ -662,6 +670,7 @@ function schemaDefinition(
     );
   const schema = asObject(value);
   if (!schema) return redactData(value, redact);
+  if (references.isUnsupported(schema)) return {};
   root = references.scope(schema, root)[0].root;
   const variants = schemaVariants([{ schema, root }], references);
   const sensitive =
@@ -671,7 +680,10 @@ function schemaDefinition(
   // Write-only annotations can contain private sample data, but writeOnly alone
   // does not make enum or const validation constraints credentials.
   const hideSamples =
-    sensitive || nestedWriteOnly || variants.some(({ schema }) => references.hidesSamples(schema));
+    references.unsupportedDialect ||
+    sensitive ||
+    nestedWriteOnly ||
+    variants.some(({ schema }) => references.hidesSamples(schema));
   const projection = references.projection;
   const previousMarks = projection?.opaque.get(schema);
   const marks = new Set<string>();
@@ -752,22 +764,24 @@ function schemaDefinition(
           [
             key,
             redactedObject(
-              Object.entries(entry).map(([name, child]) => [
-                recordConstraint(name, redact(name)),
-                (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
-                  ? orderedSet(
-                      child.map((item) => recordConstraint(item, redactData(item, redact))),
-                    )
-                  : schemaDefinition(
-                      child,
-                      redact,
-                      nestedCredential || isCredentialProperty(name),
-                      root,
-                      nestedWriteOnly,
-                      sortBranches,
-                      references,
-                    ),
-              ]),
+              Object.entries(entry)
+                .filter(([, child]) => !references.isUnsupported(child))
+                .map(([name, child]) => [
+                  recordConstraint(name, redact(name)),
+                  (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
+                    ? orderedSet(
+                        child.map((item) => recordConstraint(item, redactData(item, redact))),
+                      )
+                    : schemaDefinition(
+                        child,
+                        redact,
+                        nestedCredential || isCredentialProperty(name),
+                        root,
+                        nestedWriteOnly,
+                        sortBranches,
+                        references,
+                      ),
+                ]),
             ),
           ],
         ];
@@ -1047,10 +1061,7 @@ function toolDefinition(
   const optional = (value?: string) => (value == null ? undefined : redact(value));
   const projectSchema = (field: MCPGovernanceToolSchemaField, value: unknown) => {
     const references = schemaReferences(value);
-    if (references.unsupportedDialect) {
-      projection?.unsupportedDialects.add(field);
-      return {};
-    }
+    if (references.unsupportedDialect) projection?.unsupportedDialects.add(field);
     return schemaDefinition(value, redact, false, value, false, undefined, {
       ...references,
       projection,

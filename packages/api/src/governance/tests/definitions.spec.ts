@@ -320,6 +320,57 @@ it.each([
   });
 });
 
+it.each(['inputSchema', 'outputSchema'] as const)(
+  'keeps supported %s constraints beside an unsupported embedded resource',
+  (field) => {
+    const observe = (maxLength: number) =>
+      observeMCPDefinitions(
+        [
+          {
+            ...lookup,
+            [field]: {
+              $schema: 'https://json-schema.org/draft/2020-12/schema',
+              type: 'object',
+              properties: {
+                label: { type: 'string', maxLength },
+                legacy: { $ref: '#/$defs/legacy' },
+              },
+              examples: [{ legacy: 'synthetic-legacy-example' }],
+              $defs: {
+                current: { type: 'string', minLength: 1 },
+                legacy: {
+                  $schema: 'http://json-schema.org/draft-04/schema#',
+                  default: 'synthetic-legacy-default',
+                },
+              },
+            },
+          },
+        ],
+        remote,
+      ).tools;
+    const connection = connectionDefinition(remote);
+    const tools = observe(32);
+    const first = reconcileMCPDefinitions('connection', connection, tools);
+    const [saved] = first.definitions.tools;
+    expect(saved.definition[field]).toMatchObject({
+      properties: { label: { type: 'string', maxLength: 32 } },
+      $defs: { current: { type: 'string', minLength: 1 } },
+    });
+    expect(saved.definition[field]).not.toHaveProperty('$defs.legacy');
+    expect(JSON.stringify(saved)).not.toContain('synthetic-legacy-');
+    expect(saved.unverifiedSchemaReasons).toEqual({ [field]: ['unsupported-dialect'] });
+    expect(safeMCPDefinitionSnapshot(first.definitions)).toEqual(first.definitions);
+    expect(liveOAuthToolDefinitions('connection', tools, [], {})[0]).toMatchObject({
+      fingerprint: saved.fingerprint,
+      definition: saved.definition,
+      unverifiedSchemaReasons: { [field]: ['unsupported-dialect'] },
+    });
+    const next = reconcileMCPDefinitions('connection', connection, observe(64), first.definitions);
+    expect(next.definitions.tools[0].fingerprint).not.toBe(saved.fingerprint);
+    expect(next.changes).toEqual([expect.objectContaining({ changed_fields: [field] })]);
+  },
+);
+
 it('preserves typed public selectors and flags opaque schema selection without storing query values', () => {
   const tool = (query: string) => ({
     ...lookup,
@@ -755,6 +806,8 @@ it.each([
   ['^0[xX][0-9a-fA-F]{32}$', '^0[xX][0-9a-fA-F]{64}$'],
   ['^(?:0x)?[a-fA-F0-9]{32}$', '^(?:0x)?[a-fA-F0-9]{64}$'],
   ['^(0x)?[A-Fa-f0-9]{32}$', '^(0x)?[A-Fa-f0-9]{64}$'],
+  ['^(?:0x|0X)?[A-Fa-f0-9]{32}$', '^(?:0x|0X)?[A-Fa-f0-9]{64}$'],
+  ['^(?:0X|0x)?[A-Fa-f0-9]{32}$', '^(?:0X|0x)?[A-Fa-f0-9]{64}$'],
   ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
   ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
