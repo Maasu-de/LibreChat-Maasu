@@ -61,6 +61,7 @@ export interface MCPObservedTool
   idForConnection: (connectionId: string) => string;
   unverifiedReferences: SchemaReferenceDigests;
   unverifiedConstraints: MCPGovernanceToolSchemaField[];
+  unsupportedDialects?: readonly MCPGovernanceToolSchemaField[];
 }
 
 interface OAuthDiscovery {
@@ -145,7 +146,8 @@ const nestedSchemas = new Set([
 const schemaTypes = new Set(['null', 'boolean', 'object', 'array', 'number', 'string', 'integer']);
 const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
 const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
-const legacySchemaUri = /^https?:\/\/json-schema\.org\/draft-(04|06|07)\/schema#?$/i;
+const draft07SchemaUri = /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/i;
+const currentSchemaUri = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/i;
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
   /^(?:\^0(?:[xX]|\[xX\]|\[Xx\]))?(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
@@ -165,13 +167,11 @@ const credentialRangeAlphabets = new Map([
 ]);
 const schemaVersionQueryKeys = new Set(['v', 'version', 'api-version']);
 const schemaValues = new Set([
-  'format',
   '$anchor',
   '$dynamicAnchor',
   '$comment',
   'description',
   'title',
-  'pattern',
   'contentEncoding',
   'contentMediaType',
   'multipleOf',
@@ -246,6 +246,25 @@ function redactSchemaUri(
   return project(resource.slice(0, queryStart) + (query ? '?' + query : '') + fragment);
 }
 
+function decodeSchemaFragment(fragment: string): string | undefined {
+  try {
+    return decodeURIComponent(fragment.slice(1));
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeLocalSchemaPointer(reference: string): string {
+  if (!reference.startsWith('#')) return reference;
+  const pointer = decodeSchemaFragment(reference);
+  if (!pointer?.startsWith('/')) return reference;
+  try {
+    return '#' + encodeURI(pointer).replace(/#/g, '%23').replaceAll('%5Bredacted%5D', REDACTED);
+  } catch {
+    return reference;
+  }
+}
+
 function isCredentialProperty(name: string): boolean {
   return /(?:password|passphrase|secret|token|credential|authorization|apikey|privatekey|passwordhash|sessioncookie|pin)$/.test(
     name.replace(/[^a-z0-9]/gi, '').toLowerCase(),
@@ -288,7 +307,7 @@ interface ScopedSchema {
 interface SchemaReferences {
   isCredential: (schema: SchemaObject) => boolean;
   hidesSamples: (schema: SchemaObject) => boolean;
-  isDraft04: (schema: SchemaObject) => boolean;
+  unsupportedDialect: boolean;
   scope: (value: unknown, root: unknown) => ScopedSchema[];
   resolve: (root: unknown, ref: string, keyword?: string) => ScopedSchema[] | undefined;
   projection?: SchemaProjection;
@@ -299,6 +318,7 @@ type SchemaReferenceDigests = Partial<Record<MCPGovernanceToolSchemaField, strin
 interface SchemaProjection {
   opaque: WeakMap<object, Set<string>>;
   redactedConstraints: WeakSet<object>;
+  unsupportedDialects: Set<MCPGovernanceToolSchemaField>;
   unordered: WeakSet<object>;
   hasOpaque: boolean;
 }
@@ -307,6 +327,7 @@ function schemaProjection(): SchemaProjection {
   return {
     opaque: new WeakMap(),
     redactedConstraints: new WeakSet(),
+    unsupportedDialects: new Set(),
     unordered: new WeakSet(),
     hasOpaque: false,
   };
@@ -318,37 +339,31 @@ function markOpaque(projection: SchemaProjection | undefined, object: object, ma
   projection.hasOpaque = true;
 }
 
-function localSchema(
+function resolveSchemaPointer(
   root: unknown,
-  ref: string,
+  pointer: string,
   scope: SchemaReferences['scope'],
 ): ScopedSchema[] | undefined {
-  if (ref === '#') return scope(root, root);
-  if (!ref.startsWith('#/')) return undefined;
-  try {
-    let target = root;
-    for (const part of ref.slice(2).split('/')) {
-      const key = part.replace(/~1/g, '/').replace(/~0/g, '~');
-      if (
-        !target ||
-        typeof target !== 'object' ||
-        !Object.prototype.hasOwnProperty.call(target, key)
-      ) {
-        return undefined;
-      }
-      target = (target as SchemaObject)[key];
+  if (!pointer) return scope(root, root);
+  let target = root;
+  for (const part of pointer.slice(1).split('/')) {
+    const key = part.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (
+      !target ||
+      typeof target !== 'object' ||
+      !Object.prototype.hasOwnProperty.call(target, key)
+    ) {
+      return undefined;
     }
-    return typeof target === 'boolean' || asObject(target) ? scope(target, root) : undefined;
-  } catch {
-    return undefined;
+    target = (target as SchemaObject)[key];
   }
+  return typeof target === 'boolean' || asObject(target) ? scope(target, root) : undefined;
 }
 
 /** Classify credential targets before projecting definitions that may appear before their references. */
 function schemaReferences(value: unknown): SchemaReferences {
   const anchors = new Map<unknown, Map<string, ScopedSchema[]>>();
   const dynamicAnchors = new Map<string, ScopedSchema[]>();
-  const recursiveAnchors: ScopedSchema[] = [];
   const resources = new Map<string, ScopedSchema[]>();
   const legacyIdentifiers = new Map<string, ScopedSchema[]>();
   const roots = new Map<SchemaObject, unknown>();
@@ -363,7 +378,8 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
   };
   const children = new Map<SchemaObject, ScopedSchema[]>();
-  const legacyDrafts = new Map<SchemaObject, string>();
+  const draft07Schemas = new Set<SchemaObject>();
+  let unsupportedDialect = false;
   const credentialSources: ScopedSchema[] = [];
   const sampleSources: ScopedSchema[] = [];
   const add = (index: Map<string, ScopedSchema[]>, key: string, node: ScopedSchema) => {
@@ -375,23 +391,31 @@ function schemaReferences(value: unknown): SchemaReferences {
     const schema = asObject(value);
     return schema ? [{ schema, root: roots.get(schema) ?? root }] : [];
   };
-  const indexSchema = (value: unknown, parentRoot: unknown, inheritedDraft?: string) => {
+  const indexSchema = (value: unknown, parentRoot: unknown, inheritedDraft07 = false) => {
     const schema = asObject(value);
     if (!schema) return [];
-    const draft =
-      typeof schema.$schema === 'string'
-        ? legacySchemaUri.exec(schema.$schema)?.[1]
-        : inheritedDraft;
-    if (draft) legacyDrafts.set(schema, draft);
-    const id = draft === '04' ? schema.id : schema.$id;
-    const localAlias = draft != null && typeof id === 'string' && id.startsWith('#');
+    let draft07 = inheritedDraft07;
+    if (Object.prototype.hasOwnProperty.call(schema, '$schema')) {
+      const dialect = schema.$schema;
+      if (
+        typeof dialect !== 'string' ||
+        (!draft07SchemaUri.test(dialect) && !currentSchemaUri.test(dialect))
+      ) {
+        unsupportedDialect = true;
+        return [];
+      }
+      draft07 = draft07SchemaUri.test(dialect);
+    }
+    if (draft07) draft07Schemas.add(schema);
+    const id = schema.$id;
+    const localAlias = draft07 && typeof id === 'string' && id.startsWith('#');
     const root = typeof id === 'string' && !localAlias ? schema : parentRoot;
     roots.set(schema, root);
     const node = { schema, root };
     if (typeof id !== 'string') return [node];
     const identifier = resolveUri(id, bases.get(parentRoot));
     if (!identifier) return [node];
-    if (draft && identifier.hash) add(legacyIdentifiers, identifier.href, node);
+    if (draft07 && identifier.hash) add(legacyIdentifiers, identifier.href, node);
     if (!localAlias) {
       identifier.hash = '';
       bases.set(root, identifier.href);
@@ -405,7 +429,6 @@ function schemaReferences(value: unknown): SchemaReferences {
     if (children.has(schema)) continue;
     if (isCredentialSchema(schema)) credentialSources.push(node);
     if (schema.writeOnly === true) sampleSources.push(node);
-    if (schema.$recursiveAnchor === true) recursiveAnchors.push(node);
     for (const name of [schema.$anchor, schema.$dynamicAnchor]) {
       if (typeof name !== 'string') continue;
       const index = anchors.get(root) ?? new Map();
@@ -413,30 +436,27 @@ function schemaReferences(value: unknown): SchemaReferences {
       anchors.set(root, index);
     }
     if (typeof schema.$dynamicAnchor === 'string') add(dynamicAnchors, schema.$dynamicAnchor, node);
-    const draft = legacyDrafts.get(schema);
+    const draft07 = draft07Schemas.has(schema);
     const direct = Object.entries(schema).flatMap(([key, entry]) => {
       if (schemaMaps.has(key)) {
         return Object.entries(asObject(entry) ?? {}).flatMap(([name, child]) => {
-          const nodes = indexSchema(child, root, draft);
+          const nodes = indexSchema(child, root, draft07);
           if (isCredentialProperty(name)) credentialSources.push(...nodes);
           return nodes;
         });
       }
       if (!nestedSchemas.has(key) && !unorderedSchemaArrays.has(key)) return [];
       const entries = Array.isArray(entry) ? entry : [entry];
-      return entries.flatMap((child) => indexSchema(child, root, draft));
+      return entries.flatMap((child) => indexSchema(child, root, draft07));
     });
     children.set(schema, direct);
     pending.push(...direct);
   }
   const resolveFragment = (root: unknown, fragment: string) => {
-    try {
-      const decoded = decodeURIComponent(fragment.slice(1));
-      if (!decoded || decoded.startsWith('/')) return localSchema(root, '#' + decoded, scope);
-      return anchors.get(root)?.get(decoded);
-    } catch {
-      return undefined;
-    }
+    const decoded = decodeSchemaFragment(fragment);
+    if (decoded === undefined) return;
+    if (!decoded || decoded.startsWith('/')) return resolveSchemaPointer(root, decoded, scope);
+    return anchors.get(root)?.get(decoded);
   };
   const resolve: SchemaReferences['resolve'] = (root, ref, keyword = '$ref') => {
     const fragmentAt = ref.indexOf('#');
@@ -459,13 +479,9 @@ function schemaReferences(value: unknown): SchemaReferences {
     if (!targets || keyword === '$ref') return targets;
     // Dynamic resolution can select another in-document anchor. Consider all
     // matching local candidates for redaction, without dereferencing remote URLs.
-    if (keyword === '$recursiveRef' && fragment === '#') return [...targets, ...recursiveAnchors];
-    if (keyword === '$dynamicRef' && !fragment.startsWith('#/')) {
-      try {
-        return [...targets, ...(dynamicAnchors.get(decodeURIComponent(fragment.slice(1))) ?? [])];
-      } catch {
-        return targets;
-      }
+    const anchor = decodeSchemaFragment(fragment);
+    if (keyword === '$dynamicRef' && anchor && !anchor.startsWith('/')) {
+      return [...targets, ...(dynamicAnchors.get(anchor) ?? [])];
     }
     return targets;
   };
@@ -475,7 +491,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       if (sensitive.has(schema)) continue;
       sensitive.add(schema);
       sources.push(...(children.get(schema) ?? []));
-      for (const keyword of ['$ref', '$dynamicRef', '$recursiveRef']) {
+      for (const keyword of ['$ref', '$dynamicRef']) {
         const ref = schema[keyword];
         if (typeof ref === 'string') sources.push(...(resolve(root, ref, keyword) ?? []));
       }
@@ -487,7 +503,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   return {
     isCredential: (schema) => credentials.has(schema),
     hidesSamples: (schema) => hiddenSamples.has(schema),
-    isDraft04: (schema) => legacyDrafts.get(schema) === '04',
+    unsupportedDialect,
     scope,
     resolve,
   };
@@ -693,12 +709,11 @@ function schemaDefinition(
           typeof value === 'string' && schemaTypes.has(value) ? value : redactData(value, redact);
         return [[key, Array.isArray(entry) ? orderedSet(entry.map(type)) : type(entry)]];
       }
-      if (
-        typeof entry === 'string' &&
-        (schemaUriKeywords.has(key) || (key === 'id' && references.isDraft04(schema)))
-      ) {
-        if (previousMarks?.has(key)) marks.add(key);
-        return [[key, redactSchemaUri(entry, redact, () => marks.add(key))]];
+      if (typeof entry === 'string' && schemaUriKeywords.has(key)) {
+        if (previousMarks?.has(key) || key === '$recursiveRef') marks.add(key);
+        const uri =
+          key === '$ref' || key === '$dynamicRef' ? normalizeLocalSchemaPointer(entry) : entry;
+        return [[key, redactSchemaUri(uri, redact, () => marks.add(key))]];
       }
       if (key === '$vocabulary') {
         const vocabulary = asObject(entry);
@@ -1030,11 +1045,17 @@ function toolDefinition(
   projection?: SchemaProjection,
 ): MCPObservedTool['definition'] {
   const optional = (value?: string) => (value == null ? undefined : redact(value));
-  const projectSchema = (value: unknown) =>
-    schemaDefinition(value, redact, false, value, false, undefined, {
-      ...schemaReferences(value),
+  const projectSchema = (field: MCPGovernanceToolSchemaField, value: unknown) => {
+    const references = schemaReferences(value);
+    if (references.unsupportedDialect) {
+      projection?.unsupportedDialects.add(field);
+      return {};
+    }
+    return schemaDefinition(value, redact, false, value, false, undefined, {
+      ...references,
       projection,
     });
+  };
   // Omit MCP defaults so explicitly declaring them cannot change a fingerprint.
   const hints = {
     ...(annotations?.title != null && { title: optional(annotations.title) }),
@@ -1047,8 +1068,14 @@ function toolDefinition(
   return {
     name: redact(name),
     description: optional(description),
-    inputSchema: projectSchema(inputSchema) as MCPObservedTool['definition']['inputSchema'],
-    outputSchema: projectSchema(outputSchema) as MCPObservedTool['definition']['outputSchema'],
+    inputSchema: projectSchema(
+      'inputSchema',
+      inputSchema,
+    ) as MCPObservedTool['definition']['inputSchema'],
+    outputSchema: projectSchema(
+      'outputSchema',
+      outputSchema,
+    ) as MCPObservedTool['definition']['outputSchema'],
     ...(Object.keys(hints).length > 0 && { annotations: hints }),
     ...(taskSupport && taskSupport !== 'forbidden' && { execution: { taskSupport } }),
   };
@@ -1347,6 +1374,7 @@ export function observeMCPDefinitions(
         ...observed,
         unverifiedReferences: unverifiedReferenceDigests(observed.definition, projection),
         unverifiedConstraints: unverifiedConstraintFields(observed.definition, projection),
+        unsupportedDialects: [...projection.unsupportedDialects],
       };
     }),
     serverInstructions: serverInstructions == null ? undefined : redact(serverInstructions),
@@ -1480,11 +1508,16 @@ type ToolSchemaStatus = Pick<
 function schemaVerification(
   references: SchemaReferenceDigests,
   constraints: readonly MCPGovernanceToolSchemaField[],
+  unsupportedDialects: readonly MCPGovernanceToolSchemaField[] = [],
   previous: ToolSchemaStatus = {},
 ): ToolSchemaStatus {
   const reasons: NonNullable<ToolSchemaStatus['unverifiedSchemaReasons']> = {};
   const fields = schemaFields.filter((field) => {
     const previousReasons = previous.unverifiedSchemaReasons?.[field] ?? [];
+    if (unsupportedDialects.includes(field) || previousReasons.includes('unsupported-dialect')) {
+      reasons[field] = ['unsupported-dialect'];
+      return true;
+    }
     const fieldReasons: NonNullable<(typeof reasons)[typeof field]> = [];
     if (references[field] || previousReasons.includes('redacted-reference')) {
       fieldReasons.push('redacted-reference');
@@ -1541,6 +1574,7 @@ export function safeMCPDefinitionSnapshot(
       const status = schemaVerification(
         references,
         unverifiedConstraintFields(definition, projection),
+        [...projection.unsupportedDialects],
         tool,
       );
       return {
@@ -1572,6 +1606,7 @@ export function liveOAuthToolDefinitions(
     const status = schemaVerification(
       tool.unverifiedReferences,
       liveConstraintFields(tool, definition, prior),
+      tool.unsupportedDialects,
     );
     const matchesSaved =
       prior &&
@@ -1692,11 +1727,12 @@ export function reconcileMCPDefinitions(
     available: boolean,
     references: SchemaReferenceDigests,
     constraints: readonly MCPGovernanceToolSchemaField[],
+    unsupportedDialects?: readonly MCPGovernanceToolSchemaField[],
     previousStatus?: ToolSchemaStatus,
   ) => {
     const parts = saveReferenceDigests(references);
     if (parts) toolParts[toolId] = parts;
-    const status = schemaVerification(references, constraints, previousStatus);
+    const status = schemaVerification(references, constraints, unsupportedDialects, previousStatus);
     const statusParts = withSchemaReferenceStatus(projected, status);
     const previousStatusParts = withSchemaReferenceStatus(prior?.definition, prior);
     const {
@@ -1741,6 +1777,7 @@ export function reconcileMCPDefinitions(
       available,
       observed.unverifiedReferences,
       liveConstraintFields(observed, stable.definition, prior),
+      observed.unsupportedDialects,
     );
     if (Object.keys(stable.tags).length) comparisonTags.tools[toolId] = stable.tags;
   }
@@ -1776,6 +1813,7 @@ export function reconcileMCPDefinitions(
       (discovered == null || observation?.refreshAdminAvailability === false) && tool.available,
       references,
       [...constraints],
+      [...projection.unsupportedDialects],
       tool,
     );
   }

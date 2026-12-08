@@ -2580,6 +2580,77 @@ it('rechecks the selected OAuth token endpoint against the current routing rules
   expect((await recheck()).body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
 });
 
+it.each(['inputSchema', 'outputSchema'] as const)(
+  'rejects review and dispatch for matching fingerprints with unsupported %s',
+  async (field) => {
+    const { MCPConnection } = await import('~/mcp/connection');
+    const {
+      body: { dbId, serverName },
+    } = await request(app).post('/servers').send({ config }).expect(201);
+    const retainedSchema = { type: 'object' as const, properties: { safe: { type: 'string' } } };
+    const providerTool = {
+      name: 'lookup',
+      inputSchema: retainedSchema,
+      outputSchema: retainedSchema,
+      [field]: {
+        $schema: 'http://json-schema.org/draft-06/schema#',
+        type: 'object',
+        default: 'synthetic-unsupported-sample',
+      },
+    };
+    mockDiscover.mockResolvedValueOnce({ tools: [providerTool] });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    expect(body.adminObservationId).toBeDefined();
+    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+    expect(tool).toMatchObject({
+      definition: { [field]: {} },
+      unverifiedSchemaReasons: { [field]: ['unsupported-dialect'] },
+    });
+    const fingerprint = `sha256:${tool.fingerprint}`;
+    const { body: review } = await request(app)
+      .post('/definitions/review')
+      .send({
+        administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+        kind: 'MCP_TOOL',
+        resource_id: tool.id,
+        fingerprint,
+        observation_id: body.adminObservationId,
+      })
+      .expect(200);
+    expect(review).toMatchObject({ status: 'UNAVAILABLE', reason: 'UNVERIFIED' });
+    const serverConfig: ParsedServerConfig = {
+      ...config,
+      type: 'sse',
+      dbId,
+      apiKey: { ...config.apiKey, source: 'admin', authorization_type: 'bearer' },
+    };
+    const caller = new MCPConnection({ serverName, serverConfig, useSSRFProtection: false });
+    Object.assign(caller, { transport: {}, connectionState: 'connected' });
+    jest.spyOn(caller, 'fetchTools').mockResolvedValue([providerTool]);
+    const dispatch = await schemas.tenantStorage.run({}, () =>
+      caller.observeToolForDispatch('lookup'),
+    );
+    expect(dispatch).toMatchObject({
+      status: 'unverified',
+      tool: { id: tool.id, fingerprint: tool.fingerprint },
+    });
+    const { body: retained } = await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/${fingerprint}`)
+      .expect(200);
+    expect(retained).toMatchObject({
+      status: 'FOUND',
+      snapshot: {
+        fingerprint,
+        definition: tool.definition,
+        unverified_schema_reasons: { [field]: ['unsupported-dialect'] },
+      },
+    });
+    expect(JSON.stringify([body, dispatch, retained])).not.toContain(
+      'synthetic-unsupported-sample',
+    );
+  },
+);
+
 it('restores the same safe MCP definition after A returns through credential rotation', async () => {
   const retired = 'retired-fixture-credential';
   const currentKey = 'current-fixture-credential';

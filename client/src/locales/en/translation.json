@@ -42,6 +42,7 @@
   "com_ui_mcp_output_schema": "Output schema",
   "com_ui_mcp_schema_redacted_reference": "A schema reference was redacted.",
   "com_ui_mcp_schema_redacted_constraint": "A schema constraint was redacted.",
+  "com_ui_mcp_schema_unsupported_dialect": "This JSON Schema dialect is unsupported. The schema contents are omitted.",
   "com_ui_mcp_schema_legacy_inventory": "Inspect again to verify the saved schema.",
   "com_ui_mcp_inspection_incomplete": "Inspection could not retrieve the complete tool list. No tools were executed.",
   "com_ui_mcp_no_tools": "No tools discovered.",

@@ -20,6 +20,7 @@ const schemaLabels = {
 const schemaReasonLabels = {
   'redacted-reference': 'com_ui_mcp_schema_redacted_reference',
   'redacted-constraint': 'com_ui_mcp_schema_redacted_constraint',
+  'unsupported-dialect': 'com_ui_mcp_schema_unsupported_dialect',
   'legacy-inventory': 'com_ui_mcp_schema_legacy_inventory',
 } as const;
 

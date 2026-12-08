@@ -271,39 +271,40 @@ it('keeps schema references without persisting or fingerprinting embedded creden
   expect(inspect('rotated-ref-secret', first)).toEqual(first);
 });
 
-it('sanitizes URI identifiers in declared Draft-04 schemas and their subschemas', () => {
-  const inputSchema = {
-    $schema: 'http://json-schema.org/draft-04/schema#',
-    id: 'https://schema-user:synthetic-uri-password@schemas.example/tool?access_token=synthetic-query-token',
-    type: 'object' as const,
-    definitions: {
-      record: {
-        id: './record?subscription-key=synthetic-subscription-key#record',
-        type: 'string',
+it.each([
+  ['inputSchema', 'http://json-schema.org/draft-04/schema#'],
+  ['inputSchema', 'http://json-schema.org/draft-06/schema#'],
+  ['outputSchema', 'https://json-schema.org/draft/2019-09/schema'],
+  ['outputSchema', 'https://private.example/dialect?key=synthetic-dialect-secret'],
+] as const)('omits unsupported %s declared as %s', (field, $schema) => {
+  const observed = observeMCPDefinitions(
+    [
+      {
+        ...lookup,
+        [field]: {
+          $schema,
+          type: 'object',
+          definitions: { record: { default: 'synthetic-default-secret' } },
+        },
       },
-      modern: {
-        $schema: 'https://json-schema.org/draft/2020-12/schema',
-        id: 'provider-metadata',
-        type: 'string',
-      },
-    },
-  };
-  const observation = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
-  const { definitions, toolParts } = reconcileMCPDefinitions(
+    ],
+    remote,
+  );
+  const { definitions } = reconcileMCPDefinitions(
     'connection',
     connectionDefinition(remote),
-    observation.tools,
+    observed.tools,
   );
-  expect(definitions.tools[0].definition.inputSchema).toMatchObject({
-    id: 'https://schemas.example/tool',
-    definitions: {
-      record: { id: './record#record' },
-      modern: { id: 'provider-metadata' },
-    },
+  expect(definitions.tools[0]).toMatchObject({
+    unverifiedSchemaFields: [field],
+    unverifiedSchemaReasons: { [field]: ['unsupported-dialect'] },
   });
-  expect(JSON.stringify(definitions)).not.toMatch(/synthetic-|schema-user/);
-  expect(definitions.tools[0].unverifiedSchemaFields).toEqual(['inputSchema']);
-  expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
+  expect(definitions.tools[0].definition[field]).toEqual({});
+  expect(JSON.stringify(definitions)).not.toMatch(/synthetic-(dialect|default)-secret/);
+  expect(safeMCPDefinitionSnapshot(definitions)).toEqual(definitions);
+  expect(liveOAuthToolDefinitions('connection', observed.tools, [], {})[0]).toMatchObject({
+    unverifiedSchemaReasons: { [field]: ['unsupported-dialect'] },
+  });
 });
 
 it('preserves typed public selectors and flags opaque schema selection without storing query values', () => {
@@ -500,41 +501,37 @@ it('redacts array sample fields classified by the contains schema', () => {
   });
 });
 
-it.each([
-  ['04', 'id', '#sample'],
-  ['04', 'id', './value'],
-  ['04', 'id', './value#sample'],
-  ['06', '$id', '#sample'],
-  ['06', '$id', './value#sample'],
-  ['07', '$id', '#sample'],
-])('redacts a credential target behind a Draft-%s identifier (%s, %s)', (draft, key, id) => {
-  const inputSchema = {
-    type: 'object' as const,
-    $schema: `http://json-schema.org/draft-${draft}/schema#`,
-    [key]: 'https://schemas.example/tool',
-    properties: { password: { $ref: id } },
-    definitions: {
-      value: {
-        [key]: id,
-        type: 'string',
-        default: 'private-default',
-        examples: ['private-example'],
+it.each(['#sample', './value#sample'])(
+  'redacts a credential target behind a Draft-07 identifier (%s)',
+  (id) => {
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      $id: 'https://schemas.example/tool',
+      properties: { password: { $ref: id } },
+      definitions: {
+        value: {
+          $id: id,
+          type: 'string',
+          default: 'private-default',
+          examples: ['private-example'],
+        },
+        publicValue: { type: 'string', default: 'public-default' },
       },
-      publicValue: { type: 'string', default: 'public-default' },
-    },
-  };
-  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
-  expect(JSON.stringify(tools[0].definition.inputSchema)).not.toMatch(
-    /private-default|private-example/,
-  );
-  expect(tools[0].definition.inputSchema).toMatchObject({
-    properties: { password: { $ref: id } },
-    definitions: {
-      value: { [key]: id, type: 'string' },
-      publicValue: { default: 'public-default' },
-    },
-  });
-});
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(JSON.stringify(tools[0].definition.inputSchema)).not.toMatch(
+      /private-default|private-example/,
+    );
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      properties: { password: { $ref: id } },
+      definitions: {
+        value: { $id: id, type: 'string' },
+        publicValue: { default: 'public-default' },
+      },
+    });
+  },
+);
 
 it.each(['dependentSchemas', 'dependencies'])(
   'redacts sample credentials only when the %s trigger is present',
@@ -612,6 +609,27 @@ it.each(['#/$defs/value', '#%2F%24defs%2Fvalue'])(
     });
   },
 );
+
+it.each([
+  [undefined, '$defs'],
+  ['https://json-schema.org/draft/2020-12/schema', '$defs'],
+  ['http://json-schema.org/draft-07/schema#', 'definitions'],
+] as const)('compares equivalent pointer fragments under %s', ($schema, definitionsKey) => {
+  const project = ($ref: string) => {
+    const inputSchema = {
+      ...($schema && { $schema }),
+      type: 'object' as const,
+      properties: { field: { writeOnly: true, $ref } },
+      [definitionsKey]: { target: { type: 'string', default: 'private-fixture' } },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    return liveOAuthToolDefinitions('connection', tools, [], {})[0];
+  };
+  const expected = project(`#/${definitionsKey}/target`);
+  expect(project(`#%2F${encodeURIComponent(definitionsKey)}%2Ftarget`)).toEqual(expected);
+  expect(expected.unverifiedSchemaFields).toBeUndefined();
+  expect(JSON.stringify(expected)).not.toContain('private-fixture');
+});
 
 it('removes credential literals from input and output schemas without removing safe defaults or constraints', () => {
   const inputSchema = {

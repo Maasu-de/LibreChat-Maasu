@@ -103,6 +103,7 @@ export type MCPGovernanceToolSchemaField = 'inputSchema' | 'outputSchema';
 export type MCPGovernanceToolSchemaReason =
   | 'redacted-reference'
   | 'redacted-constraint'
+  | 'unsupported-dialect'
   | 'legacy-inventory';
 
 export interface MCPGovernanceTool extends MCPGovernanceDefinition<MCPGovernanceToolDefinition> {

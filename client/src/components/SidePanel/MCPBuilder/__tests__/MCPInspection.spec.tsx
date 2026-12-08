@@ -86,7 +86,10 @@ describe('MCP connection inspection', () => {
   });
 });
 
-it('identifies changed and unavailable definitions from the governance snapshot', async () => {
+it.each([
+  ['redacted-constraint', 'com_ui_mcp_schema_redacted_constraint'],
+  ['unsupported-dialect', 'com_ui_mcp_schema_unsupported_dialect'],
+] as const)('identifies changed and unavailable definitions with %s', async (reason, message) => {
   jest.mocked(dataService.inspectMCPServer).mockResolvedValue({
     success: true,
     tools: [],
@@ -110,7 +113,7 @@ it('identifies changed and unavailable definitions from the governance snapshot'
           fingerprint: 'current',
           hasUnverifiedSchemaReferences: true,
           unverifiedSchemaFields: ['outputSchema'],
-          unverifiedSchemaReasons: { outputSchema: ['redacted-constraint'] },
+          unverifiedSchemaReasons: { outputSchema: [reason] },
           definition: {
             name: 'lookup',
             inputSchema: { type: 'object' },
@@ -137,9 +140,7 @@ it('identifies changed and unavailable definitions from the governance snapshot'
     'removed',
   );
   expect(screen.getByText(/"outputSchema"/)).toHaveTextContent('result');
-  expect(screen.getByText('com_ui_mcp_output_schema').parentElement).toHaveTextContent(
-    'com_ui_mcp_schema_redacted_constraint',
-  );
+  expect(screen.getByText('com_ui_mcp_output_schema').parentElement).toHaveTextContent(message);
   expect(screen.queryByText('com_ui_mcp_input_schema')).not.toBeInTheDocument();
 });
 
