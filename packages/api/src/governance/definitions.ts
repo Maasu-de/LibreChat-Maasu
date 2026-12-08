@@ -158,6 +158,11 @@ const explicitCredentialRanges = new Map([
   ['ABCDEFabcdef', 'A-Fa-f'],
   ['0123456789ABCDEFabcdef', '0-9A-Fa-f'],
 ]);
+const credentialRangeAlphabets = new Map([
+  ['0-9', '0123456789'],
+  ['A-F', 'ABCDEF'],
+  ['a-f', 'abcdef'],
+]);
 const schemaVersionQueryKeys = new Set(['v', 'version', 'api-version']);
 const schemaValues = new Set([
   'format',
@@ -248,16 +253,19 @@ function isCredentialProperty(name: string): boolean {
 }
 
 function isGenericCredentialPattern(pattern: string): boolean {
-  const normalized = pattern.replace(
-    /\[(\^?-?)((?:0-9|A-F|a-f|[0-9A-Fa-f])+)(-?)\]/g,
-    (original, start: string, alphabet: string, end: string) => {
-      const expanded = alphabet.replace(/0-9|A-F|a-f/g, (range: string) => {
-        return range === '0-9' ? '0123456789' : range === 'A-F' ? 'ABCDEF' : 'abcdef';
-      });
-      const range = explicitCredentialRanges.get([...new Set(expanded)].sort().join(''));
-      return range ? `[${start}${range}${end}]` : original;
-    },
-  );
+  const normalized = pattern
+    .replace(/^\^\(\?:0(?:[xX]|\[xX\]|\[Xx\])\)\?/, '^')
+    .replace(
+      /\[(\^?-?)((?:0-9|A-F|a-f|[0-9A-Fa-f])+)(-?)\]/g,
+      (original, start: string, alphabet: string, end: string) => {
+        const expanded = alphabet.replace(
+          /0-9|A-F|a-f/g,
+          (range) => credentialRangeAlphabets.get(range) ?? range,
+        );
+        const range = explicitCredentialRanges.get([...new Set(expanded)].sort().join(''));
+        return range ? `[${start}${range}${end}]` : original;
+      },
+    );
   return genericCredentialPattern.test(normalized);
 }
 
@@ -319,7 +327,7 @@ function localSchema(
   if (!ref.startsWith('#/')) return undefined;
   try {
     let target = root;
-    for (const part of decodeURIComponent(ref.slice(2)).split('/')) {
+    for (const part of ref.slice(2).split('/')) {
       const key = part.replace(/~1/g, '/').replace(/~0/g, '~');
       if (
         !target ||
@@ -422,9 +430,10 @@ function schemaReferences(value: unknown): SchemaReferences {
     pending.push(...direct);
   }
   const resolveFragment = (root: unknown, fragment: string) => {
-    if (fragment === '#' || fragment.startsWith('#/')) return localSchema(root, fragment, scope);
     try {
-      return anchors.get(root)?.get(decodeURIComponent(fragment.slice(1)));
+      const decoded = decodeURIComponent(fragment.slice(1));
+      if (!decoded || decoded.startsWith('/')) return localSchema(root, '#' + decoded, scope);
+      return anchors.get(root)?.get(decoded);
     } catch {
       return undefined;
     }
@@ -710,6 +719,7 @@ function schemaDefinition(
           return [[key, safeVocabulary]];
         }
       }
+      if (key === 'format') return [[key, recordConstraint(entry, redactData(entry, redact))]];
       if (schemaValues.has(key)) return [[key, redactData(entry, redact)]];
       if (key === 'required' || key === 'enum') {
         if (key === 'enum' && sensitive) hasRedactedConstraint = true;
@@ -730,7 +740,9 @@ function schemaDefinition(
               Object.entries(entry).map(([name, child]) => [
                 recordConstraint(name, redact(name)),
                 (key === 'dependencies' || key === 'dependentRequired') && Array.isArray(child)
-                  ? orderedSet(child.map((item) => redactData(item, redact)))
+                  ? orderedSet(
+                      child.map((item) => recordConstraint(item, redactData(item, redact))),
+                    )
                   : schemaDefinition(
                       child,
                       redact,
@@ -1682,7 +1694,6 @@ export function reconcileMCPDefinitions(
     constraints: readonly MCPGovernanceToolSchemaField[],
     previousStatus?: ToolSchemaStatus,
   ) => {
-    const previousParts = observation?.previousToolParts?.[toolId];
     const parts = saveReferenceDigests(references);
     if (parts) toolParts[toolId] = parts;
     const status = schemaVerification(references, constraints, previousStatus);

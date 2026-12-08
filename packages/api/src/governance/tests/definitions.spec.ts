@@ -590,25 +590,28 @@ it.each([
   });
 });
 
-it('hides write-only samples at a local reference target without dropping its validation constraints', () => {
-  const inputSchema = {
-    type: 'object' as const,
-    properties: { value: { writeOnly: true, $ref: '#/$defs/value' } },
-    $defs: {
-      value: {
-        type: 'string',
-        enum: ['one', 'two'],
-        default: 'private-sample',
-        examples: ['private-example'],
+it.each(['#/$defs/value', '#%2F%24defs%2Fvalue'])(
+  'hides write-only samples at local reference %s without dropping its constraints',
+  ($ref) => {
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { value: { writeOnly: true, $ref } },
+      $defs: {
+        value: {
+          type: 'string',
+          enum: ['one', 'two'],
+          default: 'private-sample',
+          examples: ['private-example'],
+        },
       },
-    },
-  };
-  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
-  expect(JSON.stringify(tools[0].definition)).not.toMatch(/private-sample|private-example/);
-  expect(tools[0].definition.inputSchema).toMatchObject({
-    $defs: { value: { enum: ['one', 'two'] } },
-  });
-});
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    expect(JSON.stringify(tools[0].definition)).not.toMatch(/private-sample|private-example/);
+    expect(tools[0].definition.inputSchema).toMatchObject({
+      $defs: { value: { enum: ['one', 'two'] } },
+    });
+  },
+);
 
 it('removes credential literals from input and output schemas without removing safe defaults or constraints', () => {
   const inputSchema = {
@@ -719,6 +722,7 @@ it.each([
   ['^[0123456789a-f]{32}$', '^[0123456789a-f]{64}$'],
   ['^[fEdCbA9876543210aBcDeF]{32}$', '^[fEdCbA9876543210aBcDeF]{64}$'],
   ['^0[xX][0-9a-fA-F]{32}$', '^0[xX][0-9a-fA-F]{64}$'],
+  ['^(?:0x)?[a-fA-F0-9]{32}$', '^(?:0x)?[a-fA-F0-9]{64}$'],
   ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
   ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
@@ -781,6 +785,30 @@ it('marks a schema unverified when redaction conceals a validation constraint', 
   expect(second.definitions).toEqual(first.definitions);
   expect(safeMCPDefinitionSnapshot(first.definitions, first.toolParts)).toEqual(first.definitions);
 });
+
+it.each(['dependentRequired', 'dependencies', 'format'] as const)(
+  'marks the schema unverified when credential redaction alters %s',
+  (keyword) => {
+    const secret = 'credential-fixture-value';
+    const value = keyword === 'format' ? secret : { field: [secret] };
+    const inputSchema = { type: 'object' as const, [keyword]: value };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote, undefined, [
+      secret,
+    ]);
+    const { definitions } = reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      tools,
+    );
+    expect(definitions.tools[0]).toMatchObject({
+      definition: {
+        inputSchema: { [keyword]: keyword === 'format' ? '[redacted]' : { field: ['[redacted]'] } },
+      },
+      unverifiedSchemaReasons: { inputSchema: ['redacted-constraint'] },
+    });
+    expect(JSON.stringify(definitions)).not.toContain(secret);
+  },
+);
 
 it('keeps the saved fingerprint and schema reference digests when an older observation is skipped', () => {
   jest.replaceProperty(process, 'env', { ...process.env, CREDS_KEY: 'a'.repeat(64) });
