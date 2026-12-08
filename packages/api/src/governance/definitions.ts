@@ -141,10 +141,19 @@ const nestedSchemas = new Set([
 const schemaTypes = new Set(['null', 'boolean', 'object', 'array', 'number', 'string', 'integer']);
 const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
 const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
-const legacySchemaUri = /^https?:\/\/json-schema\.org\/draft-(04|07)\/schema#?$/i;
+const legacySchemaUri = /^https?:\/\/json-schema\.org\/draft-(04|06|07)\/schema#?$/i;
 // Allow generic regex rules, not patterns that can contain literal credential text.
 const genericCredentialPattern =
   /^(?:\^0(?:[xX]|\[xX\]|\[Xx\]))?(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
+const explicitCredentialRanges = new Map([
+  ['0123456789', '0-9'],
+  ['ABCDEF', 'A-F'],
+  ['abcdef', 'a-f'],
+  ['0123456789ABCDEF', '0-9A-F'],
+  ['0123456789abcdef', '0-9a-f'],
+  ['ABCDEFabcdef', 'A-Fa-f'],
+  ['0123456789ABCDEFabcdef', '0-9A-Fa-f'],
+]);
 const schemaVersionQueryKeys = new Set(['v', 'version', 'api-version']);
 const schemaValues = new Set([
   'format',
@@ -232,6 +241,17 @@ function isCredentialProperty(name: string): boolean {
   return /(?:password|passphrase|secret|token|credential|authorization|apikey|privatekey|passwordhash|sessioncookie|pin)$/.test(
     name.replace(/[^a-z0-9]/gi, '').toLowerCase(),
   );
+}
+
+function isGenericCredentialPattern(pattern: string): boolean {
+  const normalized = pattern.replace(
+    /\[(\^?-?)([0-9A-Fa-f]+)(-?)\]/g,
+    (original, start: string, alphabet: string, end: string) => {
+      const range = explicitCredentialRanges.get([...new Set(alphabet)].sort().join(''));
+      return range ? `[${start}${range}${end}]` : original;
+    },
+  );
+  return genericCredentialPattern.test(normalized);
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
@@ -645,7 +665,7 @@ function schemaDefinition(
       }
       if (key === 'pattern') {
         const unsafePattern =
-          sensitive && (typeof entry !== 'string' || !genericCredentialPattern.test(entry));
+          sensitive && (typeof entry !== 'string' || !isGenericCredentialPattern(entry));
         if (unsafePattern) hasRedactedConstraint = true;
         return [
           [key, recordConstraint(entry, unsafePattern ? REDACTED : redactData(entry, redact))],

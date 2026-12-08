@@ -498,6 +498,8 @@ it.each([
   ['04', 'id', '#sample'],
   ['04', 'id', './value'],
   ['04', 'id', './value#sample'],
+  ['06', '$id', '#sample'],
+  ['06', '$id', './value#sample'],
   ['07', '$id', '#sample'],
 ])('redacts a credential target behind a Draft-%s identifier (%s, %s)', (draft, key, id) => {
   const inputSchema = {
@@ -707,6 +709,8 @@ it.each([
 
 it.each([
   ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
+  ['^[0123456789abcdefABCDEF]{32}$', '^[0123456789abcdefABCDEF]{64}$'],
+  ['^[fEdCbA9876543210aBcDeF]{32}$', '^[fEdCbA9876543210aBcDeF]{64}$'],
   ['^0[xX][0-9a-fA-F]{32}$', '^0[xX][0-9a-fA-F]{64}$'],
   ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
