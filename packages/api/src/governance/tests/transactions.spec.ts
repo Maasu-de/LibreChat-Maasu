@@ -2420,6 +2420,42 @@ it('retains a caller-only snapshot without publishing it as the administrator ob
   });
 });
 
+it.each(['(0x)?', '(?:0x)?'])(
+  'audits changed hexadecimal lengths with the %s prefix',
+  async (prefix) => {
+    const serverName = await create();
+    const inspect = async (length: number) => {
+      mockDiscover.mockResolvedValueOnce({
+        tools: [
+          {
+            name: 'lookup',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                token: { type: 'string', pattern: `^${prefix}[A-Fa-f0-9]{${length}}$` },
+              },
+            },
+          },
+        ],
+      });
+      const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+      return (body.governance as MCPGovernanceDefinitions).tools[0];
+    };
+    const before = await inspect(32);
+    const after = await inspect(64);
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+    const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+    expect(events.map(({ payload }) => payload.definition_change)).toEqual([
+      {
+        tool_id: before.id,
+        previous_fingerprint: before.fingerprint,
+        current_fingerprint: after.fingerprint,
+        changed_fields: ['inputSchema'],
+      },
+    ]);
+  },
+);
+
 it('clears a resolved reference reason while keeping an unrelated credential masked', async () => {
   const serverName = await create();
   const inspect = async (reference: string) => {

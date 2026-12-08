@@ -273,7 +273,7 @@ function isCredentialProperty(name: string): boolean {
 
 function isGenericCredentialPattern(pattern: string): boolean {
   const normalized = pattern
-    .replace(/^\^\(\?:0(?:[xX]|\[xX\]|\[Xx\])\)\?/, '^')
+    .replace(/^\^\((?:\?:)?0(?:[xX]|\[xX\]|\[Xx\])\)\?/, '^')
     .replace(
       /\[(\^?-?)((?:0-9|A-F|a-f|[0-9A-Fa-f])+)(-?)\]/g,
       (original, start: string, alphabet: string, end: string) => {
