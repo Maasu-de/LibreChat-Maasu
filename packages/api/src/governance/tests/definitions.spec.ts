@@ -16,9 +16,16 @@ it('fingerprints approved discovered token routing without retaining private que
     oauth: {},
   } satisfies MCPOptions;
   const observe = (tenant: string, privateValue: string) => {
-    const { tokenEndpoint } = observeMCPDefinitions([], config, undefined, [], {
-      tokenEndpoint: `https://issuer.example/token?tenant=${tenant}&client_secret=${privateValue}`,
-    });
+    const { tokenEndpoint, unverifiedOAuthDestination } = observeMCPDefinitions(
+      [],
+      config,
+      undefined,
+      [],
+      {
+        tokenEndpoint: `https://issuer.example/token?tenant=${tenant}&client_secret=${privateValue}`,
+      },
+    );
+    expect(unverifiedOAuthDestination).toBe(true);
     return reconcileMCPDefinitions(
       'connection',
       connectionDefinition(config, { tokenEndpoint }),
@@ -389,7 +396,7 @@ it.each(['inputSchema', 'outputSchema'] as const)(
   },
 );
 
-it('audits a second opaque reference in the same schema while ignoring reordered branches and opaque values', () => {
+it('keeps the same fingerprint for identical public schemas and comparison status', () => {
   const inspect = (
     secondQuery: string,
     reverse = false,
@@ -418,13 +425,12 @@ it('audits a second opaque reference in the same schema while ignoring reordered
   const first = inspect('');
   const changed = inspect('?selector=synthetic-second', true, first);
   expect(changed.definitions.tools[0].definition).toEqual(first.definitions.tools[0].definition);
-  expect(changed.definitions.tools[0].fingerprint).not.toBe(first.definitions.tools[0].fingerprint);
-  expect(changed.changes[0].changed_fields).toEqual(['inputSchema']);
+  expect(changed.definitions.tools[0].fingerprint).toBe(first.definitions.tools[0].fingerprint);
+  expect(changed.changes).toEqual([]);
   expect(JSON.stringify(changed)).not.toMatch(/synthetic-first|synthetic-second/);
-  expect(inspect('?selector=synthetic-rotated', false, changed)).toEqual({
-    ...changed,
-    changes: [],
-  });
+  expect(inspect('?selector=synthetic-rotated', false, changed).definitions).toEqual(
+    changed.definitions,
+  );
   expect(safeMCPDefinitionSnapshot(changed.definitions, changed.toolParts)).toEqual(
     changed.definitions,
   );
@@ -710,6 +716,7 @@ it.each([
 it.each([
   ['^[0-9a-f]{32}$', '^[0-9a-f]{64}$'],
   ['^[0123456789abcdefABCDEF]{32}$', '^[0123456789abcdefABCDEF]{64}$'],
+  ['^[0123456789a-f]{32}$', '^[0123456789a-f]{64}$'],
   ['^[fEdCbA9876543210aBcDeF]{32}$', '^[fEdCbA9876543210aBcDeF]{64}$'],
   ['^0[xX][0-9a-fA-F]{32}$', '^0[xX][0-9a-fA-F]{64}$'],
   ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],

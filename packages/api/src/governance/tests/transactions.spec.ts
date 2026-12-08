@@ -2394,6 +2394,78 @@ it('retains a caller-only snapshot without publishing it as the administrator ob
   expect(await observe()).toMatchObject({ status: 'verified', tool: result.tool });
 });
 
+it('clears a resolved reference reason while keeping an unrelated credential masked', async () => {
+  const serverName = await create();
+  const inspect = async (reference: string) => {
+    mockDiscover.mockResolvedValueOnce({
+      tools: [
+        {
+          name: 'lookup',
+          inputSchema: {
+            type: 'object',
+            description: `Use ${config.apiKey.key}`,
+            properties: { filter: { $ref: reference } },
+          },
+        },
+      ],
+    });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    return (body.governance as MCPGovernanceDefinitions).tools[0];
+  };
+  const opaque = await inspect('/schema?selector=private-fixture');
+  expect(opaque.unverifiedSchemaReasons).toEqual({ inputSchema: ['redacted-reference'] });
+  const verified = await inspect('/schema');
+  expect(verified.definition).toEqual(opaque.definition);
+  expect(verified.definition.inputSchema.description).toBe('Use [redacted]');
+  expect(verified.unverifiedSchemaReasons).toBeUndefined();
+  expect(verified.fingerprint).not.toBe(opaque.fingerprint);
+});
+
+it('keeps an ambiguous inventory from producing an administrator observation', async () => {
+  const serverName = await create();
+  const route = `/servers/${serverName}/inspect`;
+  const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
+  mockDiscover.mockResolvedValueOnce({ tools: [tool] });
+  const { body: observed } = await request(app).get(route).expect(200);
+  mockDiscover.mockResolvedValueOnce({ tools: [tool, { ...tool, description: 'Conflicting' }] });
+  const { body } = await request(app).get(route).expect(200);
+  expect(body).toMatchObject({ success: false, incomplete: true, governance: observed.governance });
+  expect(body.adminObservationId).toBeUndefined();
+  const entry = (body.governance as MCPGovernanceDefinitions).tools[0];
+  const recheck = await request(app)
+    .post('/definitions/review')
+    .send({
+      administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+      kind: 'MCP_TOOL',
+      resource_id: entry.id,
+      fingerprint: `sha256:${entry.fingerprint}`,
+      observation_id: observed.adminObservationId,
+    })
+    .expect(200);
+  expect(recheck.body).toMatchObject({ status: 'UNAVAILABLE', reason: 'STALE' });
+});
+
+it('keeps a token endpoint with opaque routing from producing an administrator observation', async () => {
+  const { observeMCPDefinitions } = await import('../definitions');
+  const server = { ...basicOAuthConfig, oauth: { client_id: 'public-fixture' } };
+  const { serverName } = (await request(app).post('/servers').send({ config: server }).expect(201))
+    .body;
+  const tool = { name: 'lookup', inputSchema: { type: 'object' as const } };
+  for (const region of ['private-west', 'private-east']) {
+    mockDiscover.mockImplementationOnce(async ({ serverConfig }) => ({
+      tools: [tool],
+      governanceObservation: observeMCPDefinitions([tool], serverConfig, undefined, [], {
+        tokenEndpoint: `https://identity.example/token?region=${region}`,
+        grant: { generation: 1, scope: 'read' },
+      }),
+    }));
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    expect(body).toMatchObject({ success: false, incomplete: true, tools: [] });
+    expect(body.adminObservationId).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain(region);
+  }
+});
+
 it('restores the same safe MCP definition after A returns through credential rotation', async () => {
   const retired = 'retired-fixture-credential';
   const currentKey = 'current-fixture-credential';
@@ -2779,10 +2851,7 @@ it('audits OAuth scope and destination changes and retains them when metadata is
     return (await request(app).get(`/servers/${serverName}/inspect`).expect(200)).body.governance
       .connection;
   };
-  const first = await inspect(
-    ['read'],
-    'https://id-one.example/tenant?token=synthetic-discovery-token',
-  );
+  const first = await inspect(['read'], 'https://id-one.example/tenant');
   expect(first.definition.authorizationScope).toEqual(['read']);
   expect(first.definition.authorizationServer).toBe('https://id-one.example/tenant');
   expect(await inspect()).toEqual(first);
@@ -2843,19 +2912,19 @@ it('audits OAuth scope and destination changes and retains them when metadata is
   const originalTokenEndpoint = await inspect(
     [],
     'https://id-two.example/tenant',
-    'https://id-two.example/tenant/token?credential=synthetic',
+    'https://id-two.example/tenant/token?tenant=one',
   );
   expect(originalTokenEndpoint.definition.oauth.token_url).toBe(
-    'https://id-two.example/tenant/token',
+    'https://id-two.example/tenant/token?tenant=one',
   );
   expect(await inspect()).toEqual(originalTokenEndpoint);
   const movedTokenEndpoint = await inspect(
     [],
     'https://id-two.example/tenant',
-    'https://id-two.example/tenant/tokens-v2',
+    'https://id-two.example/tenant/token?tenant=two',
   );
   expect(movedTokenEndpoint.definition.oauth.token_url).toBe(
-    'https://id-two.example/tenant/tokens-v2',
+    'https://id-two.example/tenant/token?tenant=two',
   );
   expect(movedTokenEndpoint.fingerprint).not.toBe(originalTokenEndpoint.fingerprint);
   expect(movedTokenEndpoint.changedFields).toEqual(['oauth']);
@@ -2882,7 +2951,7 @@ it('persists and audits schema reference verification without storing the omitte
     type: 'object',
     properties: {
       result: { $ref },
-      other: { $ref: '/other?selector=opaque-first' },
+      other: { $ref: '/other' },
     },
   });
   const inspect = async (ref: string) => {

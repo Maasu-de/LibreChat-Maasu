@@ -71,6 +71,7 @@ interface OAuthDiscovery {
 
 export interface MCPDefinitionObservation extends OAuthDiscovery {
   tools: MCPObservedTool[];
+  unverifiedOAuthDestination?: true;
   serverInstructions?: string;
   instructions?: ObservedDefinition<Instructions>;
   oauthGrant?: string;
@@ -248,9 +249,12 @@ function isCredentialProperty(name: string): boolean {
 
 function isGenericCredentialPattern(pattern: string): boolean {
   const normalized = pattern.replace(
-    /\[(\^?-?)([0-9A-Fa-f]+)(-?)\]/g,
+    /\[(\^?-?)((?:0-9|A-F|a-f|[0-9A-Fa-f])+)(-?)\]/g,
     (original, start: string, alphabet: string, end: string) => {
-      const range = explicitCredentialRanges.get([...new Set(alphabet)].sort().join(''));
+      const expanded = alphabet.replace(/0-9|A-F|a-f/g, (range: string) => {
+        return range === '0-9' ? '0123456789' : range === 'A-F' ? 'ABCDEF' : 'abcdef';
+      });
+      const range = explicitCredentialRanges.get([...new Set(expanded)].sort().join(''));
       return range ? `[${start}${range}${end}]` : original;
     },
   );
@@ -1120,6 +1124,7 @@ function comparisonTag(
 function observeDefinition<T extends object>(
   raw: T,
   project: (value: T) => T,
+  opaqueReferences?: Partial<Record<keyof T, string>>,
 ): ObservedDefinition<T> {
   const definition = project(raw);
   return {
@@ -1127,7 +1132,13 @@ function observeDefinition<T extends object>(
     tags: (id, key) => {
       const tags: DefinitionTags<T> = {};
       for (const field of Object.keys(raw) as (keyof T)[]) {
-        const tag = comparisonTag(id, String(field), raw[field], key);
+        const opaque = opaqueReferences?.[field];
+        const tag = comparisonTag(
+          id,
+          String(field),
+          opaque ? [raw[field], opaque] : raw[field],
+          key,
+        );
         if (tag) tags[field] = tag;
       }
       return tags;
@@ -1283,15 +1294,21 @@ export function observeMCPDefinitions(
     config.oauth?.client_secret,
     ...additionalSecrets,
   ]);
+  const oauthRouting = { unverified: false };
   const publicOAuthUrl = (value?: string): string | undefined => {
     if (!value) return;
     const url = new URL(value);
+    if (url.username || url.password) oauthRouting.unverified = true;
     url.username = url.password = url.hash = '';
     const allowed = allowedRoutingQueryParameters();
     for (const name of new Set(url.searchParams.keys())) {
-      if (!allowed.has(name)) url.searchParams.delete(name);
+      if (allowed.has(name)) continue;
+      oauthRouting.unverified = true;
+      url.searchParams.delete(name);
     }
-    return redact(url.href);
+    const projected = redact(url.href);
+    if (projected !== url.href) oauthRouting.unverified = true;
+    return projected;
   };
   const publicAuthorizationServer = publicOAuthUrl(authorizationServer);
   const publicTokenEndpoint = publicOAuthUrl(tokenEndpoint);
@@ -1307,8 +1324,11 @@ export function observeMCPDefinitions(
   return {
     tools: tools.map((tool) => {
       const projection = schemaProjection();
-      const observed = observeDefinition(normalizeToolDefinition(tool, projection), (value) =>
-        projectToolDefinition(value, redact, projection),
+      const normalized = normalizeToolDefinition(tool, projection);
+      const observed = observeDefinition(
+        normalized,
+        (value) => projectToolDefinition(value, redact, projection),
+        unverifiedReferenceDigests(normalized, projection),
       );
       return {
         idForConnection: (connectionId) => hash([connectionId, tool.name]),
@@ -1322,6 +1342,7 @@ export function observeMCPDefinitions(
     authorizationScope: authorizationScope?.map(redact),
     ...(publicAuthorizationServer && { authorizationServer: publicAuthorizationServer }),
     ...(publicTokenEndpoint && { tokenEndpoint: publicTokenEndpoint }),
+    ...(oauthRouting.unverified && { unverifiedOAuthDestination: true }),
     ...(grant && {
       oauthGrantGeneration: grant.generation,
       oauthGrant: fingerprintMCPGrant(grant.generation, grant.scope),
@@ -1356,7 +1377,6 @@ function canonicalDefinition<T>(
 function withSchemaReferenceStatus(
   definition: MCPGovernanceToolDefinition | undefined,
   status: ToolSchemaStatus = {},
-  references: SchemaReferenceDigests = {},
 ): MCPDefinitionFingerprintParts | undefined {
   if (!status.unverifiedSchemaFields?.length || !definition) return undefined;
   const result: MCPDefinitionFingerprintParts = {};
@@ -1364,12 +1384,9 @@ function withSchemaReferenceStatus(
     const schema = definition[field];
     if (schema === undefined) continue;
     result[field] = hash([
-      'unverified-schema-references',
+      'unverified-schema',
       canonicalDefinition(schema).fingerprint,
-      ...(references[field] ? [references[field]] : []),
-      ...(status.unverifiedSchemaReasons?.[field]?.includes('redacted-constraint')
-        ? ['redacted-constraint']
-        : []),
+      status.unverifiedSchemaReasons?.[field] ?? ['legacy-inventory'],
     ]);
   }
   return result;
@@ -1518,10 +1535,7 @@ export function safeMCPDefinitionSnapshot(
       return {
         ...tool,
         ...status,
-        ...canonicalDefinition(
-          definition,
-          withSchemaReferenceStatus(definition, status, references),
-        ),
+        ...canonicalDefinition(definition, withSchemaReferenceStatus(definition, status)),
       };
     }),
   };
@@ -1533,7 +1547,6 @@ export function liveOAuthToolDefinitions(
   observed: readonly MCPObservedTool[],
   saved: MCPGovernanceDefinitions['tools'],
   tags: Partial<NonNullable<MCPDefinitionComparisonTags['tools']>>,
-  savedParts?: Record<string, MCPDefinitionFingerprintParts>,
 ): MCPGovernanceDefinitions['tools'] {
   const byId = new Map(saved.map((tool) => [tool.id, tool]));
   return observed.map((tool) => {
@@ -1553,14 +1566,10 @@ export function liveOAuthToolDefinitions(
       prior &&
       canonical(prior.definition) === canonical(definition) &&
       canonical(prior.unverifiedSchemaReasons ?? {}) ===
-        canonical(status.unverifiedSchemaReasons ?? {}) &&
-      canonical(readReferenceDigests(savedParts?.[id])) === canonical(tool.unverifiedReferences);
+        canonical(status.unverifiedSchemaReasons ?? {});
     return {
       id,
-      ...canonicalDefinition(
-        definition,
-        withSchemaReferenceStatus(definition, status, tool.unverifiedReferences),
-      ),
+      ...canonicalDefinition(definition, withSchemaReferenceStatus(definition, status)),
       changedFields: matchesSaved ? prior.changedFields : [],
       available: true,
       ...status,
@@ -1678,12 +1687,8 @@ export function reconcileMCPDefinitions(
     const parts = saveReferenceDigests(references);
     if (parts) toolParts[toolId] = parts;
     const status = schemaVerification(references, constraints, previousStatus);
-    const statusParts = withSchemaReferenceStatus(projected, status, references);
-    const previousStatusParts = withSchemaReferenceStatus(
-      prior?.definition,
-      prior,
-      readReferenceDigests(previousParts),
-    );
+    const statusParts = withSchemaReferenceStatus(projected, status);
+    const previousStatusParts = withSchemaReferenceStatus(prior?.definition, prior);
     const {
       hasUnverifiedSchemaReferences: _previousStatus,
       unverifiedSchemaFields: _previousFields,

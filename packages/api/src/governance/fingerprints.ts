@@ -15,7 +15,7 @@ import type { RequestHandler } from 'express';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import { isPreAuthTenantId } from '~/middleware/preAuthTenant';
-import { MCPConnectionNotFoundError } from '~/mcp/errors';
+import { MCPConnectionNotFoundError, MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { isOAuthServer } from '~/mcp/utils';
 import { MCPTokenStorage } from '~/mcp/oauth/tokens';
 import type { MCPDefinitionObservation, MCPObservedTool } from './definitions';
@@ -152,13 +152,17 @@ async function snapshot(
     return definitions;
   }
   const rows = await storedTools(server._id, session);
-  return safeMCPDefinitionSnapshot(
+  const definitions = safeMCPDefinitionSnapshot(
     {
       connection: server.governanceConnectionDefinition,
       tools: rows.map(({ tool }) => tool),
     },
     savedToolParts(rows),
   );
+  if (definitions.tools.some((tool, index) => tool.fingerprint !== rows[index].tool.fingerprint)) {
+    await retainMCPDefinitionSnapshots(server.tenantId ?? null, definitions, session);
+  }
+  return definitions;
 }
 
 function managedScope() {
@@ -171,6 +175,14 @@ function managedScope() {
 
 function managedConnection(id: string) {
   return { ...managedScope(), _id: id };
+}
+
+function requireComparableInventory(connectionId: string, observation?: MCPDefinitionObservation) {
+  if (!observation) return;
+  const ids = new Set(observation.tools.map((tool) => tool.idForConnection(connectionId)));
+  if (observation.unverifiedOAuthDestination || ids.size !== observation.tools.length) {
+    throw new MCPToolDiscoveryIncompleteError();
+  }
 }
 
 async function restoreObservation(
@@ -211,7 +223,6 @@ export async function projectMCPDispatchTool(
     projected,
     saved ? [saved.tool] : [],
     saved?.comparisonTags ? { [id]: saved.comparisonTags } : {},
-    saved ? savedToolParts([saved]) : undefined,
   );
   await retainMCPDispatchSnapshot(tenantId, tool);
   return tool;
@@ -434,6 +445,7 @@ export function createMCPDefinitionMutation(
           !update || newDiscoveryConfig || update.inspectionSeq > appliedSeq
             ? metadata.observation
             : undefined;
+        requireComparableInventory(id, discovered);
         const observation = discovered
           ? await restoreObservation(server.tenantId ?? null, id, discovered, session)
           : undefined;
@@ -494,6 +506,7 @@ export async function recordMCPDefinitionInspection(
   liveTools?: MCPGovernanceDefinitions['tools'];
   adminObservationId?: string;
 }> {
+  requireComparableInventory(config.dbId!, discovered);
   const session = await mongoose.startSession();
   try {
     return await session.withTransaction(
@@ -611,7 +624,6 @@ export async function recordMCPDefinitionInspection(
           observation.tools,
           governance.tools,
           tags,
-          savedToolParts(rows),
         );
         if (retainLateObservation) {
           const { definitions } = reconcileMCPDefinitions(
