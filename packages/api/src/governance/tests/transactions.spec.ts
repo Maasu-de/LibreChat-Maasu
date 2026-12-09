@@ -1943,6 +1943,66 @@ it('audits a change to a non-secret password validation pattern', async () => {
   });
 });
 
+it.each([
+  {
+    name: 'direct siblings',
+    branches: [{ format: 'password' }, { enum: ['synthetic-private-constraint'] }],
+    definitions: {},
+  },
+  {
+    name: 'referenced siblings',
+    branches: [{ $ref: '#/$defs/format' }, { $ref: '#/$defs/allowed' }],
+    definitions: {
+      format: { format: 'password' },
+      allowed: { const: 'synthetic-private-constraint' },
+    },
+  },
+  {
+    name: 'unresolved reference',
+    branches: [{ $ref: '#/$defs/missing' }, { const: 'synthetic-private-constraint' }],
+    definitions: {},
+  },
+])(
+  'redacts allOf literals in live and retained definitions with $name',
+  async ({ branches, definitions }) => {
+    const serverName = await create();
+    mockDiscover.mockResolvedValueOnce({
+      tools: [
+        {
+          name: 'lookup',
+          inputSchema: {
+            type: 'object',
+            $defs: definitions,
+            properties: {
+              value: { allOf: branches },
+              mode: { enum: ['public'], maxLength: 12 },
+            },
+          },
+        },
+      ],
+    });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+    expect(tool.definition.inputSchema).toMatchObject({
+      properties: { mode: { enum: ['public'], maxLength: 12 } },
+    });
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toContain('redacted-constraint');
+    const fingerprint = `sha256:${tool.fingerprint}`;
+    const { body: retained } = await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/${fingerprint}`)
+      .expect(200);
+    expect(retained).toMatchObject({
+      status: 'FOUND',
+      snapshot: {
+        fingerprint,
+        definition: tool.definition,
+        unverified_schema_reasons: tool.unverifiedSchemaReasons,
+      },
+    });
+    expect(JSON.stringify([body, retained])).not.toContain('synthetic-private-constraint');
+  },
+);
+
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;
