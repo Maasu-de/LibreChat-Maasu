@@ -315,7 +315,16 @@ interface ScopedSchema {
   root: unknown;
 }
 
+type ItemRule = {
+  start: number;
+  end: number;
+  node: ScopedSchema;
+  containsOwner?: SchemaObject;
+  excludesContains?: ReadonlySet<SchemaObject>;
+};
+
 interface SchemaReferences {
+  arrayRules: (node: ScopedSchema, index?: number) => ItemRule[];
   isCredential: (schema: SchemaObject) => boolean;
   isLiteralCredential: (schema: SchemaObject) => boolean;
   literalContexts: (schema: SchemaObject) => ScopedSchema[];
@@ -444,19 +453,6 @@ function schemaReferences(value: unknown): SchemaReferences {
   const scope: SchemaReferences['scope'] = (value, root) => {
     const schema = asObject(value);
     return schema ? [{ schema, root: roots.get(schema) ?? root }] : [];
-  };
-  type ItemRule = { start: number; end: number; node: ScopedSchema };
-  const arrayRules = ({ schema, root }: ScopedSchema): ItemRule[] => {
-    const draft07 = draft07Schemas.has(schema);
-    const tuple = draft07 ? schema.items : schema.prefixItems;
-    const positions = Array.isArray(tuple) ? tuple : [];
-    const tail = draft07 && Array.isArray(tuple) ? schema.additionalItems : schema.items;
-    return [
-      ...positions.flatMap((child, index) =>
-        scope(child, root).map((node) => ({ start: index, end: index, node })),
-      ),
-      ...scope(tail, root).map((node) => ({ start: positions.length, end: Infinity, node })),
-    ];
   };
   type PropertyRule = {
     node: ScopedSchema;
@@ -612,6 +608,66 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
     return targets;
   };
+  // A 2020-12 unevaluatedItems rule only reaches positions left open by this
+  // schema and its mandatory in-place branches. Conditional coverage is uncertain.
+  const evaluation = new Map<SchemaObject, { prefix: number; contains: Set<SchemaObject> }>();
+  const evaluatedItems = (owner: ScopedSchema) => {
+    const cached = evaluation.get(owner.schema);
+    if (cached !== undefined) return cached;
+    const pending = [owner];
+    const seen = new Set<SchemaObject>();
+    const covered = { prefix: 0, contains: new Set<SchemaObject>() };
+    for (const { schema, root } of pending) {
+      if (seen.has(schema) || draft07Schemas.has(schema) || isUnsupported(schema)) continue;
+      seen.add(schema);
+      if (
+        schema.items != null ||
+        schema.contains === true ||
+        (schema !== owner.schema && schema.unevaluatedItems != null)
+      ) {
+        covered.prefix = Infinity;
+        break;
+      }
+      if (asObject(schema.contains)) covered.contains.add(schema);
+      if (Array.isArray(schema.prefixItems))
+        covered.prefix = Math.max(covered.prefix, schema.prefixItems.length);
+      if (Array.isArray(schema.allOf)) {
+        for (const branch of schema.allOf) pending.push(...scope(branch, root));
+      }
+      if (typeof schema.$ref === 'string') pending.push(...(resolve(root, schema.$ref) ?? []));
+    }
+    evaluation.set(owner.schema, covered);
+    return covered;
+  };
+  const arrayRules: SchemaReferences['arrayRules'] = (owner, index) => {
+    const { schema, root } = owner;
+    const draft07 = draft07Schemas.has(schema);
+    const tuple = draft07 ? schema.items : schema.prefixItems;
+    const positions = Array.isArray(tuple) ? tuple : [];
+    const tail = draft07 && Array.isArray(tuple) ? schema.additionalItems : schema.items;
+    const rules: ItemRule[] = [];
+    const addRule = (
+      child: unknown,
+      start: number,
+      end: number,
+      coverage?: Pick<ItemRule, 'containsOwner' | 'excludesContains'>,
+    ) => {
+      if (start === Infinity || (index !== undefined && (index < start || index > end))) return;
+      for (const node of scope(child, root)) rules.push({ start, end, node, ...coverage });
+    };
+    if (index === undefined) positions.forEach((child, i) => addRule(child, i, i));
+    else if (index < positions.length) addRule(positions[index], index, index);
+    addRule(tail, positions.length, Infinity);
+    // Any position may satisfy contains. The projector does not evaluate provider schemas.
+    if (schema.contains != null) addRule(schema.contains, 0, Infinity, { containsOwner: schema });
+    if (!draft07 && tail == null && asObject(schema.unevaluatedItems)) {
+      const covered = evaluatedItems(owner);
+      addRule(schema.unevaluatedItems, covered.prefix, Infinity, {
+        excludesContains: covered.contains,
+      });
+    }
+    return rules;
+  };
   // allOf members and resolved static references constrain the same value.
   // An unresolved reference in a conjunction makes its sibling literals unsafe.
   const uncertainReferences = new Set<SchemaObject>();
@@ -623,6 +679,7 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
     if (
       targets?.length ||
+      asObject(schema.contains) ||
       schema.patternProperties != null ||
       asObject(schema.additionalProperties) ||
       asObject(schema.unevaluatedProperties)
@@ -752,7 +809,10 @@ function schemaReferences(value: unknown): SchemaReferences {
   const pairItemRules = (leftRules: ItemRule[], rightRules: ItemRule[]) => {
     for (const left of leftRules) {
       for (const right of rightRules) {
-        if (left.start <= right.end && right.start <= left.end) queuePair(left.node, right.node);
+        if (left.start > right.end || right.start > left.end) continue;
+        if (left.containsOwner && right.excludesContains?.has(left.containsOwner)) continue;
+        if (right.containsOwner && left.excludesContains?.has(right.containsOwner)) continue;
+        queuePair(left.node, right.node);
       }
     }
   };
@@ -800,7 +860,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       variants,
       sensitive: !variants || variants.some(({ schema }) => credentials.has(schema)),
       properties: variants?.flatMap(propertyRules) ?? [],
-      items: variants?.flatMap(arrayRules) ?? [],
+      items: variants?.flatMap((variant) => arrayRules(variant)) ?? [],
     };
     views.set(node.schema, result);
     return result;
@@ -824,6 +884,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const overlappingCredentials = propagate(overlapSources, true);
   const hiddenSamples = propagate(sampleSources);
   return {
+    arrayRules,
     isCredential: (schema) => credentials.has(schema) || overlappingCredentials.has(schema),
     // Literal traversal follows applicable child paths itself. A projection mask
     // on a shared item rule must not classify values at unrelated positions.
@@ -907,17 +968,9 @@ function redactSchemaLiteral(
       redactSchemaLiteral(
         item,
         redact,
-        variants.flatMap(({ schema, root }) => {
-          const positional = schema.prefixItems ?? schema.items;
-          const child = Array.isArray(positional)
-            ? (positional[index] ?? (schema.prefixItems ? schema.items : schema.additionalItems))
-            : positional;
-          // Any element may match contains. Classify conservatively without evaluating the schema.
-          return [
-            ...references.scope(child ?? schema.unevaluatedItems, root),
-            ...references.scope(schema.contains, root),
-          ];
-        }),
+        variants.flatMap((variant) =>
+          references.arrayRules(variant, index).map((rule) => rule.node),
+        ),
         references,
         redactWriteOnly,
       ),

@@ -572,6 +572,79 @@ it('redacts array sample fields classified by the contains schema', () => {
   });
 });
 
+describe.each([
+  ['2020-12', 'https://json-schema.org/draft/2020-12/schema', 'prefixItems', 'items'],
+  ['Draft-07', 'http://json-schema.org/draft-07/schema#', 'items', 'additionalItems'],
+])('%s array item classification', (_, dialect, tuple, tail) => {
+  const privateRule = { format: 'password' };
+  const value = { const: 'fixture-value' };
+  it.each([
+    ['contains and a tuple position', [{ contains: privateRule }, { [tuple]: [true, value] }]],
+    [
+      'contains and the tuple tail',
+      [{ contains: privateRule }, { [tuple]: [true], [tail]: value }],
+    ],
+    ['credential tuple and a contains literal', [{ [tuple]: [privateRule] }, { contains: value }]],
+    ['contains and homogeneous items', [{ items: privateRule }, { contains: value }]],
+    ['adjacent rules', [{ [tuple]: [value], contains: privateRule }]],
+    ['an unresolved contains target', [{ contains: { $ref: '#/missing' } }, { [tuple]: [value] }]],
+  ] as const)('redacts overlapping constraints (%s)', (_, branches) => {
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: dialect,
+      properties: {
+        values: { allOf: branches },
+        label: { const: 'public-label' },
+      },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    const { definitions, toolParts } = reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      tools,
+    );
+    const [tool] = definitions.tools;
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toContain('redacted-constraint');
+    expect(tool.definition.inputSchema).toMatchObject({
+      properties: { label: { const: 'public-label' } },
+    });
+    expect(JSON.stringify(tool.definition.inputSchema)).not.toContain(value.const);
+    expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
+  });
+});
+
+it.each([
+  ['tuple in an allOf branch', { prefixItems: [{ const: 'public' }] }, true],
+  ['contains in an allOf branch', { contains: { const: 'public' } }, true],
+  ['contains in a sibling of the fallback', { contains: { const: 'public' } }, false],
+] as const)(
+  'applies 2020-12 unevaluatedItems in its own evaluation scope (%s)',
+  (_, rule, evaluated) => {
+    const fallback = { unevaluatedItems: { format: 'password' } };
+    const branch = { $ref: '#/$defs/items' };
+    const inputSchema = {
+      type: 'object' as const,
+      $defs: { items: rule },
+      properties: {
+        values: evaluated ? { allOf: [branch], ...fallback } : { allOf: [branch, fallback] },
+      },
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    const { definitions } = reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      tools,
+    );
+    const [tool] = definitions.tools;
+    expect(JSON.stringify(tool.definition.inputSchema)).toContain(
+      evaluated ? '"const":"public"' : '"const":"[redacted]"',
+    );
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
+      evaluated ? undefined : ['redacted-constraint'],
+    );
+  },
+);
+
 it.each(['#sample', './value#sample'])(
   'redacts a credential target behind a Draft-07 identifier (%s)',
   (id) => {

@@ -2193,6 +2193,74 @@ it.each(
   expect(retained.snapshot.unverified_schema_reasons).toEqual(tool.unverifiedSchemaReasons);
 });
 
+it.each([
+  ['2020-12', 'https://json-schema.org/draft/2020-12/schema', 'prefixItems', '$defs'],
+  ['Draft-07', 'http://json-schema.org/draft-07/schema#', 'items', 'definitions'],
+])('redacts contains overlaps and audits public changes in %s', async (_, dialect, tuple, defs) => {
+  const serverName = await create();
+  const fixture = 'fixture-array-value';
+  const inspect = async (label: string) => {
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: dialect,
+      [defs]: { rule: { contains: { properties: { value: { format: 'password' } } } } },
+      properties: {
+        records: {
+          allOf: [
+            { $ref: '#/' + defs + '/rule' },
+            { [tuple]: [true, { const: { value: fixture, label } }] },
+          ],
+        },
+      },
+    };
+    mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(['redacted-constraint']);
+    expect(tool.definition.inputSchema).toMatchObject({
+      properties: {
+        records: {
+          allOf: expect.arrayContaining([
+            { [tuple]: [true, { const: { value: '[redacted]', label } }] },
+          ]),
+        },
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain(fixture);
+    return tool;
+  };
+  const first = await inspect('first');
+  const second = await inspect('second');
+  expect(second.fingerprint).not.toBe(first.fingerprint);
+  for (const tool of [first, second]) {
+    const { body } = await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+      .expect(200);
+    expect(body).toMatchObject({
+      status: 'FOUND',
+      snapshot: {
+        definition: tool.definition,
+        unverified_schema_reasons: tool.unverifiedSchemaReasons,
+      },
+    });
+  }
+  const stored = await mongoose.connection
+    .db!.collection('governance_mcp_definition_snapshots')
+    .find({ 'snapshot.resource_id': first.id })
+    .toArray();
+  expect(stored).toHaveLength(2);
+  expect(JSON.stringify(stored)).not.toContain(fixture);
+  const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+  expect(events.map(({ payload }) => payload.definition_change)).toEqual([
+    {
+      tool_id: first.id,
+      previous_fingerprint: first.fingerprint,
+      current_fingerprint: second.fingerprint,
+      changed_fields: ['inputSchema'],
+    },
+  ]);
+});
+
 describe.each([
   ['2020-12', 'https://json-schema.org/draft/2020-12/schema', '$defs'],
   ['Draft-07', 'http://json-schema.org/draft-07/schema#', 'definitions'],
