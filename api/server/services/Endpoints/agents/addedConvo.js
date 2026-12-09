@@ -103,6 +103,7 @@ const processAddedConvo = async ({
       modelsConfig,
       logViolation,
       agent: addedAgent,
+      allowGovernedApproval: true,
     });
 
     if (!addedValidation.isValid) {

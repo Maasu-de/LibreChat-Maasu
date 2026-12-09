@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
 import { logger } from '@librechat/data-schemas';
-import { ErrorTypes, isEphemeralAgentId } from 'librechat-data-provider';
+import { ErrorTypes, GOVERNANCE_ENDPOINT, isEphemeralAgentId } from 'librechat-data-provider';
 import type {
+  Agent,
   TPayload,
   GovernanceTier,
   TEphemeralAgent,
@@ -589,6 +590,10 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
 
+function hasReviewExpired({ expiresAt }: StoredReview): boolean {
+  return expiresAt !== undefined && expiresAt * 1000 <= Date.now();
+}
+
 /**
  * Sends the approved stage 2 request. The review is claimed before it is sent, so concurrent
  * confirmations cannot both send it. It is restored when the send fails in a way that can be
@@ -985,6 +990,47 @@ function readComparisonReview(req: ServerRequest, reviewId: string) {
     comparisonReview.set(req, review);
   }
   return review;
+}
+
+/** Lets a governed chat continuation reach the approval check even if discovery has changed. */
+export async function canResumeGovernedModel(
+  req: ServerRequest,
+  agent: Pick<Agent, 'id' | 'model' | 'provider'>,
+): Promise<boolean> {
+  const { dlpReviewId, text, addedConvo } = req.body;
+  if (
+    agent.provider !== GOVERNANCE_ENDPOINT ||
+    !isGovernancePilotEnabled() ||
+    !isGovernanceDlpEnabled() ||
+    typeof dlpReviewId !== 'string' ||
+    dlpReviewId === ''
+  ) {
+    return false;
+  }
+
+  const stored = addedConvo
+    ? await readComparisonReview(req, dlpReviewId)
+    : await getReviewStore().get(dlpReviewId);
+  if (
+    stored?.policySchema !== 'governance.policy/v2' ||
+    stored.userId !== req.user?.id ||
+    stored.text !== text ||
+    hasReviewExpired(stored) ||
+    stored.agentRequest?.agentId !== (isEphemeralAgentId(agent.id) ? undefined : agent.id)
+  ) {
+    return false;
+  }
+
+  if (agent.model === stored.model) {
+    return true;
+  }
+
+  // Both comparison branches need to initialize, but only the reviewed receiver sends upstream.
+  return (
+    addedConvo?.endpoint === GOVERNANCE_ENDPOINT &&
+    req.body.endpoint === GOVERNANCE_ENDPOINT &&
+    (req.body.model === stored.model || addedConvo.model === stored.model)
+  );
 }
 
 /** The approved review's masks a comparison turn looks up, once for both models. */

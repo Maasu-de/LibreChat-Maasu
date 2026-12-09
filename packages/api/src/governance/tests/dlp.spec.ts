@@ -1,8 +1,14 @@
 import { randomUUID } from 'crypto';
 import { Providers, initializeModel } from '@librechat/agents';
 import { HumanMessage, SystemMessage } from '@librechat/agents/langchain/messages';
-import { Constants, ContentTypes, GOVERNANCE_DLP_TEXT_LOCATION } from 'librechat-data-provider';
+import {
+  Constants,
+  ContentTypes,
+  GOVERNANCE_ENDPOINT,
+  GOVERNANCE_DLP_TEXT_LOCATION,
+} from 'librechat-data-provider';
 import type {
+  Agent,
   TConversation,
   TEditedContent,
   TEphemeralAgent,
@@ -30,6 +36,7 @@ import {
   prepareGovernanceAgentRun,
 } from '../dlp';
 import { getReviewStore } from '../review';
+import { validateAgentModel } from '~/agents/validation';
 import { getOpenAIConfig } from '~/endpoints/openai/config';
 
 const environmentKeys = [
@@ -1399,6 +1406,100 @@ describe('approved review to send again', () => {
 
   afterEach(async () => {
     await getReviewStore().delete(reviewId);
+  });
+
+  describe('approval after model discovery changes', () => {
+    const agent: Agent = {
+      id: 'ephemeral',
+      provider: GOVERNANCE_ENDPOINT,
+      model: 'governed-model',
+      name: null,
+      description: null,
+      avatar: null,
+      created_at: 0,
+      model_parameters: {},
+    };
+    const validate = (req: ServerRequest, selected = agent) =>
+      validateAgentModel({
+        req,
+        res: {} as Parameters<typeof validateAgentModel>[0]['res'],
+        agent: selected,
+        modelsConfig: { [selected.provider]: ['another-model'] },
+        logViolation: jest.fn(),
+        allowGovernedApproval: true,
+      });
+
+    beforeEach(async () => {
+      process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+      process.env.GOVERNANCE_DLP_ENABLED = 'true';
+      await getReviewStore().set(
+        reviewId,
+        {
+          userId: 'user-123',
+          policySchema: 'governance.policy/v2',
+          model: 'governed-model',
+          text,
+          messages,
+          dlpToken: 'approval-token',
+          expiresAt: Math.floor(Date.now() / 1000) + 60,
+        },
+        60_000,
+      );
+    });
+
+    it('forwards the original token when the reviewed model is absent from discovery', async () => {
+      const req = approvedRequest();
+      expect(await validate(req)).toEqual({ isValid: true });
+
+      const upstream = jest.fn(
+        async (_input: RequestInfo | URL, _init?: RequestInit) =>
+          new Response(null, { status: 403 }),
+      );
+      const response = await send(createRequestDlpFetch(req, upstream));
+      expect(response.status).toBe(403);
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({
+        model: agent.model,
+        messages,
+        dlp_token: 'approval-token',
+      });
+    });
+
+    it('admits both comparison branches when the reviewed model and its peer are absent', async () => {
+      const req = approvedRequest();
+      req.body.endpoint = GOVERNANCE_ENDPOINT;
+      req.body.model = 'peer-model';
+      req.body.addedConvo = { endpoint: GOVERNANCE_ENDPOINT, model: 'governed-model' };
+      expect(await validate(req, { ...agent, model: 'peer-model' })).toEqual({ isValid: true });
+      expect(await validate(req)).toEqual({ isValid: true });
+    });
+
+    it('still enforces discovery for new selections and approvals with mismatched bindings', async () => {
+      const req = approvedRequest();
+      expect(await validate(req, { ...agent, model: 'unreviewed-model' })).toMatchObject({
+        isValid: false,
+      });
+      expect(await validate(req, { ...agent, provider: 'another-endpoint' })).toMatchObject({
+        isValid: false,
+      });
+      req.body.text = 'Edited text';
+      expect(await validate(req)).toMatchObject({ isValid: false });
+      req.body.text = text;
+      req.user = { id: 'another-user' } as ServerRequest['user'];
+      expect(await validate(req)).toMatchObject({ isValid: false });
+      req.user = approvedRequest().user;
+      req.body.dlpReviewId = undefined;
+      expect(await validate(req)).toMatchObject({ isValid: false });
+    });
+
+    it('does not admit an expired approval when its cache entry is still present', async () => {
+      const stored = await getReviewStore().get(reviewId);
+      if (!stored) {
+        throw new Error('Expected a stored review');
+      }
+      await getReviewStore().set(reviewId, { ...stored, expiresAt: 1 }, 60_000);
+      expect(await validate(approvedRequest())).toMatchObject({ isValid: false });
+    });
   });
 
   it('names the review when its send fails and puts it back', async () => {
