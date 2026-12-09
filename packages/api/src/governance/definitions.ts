@@ -376,21 +376,30 @@ function resolveSchemaPointer(
   return typeof target === 'boolean' || asObject(target) ? scope(target, root) : undefined;
 }
 
-function patternMatchesName(pattern: string, name: string): boolean | undefined {
+type PropertyKeys = { kind: 'exact' | 'prefix'; text: string };
+
+function patternKeys(pattern: string): PropertyKeys | undefined {
   const literal = /^\^([a-zA-Z0-9_-]+)(\$?)$/.exec(pattern);
-  if (!literal) return undefined;
-  return literal[2] ? name === literal[1] : name.startsWith(literal[1]);
+  if (literal) return { kind: literal[2] ? 'exact' : 'prefix', text: literal[1] };
+}
+
+function coversPropertyKeys(container: PropertyKeys, candidate: PropertyKeys): boolean {
+  if (container.kind === 'prefix') return candidate.text.startsWith(container.text);
+  return candidate.kind === 'exact' && candidate.text === container.text;
 }
 
 /** Unknown patterns can govern this key, but only a definite match rules out the catch-all. */
 function propertyCoverage(schema: SchemaObject, key: string) {
+  const candidate: PropertyKeys = { kind: 'exact', text: key };
   const properties = asObject(schema.properties) ?? {};
   let covered = Object.prototype.hasOwnProperty.call(properties, key);
   const children: unknown[] = covered ? [properties[key]] : [];
   for (const [pattern, child] of Object.entries(asObject(schema.patternProperties) ?? {})) {
-    const match = patternMatchesName(pattern, key);
-    if (match !== false) children.push(child);
-    if (match === true) covered = true;
+    const keys = patternKeys(pattern);
+    if (!keys || coversPropertyKeys(keys, candidate)) {
+      children.push(child);
+      if (keys) covered = true;
+    }
   }
   return { covered, children };
 }
@@ -453,14 +462,21 @@ function schemaReferences(value: unknown): SchemaReferences {
     node: ScopedSchema;
     owner: SchemaObject;
   } & (
-    | { keyword: 'properties' | 'patternProperties'; name: string }
-    | { keyword: 'additionalProperties' | 'unevaluatedProperties'; name?: undefined }
+    | { keyword: 'properties' | 'patternProperties'; name: string; keys?: PropertyKeys }
+    | {
+        keyword: 'additionalProperties' | 'unevaluatedProperties';
+        name?: undefined;
+        keys?: undefined;
+      }
   );
   const propertyRules = ({ schema, root }: ScopedSchema): PropertyRule[] => {
     const rules: PropertyRule[] = [];
     for (const keyword of ['properties', 'patternProperties'] as const) {
       for (const [name, child] of Object.entries(asObject(schema[keyword]) ?? {})) {
-        for (const node of scope(child, root)) rules.push({ node, keyword, name, owner: schema });
+        const keys: PropertyKeys | undefined =
+          keyword === 'properties' ? { kind: 'exact', text: name } : patternKeys(name);
+        for (const node of scope(child, root))
+          rules.push({ node, keyword, name, keys, owner: schema });
       }
     }
     for (const keyword of ['additionalProperties', 'unevaluatedProperties'] as const) {
@@ -472,20 +488,24 @@ function schemaReferences(value: unknown): SchemaReferences {
   const excludes = (rule: PropertyRule, other: PropertyRule) => {
     if (rule.keyword === 'properties' || rule.keyword === 'patternProperties') return false;
     if (other.name === undefined) return false;
-    if (other.keyword === 'properties') return propertyCoverage(rule.owner, other.name).covered;
-    return Object.prototype.hasOwnProperty.call(
-      asObject(rule.owner[other.keyword]) ?? {},
-      other.name,
+    const candidate = other.keys;
+    if (candidate?.kind === 'exact') return propertyCoverage(rule.owner, candidate.text).covered;
+    const patterns = asObject(rule.owner.patternProperties) ?? {};
+    if (Object.prototype.hasOwnProperty.call(patterns, other.name)) return true;
+    return (
+      !!candidate &&
+      Object.keys(patterns).some((pattern) => {
+        const keys = patternKeys(pattern);
+        return !!keys && coversPropertyKeys(keys, candidate);
+      })
     );
   };
   const propertyRulesOverlap = (left: PropertyRule, right: PropertyRule) => {
-    if (excludes(left, right) || excludes(right, left)) return false;
-    const pattern = left.keyword === 'patternProperties' ? left : right;
-    const named = left.keyword === 'properties' ? left : right;
-    if (pattern.keyword === 'patternProperties' && named.keyword === 'properties') {
-      return patternMatchesName(pattern.name, named.name) !== false;
+    if (left.keys && right.keys) {
+      // Two exact names or literal prefixes intersect only when one contains the other.
+      return coversPropertyKeys(left.keys, right.keys) || coversPropertyKeys(right.keys, left.keys);
     }
-    return true;
+    return !excludes(left, right) && !excludes(right, left);
   };
   const indexSchema = (value: unknown, parentRoot: unknown, inheritedDraft07 = false) => {
     const schema = asObject(value);

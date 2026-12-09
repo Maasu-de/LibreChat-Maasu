@@ -2265,49 +2265,58 @@ describe.each([
     expect(JSON.stringify([body, retained, stored])).not.toContain(privateValue.const);
   });
 
-  it('retains and audits changes to a literal covered by an exact public pattern', async () => {
-    const serverName = await create();
-    const inspect = async (value: string) => {
-      const inputSchema = {
-        type: 'object' as const,
-        $schema: dialect,
-        [definitionsKey]: {
-          rules: {
-            patternProperties: { '^public$': { type: 'string' } },
-            additionalProperties: privateFormat,
-          },
-        },
-        allOf: [{ $ref: '#/' + definitionsKey + '/rules' }, { const: { public: value } }],
+  it.each(['whole object', 'disjoint patterns'] as const)(
+    'retains and audits a public literal (%s)',
+    async (form) => {
+      const serverName = await create();
+      const inspect = async (value: string) => {
+        const publicBranch =
+          form === 'whole object'
+            ? { const: { public: value } }
+            : { patternProperties: { '^alpha$': { const: value } } };
+        const rules =
+          form === 'whole object'
+            ? {
+                patternProperties: { '^public$': { type: 'string' } },
+                additionalProperties: privateFormat,
+              }
+            : { patternProperties: { '^beta$': privateFormat } };
+        const inputSchema = {
+          type: 'object' as const,
+          $schema: dialect,
+          [definitionsKey]: { rules },
+          allOf: [{ $ref: '#/' + definitionsKey + '/rules' }, publicBranch],
+        };
+        mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+        const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+        const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+        expect(tool.unverifiedSchemaReasons).toBeUndefined();
+        expect(tool.definition.inputSchema).toMatchObject({
+          allOf: expect.arrayContaining([publicBranch]),
+        });
+        return tool;
       };
-      mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
-      const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
-      const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
-      expect(tool.unverifiedSchemaReasons).toBeUndefined();
-      expect(tool.definition.inputSchema).toMatchObject({
-        allOf: expect.arrayContaining([{ const: { public: value } }]),
-      });
-      return tool;
-    };
-    const before = await inspect('first');
-    const after = await inspect('second');
-    expect(after.fingerprint).not.toBe(before.fingerprint);
-    for (const tool of [before, after]) {
-      const { body } = await request(app)
-        .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
-        .expect(200);
-      expect(body).toMatchObject({ status: 'FOUND', snapshot: { definition: tool.definition } });
-      expect(body.snapshot.unverified_schema_reasons).toBeUndefined();
-    }
-    const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
-    expect(events.map(({ payload }) => payload.definition_change)).toEqual([
-      {
-        tool_id: before.id,
-        previous_fingerprint: before.fingerprint,
-        current_fingerprint: after.fingerprint,
-        changed_fields: ['inputSchema'],
-      },
-    ]);
-  });
+      const before = await inspect('first');
+      const after = await inspect('second');
+      expect(after.fingerprint).not.toBe(before.fingerprint);
+      for (const tool of [before, after]) {
+        const { body } = await request(app)
+          .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+          .expect(200);
+        expect(body).toMatchObject({ status: 'FOUND', snapshot: { definition: tool.definition } });
+        expect(body.snapshot.unverified_schema_reasons).toBeUndefined();
+      }
+      const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+      expect(events.map(({ payload }) => payload.definition_change)).toEqual([
+        {
+          tool_id: before.id,
+          previous_fingerprint: before.fingerprint,
+          current_fingerprint: after.fingerprint,
+          changed_fields: ['inputSchema'],
+        },
+      ]);
+    },
+  );
 });
 
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {

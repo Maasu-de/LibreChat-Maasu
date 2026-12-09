@@ -904,37 +904,128 @@ describe.each([
       [{ patternProperties: { '^public$': true, '^p.*': sensitive }, ...fallback }],
       false,
     ],
+  ] as const)('projects named and whole-object constraints (%s)', (_, rules, visible) => {
+    const value = 'fixture-public-value';
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: dialect,
+      allOf: [...rules, { properties: { public: { const: value } }, const: { public: value } }],
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    const { definitions, toolParts } = reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      tools,
+    );
+    const [tool] = definitions.tools;
+    const projected = visible ? value : '[redacted]';
+    expect(tool.definition.inputSchema).toMatchObject({
+      allOf: expect.arrayContaining([
+        {
+          properties: { public: { const: projected } },
+          const: { public: projected },
+        },
+      ]),
+    });
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
+      visible ? undefined : ['redacted-constraint'],
+    );
+    expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
+  });
+
+  it.each([
+    ['^public', '^publicDetail', true],
+    ['^publicDetail', '^public', false],
+    ['^label$', '^public', false],
+    ['^p.*', '^public', false],
   ] as const)(
-    'projects named and whole-object constraints (%s)',
-    (_, rules, visible) => {
-      const value = 'fixture-public-value';
-      const inputSchema = {
-        type: 'object' as const,
-        $schema: dialect,
-        allOf: [...rules, { properties: { public: { const: value } }, const: { public: value } }],
-      };
-      const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
-      const { definitions, toolParts } = reconcileMCPDefinitions(
+    'applies a catch-all outside %s to the uncovered portion of %s',
+    (cover, subject, covered) => {
+      const { tools } = observeMCPDefinitions(
+        [
+          {
+            ...lookup,
+            inputSchema: {
+              type: 'object',
+              $schema: dialect,
+              allOf: [
+                { patternProperties: { [cover]: true }, ...fallback },
+                { patternProperties: { [subject]: { const: 'fixture-value' } } },
+              ],
+            },
+          },
+        ],
+        remote,
+      );
+      const { definitions } = reconcileMCPDefinitions(
         'connection',
         connectionDefinition(remote),
         tools,
       );
-      const [tool] = definitions.tools;
-      const projected = visible ? value : '[redacted]';
+      expect(definitions.tools[0].definition.inputSchema).toMatchObject({
+        allOf: expect.arrayContaining([
+          { patternProperties: { [subject]: { const: covered ? 'fixture-value' : '[redacted]' } } },
+        ]),
+      });
+    },
+  );
+
+  it.each([
+    ['^alpha$', '^beta$', false],
+    ['^alpha$', '^alpha$', true],
+    ['^alpha', '^beta', false],
+    ['^alpha', '^alphabet', true],
+    ['^alpha$', '^alphabet', false],
+    ['^alpha', '^alphabet$', true],
+    ['^alpha', '^alpha$', true],
+    ['^alpha$', 'b.*', true],
+  ] as const)('compares both orders of %s and %s', (first, second, mayOverlap) => {
+    for (const [publicPattern, privatePattern] of [
+      [first, second],
+      [second, first],
+    ]) {
+      const observe = (value: string) =>
+        observeMCPDefinitions(
+          [
+            {
+              ...lookup,
+              inputSchema: {
+                type: 'object',
+                $schema: dialect,
+                allOf: [
+                  { patternProperties: { [publicPattern]: { const: value } } },
+                  { patternProperties: { [privatePattern]: sensitive } },
+                ],
+              },
+            },
+          ],
+          remote,
+        ).tools;
+      const connection = connectionDefinition(remote);
+      const before = reconcileMCPDefinitions('connection', connection, observe('first'));
+      const after = reconcileMCPDefinitions(
+        'connection',
+        connection,
+        observe('second'),
+        before.definitions,
+      );
+      const [tool] = after.definitions.tools;
       expect(tool.definition.inputSchema).toMatchObject({
         allOf: expect.arrayContaining([
           {
-            properties: { public: { const: projected } },
-            const: { public: projected },
+            patternProperties: { [publicPattern]: { const: mayOverlap ? '[redacted]' : 'second' } },
           },
         ]),
       });
       expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
-        visible ? undefined : ['redacted-constraint'],
+        mayOverlap ? ['redacted-constraint'] : undefined,
       );
-      expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
-    },
-  );
+      expect(tool.fingerprint === before.definitions.tools[0].fingerprint).toBe(mayOverlap);
+      expect(after.changes.map((change) => change.changed_fields)).toEqual(
+        mayOverlap ? [] : [['inputSchema']],
+      );
+    }
+  });
 });
 
 it('marks a schema unverified when redaction conceals a validation constraint', () => {
