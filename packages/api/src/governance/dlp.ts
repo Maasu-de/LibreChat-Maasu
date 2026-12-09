@@ -986,6 +986,7 @@ function claimComparisonApproval(req: ServerRequest): Promise<boolean> {
 }
 
 const comparisonReview = new WeakMap<ServerRequest, Promise<StoredReview | undefined>>();
+const scopedComparisonOwner = new WeakMap<ServerRequest, symbol>();
 
 function readComparisonReview(req: ServerRequest, reviewId: string) {
   let review = comparisonReview.get(req);
@@ -1153,8 +1154,8 @@ async function isGovernanceBlocked(response: Response): Promise<boolean> {
  * The governed fetch for one model of a two-model comparison. The gateway reviews each model's
  * call on its own. A review that ends the turn waits for the other model's call, so the review
  * shown is chosen from both: when the findings do not allow a model, that is shown and nothing is
- * sent. A review the user can approve ends the turn as for a single model; once approved, each
- * model's own review is approved with it. A block or failure, also one partway through the stream,
+ * sent. A v2 continuation gives the first matching branch sole ownership of the stored approval;
+ * peers return notices as soon as an owner is known. A block or failure partway through the stream
  * becomes that model's response text instead of an error, because an error would also end the
  * other model's response. So does a review once the other model already answered or is still
  * pending, as the turn then can no longer end with it. A turn that only got such notices is kept.
@@ -1162,7 +1163,10 @@ async function isGovernanceBlocked(response: Response): Promise<boolean> {
 function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): GovernanceFetch {
   req.governanceDlpSent ??= false;
   req.governanceComparisonAnswered ??= false;
+  const branch = Symbol();
   let firstCall = true;
+  let sendingApproval = false;
+  let scopedArrival: Promise<void> | undefined;
   return async (input, init) => {
     const counted = firstCall;
     firstCall = false;
@@ -1207,32 +1211,51 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
           markDlpSent(req);
         },
       })(input, init);
-    try {
-      const reviewId = req.body?.dlpReviewId;
-      if (typeof reviewId === 'string' && reviewId !== '') {
-        const stored = await readComparisonReview(req, reviewId);
-        if (!stored) {
+    const reviewId = req.body?.dlpReviewId;
+    if (typeof reviewId === 'string' && reviewId !== '') {
+      const stored = await readComparisonReview(req, reviewId);
+      if (!stored) {
+        return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+      }
+      if (stored.policySchema === 'governance.policy/v2') {
+        if (stored.userId !== req.user?.id || stored.text !== req.body?.text) {
           return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
         }
-        if (stored.policySchema === 'governance.policy/v2') {
-          if (stored.userId !== req.user?.id || stored.text !== req.body?.text) {
-            return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+        init?.signal?.throwIfAborted();
+        const body = await getRequestBody(input, init);
+        const request = body ? parseChatCompletionRequest(body, false) : undefined;
+        init?.signal?.throwIfAborted();
+        if (request?.model === stored.model && !scopedComparisonOwner.has(req)) {
+          scopedComparisonOwner.set(req, branch);
+        }
+        scopedArrival ??= settleComparison(req);
+        if (scopedComparisonOwner.get(req) !== branch) {
+          if (!scopedComparisonOwner.has(req)) {
+            await waitForComparison(scopedArrival, init?.signal);
           }
-          const body = await getRequestBody(input, init);
-          const request = body ? parseChatCompletionRequest(body, false) : undefined;
-          if (request?.model !== stored.model) {
-            await waitForComparison(settle(), init?.signal);
-            return req.governanceComparisonAnswered || req.governanceDlpApprovalKept
-              ? comparisonNotice(COMPARISON_REVIEW_MESSAGE)
-              : rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
-          }
+          init?.signal?.throwIfAborted();
+          return scopedComparisonOwner.has(req)
+            ? comparisonNotice(COMPARISON_REVIEW_MESSAGE)
+            : rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+        }
+        if (sendingApproval || req.governanceComparisonAnswered) {
+          return comparisonNotice(COMPARISON_REVIEW_MESSAGE);
+        }
+        if (request?.model !== stored.model) {
+          return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+        }
+        sendingApproval = true;
+        try {
           const approved = await send(reviewId, (kept) => {
             req.governanceDlpApprovalKept = kept;
           });
-          settle();
           return approved.ok ? isolateStreamFailure(approved, init?.signal) : approved;
+        } finally {
+          sendingApproval = false;
         }
       }
+    }
+    try {
       await loadComparisonMasks(req);
       const response = await send();
       if (response.ok) {
@@ -1267,7 +1290,7 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
       );
     } catch (error) {
       settle();
-      if (init?.signal?.aborted || req.governanceDlpApprovalKept) {
+      if (init?.signal?.aborted) {
         throw error;
       }
       return notice(COMPARISON_FAILURE_MESSAGE);
