@@ -42,7 +42,7 @@ const {
 const { getModelsConfig } = require('~/server/controllers/ModelController');
 const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
 const AgentClient = require('~/server/controllers/agents/client');
-const { processAddedConvo } = require('./addedConvo');
+const { loadReviewedAddedAgent, processAddedConvo } = require('./addedConvo');
 const { logViolation } = require('~/cache');
 const db = require('~/models');
 
@@ -280,13 +280,35 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     throw new Error('No agent promise provided');
   }
 
-  const primaryAgent = await endpointOption.agent;
+  let primaryAgent = await endpointOption.agent;
   delete endpointOption.agent;
   if (!primaryAgent) {
     throw new Error('Agent not found');
   }
 
   const modelsConfig = await getModelsConfig(req);
+  const addedConvo = endpointOption.addedConvo;
+  const reviewedAgent = await loadReviewedAddedAgent({
+    req,
+    conversation: addedConvo,
+    primaryAgent,
+    modelsConfig,
+  });
+  if (reviewedAgent) {
+    primaryAgent = reviewedAgent;
+    // Keep req.body.addedConvo to use the comparison approval path.
+    endpointOption = {
+      ...endpointOption,
+      addedConvo: undefined,
+      spec: addedConvo.spec,
+      iconURL: addedConvo.iconURL,
+      model_parameters: {
+        ...reviewedAgent.model_parameters,
+        model: reviewedAgent.model,
+        modelLabel: addedConvo.modelLabel,
+      },
+    };
+  }
   const validationResult = await validateAgentModel({
     req,
     res,
@@ -965,6 +987,9 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
   });
 
   if (streamId) {
+    if (reviewedAgent) {
+      await GenerationJobManager.updateMetadata(streamId, { model: reviewedAgent.model });
+    }
     GenerationJobManager.setCollectedUsage(streamId, collectedUsage);
   }
 

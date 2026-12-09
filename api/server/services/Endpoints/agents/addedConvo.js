@@ -6,6 +6,7 @@ const {
   resolveAgentScopedSkillIds,
   resolveModelSpecSkillIds,
   loadAddedAgent: loadAddedAgentFn,
+  loadReviewedAddedAgent: loadReviewedAddedAgentFn,
 } = require('@librechat/api');
 const { isEphemeralAgentId } = require('librechat-data-provider');
 const { filterFilesByAgentAccess } = require('~/server/services/Files/permissions');
@@ -15,6 +16,8 @@ const db = require('~/models');
 
 const loadAddedAgent = (params) =>
   loadAddedAgentFn(params, { getAgent: db.getAgent, getMCPServerTools });
+const loadReviewedAddedAgent = (params) =>
+  loadReviewedAddedAgentFn(params, { getAgent: db.getAgent, getMCPServerTools });
 
 /**
  * Process addedConvo for parallel agent execution.
@@ -220,6 +223,7 @@ const processAddedConvo = async ({
 };
 
 module.exports = {
+  loadReviewedAddedAgent,
   processAddedConvo,
   ADDED_AGENT_ID,
 };

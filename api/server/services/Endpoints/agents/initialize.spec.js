@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { randomUUID } = require('crypto');
 const {
   ResourceType,
   PermissionBits,
@@ -7,6 +8,8 @@ const {
   MAX_SUBAGENT_DEPTH,
   MAX_SUBAGENT_GRAPH_NODES,
   Constants,
+  GOVERNANCE_ENDPOINT,
+  encodeEphemeralAgentId,
 } = require('librechat-data-provider');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 
@@ -25,7 +28,7 @@ jest.mock('@librechat/api', () => ({
   ...jest.requireActual('@librechat/api'),
   initializeAgent: (...args) => mockInitializeAgent(...args),
   validateAgentModel: (...args) => mockValidateAgentModel(...args),
-  GenerationJobManager: { setCollectedUsage: jest.fn() },
+  GenerationJobManager: { setCollectedUsage: jest.fn(), updateMetadata: jest.fn() },
   getCustomEndpointConfig: jest.fn(),
   createSequentialChainEdges: jest.fn(),
 }));
@@ -61,6 +64,7 @@ jest.mock('~/server/controllers/agents/client', () => {
 });
 
 jest.mock('./addedConvo', () => ({
+  ...jest.requireActual('./addedConvo'),
   processAddedConvo: jest.fn().mockResolvedValue({ userMCPAuthMap: undefined }),
 }));
 
@@ -69,7 +73,10 @@ jest.mock('~/cache', () => ({
 }));
 
 const { initializeClient } = require('./initialize');
+const { getModelsConfig } = require('~/server/controllers/ModelController');
+const { processAddedConvo } = require('./addedConvo');
 const { getSkillToolDeps } = require('./skillDeps');
+const { GenerationJobManager } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
 const { User, AclEntry } = require('~/db/models');
 const { createAgent, createSkill } = require('~/models');
@@ -138,6 +145,126 @@ describe('initializeClient — processAgent ACL gate', () => {
     tool_resources: {},
     resendFiles: true,
     maxContextTokens: 4096,
+  });
+
+  it('continues the reviewed second model when the unreviewed primary leaves discovery', async () => {
+    const { createGovernanceDlpFetch, createRequestDlpFetch, validateAgentModel } =
+      jest.requireActual('@librechat/api');
+    const env = process.env;
+    process.env = {
+      ...env,
+      GOVERNANCE_API_BASE_URL: 'http://governance.test/v1',
+      GOVERNANCE_PILOT_ENABLED: 'true',
+      GOVERNANCE_DLP_ENABLED: 'true',
+    };
+    try {
+      const text = 'Please review this message';
+      const model = 'reviewed-model';
+      const addedConvo = { endpoint: GOVERNANCE_ENDPOINT, model };
+      const req = makeReq();
+      req._resumableStreamId = 'comparison-stream';
+      req.config.endpoints[GOVERNANCE_ENDPOINT] = {};
+      Object.assign(req.body, { text, addedConvo });
+      const endpointOption = () => ({
+        endpoint: GOVERNANCE_ENDPOINT,
+        agent: Promise.resolve({
+          id: Constants.EPHEMERAL_AGENT_ID,
+          model: 'removed-model',
+          provider: GOVERNANCE_ENDPOINT,
+          tools: [],
+        }),
+        addedConvo,
+        model_parameters: { model: 'removed-model' },
+      });
+      const params = { req, res: {}, signal: new AbortController().signal };
+      const messages = [{ role: 'user', content: text }];
+      const body = { model, messages, stream: true };
+      const send = (fetch, requestedModel = model) =>
+        fetch('http://governance.test/v1/chat/completions', {
+          method: 'POST',
+          body: JSON.stringify({ ...body, model: requestedModel }),
+        });
+      const sse = (data) =>
+        new Response(`data: ${JSON.stringify(data)}\n\ndata: [DONE]\n\n`, {
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      const reviewId = randomUUID();
+      const onReview = jest.fn();
+      await send(
+        createGovernanceDlpFetch({
+          userId: req.user.id,
+          text,
+          showReviewedModel: true,
+          onReview,
+          fetch: async () =>
+            sse({
+              choices: [],
+              dlp: {
+                review_id: reviewId,
+                action: 'WARN',
+                policy_schema: 'governance.policy/v2',
+                findings: [
+                  {
+                    action: 'WARN',
+                    category: 'EMAIL_ADDRESS',
+                    start: 0,
+                    end: 6,
+                    location: '/messages/0/content',
+                  },
+                ],
+                dlp_token: 'original-token',
+                messages,
+                expires_at: Math.floor(Date.now() / 1000) + 600,
+              },
+            }),
+        }),
+      );
+      expect(onReview).toHaveBeenCalledWith(
+        expect.objectContaining({ reviewId, reviewedModel: model }),
+      );
+      getModelsConfig.mockResolvedValue({ [GOVERNANCE_ENDPOINT]: [model] });
+      mockValidateAgentModel.mockImplementation(validateAgentModel);
+      mockInitializeAgent.mockImplementation(async ({ agent }) => ({
+        ...makePrimaryConfig([]),
+        ...agent,
+        endpoint: GOVERNANCE_ENDPOINT,
+      }));
+
+      await expect(
+        initializeClient({ ...params, endpointOption: endpointOption() }),
+      ).rejects.toThrow('illegal_model_request');
+      req.body.dlpReviewId = reviewId;
+      await initializeClient({ ...params, endpointOption: endpointOption() });
+
+      expect(mockInitializeAgent).toHaveBeenCalledTimes(1);
+      expect(agentClientArgs.agent).toMatchObject({
+        id: encodeEphemeralAgentId({ endpoint: GOVERNANCE_ENDPOINT, model, sender: '', index: 1 }),
+        model,
+      });
+      expect(GenerationJobManager.updateMetadata).toHaveBeenCalledWith('comparison-stream', {
+        model,
+      });
+      expect(processAddedConvo).toHaveBeenCalledWith(
+        expect.objectContaining({
+          endpointOption: expect.objectContaining({ addedConvo: undefined }),
+        }),
+      );
+      const upstream = jest.fn(async () => sse({ choices: [{ delta: { content: 'Hi' } }] }));
+      expect(
+        (await send(createRequestDlpFetch(req, upstream), agentClientArgs.agent.model)).ok,
+      ).toBe(true);
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(upstream.mock.calls[0][1].body)).toMatchObject({
+        model,
+        messages,
+        dlp_token: 'original-token',
+      });
+    } finally {
+      process.env = env;
+      getModelsConfig.mockResolvedValue({});
+      mockValidateAgentModel.mockReset();
+      mockInitializeAgent.mockReset();
+    }
   });
 
   it('should skip handoff agent and filter its edge when user lacks VIEW access', async () => {
