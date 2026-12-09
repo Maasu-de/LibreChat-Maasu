@@ -741,9 +741,12 @@ describe('two-model comparison', () => {
   const text = 'Please email max@example.com today';
   let reviewCount = 0;
 
-  const comparisonRequest = (body: Record<string, string> = {}): ServerRequest =>
+  const comparisonRequest = (
+    body: Record<string, string> = {},
+    addedModel = 'second-model',
+  ): ServerRequest =>
     ({
-      body: { text, addedConvo: { model: 'second-model' }, ...body },
+      body: { text, addedConvo: { model: addedModel }, ...body },
       user: { id: 'user-123' } as ServerRequest['user'],
     }) as ServerRequest;
 
@@ -963,53 +966,67 @@ describe('two-model comparison', () => {
     });
   });
 
-  it('continues only the displayed model with its original token and exact messages', async () => {
-    const req = comparisonRequest();
-    await Promise.all([
-      send(
-        createRequestDlpFetch(req, async () => review('WARN', 'first-token')),
-        undefined,
-        'first-model',
-      ),
-      send(
-        createRequestDlpFetch(req, async () => review('WARN', 'second-token', 'PHONE_NUMBER')),
-        undefined,
-        'second-model',
-      ),
-    ]);
+  it.each(['second-model', 'first-model'])(
+    'continues only the reviewed slot with its original token and exact messages (peer: %s)',
+    async (addedModel) => {
+      const req = comparisonRequest({}, addedModel);
+      await Promise.all([
+        send(
+          createRequestDlpFetch(req, async () => review('WARN', 'first-token')),
+          undefined,
+          'first-model',
+        ),
+        send(
+          createRequestDlpFetch(
+            req,
+            async () => review('WARN', 'second-token', 'PHONE_NUMBER'),
+            true,
+            'added',
+          ),
+          undefined,
+          addedModel,
+        ),
+      ]);
 
-    const displayed = req.governanceDlpReview;
-    expect(displayed?.decision).toBe('WARN');
-    const model = displayed?.reviewedModel ?? '';
-    const otherModel = model === 'first-model' ? 'second-model' : 'first-model';
-    const token = model === 'first-model' ? 'first-token' : 'second-token';
-    expect(displayed?.findings[0]?.category).toBe(
-      model === 'first-model' ? 'EMAIL_ADDRESS' : 'PHONE_NUMBER',
-    );
-    const continuation = comparisonRequest({ dlpReviewId: displayed?.reviewId ?? '' });
-    const upstreamFetch = jest.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
-        JSON.parse(String(init?.body)).dlp_token === token ? completion() : review('BLOCK'),
-    );
+      const displayed = req.governanceDlpReview;
+      expect(displayed?.decision).toBe('WARN');
+      const model = displayed?.reviewedModel ?? '';
+      const addedReviewed = displayed?.findings[0]?.category === 'PHONE_NUMBER';
+      expect(model).toBe(addedReviewed ? addedModel : 'first-model');
+      const token = addedReviewed ? 'second-token' : 'first-token';
+      const continuation = comparisonRequest(
+        { dlpReviewId: displayed?.reviewId ?? '' },
+        addedModel,
+      );
+      const upstreamFetch = jest.fn(
+        async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
+          JSON.parse(String(init?.body)).dlp_token === token ? completion() : review('BLOCK'),
+      );
 
-    const [continued, other] = await Promise.all([
-      send(createRequestDlpFetch(continuation, upstreamFetch), undefined, model),
-      send(createRequestDlpFetch(continuation, upstreamFetch), undefined, otherModel),
-    ]);
+      const [primary, added] = await Promise.all([
+        send(createRequestDlpFetch(continuation, upstreamFetch), undefined, 'first-model'),
+        send(
+          createRequestDlpFetch(continuation, upstreamFetch, true, 'added'),
+          undefined,
+          addedModel,
+        ),
+      ]);
 
-    expect(await responseText(continued)).toBe('Hi');
-    expect(await responseText(other)).toContain('the confirmation applies to the other model');
-    expect(upstreamFetch).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(String(upstreamFetch.mock.calls[0]?.[1]?.body))).toMatchObject({
-      model,
-      messages: [{ role: 'user', content: text }],
-      dlp_token: token,
-    });
-    expect(await getReviewStore().get(displayed?.reviewId ?? '')).toBeUndefined();
-    expect(isDlpUnsent(continuation)).toBe(false);
-  });
+      const [continued, other] = addedReviewed ? [added, primary] : [primary, added];
+      expect(await responseText(continued)).toBe('Hi');
+      expect(await responseText(other)).toContain('the confirmation applies to the other model');
+      expect(upstreamFetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(upstreamFetch.mock.calls[0]?.[1]?.body))).toMatchObject({
+        model,
+        messages: [{ role: 'user', content: text }],
+        dlp_token: token,
+      });
+      expect(await getReviewStore().get(displayed?.reviewId ?? '')).toBeUndefined();
+      expect(isDlpUnsent(continuation)).toBe(false);
+    },
+  );
 
-  it('keeps the approved masks before the reviewed model starts streaming', async () => {
+  it('resumes one slot of a same-model legacy review and keeps the masks before streaming', async () => {
     const masks = [{ start: 13, end: 20, category: 'EMAIL_ADDRESS' }];
     await getReviewStore().set(
       'approved-review',
@@ -1024,7 +1041,7 @@ describe('two-model comparison', () => {
       },
       60_000,
     );
-    const req = comparisonRequest({ dlpReviewId: 'approved-review' });
+    const req = comparisonRequest({ dlpReviewId: 'approved-review' }, 'first-model');
     let maskedWhenSent: unknown;
     const upstreamFetch = jest.fn(async (): Promise<Response> => {
       maskedWhenSent ??= req.governanceDlpMasked;
@@ -1033,12 +1050,14 @@ describe('two-model comparison', () => {
 
     const responses = await Promise.all([
       send(createRequestDlpFetch(req, upstreamFetch), undefined, 'first-model'),
-      send(createRequestDlpFetch(req, upstreamFetch), undefined, 'second-model'),
+      send(createRequestDlpFetch(req, upstreamFetch, true, 'added'), undefined, 'first-model'),
     ]);
 
-    expect(await responseText(responses[0])).toBe('Hi');
-    expect(await responseText(responses[1])).toContain(
-      'the confirmation applies to the other model',
+    expect(await Promise.all(responses.map(responseText))).toEqual(
+      expect.arrayContaining([
+        'Hi',
+        expect.stringContaining('the confirmation applies to the other model'),
+      ]),
     );
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
     expect(isDlpUnsent(req)).toBe(false);

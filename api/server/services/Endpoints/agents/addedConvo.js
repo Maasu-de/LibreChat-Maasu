@@ -166,6 +166,7 @@ const processAddedConvo = async ({
         conversationId,
         parentMessageId,
         agent: addedAgent,
+        comparisonSlot: 'added',
         endpointOption,
         allowedProviders,
         accessibleSkillIds: scopedSkillIds,

@@ -9,7 +9,13 @@ import type {
   GovernanceDlpReview,
   GovernanceModelRestriction,
 } from 'librechat-data-provider';
-import type { GatewayReview, ReviewStore, StoredReview, DlpFileContext } from './review';
+import type {
+  ComparisonSlot,
+  DlpFileContext,
+  GatewayReview,
+  ReviewStore,
+  StoredReview,
+} from './review';
 import type { FileContext } from '~/files/context';
 import type { ServerRequest } from '~/types/http';
 import type { GovernanceAgentRequest } from './agents';
@@ -108,6 +114,7 @@ export interface GovernanceFetchParams {
    */
   onReview?: (review: GovernanceDlpReview, restriction?: GovernanceModelRestriction) => void;
   showReviewedModel?: boolean;
+  comparisonSlot?: ComparisonSlot;
   /** Called when the gateway starts a completion, which means the request passed DLP. */
   onSent?: () => void;
   /** Told after each send of the approved review whether a failure put it back for another try. */
@@ -442,6 +449,7 @@ interface ApprovalParams {
   fileContexts: () => DlpFileContext[];
   onReview: NonNullable<GovernanceFetchParams['onReview']>;
   showReviewedModel?: boolean;
+  comparisonSlot?: ComparisonSlot;
   onApprovalKept?: (kept: boolean) => void;
   onApproved?: (review: StoredReview) => void;
   fetch: GovernanceFetch;
@@ -546,6 +554,7 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
       text: approvedText,
       messages,
       dlpToken,
+      comparisonSlot: params.comparisonSlot,
       expiresAt: review.expires_at,
       masks: masking.masks,
       maskedFileIds: fileFindings.flatMap(({ fileId, action }) =>
@@ -594,6 +603,7 @@ async function sendApproved(params: ApprovalParams, reviewId: string): Promise<R
     stored.userId !== userId ||
     stored.model !== request.model ||
     stored.text !== text ||
+    (stored.comparisonSlot !== undefined && stored.comparisonSlot !== params.comparisonSlot) ||
     !isReviewUnexpired(stored) ||
     (stored.instructionMessages !== undefined &&
       JSON.stringify(stored.instructionMessages) !==
@@ -666,6 +676,7 @@ export function createGovernanceDlpFetch({
   fileContexts = () => [],
   onReview,
   showReviewedModel,
+  comparisonSlot,
   onSent,
   onApprovalKept,
   onApproved,
@@ -722,6 +733,7 @@ export function createGovernanceDlpFetch({
           fileContexts,
           onReview,
           showReviewedModel,
+          comparisonSlot,
           onApprovalKept,
           onApproved,
           fetch,
@@ -975,6 +987,7 @@ export async function hasBoundDlpReview(
   endpoint: string,
   model: string,
   agentId: string,
+  comparisonSlot?: ComparisonSlot,
 ): Promise<boolean> {
   const reviewId = req.body?.dlpReviewId;
   if (
@@ -989,22 +1002,19 @@ export async function hasBoundDlpReview(
   const review = await loadBoundReview(req, reviewId);
   const boundAgentId =
     req.body.addedConvo != null || isEphemeralAgentId(agentId) ? undefined : agentId;
-  return review?.model === model && review.agentRequest?.agentId === boundAgentId;
+  return (
+    review?.model === model &&
+    review.agentRequest?.agentId === boundAgentId &&
+    (comparisonSlot === undefined ||
+      review.comparisonSlot === undefined ||
+      review.comparisonSlot === comparisonSlot)
+  );
 }
 
-const comparisonReviews = new WeakMap<ServerRequest, Promise<StoredReview | undefined>>();
-
-function loadComparisonReview(
-  req: ServerRequest,
-  reviewId: string,
-): Promise<StoredReview | undefined> {
-  let review = comparisonReviews.get(req);
-  if (!review) {
-    review = loadBoundReview(req, reviewId);
-    comparisonReviews.set(req, review);
-  }
-  return review;
-}
+const comparisonReviews = new WeakMap<
+  ServerRequest,
+  { review: Promise<StoredReview | undefined>; legacySlot?: ComparisonSlot }
+>();
 
 /** Keeps where the approved review masks the message, which is stored with the sent message. */
 function setDlpMasked(req: ServerRequest, { masks, maskedFileIds }: StoredReview): void {
@@ -1099,7 +1109,11 @@ async function isGovernanceBlocked(response: Response): Promise<boolean> {
  * other model's response. So does a review once the other model already answered or is still
  * pending, as the turn then can no longer end with it. A turn that only got such notices is kept.
  */
-function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): GovernanceFetch {
+function createComparisonDlpFetch(
+  req: ServerRequest,
+  comparisonSlot: ComparisonSlot,
+  fetch?: GovernanceFetch,
+): GovernanceFetch {
   req.governanceDlpSent ??= false;
   req.governanceComparisonAnswered ??= false;
   let firstCall = true;
@@ -1133,6 +1147,7 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
         reviewId,
         fileContexts: () => req.governanceDlpFileContexts ?? [],
         showReviewedModel: true,
+        comparisonSlot,
         onReview: (result, restricted) => {
           review = result;
           restriction = restricted;
@@ -1148,7 +1163,12 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
       })(input, init);
     const reviewId = req.body?.dlpReviewId;
     if (typeof reviewId === 'string' && reviewId !== '') {
-      const approved = await loadComparisonReview(req, reviewId);
+      let continuation = comparisonReviews.get(req);
+      if (!continuation) {
+        continuation = { review: loadBoundReview(req, reviewId) };
+        comparisonReviews.set(req, continuation);
+      }
+      const approved = await continuation.review;
       if (!approved) {
         return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
       }
@@ -1158,6 +1178,11 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
         return rejectCompletion('dlp_unsupported_request');
       }
       if (request.model !== approved.model) {
+        return comparisonNotice(COMPARISON_OTHER_MODEL_MESSAGE);
+      }
+      // Reviews created before slot binding can still resume one matching receiver.
+      const approvedSlot = approved.comparisonSlot ?? (continuation.legacySlot ??= comparisonSlot);
+      if (comparisonSlot !== approvedSlot) {
         return comparisonNotice(COMPARISON_OTHER_MODEL_MESSAGE);
       }
       const response = await send(reviewId);
@@ -1205,6 +1230,7 @@ export function createRequestDlpFetch(
   req: ServerRequest,
   fetch?: GovernanceFetch,
   approval: boolean = true,
+  comparisonSlot: ComparisonSlot = 'primary',
 ): GovernanceFetch {
   const agentRequest = (init?: RequestInit): GovernanceAgentRequest | undefined => {
     const context = req.governanceAgentRequest;
@@ -1228,7 +1254,7 @@ export function createRequestDlpFetch(
     );
   }
   if (req.body?.addedConvo != null) {
-    const comparisonFetch = createComparisonDlpFetch(req, fetch);
+    const comparisonFetch = createComparisonDlpFetch(req, comparisonSlot, fetch);
     sideCallFetches.set(comparisonFetch, createRequestDlpFetch(req, fetch, false));
     return comparisonFetch;
   }

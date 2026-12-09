@@ -400,6 +400,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
       conversationId,
       parentMessageId,
       agent: primaryAgent,
+      comparisonSlot: reviewedAgent ? 'added' : 'primary',
       endpointOption,
       allowedProviders,
       isInitialAgent: true,

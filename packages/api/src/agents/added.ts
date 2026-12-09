@@ -85,7 +85,13 @@ export async function loadReviewedAddedAgent(
     !conversation.model ||
     conversation.model === primaryAgent.model ||
     !isEphemeralAgentId(conversation.agent_id) ||
-    !(await hasBoundDlpReview(req, conversation.endpoint, conversation.model, primaryAgent.id))
+    !(await hasBoundDlpReview(
+      req,
+      conversation.endpoint,
+      conversation.model,
+      primaryAgent.id,
+      'added',
+    ))
   ) {
     return null;
   }

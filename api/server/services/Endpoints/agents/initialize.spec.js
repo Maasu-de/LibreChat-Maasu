@@ -195,6 +195,7 @@ describe('initializeClient — processAgent ACL gate', () => {
           userId: req.user.id,
           text,
           showReviewedModel: true,
+          comparisonSlot: 'added',
           onReview,
           fetch: async () =>
             sse({
@@ -237,6 +238,8 @@ describe('initializeClient — processAgent ACL gate', () => {
       await initializeClient({ ...params, endpointOption: endpointOption() });
 
       expect(mockInitializeAgent).toHaveBeenCalledTimes(1);
+      const [{ comparisonSlot }] = mockInitializeAgent.mock.calls[0];
+      expect(comparisonSlot).toBe('added');
       expect(agentClientArgs.agent).toMatchObject({
         id: encodeEphemeralAgentId({ endpoint: GOVERNANCE_ENDPOINT, model, sender: '', index: 1 }),
         model,
@@ -251,7 +254,12 @@ describe('initializeClient — processAgent ACL gate', () => {
       );
       const upstream = jest.fn(async () => sse({ choices: [{ delta: { content: 'Hi' } }] }));
       expect(
-        (await send(createRequestDlpFetch(req, upstream), agentClientArgs.agent.model)).ok,
+        (
+          await send(
+            createRequestDlpFetch(req, upstream, true, comparisonSlot),
+            agentClientArgs.agent.model,
+          )
+        ).ok,
       ).toBe(true);
       expect(upstream).toHaveBeenCalledTimes(1);
       expect(JSON.parse(upstream.mock.calls[0][1].body)).toMatchObject({

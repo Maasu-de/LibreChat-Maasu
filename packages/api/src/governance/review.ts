@@ -38,6 +38,8 @@ export interface GatewayReview {
   allowed_tiers?: GovernanceTier[];
 }
 
+export type ComparisonSlot = 'primary' | 'added';
+
 /** A review the user can still approve: the exact stage 2 request, bound to its user and text. */
 export interface StoredReview {
   userId: string;
@@ -45,6 +47,7 @@ export interface StoredReview {
   text: string;
   messages: GovernanceChatMessage[];
   dlpToken: string;
+  comparisonSlot?: ComparisonSlot;
   /** Unix seconds at which the gateway's approval token expires. */
   expiresAt?: number;
   /** Where the approved text has replacements, which the sent message highlights. */
