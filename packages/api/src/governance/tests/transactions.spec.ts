@@ -2100,6 +2100,9 @@ it.each(
         'nested general credential',
         'nested tuple credential',
         'nested array credential',
+        'whole-object const',
+        'whole-object enum',
+        'whole-object const with an unresolved child',
         'non-overlapping tail',
       ] as const
     ).map((kind) => ({ ...dialect, kind })),
@@ -2113,6 +2116,8 @@ it.each(
   const nested = (value: { format: string } | { const: string }, mode?: string) => ({
     properties: { auth: { properties: { value, ...(mode ? { mode: { const: mode } } : {}) } } },
   });
+  const objectLiteral = { auth: { value: secret }, mode: publicSibling };
+  const publicObject = { auth: { value: publicValue } };
   const branches = {
     'general credential': [
       { [tuple]: [true], [tail]: credential },
@@ -2138,6 +2143,18 @@ it.each(
         ],
       },
     ],
+    'whole-object const': [
+      { [tuple]: [true], [tail]: nested(credential) },
+      { [tuple]: [{ const: publicObject }, { const: objectLiteral }] },
+    ],
+    'whole-object enum': [
+      { [tuple]: [nested(credential), { const: publicObject }] },
+      { items: { enum: [objectLiteral] } },
+    ],
+    'whole-object const with an unresolved child': [
+      { [tuple]: [true], [tail]: { properties: { auth: { $ref: '#/$defs/missing' } } } },
+      { [tuple]: [{ const: publicObject }, { const: objectLiteral }] },
+    ],
     'non-overlapping tail': [
       { [tuple]: [credential] },
       { [tuple]: [true], [tail]: { const: publicValue } },
@@ -2159,7 +2176,9 @@ it.each(
   const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
   const safeSchema = JSON.stringify(tool.definition.inputSchema);
   expect(safeSchema).toContain(publicValue);
-  if (kind.startsWith('nested')) expect(safeSchema).toContain(publicSibling);
+  if (kind.startsWith('nested') || kind.startsWith('whole-object')) {
+    expect(safeSchema).toContain(publicSibling);
+  }
   expect(safeSchema).not.toContain(secret);
   expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
     kind === 'non-overlapping tail' ? undefined : ['redacted-constraint'],

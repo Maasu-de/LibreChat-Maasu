@@ -315,6 +315,8 @@ interface ScopedSchema {
 
 interface SchemaReferences {
   isCredential: (schema: SchemaObject) => boolean;
+  isLiteralCredential: (schema: SchemaObject) => boolean;
+  literalContexts: (schema: SchemaObject) => ScopedSchema[];
   hidesSamples: (schema: SchemaObject) => boolean;
   unsupportedDialect: boolean;
   isUnsupported: (value: unknown) => boolean;
@@ -663,7 +665,12 @@ function schemaReferences(value: unknown): SchemaReferences {
   }
   const views = new Map<
     SchemaObject,
-    { sensitive: boolean; properties: Map<string, ScopedSchema[]>; items: ItemRule[] }
+    {
+      variants: ScopedSchema[] | undefined;
+      sensitive: boolean;
+      properties: Map<string, ScopedSchema[]>;
+      items: ItemRule[];
+    }
   >();
   const view = (node: ScopedSchema) => {
     const cached = views.get(node.schema);
@@ -676,6 +683,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       }
     }
     const result = {
+      variants,
       sensitive: !variants || variants.some(({ schema }) => credentials.has(schema)),
       properties,
       items: variants?.flatMap(arrayRules) ?? [],
@@ -683,11 +691,16 @@ function schemaReferences(value: unknown): SchemaReferences {
     views.set(node.schema, result);
     return result;
   };
+  const literalPeers = new Map<SchemaObject, ScopedSchema[]>();
   // Follow the same child path on both sides of each actual overlap. These masks
   // never become sources for another pair because a shared rule covers other values too.
   for (const [left, right] of pairs) {
     const leftView = view(left);
     const rightView = view(right);
+    // A literal can live on the item schema or on a resolved branch. Inspect it
+    // using its direct counterpart even when it declares no matching child schema.
+    for (const { schema } of leftView.variants ?? [left]) add(literalPeers, schema, right);
+    for (const { schema } of rightView.variants ?? [right]) add(literalPeers, schema, left);
     if (leftView.sensitive) overlapSources.push(right);
     if (rightView.sensitive) overlapSources.push(left);
     if (leftView.sensitive || rightView.sensitive) continue;
@@ -704,6 +717,10 @@ function schemaReferences(value: unknown): SchemaReferences {
   const hiddenSamples = propagate(sampleSources);
   return {
     isCredential: (schema) => credentials.has(schema) || overlappingCredentials.has(schema),
+    // Literal traversal follows applicable child paths itself. A projection mask
+    // on a shared item rule must not classify values at unrelated positions.
+    isLiteralCredential: (schema) => credentials.has(schema),
+    literalContexts: (schema) => literalPeers.get(schema) ?? [],
     hidesSamples: (schema) => hiddenSamples.has(schema),
     unsupportedDialect: unsupportedSchemas.size > 0,
     isUnsupported,
@@ -768,7 +785,8 @@ function redactSchemaLiteral(
     !variants ||
     variants.some(
       ({ schema }) =>
-        references.isCredential(schema) || (redactWriteOnly && references.hidesSamples(schema)),
+        references.isLiteralCredential(schema) ||
+        (redactWriteOnly && references.hidesSamples(schema)),
     )
   ) {
     return REDACTED;
@@ -888,13 +906,19 @@ function schemaDefinition(
     if (canonical(raw) !== canonical(safe)) hasRedactedConstraint = true;
     return safe;
   };
+  const projectLiteral = (item: unknown, sample = false) =>
+    redactSchemaLiteral(
+      item,
+      redact,
+      [{ schema, root }, ...references.literalContexts(schema)],
+      references,
+      sample,
+    );
   const projected = redactedObject(
     Object.entries(schema).flatMap(([key, entry]): [string, unknown][] => {
-      const literal = (item: unknown) =>
-        sensitive ? REDACTED : redactSchemaLiteral(item, redact, [{ schema, root }], references);
+      const literal = (item: unknown) => (sensitive ? REDACTED : projectLiteral(item));
       if (key === 'default' || key === 'example' || key === 'examples') {
-        const sample = (item: unknown) =>
-          redactSchemaLiteral(item, redact, [{ schema, root }], references, true);
+        const sample = (item: unknown) => projectLiteral(item, true);
         return hideSamples
           ? []
           : [[key, key === 'examples' && Array.isArray(entry) ? entry.map(sample) : sample(entry)]];
