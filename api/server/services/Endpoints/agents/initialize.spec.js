@@ -1,5 +1,7 @@
+const { randomUUID } = require('crypto');
 const mongoose = require('mongoose');
 const {
+  CacheKeys,
   ResourceType,
   PermissionBits,
   PrincipalType,
@@ -69,7 +71,9 @@ jest.mock('~/cache', () => ({
 }));
 
 const { initializeClient } = require('./initialize');
+const { processAddedConvo } = require('./addedConvo');
 const { getSkillToolDeps } = require('./skillDeps');
+const { standardCache, createRequestDlpFetch } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
 const { User, AclEntry } = require('~/db/models');
 const { createAgent, createSkill } = require('~/models');
@@ -138,6 +142,75 @@ describe('initializeClient — processAgent ACL gate', () => {
     tool_resources: {},
     resendFiles: true,
     maxContextTokens: 4096,
+  });
+
+  it('assigns a scoped approval to the initialized added branch before either branch runs', async () => {
+    const req = makeReq();
+    const reviewId = randomUUID();
+    const text = 'Reviewed text';
+    const model = 'reviewed-model';
+    const messages = [{ role: 'user', content: text }];
+    req.body = {
+      ...req.body,
+      text,
+      dlpReviewId: reviewId,
+      addedConvo: { model },
+    };
+    const reviews = standardCache(CacheKeys.GOVERNANCE_DLP_REVIEWS);
+    await reviews.set(
+      reviewId,
+      {
+        policySchema: 'governance.policy/v2',
+        userId: req.user.id,
+        model,
+        text,
+        messages,
+        dlpToken: 'approved-token',
+      },
+      60_000,
+    );
+    const upstream = jest.fn(async () => new Response('Reviewed completion'));
+    const primaryFetch = createRequestDlpFetch(req, upstream);
+    const addedFetch = createRequestDlpFetch(req, upstream);
+    mockInitializeAgent.mockResolvedValue({
+      ...makePrimaryConfig([]),
+      model: 'peer-model',
+      model_parameters: { configuration: { fetch: primaryFetch } },
+    });
+    processAddedConvo.mockResolvedValueOnce({
+      addedConfig: {
+        id: 'ephemeral-added',
+        model,
+        model_parameters: { configuration: { fetch: addedFetch } },
+      },
+    });
+    const send = (fetch, receiver) =>
+      fetch('http://governance.test/v1/chat/completions', {
+        method: 'POST',
+        body: JSON.stringify({ model: receiver, messages, stream: true }),
+      });
+
+    try {
+      await initializeClient({
+        req,
+        res: {},
+        signal: new AbortController().signal,
+        endpointOption: makeEndpointOption(),
+      });
+      expect(await (await send(primaryFetch, 'peer-model')).text()).toContain(
+        'needs your review first',
+      );
+      expect(upstream).not.toHaveBeenCalled();
+      expect(await (await send(addedFetch, model)).text()).toBe('Reviewed completion');
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(upstream.mock.calls[0][1].body)).toMatchObject({
+        model,
+        messages,
+        dlp_token: 'approved-token',
+      });
+    } finally {
+      await reviews.delete(reviewId);
+    }
   });
 
   it('should skip handoff agent and filter its edge when user lacks VIEW access', async () => {

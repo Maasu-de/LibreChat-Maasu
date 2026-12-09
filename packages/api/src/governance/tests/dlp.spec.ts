@@ -34,6 +34,7 @@ import {
   getRetryableDlpReviewId,
   createGovernanceDlpFetch,
   prepareGovernanceAgentRun,
+  prepareComparisonApproval,
 } from '../dlp';
 import { getReviewStore } from '../review';
 import { validateAgentModel } from '~/agents/validation';
@@ -50,6 +51,12 @@ const environmentKeys = [
 const originalEnvironment = new Map<string, string | undefined>(
   environmentKeys.map((key): [string, string | undefined] => [key, process.env[key]]),
 );
+
+const comparisonBranch = (model: string, fetch: GovernanceFetch) => ({
+  id: 'ephemeral',
+  model,
+  model_parameters: { configuration: { fetch } },
+});
 
 beforeEach(() => {
   process.env.GOVERNANCE_API_BASE_URL = 'http://governance.test/v1';
@@ -1082,10 +1089,17 @@ describe('two-model comparison', () => {
     const upstreamFetch = jest.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
       completion(),
     );
+    const primary = createRequestDlpFetch(req, upstreamFetch);
+    const added = createRequestDlpFetch(req, upstreamFetch);
+    await prepareComparisonApproval(
+      req,
+      comparisonBranch('first-model', primary),
+      comparisonBranch('second-model', added),
+    );
 
     const [peer, reviewed] = await Promise.all([
-      send(createRequestDlpFetch(req, upstreamFetch), undefined, 'first-model'),
-      send(createRequestDlpFetch(req, upstreamFetch), undefined, 'second-model'),
+      send(primary, undefined, 'first-model'),
+      send(added, undefined, 'second-model'),
     ]);
 
     expect(await responseText(reviewed)).toBe('Hi');
@@ -1124,11 +1138,17 @@ describe('two-model comparison', () => {
         });
         const upstream = jest.fn(() => pending);
         const owner = createRequestDlpFetch(req, upstream);
+        const peerFetch = createRequestDlpFetch(req, upstream);
+        await prepareComparisonApproval(
+          req,
+          comparisonBranch(model, owner),
+          comparisonBranch(model, peerFetch),
+        );
+        const peer = send(peerFetch, undefined, model);
         const reviewed = send(owner, undefined, model);
         await jest.advanceTimersByTimeAsync(0);
         expect(upstream).toHaveBeenCalledTimes(1);
 
-        const peer = send(createRequestDlpFetch(req, upstream), undefined, model);
         const overlap = send(owner, undefined, model);
         await jest.advanceTimersByTimeAsync(31_000);
         for (const notice of await Promise.all([peer, overlap])) {
@@ -1147,49 +1167,58 @@ describe('two-model comparison', () => {
     },
   );
 
-  it('releases a different-model peer before the reviewed receiver returns headers', async () => {
-    jest.useFakeTimers();
-    const reviewId = randomUUID();
-    try {
-      await getReviewStore().set(
-        reviewId,
-        {
-          policySchema: 'governance.policy/v2',
-          userId: 'user-123',
-          model: 'second-model',
-          text,
-          messages: [{ role: 'user', content: text }],
-          expiresAt: Math.floor(Date.now() / 1000) + 60,
-          dlpToken: 'receiver-bound-token',
-        },
-        60_000,
-      );
-      const req = comparisonRequest({ dlpReviewId: reviewId });
-      let answer = (_response: Response) => {};
-      const pending = new Promise<Response>((resolve) => {
-        answer = resolve;
-      });
-      const upstream = jest.fn(() => pending);
-      const peerFetch = createRequestDlpFetch(req, upstream);
-      const peer = send(peerFetch, undefined, 'first-model');
-      const overlap = send(peerFetch, undefined, 'first-model');
-      await jest.advanceTimersByTimeAsync(0);
-      expect(upstream).not.toHaveBeenCalled();
-      const reviewed = send(createRequestDlpFetch(req, upstream), undefined, 'second-model');
-      await jest.advanceTimersByTimeAsync(31_000);
-
-      expect((await Promise.all([peer, overlap])).map((response) => response.status)).toEqual([
-        200, 200,
-      ]);
-      expect(isDlpUnsent(req)).toBe(true);
-      answer(completion());
-      expect(await responseText(await reviewed)).toBe('Hi');
-      expect(upstream).toHaveBeenCalledTimes(1);
-    } finally {
-      jest.useRealTimers();
-      await getReviewStore().delete(reviewId);
-    }
-  });
+  it.each(['primary', 'added'])(
+    'releases the peer before a delayed %s branch starts',
+    async (ownerBranch) => {
+      jest.useFakeTimers();
+      const reviewId = randomUUID();
+      try {
+        await getReviewStore().set(
+          reviewId,
+          {
+            policySchema: 'governance.policy/v2',
+            userId: 'user-123',
+            model: 'second-model',
+            text,
+            messages: [{ role: 'user', content: text }],
+            expiresAt: Math.floor(Date.now() / 1000) + 120,
+            dlpToken: 'receiver-bound-token',
+          },
+          120_000,
+        );
+        const req = comparisonRequest({ dlpReviewId: reviewId });
+        let answer = (_response: Response) => {};
+        const pending = new Promise<Response>((resolve) => {
+          answer = resolve;
+        });
+        const upstream = jest.fn(() => pending);
+        const owner = createRequestDlpFetch(req, upstream);
+        const peerFetch = createRequestDlpFetch(req, upstream);
+        const reviewedBranch = comparisonBranch('second-model', owner);
+        const otherBranch = comparisonBranch('first-model', peerFetch);
+        const [primary, added] =
+          ownerBranch === 'primary' ? [reviewedBranch, otherBranch] : [otherBranch, reviewedBranch];
+        await prepareComparisonApproval(req, primary, added);
+        const peer = send(peerFetch, undefined, 'first-model');
+        const overlap = send(peerFetch, undefined, 'first-model');
+        await jest.advanceTimersByTimeAsync(31_000);
+        expect(upstream).not.toHaveBeenCalled();
+        expect((await Promise.all([peer, overlap])).map((response) => response.status)).toEqual([
+          200, 200,
+        ]);
+        expect(isDlpUnsent(req)).toBe(true);
+        const reviewed = send(owner, undefined, 'second-model');
+        await jest.advanceTimersByTimeAsync(31_000);
+        expect(upstream).toHaveBeenCalledTimes(1);
+        answer(completion());
+        expect(await responseText(await reviewed)).toBe('Hi');
+        expect(upstream).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+        await getReviewStore().delete(reviewId);
+      }
+    },
+  );
 
   it('keeps the comparison unsent when the scoped receiver rejects its approval', async () => {
     await getReviewStore().set(
@@ -1206,10 +1235,17 @@ describe('two-model comparison', () => {
     );
     const req = comparisonRequest({ dlpReviewId: 'rejected-scoped-review' });
     const upstream = jest.fn(async () => new Response(null, { status: 409 }));
+    const primary = createRequestDlpFetch(req, upstream);
+    const added = createRequestDlpFetch(req, upstream);
+    await prepareComparisonApproval(
+      req,
+      comparisonBranch('first-model', primary),
+      comparisonBranch('second-model', added),
+    );
 
     const [peer, reviewed] = await Promise.all([
-      send(createRequestDlpFetch(req, upstream), undefined, 'first-model'),
-      send(createRequestDlpFetch(req, upstream), undefined, 'second-model'),
+      send(primary, undefined, 'first-model'),
+      send(added, undefined, 'second-model'),
     ]);
 
     expect(peer.status).toBe(200);
@@ -1231,11 +1267,18 @@ describe('two-model comparison', () => {
     };
     await getReviewStore().set(reviewId, stored, 60_000);
     try {
-      const req = comparisonRequest({ dlpReviewId: reviewId });
+      const req = comparisonRequest({ dlpReviewId: reviewId, model: 'reviewed-model' });
       const upstream = jest.fn(async () => completion());
+      const primary = createRequestDlpFetch(req, upstream);
+      const added = createRequestDlpFetch(req, upstream);
+      await prepareComparisonApproval(
+        req,
+        comparisonBranch('first-model', primary),
+        comparisonBranch('second-model', added),
+      );
       const responses = await Promise.all([
-        send(createRequestDlpFetch(req, upstream), undefined, 'first-model'),
-        send(createRequestDlpFetch(req, upstream), undefined, 'second-model'),
+        send(primary, undefined, 'first-model'),
+        send(added, undefined, 'second-model'),
       ]);
       expect(responses.map((response) => response.status)).toEqual([400, 400]);
       expect(upstream).not.toHaveBeenCalled();
@@ -1276,9 +1319,15 @@ describe('two-model comparison', () => {
       upstream.mockImplementation(async () => completion());
 
       const owner = createRequestDlpFetch(req, upstream);
+      const peerFetch = createRequestDlpFetch(req, upstream);
+      await prepareComparisonApproval(
+        req,
+        comparisonBranch('second-model', owner),
+        comparisonBranch(peerModel, peerFetch),
+      );
       const [reviewed, peer] = await Promise.allSettled([
         send(owner, undefined, 'second-model'),
-        send(createRequestDlpFetch(req, upstream), undefined, peerModel),
+        send(peerFetch, undefined, peerModel),
       ]);
 
       expect(peer).toMatchObject({ status: 'fulfilled', value: { status: 200 } });
@@ -1295,6 +1344,9 @@ describe('two-model comparison', () => {
 
       const retry = failure === '503' ? req : comparisonRequest({ dlpReviewId: reviewId });
       const retryFetch = failure === '503' ? owner : createRequestDlpFetch(retry, upstream);
+      if (retry !== req) {
+        await prepareComparisonApproval(retry, comparisonBranch('second-model', retryFetch));
+      }
       const retried = await send(retryFetch, undefined, 'second-model');
       expect(await responseText(retried)).toBe('Hi');
       expect(getRetryableDlpReviewId(retry)).toBeUndefined();
@@ -1736,6 +1788,7 @@ describe('approved review to send again', () => {
         clock.mockReturnValue(expiresAt * 1000);
         return new Response(null, { status: 503 });
       });
+      await prepareComparisonApproval(req, comparisonBranch('governed-model', governedFetch));
       expect((await send(governedFetch)).status).toBe(503);
       expect(getRetryableDlpReviewId(req)).toBeUndefined();
       expect(await getReviewStore().get(reviewId)).toBeUndefined();

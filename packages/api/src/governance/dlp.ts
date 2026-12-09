@@ -986,7 +986,7 @@ function claimComparisonApproval(req: ServerRequest): Promise<boolean> {
 }
 
 const comparisonReview = new WeakMap<ServerRequest, Promise<StoredReview | undefined>>();
-const scopedComparisonOwner = new WeakMap<ServerRequest, symbol>();
+const scopedComparisonOwner = new WeakMap<ServerRequest, GovernanceFetch>();
 
 function readComparisonReview(req: ServerRequest, reviewId: string) {
   let review = comparisonReview.get(req);
@@ -995,6 +995,43 @@ function readComparisonReview(req: ServerRequest, reviewId: string) {
     comparisonReview.set(req, review);
   }
   return review;
+}
+
+type ComparisonBranch = Pick<Agent, 'id' | 'model'> & {
+  model_parameters?: { configuration?: { fetch?: GovernanceFetch } };
+};
+
+/** Select the owner from initialized branches before either starts its completion. */
+export async function prepareComparisonApproval(
+  req: ServerRequest,
+  primary: ComparisonBranch,
+  added?: ComparisonBranch,
+): Promise<void> {
+  const reviewId = req.body?.dlpReviewId;
+  if (!req.body?.addedConvo || typeof reviewId !== 'string' || reviewId === '') {
+    return;
+  }
+  const stored = await readComparisonReview(req, reviewId);
+  if (
+    stored?.policySchema !== 'governance.policy/v2' ||
+    stored.userId !== req.user?.id ||
+    stored.text !== req.body.text ||
+    hasReviewExpired(stored)
+  ) {
+    return;
+  }
+  for (const branch of [primary, added]) {
+    const fetch = branch?.model_parameters?.configuration?.fetch;
+    if (
+      branch?.model === stored.model &&
+      stored.agentRequest?.agentId === (isEphemeralAgentId(branch.id) ? undefined : branch.id) &&
+      fetch &&
+      sideCallFetches.has(fetch)
+    ) {
+      scopedComparisonOwner.set(req, fetch);
+      return;
+    }
+  }
 }
 
 /** Lets a governed chat continuation reach the approval check even if discovery has changed. */
@@ -1154,20 +1191,18 @@ async function isGovernanceBlocked(response: Response): Promise<boolean> {
  * The governed fetch for one model of a two-model comparison. The gateway reviews each model's
  * call on its own. A review that ends the turn waits for the other model's call, so the review
  * shown is chosen from both: when the findings do not allow a model, that is shown and nothing is
- * sent. A v2 continuation gives the first matching branch sole ownership of the stored approval;
- * peers return notices as soon as an owner is known. A block or failure partway through the stream
- * becomes that model's response text instead of an error, because an error would also end the
+ * sent. A v2 continuation gives the matching initialized branch sole ownership of the stored
+ * approval; its peer returns a notice without waiting for the owner. A block or failure partway
+ * through the stream becomes that model's response text, because an error would also end the
  * other model's response. So does a review once the other model already answered or is still
  * pending, as the turn then can no longer end with it. A turn that only got such notices is kept.
  */
 function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): GovernanceFetch {
   req.governanceDlpSent ??= false;
   req.governanceComparisonAnswered ??= false;
-  const branch = Symbol();
   let firstCall = true;
   let sendingApproval = false;
-  let scopedArrival: Promise<void> | undefined;
-  return async (input, init) => {
+  const governedFetch: GovernanceFetch = async (input, init) => {
     const counted = firstCall;
     firstCall = false;
     let settled: Promise<void> | undefined;
@@ -1218,34 +1253,22 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
         return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
       }
       if (stored.policySchema === 'governance.policy/v2') {
-        if (stored.userId !== req.user?.id || stored.text !== req.body?.text) {
+        const owner = scopedComparisonOwner.get(req);
+        if (!owner || stored.userId !== req.user?.id || stored.text !== req.body?.text) {
           return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
         }
         init?.signal?.throwIfAborted();
-        const body = await getRequestBody(input, init);
-        const request = body ? parseChatCompletionRequest(body, false) : undefined;
-        init?.signal?.throwIfAborted();
-        if (request?.model === stored.model && !scopedComparisonOwner.has(req)) {
-          scopedComparisonOwner.set(req, branch);
-        }
-        scopedArrival ??= settleComparison(req);
-        if (scopedComparisonOwner.get(req) !== branch) {
-          if (!scopedComparisonOwner.has(req)) {
-            await waitForComparison(scopedArrival, init?.signal);
-          }
-          init?.signal?.throwIfAborted();
-          return scopedComparisonOwner.has(req)
-            ? comparisonNotice(COMPARISON_REVIEW_MESSAGE)
-            : rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
-        }
-        if (sendingApproval || req.governanceComparisonAnswered) {
+        if (owner !== governedFetch || sendingApproval || req.governanceComparisonAnswered) {
           return comparisonNotice(COMPARISON_REVIEW_MESSAGE);
-        }
-        if (request?.model !== stored.model) {
-          return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
         }
         sendingApproval = true;
         try {
+          const body = await getRequestBody(input, init);
+          const request = body ? parseChatCompletionRequest(body, false) : undefined;
+          init?.signal?.throwIfAborted();
+          if (request?.model !== stored.model) {
+            return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+          }
           const approved = await send(reviewId, (kept) => {
             req.governanceDlpApprovalKept = kept;
           });
@@ -1296,6 +1319,7 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
       return notice(COMPARISON_FAILURE_MESSAGE);
     }
   };
+  return governedFetch;
 }
 
 /**

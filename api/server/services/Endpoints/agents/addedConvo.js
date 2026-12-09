@@ -54,7 +54,7 @@ const loadAddedAgent = (params) =>
  * @param {boolean} [params.codeEnvAvailable] - `execute_code` capability flag;
  *   forwarded verbatim to the added agent's `initializeAgent`. @see
  *   InitializeAgentParams.codeEnvAvailable for full semantics.
- * @returns {Promise<{userMCPAuthMap: Object|undefined}>} The updated userMCPAuthMap
+ * @returns {Promise<{userMCPAuthMap: Object|undefined, addedConfig?: Object}>} The updated userMCPAuthMap and initialized branch
  */
 const processAddedConvo = async ({
   req,
@@ -212,7 +212,7 @@ const processAddedConvo = async ({
         `primary has edges: ${!!endpointOption.edges}, primary has agent_ids: ${!!endpointOption.agent_ids})`,
     );
 
-    return { userMCPAuthMap };
+    return { userMCPAuthMap, addedConfig };
   } catch (err) {
     logger.error('[processAddedConvo] Error processing addedConvo for parallel agent', err);
     return { userMCPAuthMap };
