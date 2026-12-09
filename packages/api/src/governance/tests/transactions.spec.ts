@@ -2003,45 +2003,80 @@ it.each([
   },
 );
 
-it.each(['inline', 'referenced', 'nested'] as const)(
-  'redacts the same property across %s object allOf branches',
-  async (kind) => {
-    const serverName = await create();
-    const secret = 'synthetic-composed-constraint';
-    const left = { properties: { value: { format: 'password' } } };
-    const right = { properties: { value: { const: secret } } };
-    const publicObject = { properties: { value: { const: 'public' } } };
-    const inputSchema = {
-      type: 'object' as const,
-      properties: { display: publicObject },
-      allOf:
-        kind === 'referenced'
-          ? [{ $ref: '#/$defs/left' }, { $ref: '#/$defs/right' }]
-          : kind === 'nested'
-            ? [{ properties: { auth: left } }, { properties: { auth: right } }]
-            : [left, right],
-      ...(kind === 'referenced' ? { $defs: { left, right } } : {}),
-    };
-    mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
-    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
-    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
-    expect(tool.definition.inputSchema).toMatchObject({ properties: { display: publicObject } });
-    expect(tool.unverifiedSchemaReasons?.inputSchema).toContain('redacted-constraint');
-    const fingerprint = `sha256:${tool.fingerprint}`;
-    const { body: retained } = await request(app)
-      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/${fingerprint}`)
-      .expect(200);
-    expect(retained).toMatchObject({
-      status: 'FOUND',
-      snapshot: {
-        fingerprint,
-        definition: tool.definition,
-        unverified_schema_reasons: tool.unverifiedSchemaReasons,
+it.each([
+  ['inline object', { type: 'object' }],
+  ['referenced object', { type: 'object' }],
+  ['nested object', { type: 'object' }],
+  ['default tuple', { type: 'array' }],
+  ['2020-12 tuple', { type: 'array', $schema: 'https://json-schema.org/draft/2020-12/schema' }],
+  ['Draft-07 tuple', { type: 'array', $schema: 'http://json-schema.org/draft-07/schema#' }],
+  ['tuple with an unsupported child', { type: 'array' }],
+] as const)('redacts the same child across %s allOf branches', async (kind, container) => {
+  const serverName = await create();
+  const secret = 'synthetic-composed-constraint';
+  const left = { properties: { value: { format: 'password' } } };
+  const right = { properties: { value: { const: secret } } };
+  const publicObject = { properties: { value: { const: 'public' } } };
+  const tupleKeyword = kind === 'Draft-07 tuple' ? 'items' : 'prefixItems';
+  const currentTuple = [
+    { prefixItems: [{ format: 'password' }] },
+    { prefixItems: [{ const: secret }, { const: 'public-position' }] },
+  ];
+  const branches = {
+    'inline object': [left, right],
+    'referenced object': [{ $ref: '#/$defs/left' }, { $ref: '#/$defs/right' }],
+    'nested object': [{ properties: { auth: left } }, { properties: { auth: right } }],
+    'default tuple': currentTuple,
+    '2020-12 tuple': currentTuple,
+    'Draft-07 tuple': [
+      { items: [{ format: 'password' }] },
+      { items: [{ enum: [secret] }, { const: 'public-position' }] },
+    ],
+    'tuple with an unsupported child': [
+      { prefixItems: [{ $schema: 'http://json-schema.org/draft-04/schema#' }] },
+      currentTuple[1],
+    ],
+  }[kind];
+  const inputSchema = {
+    type: 'object' as const,
+    properties: {
+      display: publicObject,
+      value: { ...container, allOf: branches },
+    },
+    ...(kind === 'referenced object' ? { $defs: { left, right } } : {}),
+  };
+  mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+  const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+  expect(tool.definition.inputSchema).toMatchObject({ properties: { display: publicObject } });
+  if (container.type === 'array') {
+    expect(tool.definition.inputSchema).toMatchObject({
+      properties: {
+        value: {
+          allOf: expect.arrayContaining([
+            { [tupleKeyword]: [expect.any(Object), { const: 'public-position' }] },
+          ]),
+        },
       },
     });
-    expect(JSON.stringify([body, retained])).not.toContain(secret);
-  },
-);
+  }
+  expect(tool.unverifiedSchemaReasons?.inputSchema).toContain(
+    kind === 'tuple with an unsupported child' ? 'unsupported-dialect' : 'redacted-constraint',
+  );
+  const fingerprint = `sha256:${tool.fingerprint}`;
+  const { body: retained } = await request(app)
+    .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/${fingerprint}`)
+    .expect(200);
+  expect(retained).toMatchObject({
+    status: 'FOUND',
+    snapshot: {
+      fingerprint,
+      definition: tool.definition,
+      unverified_schema_reasons: tool.unverifiedSchemaReasons,
+    },
+  });
+  expect(JSON.stringify([body, retained])).not.toContain(secret);
+});
 
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))

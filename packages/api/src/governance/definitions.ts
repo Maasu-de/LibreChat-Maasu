@@ -399,7 +399,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const isUnsupported = (node: unknown) => unsupportedSchemas.has(node);
   const credentialSources: ScopedSchema[] = [];
   const sampleSources: ScopedSchema[] = [];
-  const add = (index: Map<string, ScopedSchema[]>, key: string, node: ScopedSchema) => {
+  const add = <Key>(index: Map<Key, ScopedSchema[]>, key: Key, node: ScopedSchema) => {
     const entries = index.get(key);
     if (entries) entries.push(node);
     else index.set(key, [node]);
@@ -534,7 +534,12 @@ function schemaReferences(value: unknown): SchemaReferences {
     if (!revisit && conjunctionMembers.has(node.schema)) continue;
     const members = [node];
     const seen = new Set<SchemaObject>();
-    const properties = new Map<string, ScopedSchema[]>();
+    const childSlots = new Map<string | number, ScopedSchema[]>();
+    const uncertainSlots = new Set<string | number>();
+    const collectChild = (slot: string | number, child: unknown, root: unknown) => {
+      if (isUnsupported(child)) uncertainSlots.add(slot);
+      else for (const candidate of scope(child, root)) add(childSlots, slot, candidate);
+    };
     for (const { schema, root } of members) {
       if (seen.has(schema)) continue;
       seen.add(schema);
@@ -542,13 +547,20 @@ function schemaReferences(value: unknown): SchemaReferences {
       if (uncertainReferences.has(schema)) credentialSources.push({ schema, root });
       members.push(...related(schema));
       for (const [name, child] of Object.entries(asObject(schema.properties) ?? {})) {
-        if (isUnsupported(child)) continue;
-        for (const property of scope(child, root)) add(properties, name, property);
+        collectChild(name, child, root);
+      }
+      const tuple = draft07Schemas.has(schema) ? schema.items : schema.prefixItems;
+      if (Array.isArray(tuple)) {
+        for (const [position, child] of tuple.entries()) {
+          collectChild(position, child, root);
+        }
       }
     }
-    // Exact property names in conjoined objects describe the same child value.
-    // Classify those children together without tainting the object or other keys.
-    for (const [first, ...rest] of properties.values()) {
+    // Exact property names and explicit tuple positions identify the same child
+    // across allOf branches. Each position and property keeps its own classification.
+    for (const [slot, siblings] of childSlots) {
+      if (uncertainSlots.has(slot)) credentialSources.push(...siblings);
+      const [first, ...rest] = siblings;
       let addedLink = false;
       for (const sibling of rest) {
         if (first.schema === sibling.schema) continue;
