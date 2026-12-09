@@ -82,6 +82,7 @@ const errorMessages = {
   },
   [ErrorTypes.GOOGLE_TOOL_CONFLICT]: 'com_error_google_tool_conflict',
   [ErrorTypes.STREAM_EXPIRED]: 'com_error_stream_expired',
+  [ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE]: 'com_error_governance_model_unavailable',
   [ErrorTypes.GOVERNANCE_MODEL_NOT_ALLOWED]: (json: TGenericError, localize: LocalizeFunction) =>
     json.info
       ? localize('com_error_governance_model_not_allowed', { 0: json.info })

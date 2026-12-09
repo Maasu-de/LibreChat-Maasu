@@ -6,9 +6,12 @@ import {
   isEphemeralAgentId,
   appendAgentIdSuffix,
   encodeEphemeralAgentId,
+  GOVERNANCE_ENDPOINT,
 } from 'librechat-data-provider';
-import type { Agent, TConversation, TModelSpec } from 'librechat-data-provider';
+import type { Agent, TConversation, TModelsConfig, TModelSpec } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
+import type { ServerRequest } from '~/types/http';
+import { hasBoundDlpReview } from '~/governance/dlp';
 import { requiresEphemeralUserConnection } from '~/mcp/utils';
 import { getCustomEndpointConfig } from '~/app/config';
 
@@ -53,9 +56,46 @@ export interface LoadAddedAgentDeps {
 }
 
 interface LoadAddedAgentParams {
-  req: { user?: { id?: string }; config?: Record<string, unknown> };
+  req: { user?: { id?: string }; config?: AppConfig };
   conversation: TConversation | null;
   primaryAgent?: Agent | null;
+}
+
+/** Continue an approved comparison receiver by itself when its peer leaves discovery. */
+export async function loadReviewedAddedAgent(
+  {
+    req,
+    conversation,
+    primaryAgent,
+    modelsConfig,
+  }: {
+    req: ServerRequest;
+    conversation?: TConversation;
+    primaryAgent: Agent;
+    modelsConfig?: TModelsConfig;
+  },
+  deps: LoadAddedAgentDeps,
+): Promise<Agent | null> {
+  if (
+    primaryAgent.provider !== GOVERNANCE_ENDPOINT ||
+    !isEphemeralAgentId(primaryAgent.id) ||
+    !primaryAgent.model ||
+    modelsConfig?.[GOVERNANCE_ENDPOINT]?.includes(primaryAgent.model) ||
+    conversation?.endpoint !== GOVERNANCE_ENDPOINT ||
+    !conversation.model ||
+    conversation.model === primaryAgent.model ||
+    !isEphemeralAgentId(conversation.agent_id) ||
+    !(await hasBoundDlpReview(
+      req,
+      conversation.endpoint,
+      conversation.model,
+      primaryAgent.id,
+      'added',
+    ))
+  ) {
+    return null;
+  }
+  return loadAddedAgent({ req, conversation, primaryAgent }, deps);
 }
 
 /**
@@ -107,7 +147,7 @@ export async function loadAddedAgent(
     return null;
   }
 
-  const appConfig = req.config as AppConfig | undefined;
+  const appConfig = req.config;
   const ephemeralAgent = rest.ephemeralAgent as
     | {
         mcp?: string[];

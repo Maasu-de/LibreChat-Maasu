@@ -58,6 +58,7 @@ export interface GovernanceMask {
 
 export interface GovernanceInstructionReview {
   text: string;
+  context?: true;
   /** Findings use `GOVERNANCE_DLP_TEXT_LOCATION` within this instruction's text. */
   findings: GovernanceFinding[];
   maskedRanges?: GovernanceMaskedRange[];
@@ -78,6 +79,8 @@ export interface GovernanceDlpResult {
   maskedPreview?: GovernanceMaskedContent[];
   fileFindings?: GovernanceFileFinding[];
   instructions?: GovernanceInstructionReview[];
+  /** The single model authorized by confirmation of a comparison review. */
+  reviewedModel?: string;
   /** Set on a blocked comparison when the findings do not allow some of the compared models. */
   modelRestriction?: GovernanceModelRestriction;
   /** Set when the content does not allow the selected model, which blocks the prompt. */
