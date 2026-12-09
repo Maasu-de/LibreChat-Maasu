@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { MAX_SUBAGENTS, ViolationTypes, ErrorTypes } from 'librechat-data-provider';
 import type { Agent, TModelsConfig } from 'librechat-data-provider';
 import type { Request, Response } from 'express';
+import type { ServerRequest } from '~/types/http';
+import { canResumeGovernedModel } from '~/governance/dlp';
 
 /**
  * Permissive Request alias used by {@link validateAgentModel}. Accepts either
@@ -1364,8 +1366,7 @@ export const agentUpdateSchema: z.ZodObject<
   model: z.string().nullable().optional(),
 });
 
-export interface ValidateAgentModelParams {
-  req: LooseRequest;
+export type ValidateAgentModelParams = {
   res: Response;
   agent: Agent;
   modelsConfig: TModelsConfig;
@@ -1376,7 +1377,10 @@ export interface ValidateAgentModelParams {
     errorMessage: Record<string, unknown>,
     score?: number | string,
   ) => Promise<void>;
-}
+} & (
+  | { req: LooseRequest; allowGovernedApproval?: false }
+  | { req: ServerRequest; allowGovernedApproval: true }
+);
 
 interface ValidateAgentModelResult {
   isValid: boolean;
@@ -1406,6 +1410,10 @@ export async function validateAgentModel(
         message: `{ "type": "${ErrorTypes.MISSING_MODEL}", "info": "${endpoint}" }`,
       },
     };
+  }
+
+  if (params.allowGovernedApproval && (await canResumeGovernedModel(params.req, agent))) {
+    return { isValid: true };
   }
 
   if (!modelsConfig) {

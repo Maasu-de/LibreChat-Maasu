@@ -1,4 +1,4 @@
-import { AuthType, EModelEndpoint } from 'librechat-data-provider';
+import { AuthType, EModelEndpoint, GOVERNANCE_ENDPOINT } from 'librechat-data-provider';
 import type { ServerRequest } from '~/types';
 
 const mockValidateEndpointURL = jest.fn().mockResolvedValue(undefined);
@@ -38,6 +38,56 @@ describe('createLoadConfigModels – user-provided baseURL header guard', () => 
   beforeEach(() => {
     fetchModels.mockReset().mockResolvedValue([]);
     mockValidateEndpointURL.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('forwards server-resolved groups and refreshes the governed list after membership changes', async () => {
+    const pilot = process.env.GOVERNANCE_PILOT_ENABLED;
+    process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+    try {
+      const getUserGroupIds = jest
+        .fn()
+        .mockResolvedValueOnce(['finance'])
+        .mockResolvedValueOnce([]);
+      const loadConfigModels = createLoadConfigModels({
+        getAppConfig: jest.fn().mockResolvedValue(
+          buildAppConfig({
+            name: GOVERNANCE_ENDPOINT,
+            apiKey: 'test-service-key',
+            baseURL: 'https://gateway.example.test/v1',
+          }),
+        ),
+        getUserKeyValues: jest.fn(),
+        getUserGroupIds,
+        fetchModels,
+      });
+      const req = { user: { id: 'user-1' } } as ServerRequest;
+      await loadConfigModels(req);
+      await loadConfigModels(req);
+      expect(getUserGroupIds.mock.calls).toEqual([['user-1'], ['user-1']]);
+      expect(fetchModels).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          skipCache: true,
+          headers: { 'X-LibreChat-Group-IDs': '["finance"]' },
+        }),
+      );
+      expect(fetchModels).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          skipCache: true,
+          headers: { 'X-LibreChat-Group-IDs': '[]' },
+        }),
+      );
+      getUserGroupIds.mockRejectedValueOnce(new Error('Group lookup failed'));
+      await loadConfigModels(req);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+    } finally {
+      if (pilot === undefined) {
+        delete process.env.GOVERNANCE_PILOT_ENABLED;
+      } else {
+        process.env.GOVERNANCE_PILOT_ENABLED = pilot;
+      }
+    }
   });
 
   it('does NOT forward configured headers when baseURL is user-provided', async () => {

@@ -69,7 +69,13 @@ export interface GovernanceModelRestriction {
   categories: string[];
 }
 
+export type GovernanceContextFinding = Pick<
+  GovernanceFileFinding,
+  'category' | 'label' | 'action' | 'count'
+>;
+
 export interface GovernanceDlpResult {
+  policySchema?: 'governance.policy/v2';
   decision: GovernanceDecision;
   policyVersion?: number;
   findings: GovernanceFinding[];
@@ -78,6 +84,7 @@ export interface GovernanceDlpResult {
   maskedPreview?: GovernanceMaskedContent[];
   fileFindings?: GovernanceFileFinding[];
   instructions?: GovernanceInstructionReview[];
+  contextFindings?: GovernanceContextFinding[];
   /** Set on a blocked comparison when the findings do not allow some of the compared models. */
   modelRestriction?: GovernanceModelRestriction;
   /** Set when the content does not allow the selected model, which blocks the prompt. */

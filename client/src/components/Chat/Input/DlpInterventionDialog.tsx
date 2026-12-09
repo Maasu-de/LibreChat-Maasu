@@ -533,7 +533,9 @@ export default function DlpInterventionDialog({
     [promptGroups, instructionGroups, files],
   );
 
-  const categoryCount = new Set(allGroups.map(({ category }) => category)).size;
+  const contextGroups = result.contextFindings ?? [];
+  const categoryCount = new Set([...allGroups, ...contextGroups].map(({ category }) => category))
+    .size;
   const DecisionIcon = ACTION_STYLE[decision].icon;
   /** Whether the gateway replaces a value in the text; badges always list the originals. */
   const replacesValue = (segments: PromptSegment[]) =>
@@ -718,7 +720,7 @@ export default function DlpInterventionDialog({
               </p>
             )}
 
-            {modelNotAllowed && (
+            {modelNotAllowed && result.policySchema !== 'governance.policy/v2' && (
               <section
                 aria-label={localize('com_ui_dlp_allowed_tiers')}
                 className="flex flex-col gap-2 text-sm text-text-primary"
@@ -808,6 +810,13 @@ export default function DlpInterventionDialog({
                     )}
                   </div>
                 ))}
+              </section>
+            )}
+
+            {contextGroups.length > 0 && (
+              <section className="flex flex-col gap-3">
+                <h3 className={HEADING}>{localize('com_ui_dlp_conversation_context')}</h3>
+                <div className="flex flex-wrap gap-1.5">{contextGroups.map(renderGroup)}</div>
               </section>
             )}
 

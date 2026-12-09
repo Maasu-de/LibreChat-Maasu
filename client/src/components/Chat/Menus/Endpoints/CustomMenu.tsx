@@ -12,6 +12,8 @@ export interface CustomMenuProps extends Ariakit.MenuButtonProps<'div'> {
   comboboxLabel?: string;
   trigger?: Ariakit.MenuButtonProps['render'];
   defaultOpen?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export const CustomMenu = React.forwardRef<HTMLDivElement, CustomMenuProps>(function CustomMenu(
@@ -26,6 +28,8 @@ export const CustomMenu = React.forwardRef<HTMLDivElement, CustomMenuProps>(func
     comboboxLabel,
     trigger,
     defaultOpen,
+    open,
+    onOpenChange,
     ...props
   },
   ref,
@@ -36,7 +40,9 @@ export const CustomMenu = React.forwardRef<HTMLDivElement, CustomMenuProps>(func
   const menuStore = Ariakit.useMenuStore({
     showTimeout: 100,
     placement: parent ? 'right' : 'left',
-    defaultOpen: defaultOpen,
+    defaultOpen,
+    open,
+    setOpen: onOpenChange,
   });
 
   const element = (

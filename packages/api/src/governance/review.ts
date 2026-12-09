@@ -4,6 +4,7 @@ import type {
   GovernanceTier,
   GovernanceFinding,
   GovernanceDecision,
+  GovernanceContextFinding,
   GovernanceDlpReview,
   GovernanceFileFinding,
   GovernanceInstructionReview,
@@ -25,6 +26,7 @@ export interface GatewayReview {
   review_id: string;
   action: string;
   policy_version?: number;
+  policy_schema?: GovernanceDlpReview['policySchema'];
   findings?: GovernanceFinding[];
   messages?: GovernanceChatMessage[];
   dlp_token?: string;
@@ -39,6 +41,7 @@ export interface GatewayReview {
 
 /** A review the user can still approve: the exact stage 2 request, bound to its user and text. */
 export interface StoredReview {
+  policySchema?: GovernanceDlpReview['policySchema'];
   userId: string;
   model: string;
   text: string;
@@ -241,6 +244,42 @@ export function findingsInInstructions(
   });
 }
 
+/** Summarize findings outside displayed sections without including the original text. */
+export function findingsInContext(
+  messages: GovernanceChatMessage[],
+  findings: GovernanceFinding[],
+  submitted: SubmittedText,
+  fileContexts: DlpFileContext[],
+  instructionIndices: number[] = [],
+): GovernanceContextFinding[] {
+  const instructions = new Set(instructionIndices.map((index) => `/messages/${index}/content`));
+  const submittedLocation = `/messages/${submitted.messageIndex}/content`;
+  const prefix = Array.from(messages[submitted.messageIndex].content)
+    .slice(0, submitted.offset)
+    .join('');
+  const files = locateFiles(prefix, fileContexts);
+  const groups = new Map<string, GovernanceContextFinding>();
+  for (const { category, label, action, location, start, end } of findings) {
+    if (action === 'ALLOW' || instructions.has(location)) {
+      continue;
+    }
+    if (
+      location === submittedLocation &&
+      (end > submitted.offset || files.some((file) => start >= file.start && start < file.end))
+    ) {
+      continue;
+    }
+    const key = JSON.stringify([category, action]);
+    const group = groups.get(key);
+    if (group) {
+      group.count += 1;
+    } else {
+      groups.set(key, { category, label, action, count: 1 });
+    }
+  }
+  return [...groups.values()];
+}
+
 /** An attached-document block this turn added to a message; `current` marks the submitted one's. */
 export interface DlpFileContext extends FileContext {
   current: boolean;
@@ -411,6 +450,7 @@ export function toClientReview(
   { text, ranges }: GovernanceMasking,
   fileFindings: GovernanceFileFinding[] = [],
   instructions: GovernanceInstructionReview[] = [],
+  contextFindings: GovernanceContextFinding[] = [],
 ): GovernanceDlpReview {
   return {
     reviewId: review.review_id,
@@ -420,6 +460,8 @@ export function toClientReview(
     maskedRanges: ranges.length > 0 ? ranges : undefined,
     fileFindings: fileFindings.length > 0 ? fileFindings : undefined,
     instructions: instructions.length > 0 ? instructions : undefined,
+    ...(review.policy_schema ? { policySchema: review.policy_schema } : {}),
+    ...(contextFindings.length > 0 ? { contextFindings } : {}),
     maskedPreview:
       decision === 'BLOCK' ? undefined : [{ location: GOVERNANCE_DLP_TEXT_LOCATION, text }],
     expiresAt: review.expires_at,
@@ -444,6 +486,7 @@ export function toModelBlockReview(
     findings: findings.map((finding) => ({ ...finding, replacement: undefined })),
     fileFindings: fileFindings.length > 0 ? fileFindings : undefined,
     instructions: instructions.length > 0 ? instructions : undefined,
+    ...(review.policy_schema ? { policySchema: review.policy_schema } : {}),
     modelNotAllowed: { model, allowedTiers: review.allowed_tiers ?? [] },
   };
 }

@@ -191,16 +191,27 @@ function governanceModelIds(catalog?: GovernanceModelsConfig): string[] | undefi
   return catalog?.[GOVERNANCE_ENDPOINT]?.map(({ id }) => id);
 }
 
-export const useGetGovernanceModelsQuery = (enabled = true) => {
+export const useGetGovernanceModelsQuery = (
+  enabled = true,
+  {
+    staleTime = Time.ONE_MINUTE,
+    discoveryScope,
+  }: Pick<UseQueryOptions<GovernanceModelsConfig>, 'staleTime'> & { discoveryScope?: string } = {},
+) => {
   const queryClient = useQueryClient();
+  const sharedKey = [QueryKeys.governanceModels];
   return useQuery<GovernanceModelsConfig>(
-    [QueryKeys.governanceModels],
+    discoveryScope ? [...sharedKey, discoveryScope] : sharedKey,
     dataService.getGovernanceModels,
     {
       enabled,
       refetchOnWindowFocus: true,
-      staleTime: Time.ONE_MINUTE,
+      staleTime,
+      cacheTime: discoveryScope ? 0 : undefined,
       onSuccess: (catalog) => {
+        if (discoveryScope) {
+          queryClient.setQueryData(sharedKey, catalog);
+        }
         const ids = governanceModelIds(catalog);
         if (ids) {
           queryClient.setQueryData<t.TModelsConfig>([QueryKeys.models], (current) => ({

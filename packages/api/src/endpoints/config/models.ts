@@ -12,7 +12,7 @@ import type { ServerRequest, GetUserKeyValuesFunction, UserKeyValues } from '~/t
 import type { FetchModelsParams } from '~/endpoints/models';
 import { fetchModels as defaultFetchModels } from '~/endpoints/models';
 import { getTokenConfigKey } from '~/endpoints/custom/initialize';
-import { isGovernancePilotEnabled } from '~/governance/mode';
+import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled } from '~/governance/mode';
 import { validateEndpointURL } from '~/auth';
 import { tokenConfigCache } from '~/cache';
 import { isUserProvided } from '~/utils';
@@ -51,10 +51,16 @@ export interface LoadConfigModelsDeps {
   }) => Promise<AppConfig>;
   getUserKeyValues: GetUserKeyValuesFunction;
   fetchModels?: (params: FetchModelsParams) => Promise<string[]>;
+  getUserGroupIds?: (userId: string) => Promise<string[]>;
 }
 
 export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
-  const { getAppConfig, getUserKeyValues, fetchModels = defaultFetchModels } = deps;
+  const {
+    getAppConfig,
+    getUserKeyValues,
+    getUserGroupIds,
+    fetchModels = defaultFetchModels,
+  } = deps;
 
   return async function loadConfigModels(
     req: ServerRequest,
@@ -170,6 +176,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
       }
     }
 
+    const governancePilot = isGovernancePilotEnabled();
     for (const {
       name,
       endpoint,
@@ -179,11 +186,12 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
       baseURLIsUserProvided,
     } of resolved) {
       const { models, headers: endpointHeaders } = endpoint;
+      const governed = governancePilot && name === normalizeEndpointName(GOVERNANCE_ENDPOINT);
       // Include a fingerprint of the configured headers so two admin-trusted
       // endpoints that happen to share the same baseURL+apiKey but configure
       // different (potentially user-bound) headers don't reuse each other's
       // fetched model list within the same request.
-      const uniqueKey = `${BASE_URL}__${API_KEY}__${headersFingerprint(endpointHeaders)}`;
+      const uniqueKey = `${BASE_URL}__${API_KEY}__${headersFingerprint(endpointHeaders)}__${governed}`;
 
       if (models?.fetch && !apiKeyIsUserProvided && !baseURLIsUserProvided) {
         if (!fetchPromisesMap[uniqueKey]) {
@@ -191,26 +199,40 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
            *  derived token config must not be cached under the shared name */
           const tokenKey = getTokenConfigKey(endpoint, name, req.user?.id ?? '', tenantId);
           uniqueKeyToTokenKey[uniqueKey] = tokenKey;
-          fetchPromisesMap[uniqueKey] = fetchModels({
-            ...(metadata
-              ? {
-                  onModels: (data) => {
-                    fetchedMetadata[uniqueKey] = data;
-                  },
-                }
-              : {}),
-            name,
-            apiKey: API_KEY,
-            baseURL: BASE_URL,
-            baseURLIsUserProvided: false,
-            allowedAddresses: appConfig.endpoints?.allowedAddresses,
-            user: req.user?.id,
-            userObject: req.user,
-            headers: endpointHeaders,
-            direct: endpoint.directEndpoint,
-            userIdQuery: models.userIdQuery,
-            tokenKey,
-          });
+          const fetchCurrentModels = async () => {
+            let headers = endpointHeaders;
+            if (governed && req.user?.id) {
+              if (!getUserGroupIds) {
+                throw new Error('Governed model discovery requires group lookup');
+              }
+              headers = {
+                ...endpointHeaders,
+                'X-LibreChat-Group-IDs': JSON.stringify(await getUserGroupIds(req.user.id)),
+              };
+            }
+            return fetchModels({
+              ...(metadata
+                ? {
+                    onModels: (data) => {
+                      fetchedMetadata[uniqueKey] = data;
+                    },
+                  }
+                : {}),
+              name,
+              apiKey: API_KEY,
+              baseURL: BASE_URL,
+              baseURLIsUserProvided: false,
+              allowedAddresses: appConfig.endpoints?.allowedAddresses,
+              user: req.user?.id,
+              userObject: req.user,
+              headers,
+              direct: endpoint.directEndpoint,
+              userIdQuery: models.userIdQuery,
+              tokenKey,
+              ...(governed ? { skipCache: true } : {}),
+            });
+          };
+          fetchPromisesMap[uniqueKey] = fetchCurrentModels();
         }
         uniqueKeyToEndpointsMap[uniqueKey] = uniqueKeyToEndpointsMap[uniqueKey] || [];
         uniqueKeyToEndpointsMap[uniqueKey].push(name);
@@ -283,18 +305,21 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
     for (let i = 0; i < settledResults.length; i++) {
       const currentKey = uniqueKeys[i];
       const settled = settledResults[i];
+      const associatedNames = uniqueKeyToEndpointsMap[currentKey];
       if (settled.status === 'rejected') {
-        logger.warn(`[loadConfigModels] Model fetch failed for "${currentKey}":`, settled.reason);
+        logger.warn(
+          `[loadConfigModels] Model fetch failed for "${associatedNames.join(', ')}":`,
+          settled.reason,
+        );
       }
       const modelData = settled.status === 'fulfilled' ? settled.value : [];
-      const associatedNames = uniqueKeyToEndpointsMap[currentKey];
 
       for (const name of associatedNames) {
         const endpoint = endpointsMap[name];
         const defaults = (endpoint.models?.default ?? []).map((m) =>
           typeof m === 'string' ? m : m.name,
         );
-        modelsConfig[name] = isGovernancePilotEnabled() || modelData?.length ? modelData : defaults;
+        modelsConfig[name] = governancePilot || modelData?.length ? modelData : defaults;
         if (metadata) {
           metadata[name] = fetchedMetadata[currentKey] ?? [];
         }

@@ -12,6 +12,7 @@ const {
   resolveAgentTokenConfig,
   resolveAgentScopedSkillIds,
   resolveModelSpecSkillIds,
+  prepareComparisonApproval,
   buildAgentContextAttachmentsByAgentId,
 } = require('@librechat/api');
 const {
@@ -293,6 +294,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     modelsConfig,
     logViolation,
     agent: primaryAgent,
+    allowGovernedApproval: true,
   });
 
   if (!validationResult.isValid) {
@@ -506,7 +508,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
   let edges = discoveredEdges;
 
   /** Multi-Convo: Process addedConvo for parallel agent execution */
-  const { userMCPAuthMap: updatedMCPAuthMap } = await processAddedConvo({
+  const { userMCPAuthMap: updatedMCPAuthMap, addedConfig } = await processAddedConvo({
     req,
     res,
     loadTools,
@@ -530,6 +532,10 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     defaultActiveOnShare,
     codeEnvAvailable,
   });
+
+  if (req.body?.addedConvo && req.body.dlpReviewId) {
+    await prepareComparisonApproval(req, primaryConfig, addedConfig);
+  }
 
   if (updatedMCPAuthMap) {
     userMCPAuthMap = updatedMCPAuthMap;

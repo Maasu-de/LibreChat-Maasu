@@ -122,6 +122,7 @@ describe('fetchModels', () => {
             ],
           },
         }),
+        getUserGroupIds: jest.fn().mockResolvedValue([]),
         getUserKeyValues: jest.fn(),
       });
       const metadata: GovernanceModelsConfig = {};
