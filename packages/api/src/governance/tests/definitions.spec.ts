@@ -887,6 +887,56 @@ it.each([
   expect(observed.unverifiedSchemaReasons?.inputSchema).toEqual(['redacted-constraint']);
 });
 
+describe.each([
+  ['2020-12', 'https://json-schema.org/draft/2020-12/schema'],
+  ['Draft-07', 'http://json-schema.org/draft-07/schema#'],
+])('%s public property coverage', (_, dialect) => {
+  const sensitive = { format: 'password' };
+  const fallback = { additionalProperties: sensitive };
+  it.each([
+    ['exact', [{ patternProperties: { '^public$': true }, ...fallback }], true],
+    ['prefix', [{ patternProperties: { '^pub': {} }, ...fallback }], true],
+    ['no match', [{ patternProperties: { '^other$': true }, ...fallback }], false],
+    ['uncertain', [{ patternProperties: { '^p.*': true }, ...fallback }], false],
+    ['separate catch-all branch', [{ patternProperties: { '^public$': true } }, fallback], false],
+    [
+      'also subject to a sensitive pattern',
+      [{ patternProperties: { '^public$': true, '^p.*': sensitive }, ...fallback }],
+      false,
+    ],
+  ] as const)(
+    'projects named and whole-object constraints (%s)',
+    (_, rules, visible) => {
+      const value = 'fixture-public-value';
+      const inputSchema = {
+        type: 'object' as const,
+        $schema: dialect,
+        allOf: [...rules, { properties: { public: { const: value } }, const: { public: value } }],
+      };
+      const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+      const { definitions, toolParts } = reconcileMCPDefinitions(
+        'connection',
+        connectionDefinition(remote),
+        tools,
+      );
+      const [tool] = definitions.tools;
+      const projected = visible ? value : '[redacted]';
+      expect(tool.definition.inputSchema).toMatchObject({
+        allOf: expect.arrayContaining([
+          {
+            properties: { public: { const: projected } },
+            const: { public: projected },
+          },
+        ]),
+      });
+      expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
+        visible ? undefined : ['redacted-constraint'],
+      );
+      expect(safeMCPDefinitionSnapshot(definitions, toolParts)).toEqual(definitions);
+    },
+  );
+});
+
 it('marks a schema unverified when redaction conceals a validation constraint', () => {
   const firstObservation = (pattern: string) =>
     observeMCPDefinitions(

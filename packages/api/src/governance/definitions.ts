@@ -376,10 +376,23 @@ function resolveSchemaPointer(
   return typeof target === 'boolean' || asObject(target) ? scope(target, root) : undefined;
 }
 
-function patternMayMatchName(pattern: string, name: string): boolean {
+function patternMatchesName(pattern: string, name: string): boolean | undefined {
   const literal = /^\^([a-zA-Z0-9_-]+)(\$?)$/.exec(pattern);
-  if (!literal) return true;
+  if (!literal) return undefined;
   return literal[2] ? name === literal[1] : name.startsWith(literal[1]);
+}
+
+/** Unknown patterns can govern this key, but only a definite match rules out the catch-all. */
+function propertyCoverage(schema: SchemaObject, key: string) {
+  const properties = asObject(schema.properties) ?? {};
+  let covered = Object.prototype.hasOwnProperty.call(properties, key);
+  const children: unknown[] = covered ? [properties[key]] : [];
+  for (const [pattern, child] of Object.entries(asObject(schema.patternProperties) ?? {})) {
+    const match = patternMatchesName(pattern, key);
+    if (match !== false) children.push(child);
+    if (match === true) covered = true;
+  }
+  return { covered, children };
 }
 
 /** Classify credential targets before projecting definitions that may appear before their references. */
@@ -459,6 +472,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const excludes = (rule: PropertyRule, other: PropertyRule) => {
     if (rule.keyword === 'properties' || rule.keyword === 'patternProperties') return false;
     if (other.name === undefined) return false;
+    if (other.keyword === 'properties') return propertyCoverage(rule.owner, other.name).covered;
     return Object.prototype.hasOwnProperty.call(
       asObject(rule.owner[other.keyword]) ?? {},
       other.name,
@@ -469,7 +483,7 @@ function schemaReferences(value: unknown): SchemaReferences {
     const pattern = left.keyword === 'patternProperties' ? left : right;
     const named = left.keyword === 'properties' ? left : right;
     if (pattern.keyword === 'patternProperties' && named.keyword === 'properties') {
-      return patternMayMatchName(pattern.name, named.name);
+      return patternMatchesName(pattern.name, named.name) !== false;
     }
     return true;
   };
@@ -899,21 +913,12 @@ function redactSchemaLiteral(
             entry,
             redact,
             variants.flatMap(({ schema, root }) => {
-              const properties = asObject(schema.properties);
-              const named = properties && Object.prototype.hasOwnProperty.call(properties, key);
-              const property = named ? properties[key] : undefined;
-              // Check pattern schemas conservatively without executing remote regexes.
-              const patterns = Object.entries(asObject(schema.patternProperties) ?? {})
-                .filter(([pattern]) => patternMayMatchName(pattern, key))
-                .map(([, child]) => child);
-              const children = [
-                property,
-                ...patterns,
-                ...(!named ? [schema.additionalProperties] : []),
-                ...(!named && schema.additionalProperties !== true
-                  ? [schema.unevaluatedProperties]
-                  : []),
-              ];
+              const { covered, children } = propertyCoverage(schema, key);
+              if (!covered) {
+                children.push(schema.additionalProperties);
+                if (schema.additionalProperties !== true)
+                  children.push(schema.unevaluatedProperties);
+              }
               return children.flatMap((child) => references.scope(child, root));
             }),
             references,
