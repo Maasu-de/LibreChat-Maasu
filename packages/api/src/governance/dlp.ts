@@ -601,9 +601,11 @@ function hasReviewExpired({ expiresAt }: StoredReview): boolean {
  */
 async function sendApproved(params: ApprovalParams, reviewId: string): Promise<Response> {
   const { request, userId, text, reviews, onApprovalKept } = params;
+  onApprovalKept?.(false);
   const stored = await reviews.get(reviewId);
   if (
     !stored ||
+    hasReviewExpired(stored) ||
     stored.userId !== userId ||
     stored.model !== request.model ||
     stored.text !== text ||
@@ -616,7 +618,6 @@ async function sendApproved(params: ApprovalParams, reviewId: string): Promise<R
     return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
   }
 
-  onApprovalKept?.(false);
   if (stored.agentRequest) {
     params.onAgentApproval?.(stored.agentRequest);
     const headers = new Headers(params.init?.headers);
@@ -627,6 +628,9 @@ async function sendApproved(params: ApprovalParams, reviewId: string): Promise<R
   }
   params.onApproved?.(stored);
   const restore = async () => {
+    if (hasReviewExpired(stored)) {
+      return;
+    }
     await reviews.set(reviewId, stored, reviewTtl(stored.expiresAt));
     onApprovalKept?.(true);
   };
@@ -1180,13 +1184,14 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
           ? COMPARISON_BLOCKED_MESSAGE
           : COMPARISON_FAILURE_MESSAGE,
       );
-    const send = (reviewId?: string) =>
+    const send = (reviewId?: string, onApprovalKept?: GovernanceFetchParams['onApprovalKept']) =>
       createGovernanceDlpFetch({
         userId: req.user?.id ?? '',
         groupIds: req.governanceGroupIds,
         fetch,
         text: typeof req.body?.text === 'string' ? req.body.text : '',
         reviewId,
+        onApprovalKept,
         fileContexts: () => req.governanceDlpFileContexts ?? [],
         onReview: (result, restricted) => {
           review = result;
@@ -1217,11 +1222,13 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
           const request = body ? parseChatCompletionRequest(body, false) : undefined;
           if (request?.model !== stored.model) {
             await waitForComparison(settle(), init?.signal);
-            return req.governanceComparisonAnswered
+            return req.governanceComparisonAnswered || req.governanceDlpApprovalKept
               ? comparisonNotice(COMPARISON_REVIEW_MESSAGE)
               : rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
           }
-          const approved = await send(reviewId);
+          const approved = await send(reviewId, (kept) => {
+            req.governanceDlpApprovalKept = kept;
+          });
           settle();
           return approved.ok ? isolateStreamFailure(approved, init?.signal) : approved;
         }
@@ -1260,7 +1267,7 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
       );
     } catch (error) {
       settle();
-      if (init?.signal?.aborted) {
+      if (init?.signal?.aborted || req.governanceDlpApprovalKept) {
         throw error;
       }
       return notice(COMPARISON_FAILURE_MESSAGE);

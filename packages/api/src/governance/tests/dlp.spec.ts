@@ -1123,6 +1123,63 @@ describe('two-model comparison', () => {
     expect(reviewed.status).toBe(409);
     expect(upstream).toHaveBeenCalledTimes(1);
     expect(isDlpUnsent(req)).toBe(true);
+    expect(getRetryableDlpReviewId(req)).toBeUndefined();
+  });
+
+  it.each(['503', 'network error'])('surfaces retry after a comparison %s', async (failure) => {
+    const reviewId = randomUUID();
+    const expiresAt = Math.floor(Date.now() / 1000) + 60;
+    const messages = [{ role: 'user', content: text }];
+    const stored = {
+      policySchema: 'governance.policy/v2' as const,
+      userId: 'user-123',
+      model: 'second-model',
+      text,
+      messages,
+      dlpToken: 'receiver-bound-token',
+      expiresAt,
+    };
+    await getReviewStore().set(reviewId, stored, 60_000);
+    try {
+      const req = comparisonRequest({ dlpReviewId: reviewId });
+      const upstream = jest.fn<Promise<Response>, Parameters<GovernanceFetch>>();
+      if (failure === '503') {
+        upstream.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      } else {
+        upstream.mockRejectedValueOnce(new Error('Connection interrupted'));
+      }
+      upstream.mockImplementation(async () => completion());
+
+      const [peer, reviewed] = await Promise.allSettled([
+        send(createRequestDlpFetch(req, upstream), undefined, 'first-model'),
+        send(createRequestDlpFetch(req, upstream), undefined, 'second-model'),
+      ]);
+
+      expect(peer).toMatchObject({ status: 'fulfilled', value: { status: 200 } });
+      if (failure === '503') {
+        expect(reviewed).toMatchObject({ status: 'fulfilled', value: { status: 503 } });
+      } else {
+        expect(reviewed).toMatchObject({
+          status: 'rejected',
+          reason: new Error('Connection interrupted'),
+        });
+      }
+      expect(getRetryableDlpReviewId(req)).toBe(reviewId);
+      expect(await getReviewStore().get(reviewId)).toEqual(stored);
+
+      const retry = comparisonRequest({ dlpReviewId: reviewId });
+      const retried = await send(createRequestDlpFetch(retry, upstream), undefined, 'second-model');
+      expect(await responseText(retried)).toBe('Hi');
+      expect(getRetryableDlpReviewId(retry)).toBeUndefined();
+      expect(upstream).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(upstream.mock.calls[1][1]?.body))).toMatchObject({
+        model: 'second-model',
+        messages,
+        dlp_token: stored.dlpToken,
+      });
+    } finally {
+      await getReviewStore().delete(reviewId);
+    }
   });
 
   it('stops an expired approval before sending the previously approved text', async () => {
@@ -1528,6 +1585,33 @@ describe('approved review to send again', () => {
 
     expect(isDlpUnsent(req)).toBe(false);
     expect(getRetryableDlpReviewId(req)).toBeUndefined();
+  });
+
+  it('does not restore a comparison approval that expires while the send is pending', async () => {
+    const stored = await getReviewStore().get(reviewId);
+    if (!stored) {
+      throw new Error('Expected a stored review');
+    }
+    const expiresAt = Math.floor(Date.now() / 1000) + 60;
+    await getReviewStore().set(
+      reviewId,
+      { ...stored, policySchema: 'governance.policy/v2', expiresAt },
+      60_000,
+    );
+    const req = approvedRequest();
+    req.body.addedConvo = { model: 'peer-model' };
+    const clock = jest.spyOn(Date, 'now');
+    try {
+      const governedFetch = createRequestDlpFetch(req, async () => {
+        clock.mockReturnValue(expiresAt * 1000);
+        return new Response(null, { status: 503 });
+      });
+      expect((await send(governedFetch)).status).toBe(503);
+      expect(getRetryableDlpReviewId(req)).toBeUndefined();
+      expect(await getReviewStore().get(reviewId)).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('names no review for a turn that was not approved', () => {
