@@ -1474,7 +1474,7 @@ describe('approved review to send again', () => {
       description: null,
       avatar: null,
       created_at: 0,
-      model_parameters: {},
+      model_parameters: {} as Agent['model_parameters'],
     };
     const validate = (req: ServerRequest, selected = agent) =>
       validateAgentModel({
@@ -1526,7 +1526,10 @@ describe('approved review to send again', () => {
       const req = approvedRequest();
       req.body.endpoint = GOVERNANCE_ENDPOINT;
       req.body.model = 'peer-model';
-      req.body.addedConvo = { endpoint: GOVERNANCE_ENDPOINT, model: 'governed-model' };
+      req.body.addedConvo = {
+        endpoint: GOVERNANCE_ENDPOINT as TConversation['endpoint'],
+        model: 'governed-model',
+      };
       expect(await validate(req, { ...agent, model: 'peer-model' })).toEqual({ isValid: true });
       expect(await validate(req)).toEqual({ isValid: true });
     });
