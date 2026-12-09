@@ -33,6 +33,10 @@ jest.mock('~/components/Endpoints', () => ({
   EndpointIcon: () => null,
 }));
 
+const { getGovernanceModels, getModels } = jest.requireMock(
+  '../../../../../../../packages/data-provider/src/data-service',
+) as { getGovernanceModels: jest.Mock; getModels: jest.Mock };
+
 const models: GovernanceModel[] = [
   {
     id: 'sovereign-model',
@@ -55,8 +59,14 @@ const models: GovernanceModel[] = [
 function renderSelector(children: React.ReactNode, catalog = models) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData([QueryKeys.governanceModels], { [GOVERNANCE_ENDPOINT]: catalog });
+  getGovernanceModels.mockResolvedValue({ [GOVERNANCE_ENDPOINT]: catalog });
   return render(<QueryClientProvider client={client}>{children}</QueryClientProvider>);
 }
+
+beforeEach(() => {
+  getGovernanceModels.mockReset();
+  getModels.mockReset();
+});
 
 describe('governance model grouping', () => {
   it('maps each returned model exactly once and keeps existing identifiers', () => {
@@ -82,6 +92,53 @@ describe('governance model grouping', () => {
 });
 
 describe('GovernanceModelSelector', () => {
+  it.each(['empty', 'failed'])(
+    'hides cached options on reopen when discovery is %s',
+    async (result) => {
+      const onSelect = jest.fn();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      getGovernanceModels.mockResolvedValueOnce({ [GOVERNANCE_ENDPOINT]: models });
+      let finishRefresh!: () => void;
+      getGovernanceModels.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finishRefresh = () => {
+              if (result === 'failed') {
+                reject(new Error('Discovery unavailable'));
+              } else {
+                resolve({ [GOVERNANCE_ENDPOINT]: [] });
+              }
+            };
+          }),
+      );
+      render(
+        <QueryClientProvider client={client}>
+          <GovernanceModelSelector
+            endpoint={GOVERNANCE_ENDPOINT}
+            value={null}
+            onSelect={onSelect}
+          />
+        </QueryClientProvider>,
+      );
+      const trigger = screen.getByRole('button', { name: 'Select a model' });
+      await userEvent.click(trigger);
+      await userEvent.click(await screen.findByRole('option', { name: 'sovereign-model' }));
+      expect(onSelect).toHaveBeenCalledWith('sovereign-model');
+      expect(screen.queryByRole('option', { name: 'sovereign-model' })).not.toBeInTheDocument();
+
+      await userEvent.click(trigger);
+      expect(screen.getByRole('status')).toHaveTextContent('Loading');
+      expect(screen.queryByRole('option', { name: 'sovereign-model' })).not.toBeInTheDocument();
+      expect(getGovernanceModels).toHaveBeenCalledTimes(2);
+      finishRefresh();
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled());
+      expect(screen.queryByRole('option', { name: 'sovereign-model' })).not.toBeInTheDocument();
+      if (result === 'empty') {
+        expect(client.getQueryData([QueryKeys.models])).toEqual({ [GOVERNANCE_ENDPOINT]: [] });
+      }
+    },
+  );
+
   it('lists saved agents directly with their configured model and separate model tiers', async () => {
     const onSelectAgent = jest.fn();
     const agent = { id: 'agent_governed', name: 'Research assistant', model: 'sovereign-model' };
@@ -208,11 +265,7 @@ describe('GovernanceModelSelector', () => {
   });
 
   it('retries an empty catalog and shows models when the gateway recovers', async () => {
-    const { getGovernanceModels } = jest.requireMock(
-      '../../../../../../../packages/data-provider/src/data-service',
-    ) as { getGovernanceModels: jest.Mock };
     getGovernanceModels
-      .mockReset()
       .mockResolvedValueOnce({ [GOVERNANCE_ENDPOINT]: [] })
       .mockResolvedValueOnce({ [GOVERNANCE_ENDPOINT]: models });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -240,9 +293,6 @@ describe('GovernanceModelSelector', () => {
   });
 
   it('keeps gateway identifiers from the tier catalog when the regular model list refreshes', async () => {
-    const { getModels } = jest.requireMock(
-      '../../../../../../../packages/data-provider/src/data-service',
-    ) as { getModels: jest.Mock };
     getModels.mockResolvedValue({
       [GOVERNANCE_ENDPOINT]: ['old-model'],
       Other: ['other-model'],

@@ -191,7 +191,10 @@ function governanceModelIds(catalog?: GovernanceModelsConfig): string[] | undefi
   return catalog?.[GOVERNANCE_ENDPOINT]?.map(({ id }) => id);
 }
 
-export const useGetGovernanceModelsQuery = (enabled = true) => {
+export const useGetGovernanceModelsQuery = (
+  enabled = true,
+  { staleTime = Time.ONE_MINUTE }: Pick<UseQueryOptions<GovernanceModelsConfig>, 'staleTime'> = {},
+) => {
   const queryClient = useQueryClient();
   return useQuery<GovernanceModelsConfig>(
     [QueryKeys.governanceModels],
@@ -199,7 +202,7 @@ export const useGetGovernanceModelsQuery = (enabled = true) => {
     {
       enabled,
       refetchOnWindowFocus: true,
-      staleTime: Time.ONE_MINUTE,
+      staleTime,
       onSuccess: (catalog) => {
         const ids = governanceModelIds(catalog);
         if (ids) {

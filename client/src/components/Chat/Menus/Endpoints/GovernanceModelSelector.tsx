@@ -26,13 +26,18 @@ export default function GovernanceModelSelector({
   onSelectAgent?: (agentId: string) => void;
 }) {
   const localize = useLocalize();
-  const { data, isLoading, isFetching, isError, refetch } = useGetGovernanceModelsQuery();
+  const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const { data, isLoading, isFetching, isPaused, isError, refetch } = useGetGovernanceModelsQuery(
+    open,
+    { staleTime: 0 },
+  );
+  const catalogPending = isFetching || isPaused;
   const searchLabel = localize(
     onSelectAgent ? 'com_endpoint_search_agents_models' : 'com_endpoint_search_models',
   );
   const query = search.trim().toLowerCase();
-  const groups = groupGovernanceModels(data?.[endpoint] ?? []);
+  const groups = groupGovernanceModels(catalogPending || isError ? [] : (data?.[endpoint] ?? []));
   const matchingAgents = agents.filter((agent) =>
     `${agent.name ?? ''} ${agent.model ?? ''}`.toLowerCase().includes(query),
   );
@@ -44,6 +49,8 @@ export default function GovernanceModelSelector({
   });
   return (
     <Menu
+      open={open}
+      onOpenChange={setOpen}
       trigger={trigger}
       label={trigger ? undefined : value || localize('com_ui_select_model')}
       aria-label={localize('com_ui_select_model')}
@@ -88,16 +95,16 @@ export default function GovernanceModelSelector({
         <h2 className="px-3 py-2 text-sm font-semibold text-text-secondary">
           {localize('com_ui_models')}
         </h2>
-        {(isLoading || isError || groups.length === 0) && (
+        {groups.length === 0 && (
           <div className="px-3 py-2 text-sm text-text-secondary">
             <p role="status">
-              {localize(isFetching ? 'com_ui_loading' : 'com_ui_governance_models_unavailable')}
+              {localize(catalogPending ? 'com_ui_loading' : 'com_ui_governance_models_unavailable')}
             </p>
             {!isLoading && (
               <button
                 type="button"
                 className="mt-1 rounded px-2 py-1 text-text-primary hover:bg-surface-hover disabled:opacity-50"
-                disabled={isFetching}
+                disabled={catalogPending}
                 onClick={() => void refetch()}
               >
                 {localize('com_ui_retry')}
