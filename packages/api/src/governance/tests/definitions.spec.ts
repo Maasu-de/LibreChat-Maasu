@@ -799,6 +799,9 @@ it.each([
   ['^(?:literal-secret|0x[0-9a-f]{32})$', '[redacted]'],
   ['^(?:0x[0-9a-f]{32}|0X[0-9a-f]{32})$', '[redacted]'],
   ['^(?:0[Xx][0-9a-fA-F]{32}|[A-Fa-f0-9]{32})$', '^(?:0[Xx][0-9a-fA-F]{32}|[A-Fa-f0-9]{32})$'],
+  ['^[0-9a-f]{32}$|^fixture-only-pattern$', '[redacted]'],
+  ['^0x[0-9a-f]{64}$|^[0-9a-f]{32}$', '[redacted]'],
+  ['^[0-9A-F]{32}$|^0x[0-9a-f]{32}$', '[redacted]'],
   ['^[1][2][3][4][5][6]$', '[redacted]'],
 ])(
   'keeps generic credential validation rules and masks literal patterns (%s)',
@@ -858,6 +861,30 @@ it.each([
       changed_fields: ['inputSchema'],
     },
   ]);
+});
+
+it.each([
+  ['direct', false],
+  ['locally referenced', true],
+] as const)('compares a whole-object literal against %s sibling rules', (_, referenced) => {
+  const sample = { const: { label: 'public', value: 'fixture-value' } };
+  const rules = { patternProperties: { '^v': { format: 'password' } } };
+  const inputSchema = {
+    type: 'object' as const,
+    properties: { record: { allOf: [rules, referenced ? { $ref: '#/$defs/sample' } : sample] } },
+    ...(referenced ? { $defs: { sample } } : {}),
+  };
+  const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+  const { definitions } = reconcileMCPDefinitions(
+    'connection',
+    connectionDefinition(remote),
+    tools,
+  );
+  const [observed] = definitions.tools;
+  const projected = JSON.stringify(observed.definition.inputSchema);
+  expect(projected).toContain('"label":"public"');
+  expect(projected).not.toContain('fixture-value');
+  expect(observed.unverifiedSchemaReasons?.inputSchema).toEqual(['redacted-constraint']);
 });
 
 it('marks a schema unverified when redaction conceals a validation constraint', () => {

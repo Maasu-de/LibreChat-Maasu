@@ -2193,6 +2193,79 @@ it.each(
   expect(retained.snapshot.unverified_schema_reasons).toEqual(tool.unverifiedSchemaReasons);
 });
 
+describe.each([
+  ['2020-12', 'https://json-schema.org/draft/2020-12/schema', '$defs'],
+  ['Draft-07', 'http://json-schema.org/draft-07/schema#', 'definitions'],
+])('%s overlapping object constraints', (_, dialect, definitionsKey) => {
+  const privateValue = { const: 'fixture-only-value' };
+  const privateFormat = { format: 'password' };
+  const publicValue = { const: 'public-label' };
+  it.each([
+    [
+      'matching patterns',
+      { patternProperties: { '^v': privateFormat } },
+      { patternProperties: { '^v': privateValue } },
+    ],
+    [
+      'uncertain patterns',
+      { patternProperties: { 'v.*': privateFormat } },
+      { patternProperties: { '.*e': privateValue } },
+    ],
+    [
+      'catch-all rules',
+      { additionalProperties: privateFormat },
+      { additionalProperties: privateValue },
+    ],
+    [
+      'pattern and named property',
+      { patternProperties: { '^v': privateFormat } },
+      { properties: { value: privateValue, label: publicValue } },
+    ],
+    [
+      'nested rules',
+      { additionalProperties: { properties: { inner: privateFormat } } },
+      { patternProperties: { '^v': { properties: { inner: privateValue } } } },
+    ],
+  ] as const)('projects %s through inspection and exact lookup', async (_, left, right) => {
+    const serverName = await create();
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: dialect,
+      [definitionsKey]: { rules: right },
+      properties: {
+        label: publicValue,
+        value: { allOf: [left, { $ref: '#/' + definitionsKey + '/rules' }] },
+      },
+    };
+    mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+    expect(tool.definition.inputSchema).toMatchObject({ properties: { label: publicValue } });
+    if ('properties' in right) {
+      expect(tool.definition.inputSchema).toMatchObject({
+        [definitionsKey]: { rules: { properties: { label: publicValue } } },
+      });
+    }
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(['redacted-constraint']);
+    const { body: retained } = await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+      .expect(200);
+    expect(retained).toMatchObject({
+      status: 'FOUND',
+      snapshot: {
+        definition: tool.definition,
+        unverified_schema_reasons: tool.unverifiedSchemaReasons,
+      },
+    });
+    const stored = await mongoose.connection
+      .db!.collection('governance_mcp_definition_snapshots')
+      .find({ 'snapshot.resource_id': tool.id })
+      .toArray();
+    expect(stored).toHaveLength(1);
+    expect(JSON.stringify([body, retained, stored])).not.toContain(privateValue.const);
+  });
+});
+
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;
@@ -2676,6 +2749,8 @@ it.each([
   ),
   ['prefixed arm first', '^(?:0xHEX|HEX)$'] as const,
   ['unprefixed arm first', '^(?:HEX|0xHEX)$'] as const,
+  ['separately anchored prefixed arm first', '^0xHEX$|^HEX$'] as const,
+  ['separately anchored unprefixed arm first', '^HEX$|^0xHEX$'] as const,
 ])('audits changed hexadecimal lengths with the %s form', async (_, template) => {
   const serverName = await create();
   const inspect = async (length: number) => {
@@ -3006,8 +3081,9 @@ it.each([
   ['outputSchema', 'root'],
   ['inputSchema', 'embedded'],
   ['outputSchema', 'embedded'],
+  ['inputSchema', 'masked pattern'],
 ] as const)(
-  'rejects review and dispatch for matching fingerprints with unsupported %s at the %s',
+  'rejects review and dispatch for matching fingerprints on unverified %s (%s)',
   async (field, location) => {
     const { MCPConnection } = await import('~/mcp/connection');
     const {
@@ -3027,11 +3103,17 @@ it.each([
       },
       $defs: { credential: { enum: ['synthetic-unsupported-reference-value'] } },
     };
+    const maskedPattern = {
+      type: 'object' as const,
+      properties: { token: { pattern: '^fixture-only-pattern$' } },
+    };
+    const masking = location === 'masked pattern';
+    const reason = masking ? 'redacted-constraint' : 'unsupported-dialect';
     const providerTool = {
       name: 'lookup',
       inputSchema: retainedSchema,
       outputSchema: retainedSchema,
-      [field]: location === 'embedded' ? mixed : unsupported,
+      [field]: masking ? maskedPattern : location === 'embedded' ? mixed : unsupported,
     };
     mockDiscover.mockResolvedValueOnce({ tools: [providerTool] });
     const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
@@ -3045,9 +3127,11 @@ it.each([
                 properties: { label: { type: 'string', maxLength: 64 } },
                 $defs: { credential: { enum: ['[redacted]'] } },
               }
-            : {},
+            : masking
+              ? { properties: { token: { pattern: '[redacted]' } } }
+              : {},
       },
-      unverifiedSchemaReasons: { [field]: ['unsupported-dialect'] },
+      unverifiedSchemaReasons: { [field]: [reason] },
     });
     const fingerprint = `sha256:${tool.fingerprint}`;
     const { body: review } = await request(app)
@@ -3085,7 +3169,7 @@ it.each([
       snapshot: {
         fingerprint,
         definition: tool.definition,
-        unverified_schema_reasons: { [field]: ['unsupported-dialect'] },
+        unverified_schema_reasons: { [field]: [reason] },
       },
     });
     expect(JSON.stringify([body, dispatch, retained])).not.toContain('synthetic-unsupported-');

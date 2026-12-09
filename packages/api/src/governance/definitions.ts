@@ -152,6 +152,7 @@ const currentSchemaUri = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?
 const genericCredentialPattern =
   /^(?:\^0(?:[xX]|\[xX\]|\[Xx\]))?(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
 const anchoredTwoArmPattern = /^\^\((?:\?:)?([^|]+)\|([^|]+)\)\$$/;
+const separatelyAnchoredArms = /^\^([^|]+)\$\|\^([^|]+)\$$/;
 const hexLengthArm = /^(0(?:[xX]|\[xX\]|\[Xx\]))?(\[0-9(?:A-F(?:a-f)?|a-f)\]\{\d+\})$/;
 const explicitCredentialRanges = new Map([
   ['0123456789', '0-9'],
@@ -287,11 +288,12 @@ function isGenericCredentialPattern(pattern: string): boolean {
         return range ? `[${start}${range}${end}]` : original;
       },
     );
-  if (genericCredentialPattern.test(normalized)) return true;
-  const alternation = anchoredTwoArmPattern.exec(normalized);
-  if (!alternation) return false;
+  const alternation =
+    anchoredTwoArmPattern.exec(normalized) ?? separatelyAnchoredArms.exec(normalized);
+  if (!alternation) return genericCredentialPattern.test(normalized);
   const left = hexLengthArm.exec(alternation[1]);
   const right = hexLengthArm.exec(alternation[2]);
+  if (!left?.[1] && !right?.[1]) return genericCredentialPattern.test(normalized);
   // Exactly one arm has the prefix. Both arms must have the same hex alphabet
   // and length, in either order. Fingerprint the original pattern.
   return !!left && !!right && Boolean(left[1]) !== Boolean(right[1]) && left[2] === right[2];
@@ -374,6 +376,12 @@ function resolveSchemaPointer(
   return typeof target === 'boolean' || asObject(target) ? scope(target, root) : undefined;
 }
 
+function patternMayMatchName(pattern: string, name: string): boolean {
+  const literal = /^\^([a-zA-Z0-9_-]+)(\$?)$/.exec(pattern);
+  if (!literal) return true;
+  return literal[2] ? name === literal[1] : name.startsWith(literal[1]);
+}
+
 /** Classify credential targets before projecting definitions that may appear before their references. */
 function schemaReferences(value: unknown): SchemaReferences {
   const anchors = new Map<unknown, Map<string, ScopedSchema[]>>();
@@ -393,7 +401,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   };
   const children = new Map<SchemaObject, ScopedSchema[]>();
   const sameValue = new Map<SchemaObject, Map<SchemaObject, ScopedSchema>>();
-  const conjunctions: ScopedSchema[] = [];
+  const classificationRoots: ScopedSchema[] = [];
   const link = (left: ScopedSchema, right: ScopedSchema) => {
     const neighbors = sameValue.get(left.schema) ?? new Map<SchemaObject, ScopedSchema>();
     const added = !neighbors.has(right.schema);
@@ -427,6 +435,43 @@ function schemaReferences(value: unknown): SchemaReferences {
       ),
       ...scope(tail, root).map((node) => ({ start: positions.length, end: Infinity, node })),
     ];
+  };
+  type PropertyRule = {
+    node: ScopedSchema;
+    owner: SchemaObject;
+  } & (
+    | { keyword: 'properties' | 'patternProperties'; name: string }
+    | { keyword: 'additionalProperties' | 'unevaluatedProperties'; name?: undefined }
+  );
+  const propertyRules = ({ schema, root }: ScopedSchema): PropertyRule[] => {
+    const rules: PropertyRule[] = [];
+    for (const keyword of ['properties', 'patternProperties'] as const) {
+      for (const [name, child] of Object.entries(asObject(schema[keyword]) ?? {})) {
+        for (const node of scope(child, root)) rules.push({ node, keyword, name, owner: schema });
+      }
+    }
+    for (const keyword of ['additionalProperties', 'unevaluatedProperties'] as const) {
+      for (const node of scope(schema[keyword], root)) rules.push({ node, keyword, owner: schema });
+    }
+    return rules;
+  };
+  // A catch-all excludes keys already covered by its own named or pattern rules.
+  const excludes = (rule: PropertyRule, other: PropertyRule) => {
+    if (rule.keyword === 'properties' || rule.keyword === 'patternProperties') return false;
+    if (other.name === undefined) return false;
+    return Object.prototype.hasOwnProperty.call(
+      asObject(rule.owner[other.keyword]) ?? {},
+      other.name,
+    );
+  };
+  const propertyRulesOverlap = (left: PropertyRule, right: PropertyRule) => {
+    if (excludes(left, right) || excludes(right, left)) return false;
+    const pattern = left.keyword === 'patternProperties' ? left : right;
+    const named = left.keyword === 'properties' ? left : right;
+    if (pattern.keyword === 'patternProperties' && named.keyword === 'properties') {
+      return patternMayMatchName(pattern.name, named.name);
+    }
+    return true;
   };
   const indexSchema = (value: unknown, parentRoot: unknown, inheritedDraft07 = false) => {
     const schema = asObject(value);
@@ -486,7 +531,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       const entries = Array.isArray(entry) ? entry : [entry];
       const nodes = entries.flatMap((child) => indexSchema(child, root, draft07));
       if (key === 'allOf' && Array.isArray(entry)) {
-        conjunctions.push(node);
+        classificationRoots.push(node);
         if (entry.some(isUnsupported)) credentialSources.push(node);
         for (const branch of nodes) {
           link(node, branch);
@@ -542,6 +587,14 @@ function schemaReferences(value: unknown): SchemaReferences {
     if (!targets || schema.$dynamicRef != null || schema.$recursiveRef != null) {
       uncertainReferences.add(schema);
     }
+    if (
+      targets?.length ||
+      schema.patternProperties != null ||
+      asObject(schema.additionalProperties) ||
+      asObject(schema.unevaluatedProperties)
+    ) {
+      classificationRoots.push(node);
+    }
     for (const target of targets ?? []) {
       link(node, target);
       link(target, node);
@@ -549,7 +602,9 @@ function schemaReferences(value: unknown): SchemaReferences {
   }
   const conjunctionMembers = new Set<SchemaObject>();
   const related = (schema: SchemaObject) => sameValue.get(schema)?.values() ?? [];
-  const groups = conjunctions.map((node) => ({ node, revisit: false }));
+  const groups = classificationRoots.map((node) => ({ node, revisit: false }));
+  const sameValueContexts = new Map<SchemaObject, ScopedSchema[]>();
+  const propertyOverlaps: PropertyRule[][] = [];
   const arrayOverlaps: ItemRule[][] = [];
   for (const { node, revisit } of groups) {
     if (!revisit && conjunctionMembers.has(node.schema)) continue;
@@ -558,6 +613,7 @@ function schemaReferences(value: unknown): SchemaReferences {
     const childSlots = new Map<string | number, ScopedSchema[]>();
     const uncertainSlots = new Set<string | number>();
     const itemRules: ItemRule[] = [];
+    const objectRules: PropertyRule[] = [];
     const collectChild = (slot: string | number, node: ScopedSchema) => {
       if (isUnsupported(node.schema)) uncertainSlots.add(slot);
       else add(childSlots, slot, node);
@@ -568,13 +624,18 @@ function schemaReferences(value: unknown): SchemaReferences {
       conjunctionMembers.add(schema);
       if (uncertainReferences.has(schema)) credentialSources.push({ schema, root });
       members.push(...related(schema));
-      for (const [name, child] of Object.entries(asObject(schema.properties) ?? {})) {
-        for (const property of scope(child, root)) collectChild(name, property);
+      for (const rule of propertyRules({ schema, root })) {
+        objectRules.push(rule);
+        if (rule.keyword === 'properties') collectChild(rule.name, rule.node);
       }
       for (const rule of arrayRules({ schema, root })) {
         if (rule.start === rule.end) collectChild(rule.start, rule.node);
         itemRules.push(rule);
       }
+    }
+    if (seen.size > 1) {
+      const contexts = [...seen].flatMap((schema) => scope(schema, node.root));
+      for (const schema of seen) sameValueContexts.set(schema, contexts);
     }
     // Exact property names and explicit tuple positions identify the same child
     // across allOf branches. Each position and property keeps its own classification.
@@ -589,6 +650,8 @@ function schemaReferences(value: unknown): SchemaReferences {
       }
       if (addedLink) groups.push({ node: first, revisit: true });
     }
+    if (objectRules.some((rule) => rule.keyword !== 'properties'))
+      propertyOverlaps.push(objectRules);
     if (itemRules.length > 1 && itemRules.some(({ end }) => end === Infinity)) {
       arrayOverlaps.push(itemRules);
     }
@@ -659,6 +722,29 @@ function schemaReferences(value: unknown): SchemaReferences {
       }
     }
   };
+  const pairProperties = (left: PropertyRule[], right: PropertyRule[]) => {
+    const rightNames = new Map<string, ScopedSchema[]>();
+    const rightGeneral: PropertyRule[] = [];
+    for (const rule of right) {
+      if (rule.keyword === 'properties') add(rightNames, rule.name, rule.node);
+      else rightGeneral.push(rule);
+    }
+    for (const rule of left) {
+      if (rule.keyword === 'properties') {
+        for (const match of rightNames.get(rule.name) ?? []) queuePair(rule.node, match);
+      }
+      const candidates = rule.keyword === 'properties' ? rightGeneral : right;
+      for (const other of candidates) {
+        if (propertyRulesOverlap(rule, other)) queuePair(rule.node, other.node);
+      }
+    }
+  };
+  for (const rules of propertyOverlaps) {
+    pairProperties(
+      rules.filter((rule) => rule.keyword !== 'properties'),
+      rules,
+    );
+  }
   for (const rules of arrayOverlaps) {
     const generalRules = rules.filter(({ end }) => end === Infinity);
     pairItemRules(generalRules, rules);
@@ -668,7 +754,7 @@ function schemaReferences(value: unknown): SchemaReferences {
     {
       variants: ScopedSchema[] | undefined;
       sensitive: boolean;
-      properties: Map<string, ScopedSchema[]>;
+      properties: PropertyRule[];
       items: ItemRule[];
     }
   >();
@@ -676,16 +762,10 @@ function schemaReferences(value: unknown): SchemaReferences {
     const cached = views.get(node.schema);
     if (cached) return cached;
     const variants = schemaVariants([node], { isUnsupported, scope, resolve });
-    const properties = new Map<string, ScopedSchema[]>();
-    for (const { schema, root } of variants ?? []) {
-      for (const [name, child] of Object.entries(asObject(schema.properties) ?? {})) {
-        for (const property of scope(child, root)) add(properties, name, property);
-      }
-    }
     const result = {
       variants,
       sensitive: !variants || variants.some(({ schema }) => credentials.has(schema)),
-      properties,
+      properties: variants?.flatMap(propertyRules) ?? [],
       items: variants?.flatMap(arrayRules) ?? [],
     };
     views.set(node.schema, result);
@@ -704,13 +784,7 @@ function schemaReferences(value: unknown): SchemaReferences {
     if (leftView.sensitive) overlapSources.push(right);
     if (rightView.sensitive) overlapSources.push(left);
     if (leftView.sensitive || rightView.sensitive) continue;
-    for (const [name, properties] of leftView.properties) {
-      for (const property of properties) {
-        for (const counterpart of rightView.properties.get(name) ?? []) {
-          queuePair(property, counterpart);
-        }
-      }
-    }
+    pairProperties(leftView.properties, rightView.properties);
     pairItemRules(leftView.items, rightView.items);
   }
   const overlappingCredentials = propagate(overlapSources, true);
@@ -720,7 +794,10 @@ function schemaReferences(value: unknown): SchemaReferences {
     // Literal traversal follows applicable child paths itself. A projection mask
     // on a shared item rule must not classify values at unrelated positions.
     isLiteralCredential: (schema) => credentials.has(schema),
-    literalContexts: (schema) => literalPeers.get(schema) ?? [],
+    literalContexts: (schema) => [
+      ...(sameValueContexts.get(schema) ?? []),
+      ...(literalPeers.get(schema) ?? []),
+    ],
     hidesSamples: (schema) => hiddenSamples.has(schema),
     unsupportedDialect: unsupportedSchemas.size > 0,
     isUnsupported,
@@ -826,7 +903,9 @@ function redactSchemaLiteral(
               const named = properties && Object.prototype.hasOwnProperty.call(properties, key);
               const property = named ? properties[key] : undefined;
               // Check pattern schemas conservatively without executing remote regexes.
-              const patterns = Object.values(asObject(schema.patternProperties) ?? {});
+              const patterns = Object.entries(asObject(schema.patternProperties) ?? {})
+                .filter(([pattern]) => patternMayMatchName(pattern, key))
+                .map(([, child]) => child);
               const children = [
                 property,
                 ...patterns,
