@@ -2003,6 +2003,46 @@ it.each([
   },
 );
 
+it.each(['inline', 'referenced', 'nested'] as const)(
+  'redacts the same property across %s object allOf branches',
+  async (kind) => {
+    const serverName = await create();
+    const secret = 'synthetic-composed-constraint';
+    const left = { properties: { value: { format: 'password' } } };
+    const right = { properties: { value: { const: secret } } };
+    const publicObject = { properties: { value: { const: 'public' } } };
+    const inputSchema = {
+      type: 'object' as const,
+      properties: { display: publicObject },
+      allOf:
+        kind === 'referenced'
+          ? [{ $ref: '#/$defs/left' }, { $ref: '#/$defs/right' }]
+          : kind === 'nested'
+            ? [{ properties: { auth: left } }, { properties: { auth: right } }]
+            : [left, right],
+      ...(kind === 'referenced' ? { $defs: { left, right } } : {}),
+    };
+    mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+    expect(tool.definition.inputSchema).toMatchObject({ properties: { display: publicObject } });
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toContain('redacted-constraint');
+    const fingerprint = `sha256:${tool.fingerprint}`;
+    const { body: retained } = await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/${fingerprint}`)
+      .expect(200);
+    expect(retained).toMatchObject({
+      status: 'FOUND',
+      snapshot: {
+        fingerprint,
+        definition: tool.definition,
+        unverified_schema_reasons: tool.unverifiedSchemaReasons,
+      },
+    });
+    expect(JSON.stringify([body, retained])).not.toContain(secret);
+  },
+);
+
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;

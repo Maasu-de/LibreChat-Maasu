@@ -385,12 +385,14 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
   };
   const children = new Map<SchemaObject, ScopedSchema[]>();
-  const sameValue = new Map<SchemaObject, ScopedSchema[]>();
+  const sameValue = new Map<SchemaObject, Map<SchemaObject, ScopedSchema>>();
   const conjunctions: ScopedSchema[] = [];
   const link = (left: ScopedSchema, right: ScopedSchema) => {
-    const neighbors = sameValue.get(left.schema);
-    if (neighbors) neighbors.push(right);
-    else sameValue.set(left.schema, [right]);
+    const neighbors = sameValue.get(left.schema) ?? new Map<SchemaObject, ScopedSchema>();
+    const added = !neighbors.has(right.schema);
+    neighbors.set(right.schema, right);
+    sameValue.set(left.schema, neighbors);
+    return added;
   };
   const draft07Schemas = new Set<SchemaObject>();
   const unsupportedSchemas = new Map<unknown, unknown>();
@@ -512,7 +514,6 @@ function schemaReferences(value: unknown): SchemaReferences {
     return targets;
   };
   // allOf members and resolved static references constrain the same value.
-  // Property and item schemas describe separate values, so they have no reverse link.
   // An unresolved reference in a conjunction makes its sibling literals unsafe.
   const uncertainReferences = new Set<SchemaObject>();
   for (const node of pending) {
@@ -527,11 +528,35 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
   }
   const conjunctionMembers = new Set<SchemaObject>();
-  for (const node of conjunctions) {
-    if (conjunctionMembers.has(node.schema)) continue;
-    conjunctionMembers.add(node.schema);
-    if (uncertainReferences.has(node.schema)) credentialSources.push(node);
-    conjunctions.push(...(sameValue.get(node.schema) ?? []));
+  const related = (schema: SchemaObject) => sameValue.get(schema)?.values() ?? [];
+  const groups = conjunctions.map((node) => ({ node, revisit: false }));
+  for (const { node, revisit } of groups) {
+    if (!revisit && conjunctionMembers.has(node.schema)) continue;
+    const members = [node];
+    const seen = new Set<SchemaObject>();
+    const properties = new Map<string, ScopedSchema[]>();
+    for (const { schema, root } of members) {
+      if (seen.has(schema)) continue;
+      seen.add(schema);
+      conjunctionMembers.add(schema);
+      if (uncertainReferences.has(schema)) credentialSources.push({ schema, root });
+      members.push(...related(schema));
+      for (const [name, child] of Object.entries(asObject(schema.properties) ?? {})) {
+        if (isUnsupported(child)) continue;
+        for (const property of scope(child, root)) add(properties, name, property);
+      }
+    }
+    // Exact property names in conjoined objects describe the same child value.
+    // Classify those children together without tainting the object or other keys.
+    for (const [first, ...rest] of properties.values()) {
+      let addedLink = false;
+      for (const sibling of rest) {
+        if (first.schema === sibling.schema) continue;
+        link(sibling, first);
+        if (link(first, sibling)) addedLink = true;
+      }
+      if (addedLink) groups.push({ node: first, revisit: true });
+    }
   }
   const propagate = (sources: ScopedSchema[], shareCredentialClassification = false) => {
     const sensitive = new Set<SchemaObject>();
@@ -540,7 +565,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       sensitive.add(schema);
       sources.push(...(children.get(schema) ?? []));
       if (shareCredentialClassification && conjunctionMembers.has(schema)) {
-        sources.push(...(sameValue.get(schema) ?? []));
+        sources.push(...related(schema));
       }
       for (const keyword of ['$ref', '$dynamicRef']) {
         const ref = schema[keyword];
