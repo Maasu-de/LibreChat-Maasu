@@ -1,9 +1,9 @@
 import userEvent from '@testing-library/user-event';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { GOVERNANCE_ENDPOINT, QueryKeys } from 'librechat-data-provider';
 import { useGetModelsQuery } from 'librechat-data-provider/react-query';
-import type { GovernanceModel } from 'librechat-data-provider';
+import type { GovernanceModel, GovernanceModelsConfig } from 'librechat-data-provider';
 import GovernanceModelSelector from '../GovernanceModelSelector';
 import { groupGovernanceModels } from '../governance';
 
@@ -92,6 +92,45 @@ describe('governance model grouping', () => {
 });
 
 describe('GovernanceModelSelector', () => {
+  it('ignores an unfinished discovery request from the previous opening', async () => {
+    let resolveFirst!: (catalog: GovernanceModelsConfig) => void;
+    let resolveSecond!: (catalog: GovernanceModelsConfig) => void;
+    const first = new Promise<GovernanceModelsConfig>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const second = new Promise<GovernanceModelsConfig>((resolve) => {
+      resolveSecond = resolve;
+    });
+    getGovernanceModels.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const outsidePickerLabel = 'Outside picker';
+    render(
+      <QueryClientProvider client={client}>
+        <button type="button">{outsidePickerLabel}</button>
+        <GovernanceModelSelector endpoint={GOVERNANCE_ENDPOINT} value={null} onSelect={jest.fn()} />
+      </QueryClientProvider>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Select a model' });
+    await userEvent.click(trigger);
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Loading'));
+    expect(getGovernanceModels).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole('button', { name: outsidePickerLabel }));
+    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await userEvent.click(trigger);
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Loading'));
+    expect(getGovernanceModels).toHaveBeenCalledTimes(2);
+
+    await act(async () => resolveFirst({ [GOVERNANCE_ENDPOINT]: models }));
+    expect(screen.getByRole('status')).toHaveTextContent('Loading');
+    expect(screen.queryAllByRole('option')).toHaveLength(0);
+    expect(client.getQueryData([QueryKeys.governanceModels])).toBeUndefined();
+
+    await act(async () => resolveSecond({ [GOVERNANCE_ENDPOINT]: [models[1]] }));
+    expect(await screen.findByRole('option', { name: 'hosted-model' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'sovereign-model' })).not.toBeInTheDocument();
+  });
+
   it.each(['empty', 'failed'])(
     'hides cached options on reopen when discovery is %s',
     async (result) => {

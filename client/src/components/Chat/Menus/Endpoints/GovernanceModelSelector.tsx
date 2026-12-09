@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { TooltipAnchor } from '@librechat/client';
 import { CheckCircle2, Info } from 'lucide-react';
 import { useGetGovernanceModelsQuery } from 'librechat-data-provider/react-query';
@@ -27,17 +27,21 @@ export default function GovernanceModelSelector({
 }) {
   const localize = useLocalize();
   const [open, setOpen] = useState(false);
+  const [opening, setOpening] = useState(0);
   const [search, setSearch] = useState('');
+  const pickerId = useId();
   const { data, isLoading, isFetching, isPaused, isError, refetch } = useGetGovernanceModelsQuery(
     open,
-    { staleTime: 0 },
+    { staleTime: 0, discoveryScope: open ? `${pickerId}:${opening}` : undefined },
   );
   const catalogPending = isFetching || isPaused;
   const searchLabel = localize(
     onSelectAgent ? 'com_endpoint_search_agents_models' : 'com_endpoint_search_models',
   );
   const query = search.trim().toLowerCase();
-  const groups = groupGovernanceModels(catalogPending || isError ? [] : (data?.[endpoint] ?? []));
+  const groups = groupGovernanceModels(
+    !open || catalogPending || isError ? [] : (data?.[endpoint] ?? []),
+  );
   const matchingAgents = agents.filter((agent) =>
     `${agent.name ?? ''} ${agent.model ?? ''}`.toLowerCase().includes(query),
   );
@@ -50,7 +54,12 @@ export default function GovernanceModelSelector({
   return (
     <Menu
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) {
+          setOpening((current) => current + 1);
+        }
+        setOpen(nextOpen);
+      }}
       trigger={trigger}
       label={trigger ? undefined : value || localize('com_ui_select_model')}
       aria-label={localize('com_ui_select_model')}
