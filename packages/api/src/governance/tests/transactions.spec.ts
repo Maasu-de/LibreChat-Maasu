@@ -2480,13 +2480,15 @@ it('retains a caller-only snapshot without publishing it as the administrator ob
   });
 });
 
-it.each(
-  ['(0x)', '(?:0x)', '(?:0[xX])', '(?:0x|0X)'].flatMap((prefix) =>
-    ['?', '{0,1}'].map((optional) => prefix + optional),
+it.each([
+  ...['(0x)', '(?:0x)', '(?:0[xX])', '(?:0x|0X)'].flatMap((prefix) =>
+    ['?', '{0,1}'].map((optional) => [prefix + optional, `^${prefix}${optional}HEX$`] as const),
   ),
-)('audits changed hexadecimal lengths with the %s prefix', async (prefix) => {
+  ['prefixed alternation', '^(?:0xHEX|HEX)$'] as const,
+])('audits changed hexadecimal lengths with the %s form', async (_, template) => {
   const serverName = await create();
   const inspect = async (length: number) => {
+    const pattern = template.replaceAll('HEX', `[A-Fa-f0-9]{${length}}`);
     mockDiscover.mockResolvedValueOnce({
       tools: [
         {
@@ -2494,14 +2496,17 @@ it.each(
           inputSchema: {
             type: 'object',
             properties: {
-              token: { type: 'string', pattern: `^${prefix}[A-Fa-f0-9]{${length}}$` },
+              token: { type: 'string', pattern },
             },
           },
         },
       ],
     });
     const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
-    return (body.governance as MCPGovernanceDefinitions).tools[0];
+    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+    expect(tool.unverifiedSchemaReasons).toBeUndefined();
+    expect(tool.definition.inputSchema).toMatchObject({ properties: { token: { pattern } } });
+    return tool;
   };
   const before = await inspect(32);
   const after = await inspect(64);

@@ -791,6 +791,10 @@ it.each([
   ['^[0-9a-f]{8}-?embedded-secret$', '[redacted]'],
   ['^123456$', '[redacted]'],
   ['^(?:0x){0,1}literal-secret[0-9a-f]{32}$', '[redacted]'],
+  ['^(?:0x[0-9a-f]{16}|[0-9a-f]{32})$', '[redacted]'],
+  ['^(?:0x[0-9a-f]{32}|[0-9A-F]{32})$', '[redacted]'],
+  ['^(?:0x[0-9a-f]{32}|literal-secret)$', '[redacted]'],
+  ['^(?:0[Xx][0-9a-fA-F]{32}|[A-Fa-f0-9]{32})$', '^(?:0[Xx][0-9a-fA-F]{32}|[A-Fa-f0-9]{32})$'],
   ['^[1][2][3][4][5][6]$', '[redacted]'],
 ])(
   'keeps generic credential validation rules and masks literal patterns (%s)',

@@ -148,9 +148,13 @@ const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
 const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
 const draft07SchemaUri = /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/i;
 const currentSchemaUri = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/i;
-// Allow generic regex rules, not patterns that can contain literal credential text.
+// Credential patterns outside the recognized generic forms are masked and unverified.
 const genericCredentialPattern =
   /^(?:\^0(?:[xX]|\[xX\]|\[Xx\]))?(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
+// A prefixed-first alternation is public only when both arms use the same
+// hex alphabet and exact length. The original pattern is still fingerprinted.
+const optionalHexPrefixAlternation =
+  /^\^\((?:\?:)?0(?:[xX]|\[xX\]|\[Xx\])(\[0-9(?:A-F(?:a-f)?|a-f)\]\{\d+\})\|\1\)\$$/;
 const explicitCredentialRanges = new Map([
   ['0123456789', '0-9'],
   ['ABCDEF', 'A-F'],
@@ -285,7 +289,7 @@ function isGenericCredentialPattern(pattern: string): boolean {
         return range ? `[${start}${range}${end}]` : original;
       },
     );
-  return genericCredentialPattern.test(normalized);
+  return genericCredentialPattern.test(normalized) || optionalHexPrefixAlternation.test(normalized);
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
