@@ -23,6 +23,7 @@ import {
   toModelRestriction,
   findingsInFiles,
   findingsInInstructions,
+  findingsInContext,
   toModelBlockReview,
   findingsInSubmittedText,
 } from './review';
@@ -489,11 +490,29 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
     review.findings ?? [],
     params.request.review_message_indices,
   );
+  const contextFindings =
+    review.policy_schema === 'governance.policy/v2'
+      ? findingsInContext(
+          params.request.messages,
+          review.findings ?? [],
+          submitted,
+          fileContexts,
+          params.request.review_message_indices,
+        )
+      : [];
   if (decision === 'BLOCK') {
     params.onReview(
       review.block_reason === 'model_not_allowed'
         ? toModelBlockReview(review, params.request.model, findings, fileFindings, instructions)
-        : toClientReview(review, decision, findings, masking, fileFindings, instructions),
+        : toClientReview(
+            review,
+            decision,
+            findings,
+            masking,
+            fileFindings,
+            instructions,
+            contextFindings,
+          ),
       toModelRestriction(review, params.request.model),
     );
     return rejectCompletion('dlp_review_required', DLP_REVIEW_PENDING_MESSAGE);
@@ -503,7 +522,12 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
   if (!messages || !dlpToken) {
     return rejectCompletion('dlp_malformed_response');
   }
-  if (findings.length === 0 && fileFindings.length === 0 && instructions.length === 0) {
+  if (
+    findings.length === 0 &&
+    fileFindings.length === 0 &&
+    instructions.length === 0 &&
+    contextFindings.length === 0
+  ) {
     return rejectCompletion('dlp_malformed_response');
   }
 
@@ -528,6 +552,7 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
       userId: params.userId,
       model: params.request.model,
       text: approvedText,
+      ...(review.policy_schema ? { policySchema: review.policy_schema } : {}),
       messages,
       dlpToken,
       expiresAt: review.expires_at,
@@ -545,7 +570,17 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
     },
     reviewTtl(review.expires_at),
   );
-  params.onReview(toClientReview(review, decision, findings, masking, fileFindings, instructions));
+  params.onReview(
+    toClientReview(
+      review,
+      decision,
+      findings,
+      masking,
+      fileFindings,
+      instructions,
+      contextFindings,
+    ),
+  );
   return rejectCompletion('dlp_review_required', DLP_REVIEW_PENDING_MESSAGE);
 }
 
@@ -928,8 +963,8 @@ function claimComparisonApproval(req: ServerRequest): Promise<boolean> {
       return false;
     }
     const reviews = getReviewStore();
-    const stored = await reviews.get(dlpReviewId);
-    if (!stored || stored.userId !== req.user?.id || stored.text !== text) {
+    const stored = await readComparisonReview(req, dlpReviewId);
+    if (!stored || stored.policySchema || stored.userId !== req.user?.id || stored.text !== text) {
       return false;
     }
     const claimed = await reviews.delete(dlpReviewId);
@@ -939,6 +974,17 @@ function claimComparisonApproval(req: ServerRequest): Promise<boolean> {
     return claimed;
   })();
   return req.governanceComparisonApproval;
+}
+
+const comparisonReview = new WeakMap<ServerRequest, Promise<StoredReview | undefined>>();
+
+function readComparisonReview(req: ServerRequest, reviewId: string) {
+  let review = comparisonReview.get(req);
+  if (!review) {
+    review = getReviewStore().get(reviewId);
+    comparisonReview.set(req, review);
+  }
+  return review;
 }
 
 /** The approved review's masks a comparison turn looks up, once for both models. */
@@ -1100,12 +1146,40 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
           review = result;
           restriction = restricted;
         },
+        onApproved: (stored) => {
+          if (stored.policySchema) {
+            setDlpMasked(req, stored);
+          }
+        },
         onSent: () => {
           req.governanceComparisonAnswered = true;
           markDlpSent(req);
         },
       })(input, init);
     try {
+      const reviewId = req.body?.dlpReviewId;
+      if (typeof reviewId === 'string' && reviewId !== '') {
+        const stored = await readComparisonReview(req, reviewId);
+        if (!stored) {
+          return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+        }
+        if (stored.policySchema === 'governance.policy/v2') {
+          if (stored.userId !== req.user?.id || stored.text !== req.body?.text) {
+            return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+          }
+          const body = await getRequestBody(input, init);
+          const request = body ? parseChatCompletionRequest(body, false) : undefined;
+          if (request?.model !== stored.model) {
+            await waitForComparison(settle(), init?.signal);
+            return req.governanceComparisonAnswered
+              ? comparisonNotice(COMPARISON_REVIEW_MESSAGE)
+              : rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+          }
+          const approved = await send(reviewId);
+          settle();
+          return approved.ok ? isolateStreamFailure(approved, init?.signal) : approved;
+        }
+      }
       await loadComparisonMasks(req);
       const response = await send();
       if (response.ok) {
@@ -1115,7 +1189,11 @@ function createComparisonDlpFetch(req: ServerRequest, fetch?: GovernanceFetch): 
       if (!review) {
         return await failure(response);
       }
-      if (review.decision !== 'BLOCK' && (await claimComparisonApproval(req))) {
+      if (
+        review.decision !== 'BLOCK' &&
+        !review.policySchema &&
+        (await claimComparisonApproval(req))
+      ) {
         settle();
         const approved = await send(review.reviewId);
         return approved.ok ? isolateStreamFailure(approved, init?.signal) : await failure(approved);

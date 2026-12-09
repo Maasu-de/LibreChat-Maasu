@@ -482,6 +482,21 @@ describe('DlpInterventionDialog', () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
+  it('shows a conversation warning with the existing masked confirmation', () => {
+    const { onConfirm } = renderDialog({
+      decision: 'MASK',
+      findings: [finding()],
+      maskedRanges: maskedAt(),
+      contextFindings: [{ category: 'EMAIL_ADDRESS', action: 'WARN', count: 1 }],
+    });
+
+    expect(screen.getByText('com_ui_dlp_conversation_context')).toBeInTheDocument();
+    expect(screen.getByText(EMAIL_WARN)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'com_ui_dlp_send_anyway' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_dlp_send_masked' }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
   it('lists the original values of a masked attachment, with no masked view for it', () => {
     renderDialog({
       decision: 'MASK',

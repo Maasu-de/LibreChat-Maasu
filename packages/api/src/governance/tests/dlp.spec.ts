@@ -678,6 +678,68 @@ describe('governed turn sent state', () => {
   });
 });
 
+it('displays conversation warnings alongside a single masked send', async () => {
+  const text = 'Email me at max@example.com';
+  const messages = [
+    { role: 'user', content: 'Earlier context' },
+    { role: 'user', content: text },
+  ];
+  const approved = [messages[0], { role: 'user', content: 'Email me at [EMAIL]' }];
+  const fetch = jest.fn(
+    async () =>
+      new Response(
+        JSON.stringify({
+          dlp: {
+            policy_schema: 'governance.policy/v2',
+            review_id: 'scoped-context-review',
+            action: 'MASK',
+            messages: approved,
+            dlp_token: 'bound',
+            findings: [
+              {
+                location: '/messages/0/content',
+                category: 'PHONE_NUMBER',
+                action: 'WARN',
+                start: 0,
+                end: 7,
+              },
+              {
+                location: '/messages/1/content',
+                category: 'EMAIL_ADDRESS',
+                action: 'MASK',
+                start: 12,
+                end: 27,
+                replacement: '[EMAIL]',
+              },
+            ],
+          },
+        }),
+        { headers: { 'Content-Type': 'application/json' } },
+      ),
+  );
+  const onReview = jest.fn();
+  const governed = createGovernanceDlpFetch({
+    userId: 'user-123',
+    text,
+    fetch,
+    onReview,
+    reviews: getReviewStore(),
+  });
+  const response = await governed('http://governance.test/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({ model: 'governed-model', messages }),
+  });
+  expect(response.status).toBe(400);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(onReview).toHaveBeenCalledWith(
+    expect.objectContaining({
+      decision: 'MASK',
+      contextFindings: [{ category: 'PHONE_NUMBER', action: 'WARN', count: 1 }],
+    }),
+  );
+  expect(await getReviewStore().get('scoped-context-review')).toMatchObject({ messages: approved });
+});
+
 describe('two-model comparison', () => {
   const text = 'Please email max@example.com today';
   let reviewCount = 0;
@@ -995,16 +1057,78 @@ describe('two-model comparison', () => {
     expect(req.governanceDlpMasked).toBeUndefined();
   });
 
-  it('asks again when the approval is no longer valid', async () => {
+  it('sends only the receiver and stored messages bound to a scoped comparison approval', async () => {
+    const messages = [{ role: 'user', content: 'This is the exact reviewed context.' }];
+    await getReviewStore().set(
+      'scoped-review',
+      {
+        policySchema: 'governance.policy/v2',
+        userId: 'user-123',
+        model: 'second-model',
+        text,
+        messages,
+        dlpToken: 'receiver-bound-token',
+      },
+      60_000,
+    );
+    const req = comparisonRequest({ dlpReviewId: 'scoped-review' });
+    const upstreamFetch = jest.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      completion(),
+    );
+
+    const [peer, reviewed] = await Promise.all([
+      send(createRequestDlpFetch(req, upstreamFetch), undefined, 'first-model'),
+      send(createRequestDlpFetch(req, upstreamFetch), undefined, 'second-model'),
+    ]);
+
+    expect(await responseText(reviewed)).toBe('Hi');
+    expect(await responseText(peer)).not.toBe('Hi');
+    expect(upstreamFetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(upstreamFetch.mock.calls[0]?.[1]?.body))).toMatchObject({
+      model: 'second-model',
+      messages,
+      dlp_token: 'receiver-bound-token',
+    });
+  });
+
+  it('keeps the comparison unsent when the scoped receiver rejects its approval', async () => {
+    await getReviewStore().set(
+      'rejected-scoped-review',
+      {
+        policySchema: 'governance.policy/v2',
+        userId: 'user-123',
+        model: 'second-model',
+        text,
+        messages: [{ role: 'user', content: text }],
+        dlpToken: 'expired-gateway-token',
+      },
+      60_000,
+    );
+    const req = comparisonRequest({ dlpReviewId: 'rejected-scoped-review' });
+    const upstream = jest.fn(async () => new Response(null, { status: 409 }));
+
+    const [peer, reviewed] = await Promise.all([
+      send(createRequestDlpFetch(req, upstream), undefined, 'first-model'),
+      send(createRequestDlpFetch(req, upstream), undefined, 'second-model'),
+    ]);
+
+    expect(peer.status).toBe(400);
+    expect(reviewed.status).toBe(409);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(isDlpUnsent(req)).toBe(true);
+  });
+
+  it('stops an expired approval before sending the previously approved text', async () => {
     const req = comparisonRequest({ dlpReviewId: 'expired-review' });
+    const upstream = jest.fn(async () => review('WARN'));
 
     const responses = await Promise.all([
-      send(createRequestDlpFetch(req, async () => review('WARN'))),
-      send(createRequestDlpFetch(req, async () => review('WARN'))),
+      send(createRequestDlpFetch(req, upstream)),
+      send(createRequestDlpFetch(req, upstream)),
     ]);
 
     expect(responses.map((response) => response.status)).toEqual([400, 400]);
-    expect(req.governanceDlpReview?.decision).toBe('WARN');
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it('names a model the findings do not allow, even after the other model asked for a review', async () => {

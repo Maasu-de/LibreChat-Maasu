@@ -1144,6 +1144,7 @@
   "com_ui_dlp_original_prompt": "Original prompt",
   "com_ui_dlp_review_expired": "The review expired. Your prompt is back in the message box to send again.",
   "com_ui_dlp_send_failed": "Your approved message could not be sent. Send it again, or cancel to edit it.",
+  "com_ui_dlp_conversation_context": "Conversation context",
   "com_ui_dlp_send_masked": "Send masked",
   "com_ui_dlp_show_all_terms": "Show all (+{{0}} more)",
   "com_ui_dlp_show_fewer_terms": "Show fewer",
