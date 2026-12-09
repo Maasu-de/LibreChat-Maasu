@@ -2093,16 +2093,26 @@ it.each(
       tail: 'additionalItems',
     },
   ].flatMap((dialect) =>
-    (['general credential', 'tuple credential', 'non-overlapping tail'] as const).map((kind) => ({
-      ...dialect,
-      kind,
-    })),
+    (
+      [
+        'general credential',
+        'tuple credential',
+        'nested general credential',
+        'nested tuple credential',
+        'nested array credential',
+        'non-overlapping tail',
+      ] as const
+    ).map((kind) => ({ ...dialect, kind })),
   ),
 )('projects $dialect array rules with a $kind', async ({ uri, tuple, tail, kind }) => {
   const serverName = await create();
   const secret = 'synthetic-item-constraint';
   const publicValue = 'public-array-constraint';
+  const publicSibling = 'public-sibling-constraint';
   const credential = { format: 'password' };
+  const nested = (value: { format: string } | { const: string }, mode?: string) => ({
+    properties: { auth: { properties: { value, ...(mode ? { mode: { const: mode } } : {}) } } },
+  });
   const branches = {
     'general credential': [
       { [tuple]: [true], [tail]: credential },
@@ -2111,6 +2121,22 @@ it.each(
     'tuple credential': [
       { [tuple]: [credential, { const: publicValue }] },
       { items: { const: secret } },
+    ],
+    'nested general credential': [
+      { [tuple]: [true], [tail]: nested(credential) },
+      { [tuple]: [nested({ const: publicValue }), nested({ const: secret }, publicSibling)] },
+    ],
+    'nested tuple credential': [
+      { [tuple]: [nested(credential), nested({ const: publicValue })] },
+      { items: nested({ const: secret }, publicSibling) },
+    ],
+    'nested array credential': [
+      { items: { [tuple]: [nested(credential)] } },
+      {
+        [tuple]: [
+          { [tuple]: [nested({ const: secret }, publicSibling), nested({ const: publicValue })] },
+        ],
+      },
     ],
     'non-overlapping tail': [
       { [tuple]: [credential] },
@@ -2133,6 +2159,7 @@ it.each(
   const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
   const safeSchema = JSON.stringify(tool.definition.inputSchema);
   expect(safeSchema).toContain(publicValue);
+  if (kind.startsWith('nested')) expect(safeSchema).toContain(publicSibling);
   expect(safeSchema).not.toContain(secret);
   expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
     kind === 'non-overlapping tail' ? undefined : ['redacted-constraint'],

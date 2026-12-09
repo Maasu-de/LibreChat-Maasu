@@ -413,6 +413,19 @@ function schemaReferences(value: unknown): SchemaReferences {
     const schema = asObject(value);
     return schema ? [{ schema, root: roots.get(schema) ?? root }] : [];
   };
+  type ItemRule = { start: number; end: number; node: ScopedSchema };
+  const arrayRules = ({ schema, root }: ScopedSchema): ItemRule[] => {
+    const draft07 = draft07Schemas.has(schema);
+    const tuple = draft07 ? schema.items : schema.prefixItems;
+    const positions = Array.isArray(tuple) ? tuple : [];
+    const tail = draft07 && Array.isArray(tuple) ? schema.additionalItems : schema.items;
+    return [
+      ...positions.flatMap((child, index) =>
+        scope(child, root).map((node) => ({ start: index, end: index, node })),
+      ),
+      ...scope(tail, root).map((node) => ({ start: positions.length, end: Infinity, node })),
+    ];
+  };
   const indexSchema = (value: unknown, parentRoot: unknown, inheritedDraft07 = false) => {
     const schema = asObject(value);
     if (!schema) return [];
@@ -535,21 +548,17 @@ function schemaReferences(value: unknown): SchemaReferences {
   const conjunctionMembers = new Set<SchemaObject>();
   const related = (schema: SchemaObject) => sameValue.get(schema)?.values() ?? [];
   const groups = conjunctions.map((node) => ({ node, revisit: false }));
-  const arrayOverlaps: {
-    slots: Map<string | number, ScopedSchema[]>;
-    uncertainSlots: Set<string | number>;
-    itemRules: { start: number; node: ScopedSchema }[];
-  }[] = [];
+  const arrayOverlaps: ItemRule[][] = [];
   for (const { node, revisit } of groups) {
     if (!revisit && conjunctionMembers.has(node.schema)) continue;
     const members = [node];
     const seen = new Set<SchemaObject>();
     const childSlots = new Map<string | number, ScopedSchema[]>();
     const uncertainSlots = new Set<string | number>();
-    const itemRules: (typeof arrayOverlaps)[number]['itemRules'] = [];
-    const collectChild = (slot: string | number, child: unknown, root: unknown) => {
-      if (isUnsupported(child)) uncertainSlots.add(slot);
-      else for (const candidate of scope(child, root)) add(childSlots, slot, candidate);
+    const itemRules: ItemRule[] = [];
+    const collectChild = (slot: string | number, node: ScopedSchema) => {
+      if (isUnsupported(node.schema)) uncertainSlots.add(slot);
+      else add(childSlots, slot, node);
     };
     for (const { schema, root } of members) {
       if (seen.has(schema)) continue;
@@ -558,18 +567,11 @@ function schemaReferences(value: unknown): SchemaReferences {
       if (uncertainReferences.has(schema)) credentialSources.push({ schema, root });
       members.push(...related(schema));
       for (const [name, child] of Object.entries(asObject(schema.properties) ?? {})) {
-        collectChild(name, child, root);
+        for (const property of scope(child, root)) collectChild(name, property);
       }
-      const draft07 = draft07Schemas.has(schema);
-      const tuple = draft07 ? schema.items : schema.prefixItems;
-      if (Array.isArray(tuple)) {
-        for (const [position, child] of tuple.entries()) {
-          collectChild(position, child, root);
-        }
-      }
-      const itemRule = draft07 && Array.isArray(tuple) ? schema.additionalItems : schema.items;
-      for (const node of scope(itemRule, root)) {
-        itemRules.push({ start: Array.isArray(tuple) ? tuple.length : 0, node });
+      for (const rule of arrayRules({ schema, root })) {
+        if (rule.start === rule.end) collectChild(rule.start, rule.node);
+        itemRules.push(rule);
       }
     }
     // Exact property names and explicit tuple positions identify the same child
@@ -585,7 +587,9 @@ function schemaReferences(value: unknown): SchemaReferences {
       }
       if (addedLink) groups.push({ node: first, revisit: true });
     }
-    if (itemRules.length) arrayOverlaps.push({ slots: childSlots, uncertainSlots, itemRules });
+    if (itemRules.length > 1 && itemRules.some(({ end }) => end === Infinity)) {
+      arrayOverlaps.push(itemRules);
+    }
   }
   const propagate = (sources: ScopedSchema[], shareCredentialClassification = false) => {
     const sensitive = new Set<SchemaObject>();
@@ -636,29 +640,65 @@ function schemaReferences(value: unknown): SchemaReferences {
   }
   const credentials = propagate(credentialSources, true);
   const overlapSources: ScopedSchema[] = [];
-  const isSensitiveItem = (node: ScopedSchema) => {
-    const variants = schemaVariants([node], { isUnsupported, scope, resolve });
-    return !variants || variants.some(({ schema }) => credentials.has(schema));
+  const pairs: [ScopedSchema, ScopedSchema][] = [];
+  const visitedPairs = new Map<SchemaObject, Set<SchemaObject>>();
+  const queuePair = (left: ScopedSchema, right: ScopedSchema) => {
+    if (left.schema === right.schema || visitedPairs.get(right.schema)?.has(left.schema)) return;
+    const seen = visitedPairs.get(left.schema) ?? new Set<SchemaObject>();
+    if (seen.has(right.schema)) return;
+    seen.add(right.schema);
+    visitedPairs.set(left.schema, seen);
+    pairs.push([left, right]);
   };
-  for (const { slots, uncertainSlots, itemRules } of arrayOverlaps) {
-    let firstSensitiveItem = Infinity;
-    for (const { start, node } of itemRules) {
-      if (isSensitiveItem(node)) firstSensitiveItem = Math.min(firstSensitiveItem, start);
+  const pairItemRules = (leftRules: ItemRule[], rightRules: ItemRule[]) => {
+    for (const left of leftRules) {
+      for (const right of rightRules) {
+        if (left.start <= right.end && right.start <= left.end) queuePair(left.node, right.node);
+      }
     }
-    let lastSensitiveSlot = -1;
-    for (const slot of uncertainSlots) {
-      if (typeof slot === 'number') lastSensitiveSlot = Math.max(lastSensitiveSlot, slot);
+  };
+  for (const rules of arrayOverlaps) {
+    const generalRules = rules.filter(({ end }) => end === Infinity);
+    pairItemRules(generalRules, rules);
+  }
+  const views = new Map<
+    SchemaObject,
+    { sensitive: boolean; properties: Map<string, ScopedSchema[]>; items: ItemRule[] }
+  >();
+  const view = (node: ScopedSchema) => {
+    const cached = views.get(node.schema);
+    if (cached) return cached;
+    const variants = schemaVariants([node], { isUnsupported, scope, resolve });
+    const properties = new Map<string, ScopedSchema[]>();
+    for (const { schema, root } of variants ?? []) {
+      for (const [name, child] of Object.entries(asObject(schema.properties) ?? {})) {
+        for (const property of scope(child, root)) add(properties, name, property);
+      }
     }
-    for (const [slot, siblings] of slots) {
-      if (typeof slot !== 'number') continue;
-      if (slot >= firstSensitiveItem) overlapSources.push(...siblings);
-      if (siblings.some(isSensitiveItem)) lastSensitiveSlot = Math.max(lastSensitiveSlot, slot);
+    const result = {
+      sensitive: !variants || variants.some(({ schema }) => credentials.has(schema)),
+      properties,
+      items: variants?.flatMap(arrayRules) ?? [],
+    };
+    views.set(node.schema, result);
+    return result;
+  };
+  // Follow the same child path on both sides of each actual overlap. These masks
+  // never become sources for another pair because a shared rule covers other values too.
+  for (const [left, right] of pairs) {
+    const leftView = view(left);
+    const rightView = view(right);
+    if (leftView.sensitive) overlapSources.push(right);
+    if (rightView.sensitive) overlapSources.push(left);
+    if (leftView.sensitive || rightView.sensitive) continue;
+    for (const [name, properties] of leftView.properties) {
+      for (const property of properties) {
+        for (const counterpart of rightView.properties.get(name) ?? []) {
+          queuePair(property, counterpart);
+        }
+      }
     }
-    // Item rules may overlap without being equivalent. Mask a shared rule if it
-    // reaches a sensitive position, but do not use that mask to classify other positions.
-    for (const { start, node } of itemRules) {
-      if (firstSensitiveItem < Infinity || start <= lastSensitiveSlot) overlapSources.push(node);
-    }
+    pairItemRules(leftView.items, rightView.items);
   }
   const overlappingCredentials = propagate(overlapSources, true);
   const hiddenSamples = propagate(sampleSources);
