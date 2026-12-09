@@ -337,11 +337,14 @@ it.each(['inputSchema', 'outputSchema'] as const)(
               },
               examples: [{ legacy: 'synthetic-legacy-example' }],
               $defs: {
-                current: { type: 'string', minLength: 1 },
+                current: { type: 'string', minLength: 1, enum: ['public-label'] },
                 legacy: {
                   $schema: 'http://json-schema.org/draft-04/schema#',
                   default: 'synthetic-legacy-default',
+                  $ref: '#/$defs/credentialAlias',
                 },
+                credentialAlias: { $ref: '#/$defs/credentialValue' },
+                credentialValue: { type: 'string', enum: ['synthetic-credential-value'] },
               },
             },
           },
@@ -354,10 +357,14 @@ it.each(['inputSchema', 'outputSchema'] as const)(
     const [saved] = first.definitions.tools;
     expect(saved.definition[field]).toMatchObject({
       properties: { label: { type: 'string', maxLength: 32 } },
-      $defs: { current: { type: 'string', minLength: 1 } },
+      $defs: {
+        current: { type: 'string', minLength: 1, enum: ['public-label'] },
+        credentialValue: { enum: ['[redacted]'] },
+      },
     });
     expect(saved.definition[field]).not.toHaveProperty('$defs.legacy');
     expect(JSON.stringify(saved)).not.toContain('synthetic-legacy-');
+    expect(JSON.stringify(saved)).not.toContain('synthetic-credential-value');
     expect(saved.unverifiedSchemaReasons).toEqual({ [field]: ['unsupported-dialect'] });
     expect(safeMCPDefinitionSnapshot(first.definitions)).toEqual(first.definitions);
     expect(liveOAuthToolDefinitions('connection', tools, [], {})[0]).toMatchObject({

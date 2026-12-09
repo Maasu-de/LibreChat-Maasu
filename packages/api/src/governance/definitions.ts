@@ -382,7 +382,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   };
   const children = new Map<SchemaObject, ScopedSchema[]>();
   const draft07Schemas = new Set<SchemaObject>();
-  const unsupportedSchemas = new Set<unknown>();
+  const unsupportedSchemas = new Map<unknown, unknown>();
   const isUnsupported = (node: unknown) => unsupportedSchemas.has(node);
   const credentialSources: ScopedSchema[] = [];
   const sampleSources: ScopedSchema[] = [];
@@ -405,7 +405,7 @@ function schemaReferences(value: unknown): SchemaReferences {
         typeof dialect !== 'string' ||
         (!draft07SchemaUri.test(dialect) && !currentSchemaUri.test(dialect))
       ) {
-        unsupportedSchemas.add(schema);
+        unsupportedSchemas.set(schema, parentRoot);
         return [];
       }
       draft07 = draft07SchemaUri.test(dialect);
@@ -504,6 +504,37 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
     return sensitive;
   };
+  // Omitted resources can still make their retained reference targets sensitive.
+  // An unknown base or unresolved reference prevents classifying targets precisely.
+  for (const [resource, root] of unsupportedSchemas) {
+    const subtree = [resource];
+    const targets: ScopedSchema[] = [];
+    let hasReference = false;
+    let uncertain = false;
+    for (const part of subtree) {
+      if (Array.isArray(part)) {
+        subtree.push(...part);
+        continue;
+      }
+      const node = asObject(part);
+      if (!node) continue;
+      if (typeof node.$id === 'string' || typeof node.id === 'string') uncertain = true;
+      for (const [key, child] of Object.entries(node)) {
+        if (
+          typeof child === 'string' &&
+          (key === '$ref' || key === '$dynamicRef' || key === '$recursiveRef')
+        ) {
+          hasReference = true;
+          const resolved = resolve(root, child, key);
+          if (resolved && key !== '$recursiveRef') targets.push(...resolved);
+          else uncertain = true;
+        } else {
+          subtree.push(child);
+        }
+      }
+    }
+    if (hasReference) credentialSources.push(...(uncertain ? pending : targets));
+  }
   const credentials = propagate(credentialSources);
   const hiddenSamples = propagate(sampleSources);
   return {

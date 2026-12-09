@@ -2744,30 +2744,52 @@ it.each([
   },
 );
 
-it.each(['inputSchema', 'outputSchema'] as const)(
-  'rejects review and dispatch for matching fingerprints with unsupported %s',
-  async (field) => {
+it.each([
+  ['inputSchema', 'root'],
+  ['outputSchema', 'root'],
+  ['inputSchema', 'embedded'],
+  ['outputSchema', 'embedded'],
+] as const)(
+  'rejects review and dispatch for matching fingerprints with unsupported %s at the %s',
+  async (field, location) => {
     const { MCPConnection } = await import('~/mcp/connection');
     const {
       body: { dbId, serverName },
     } = await request(app).post('/servers').send({ config }).expect(201);
     const retainedSchema = { type: 'object' as const, properties: { safe: { type: 'string' } } };
+    const unsupported = {
+      $schema: 'http://json-schema.org/draft-06/schema#',
+      type: 'object' as const,
+      default: 'synthetic-unsupported-sample',
+    };
+    const mixed = {
+      type: 'object' as const,
+      properties: {
+        label: { type: 'string', maxLength: 64 },
+        apiKey: { ...unsupported, $ref: '#/$defs/credential' },
+      },
+      $defs: { credential: { enum: ['synthetic-unsupported-reference-value'] } },
+    };
     const providerTool = {
       name: 'lookup',
       inputSchema: retainedSchema,
       outputSchema: retainedSchema,
-      [field]: {
-        $schema: 'http://json-schema.org/draft-06/schema#',
-        type: 'object',
-        default: 'synthetic-unsupported-sample',
-      },
+      [field]: location === 'embedded' ? mixed : unsupported,
     };
     mockDiscover.mockResolvedValueOnce({ tools: [providerTool] });
     const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
     expect(body.adminObservationId).toBeDefined();
     const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
     expect(tool).toMatchObject({
-      definition: { [field]: {} },
+      definition: {
+        [field]:
+          location === 'embedded'
+            ? {
+                properties: { label: { type: 'string', maxLength: 64 } },
+                $defs: { credential: { enum: ['[redacted]'] } },
+              }
+            : {},
+      },
       unverifiedSchemaReasons: { [field]: ['unsupported-dialect'] },
     });
     const fingerprint = `sha256:${tool.fingerprint}`;
@@ -2809,9 +2831,7 @@ it.each(['inputSchema', 'outputSchema'] as const)(
         unverified_schema_reasons: { [field]: ['unsupported-dialect'] },
       },
     });
-    expect(JSON.stringify([body, dispatch, retained])).not.toContain(
-      'synthetic-unsupported-sample',
-    );
+    expect(JSON.stringify([body, dispatch, retained])).not.toContain('synthetic-unsupported-');
   },
 );
 
