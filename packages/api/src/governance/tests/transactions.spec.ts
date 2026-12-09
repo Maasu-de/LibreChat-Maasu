@@ -3107,30 +3107,28 @@ it.each([
       type: 'object' as const,
       properties: { token: { pattern: '^fixture-only-pattern$' } },
     };
-    const masking = location === 'masked pattern';
-    const reason = masking ? 'redacted-constraint' : 'unsupported-dialect';
+    const reason = location === 'masked pattern' ? 'redacted-constraint' : 'unsupported-dialect';
+    const providerSchemas = { root: unsupported, embedded: mixed, 'masked pattern': maskedPattern };
+    const projectedSchemas = {
+      root: {},
+      embedded: {
+        properties: { label: { type: 'string', maxLength: 64 } },
+        $defs: { credential: { enum: ['[redacted]'] } },
+      },
+      'masked pattern': { properties: { token: { pattern: '[redacted]' } } },
+    };
     const providerTool = {
       name: 'lookup',
       inputSchema: retainedSchema,
       outputSchema: retainedSchema,
-      [field]: masking ? maskedPattern : location === 'embedded' ? mixed : unsupported,
+      [field]: providerSchemas[location],
     };
     mockDiscover.mockResolvedValueOnce({ tools: [providerTool] });
     const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
     expect(body.adminObservationId).toBeDefined();
     const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
     expect(tool).toMatchObject({
-      definition: {
-        [field]:
-          location === 'embedded'
-            ? {
-                properties: { label: { type: 'string', maxLength: 64 } },
-                $defs: { credential: { enum: ['[redacted]'] } },
-              }
-            : masking
-              ? { properties: { token: { pattern: '[redacted]' } } }
-              : {},
-      },
+      definition: { [field]: projectedSchemas[location] },
       unverifiedSchemaReasons: { [field]: [reason] },
     });
     const fingerprint = `sha256:${tool.fingerprint}`;
