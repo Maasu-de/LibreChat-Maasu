@@ -241,10 +241,14 @@ export function groupFindings(findings: GovernanceFileFinding[] = []): FileFindi
 }
 
 /** The prompt's findings in the form of a file's, so the prompt gets a card like a file. */
-function toPromptFindings(text: string, findings: GovernanceFinding[]): GovernanceFileFinding[] {
+function toPromptFindings(
+  text: string,
+  findings: GovernanceFinding[],
+  includeMatchedText = true,
+): GovernanceFileFinding[] {
   const chars = Array.from(text);
   return findings
-    .filter((finding) => isInText(chars, finding))
+    .filter((finding) => !includeMatchedText || isInText(chars, finding))
     .map(({ category, label, action, replacement, start, end }) => ({
       filename: '',
       category,
@@ -252,7 +256,7 @@ function toPromptFindings(text: string, findings: GovernanceFinding[]): Governan
       action,
       replacement,
       count: 1,
-      terms: [chars.slice(start, end).join('')],
+      terms: includeMatchedText ? [chars.slice(start, end).join('')] : undefined,
     }));
 }
 
@@ -523,7 +527,8 @@ export default function DlpInterventionDialog({
   const instructionGroups = useMemo(
     () =>
       (result.instructions ?? []).map(
-        ({ text, findings }) => groupFindings(toPromptFindings(text, findings))[0]?.groups ?? [],
+        ({ text, findings, context }) =>
+          groupFindings(toPromptFindings(text, findings, !context))[0]?.groups ?? [],
       ),
     [result.instructions],
   );
@@ -539,6 +544,9 @@ export default function DlpInterventionDialog({
   const replacesValue = (segments: PromptSegment[]) =>
     segments.some((segment) => 'finding' in segment && segment.finding.replacement !== undefined);
   const promptMasked = replacesValue(promptSegments);
+  const instructionLabel = result.instructions?.some(({ context }) => context)
+    ? 'com_ui_dlp_additional_messages'
+    : 'com_ui_agent_instructions';
   const instructionsMasked = instructionSegments.some(replacesValue);
   const masked = (promptMasked || instructionsMasked) && showMasked;
   const toggleLabel = localize(masked ? 'com_ui_dlp_show_original' : 'com_ui_dlp_show_masked');
@@ -785,7 +793,7 @@ export default function DlpInterventionDialog({
 
             {instructionSegments.length > 0 && (
               <section
-                aria-label={localize('com_ui_agent_instructions')}
+                aria-label={localize(instructionLabel)}
                 className={cn(
                   'flex flex-col gap-3',
                   files.length > 0 && 'border-t border-border-light pt-5',
@@ -794,13 +802,15 @@ export default function DlpInterventionDialog({
                 <div className="flex items-center justify-between gap-4">
                   <h3 className={HEADING}>
                     <Bot className="size-5" aria-hidden="true" />
-                    {localize('com_ui_agent_instructions')}
+                    {localize(instructionLabel)}
                   </h3>
                   {instructionsMasked && maskToggle}
                 </div>
                 {instructionSegments.map((segments, instructionIndex) => (
                   <div key={instructionIndex} className={PROMPT_BOX}>
-                    <p className={PROMPT_TEXT}>{segments.map(renderSegment)}</p>
+                    {segments.length > 0 && (
+                      <p className={PROMPT_TEXT}>{segments.map(renderSegment)}</p>
+                    )}
                     {instructionGroups[instructionIndex].length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
                         {instructionGroups[instructionIndex].map(renderGroup)}

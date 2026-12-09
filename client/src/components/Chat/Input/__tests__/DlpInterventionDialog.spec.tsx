@@ -245,6 +245,33 @@ describe('DLP intervention text segmentation', () => {
 });
 
 describe('DlpInterventionDialog', () => {
+  it('shows a context warning in the same confirmation as a masked prompt', () => {
+    const { onCancel, onConfirm } = renderDialog({
+      decision: 'MASK',
+      findings: [finding()],
+      maskedRanges: maskedAt(),
+      instructions: [
+        {
+          context: true,
+          text: '',
+          findings: [
+            finding({ category: 'EMAIL_ADDRESS', action: 'WARN', replacement: undefined }),
+          ],
+        },
+      ],
+    });
+
+    const context = screen.getByRole('region', { name: 'com_ui_dlp_additional_messages' });
+    expect(within(context).getByText(EMAIL_WARN)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'com_ui_dlp_send_anyway' }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'com_ui_dlp_send_masked' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_cancel' }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
   it('shows warned agent instructions separately from the clean composer prompt', () => {
     const { onConfirm } = renderDialog(
       {

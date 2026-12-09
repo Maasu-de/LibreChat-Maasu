@@ -1120,6 +1120,7 @@
   "com_ui_deselect_all": "Deselect All",
   "com_ui_detailed": "Detailed",
   "com_ui_dlp_allowed_tiers": "Allowed tiers",
+  "com_ui_dlp_additional_messages": "Additional messages",
   "com_ui_dlp_approval_unavailable": "This prompt can't be sent as reviewed. Cancel and send it again.",
   "com_ui_dlp_category_client_name": "Client name",
   "com_ui_dlp_category_code_name": "Code name",

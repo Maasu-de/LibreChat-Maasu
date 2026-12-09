@@ -539,6 +539,55 @@ describe('DLP approval flow', () => {
     expect(onSent).toHaveBeenCalledTimes(1);
   });
 
+  it('includes a warning from earlier context in one masked review and sends the bound payload', async () => {
+    const earlier = { role: 'user', content: 'Earlier: max@example.com' };
+    const submitted = [messages[0], earlier, messages[1]];
+    const maskedMessages = [messages[0], earlier, { role: 'user', content: MASKED }];
+    const expiresAt = Math.floor(Date.now() / 1000) + 600;
+    const warn: GovernanceFinding = {
+      ...emailFinding('/messages/1/content', 9),
+      action: 'WARN',
+      replacement: undefined,
+    };
+    const { upstream, onReview, reviews, send } = setup({
+      responses: [
+        reviewResponse({
+          review_id: 'combined-review',
+          policy_schema: 'governance.policy/v2',
+          action: 'MASK',
+          findings: [warn, emailFinding('/messages/2/content', 13)],
+          messages: maskedMessages,
+          dlp_token: 'approval-token',
+          expires_at: expiresAt,
+        }),
+      ],
+    });
+
+    await send(submitted);
+
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(onReview).toHaveBeenCalledTimes(1);
+    expect(onReview.mock.calls[0][0]).toMatchObject({
+      decision: 'MASK',
+      findings: [{ action: 'MASK' }],
+      instructions: [{ context: true, text: '', findings: [{ action: 'WARN' }] }],
+    });
+
+    const approved = setup({
+      text: MASKED,
+      reviewId: 'combined-review',
+      reviews,
+      responses: [completionResponse()],
+    });
+    await approved.send([messages[0], earlier, { role: 'user', content: MASKED }]);
+    expect(approved.sentBody(0)).toMatchObject({
+      messages: maskedMessages,
+      dlp_token: 'approval-token',
+      require_user_approval: true,
+    });
+    expect(approved.onReview).not.toHaveBeenCalled();
+  });
+
   it('stores a review of the submitted text and hands it to the user', async () => {
     const maskedMessages = [messages[0], { role: 'user', content: MASKED }];
     const expiresAt = Math.floor(Date.now() / 1000) + 600;

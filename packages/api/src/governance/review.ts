@@ -25,6 +25,7 @@ export interface GatewayReview {
   review_id: string;
   action: string;
   policy_version?: number;
+  policy_schema?: string;
   findings?: GovernanceFinding[];
   messages?: GovernanceChatMessage[];
   dlp_token?: string;
@@ -238,6 +239,39 @@ export function findingsInInstructions(
         ...(ranges.length > 0 ? { maskedRanges: ranges } : {}),
       },
     ];
+  });
+}
+
+/** Findings in reviewed context outside the draft, displayed files and new instructions. */
+export function findingsInReviewContext(
+  messages: GovernanceChatMessage[],
+  findings: GovernanceFinding[],
+  submitted: SubmittedText,
+  fileContexts: DlpFileContext[],
+  instructionIndices: number[] = [],
+): GovernanceInstructionReview[] {
+  return messages.flatMap((message, index) => {
+    if (instructionIndices.includes(index)) {
+      return [];
+    }
+    const isSubmitted = index === submitted.messageIndex;
+    const text = isSubmitted
+      ? Array.from(message.content).slice(0, submitted.offset).join('')
+      : message.content;
+    const files = isSubmitted ? locateFiles(text, fileContexts) : [];
+    const contextFindings = findings
+      .filter(
+        ({ location, start, end }) =>
+          location === `/messages/${index}/content` &&
+          (!isSubmitted ||
+            (end <= submitted.offset &&
+              !files.some((file) => start >= file.start && start < file.end))),
+      )
+      .map((finding) => ({ ...finding, location: GOVERNANCE_DLP_TEXT_LOCATION }));
+    if (contextFindings.length === 0) {
+      return [];
+    }
+    return [{ context: true, text: '', findings: contextFindings }];
   });
 }
 

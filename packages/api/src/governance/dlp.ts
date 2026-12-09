@@ -23,6 +23,7 @@ import {
   toModelRestriction,
   findingsInFiles,
   findingsInInstructions,
+  findingsInReviewContext,
   toModelBlockReview,
   findingsInSubmittedText,
 } from './review';
@@ -489,6 +490,17 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
     review.findings ?? [],
     params.request.review_message_indices,
   );
+  if (review.policy_schema === 'governance.policy/v2') {
+    instructions.push(
+      ...findingsInReviewContext(
+        params.request.messages,
+        review.findings ?? [],
+        submitted,
+        fileContexts,
+        params.request.review_message_indices,
+      ),
+    );
+  }
   if (decision === 'BLOCK') {
     params.onReview(
       review.block_reason === 'model_not_allowed'

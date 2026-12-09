@@ -58,6 +58,7 @@ export interface GovernanceMask {
 
 export interface GovernanceInstructionReview {
   text: string;
+  context?: true;
   /** Findings use `GOVERNANCE_DLP_TEXT_LOCATION` within this instruction's text. */
   findings: GovernanceFinding[];
   maskedRanges?: GovernanceMaskedRange[];
