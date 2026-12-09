@@ -2078,6 +2078,75 @@ it.each([
   expect(JSON.stringify([body, retained])).not.toContain(secret);
 });
 
+it.each(
+  [
+    {
+      dialect: '2020-12',
+      uri: 'https://json-schema.org/draft/2020-12/schema',
+      tuple: 'prefixItems',
+      tail: 'items',
+    },
+    {
+      dialect: 'Draft-07',
+      uri: 'http://json-schema.org/draft-07/schema#',
+      tuple: 'items',
+      tail: 'additionalItems',
+    },
+  ].flatMap((dialect) =>
+    (['general credential', 'tuple credential', 'non-overlapping tail'] as const).map((kind) => ({
+      ...dialect,
+      kind,
+    })),
+  ),
+)('projects $dialect array rules with a $kind', async ({ uri, tuple, tail, kind }) => {
+  const serverName = await create();
+  const secret = 'synthetic-item-constraint';
+  const publicValue = 'public-array-constraint';
+  const credential = { format: 'password' };
+  const branches = {
+    'general credential': [
+      { [tuple]: [true], [tail]: credential },
+      { [tuple]: [{ const: publicValue }, { const: secret }] },
+    ],
+    'tuple credential': [
+      { [tuple]: [credential, { const: publicValue }] },
+      { items: { const: secret } },
+    ],
+    'non-overlapping tail': [
+      { [tuple]: [credential] },
+      { [tuple]: [true], [tail]: { const: publicValue } },
+    ],
+  };
+  mockDiscover.mockResolvedValueOnce({
+    tools: [
+      {
+        name: 'lookup',
+        inputSchema: {
+          type: 'object',
+          $schema: uri,
+          properties: { value: { type: 'array', allOf: branches[kind] } },
+        },
+      },
+    ],
+  });
+  const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+  const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+  const safeSchema = JSON.stringify(tool.definition.inputSchema);
+  expect(safeSchema).toContain(publicValue);
+  expect(safeSchema).not.toContain(secret);
+  expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
+    kind === 'non-overlapping tail' ? undefined : ['redacted-constraint'],
+  );
+  const { body: retained } = await request(app)
+    .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+    .expect(200);
+  expect(retained).toMatchObject({
+    status: 'FOUND',
+    snapshot: { definition: tool.definition },
+  });
+  expect(retained.snapshot.unverified_schema_reasons).toEqual(tool.unverifiedSchemaReasons);
+});
+
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;

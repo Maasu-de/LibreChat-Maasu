@@ -535,12 +535,18 @@ function schemaReferences(value: unknown): SchemaReferences {
   const conjunctionMembers = new Set<SchemaObject>();
   const related = (schema: SchemaObject) => sameValue.get(schema)?.values() ?? [];
   const groups = conjunctions.map((node) => ({ node, revisit: false }));
+  const arrayOverlaps: {
+    slots: Map<string | number, ScopedSchema[]>;
+    uncertainSlots: Set<string | number>;
+    itemRules: { start: number; node: ScopedSchema }[];
+  }[] = [];
   for (const { node, revisit } of groups) {
     if (!revisit && conjunctionMembers.has(node.schema)) continue;
     const members = [node];
     const seen = new Set<SchemaObject>();
     const childSlots = new Map<string | number, ScopedSchema[]>();
     const uncertainSlots = new Set<string | number>();
+    const itemRules: (typeof arrayOverlaps)[number]['itemRules'] = [];
     const collectChild = (slot: string | number, child: unknown, root: unknown) => {
       if (isUnsupported(child)) uncertainSlots.add(slot);
       else for (const candidate of scope(child, root)) add(childSlots, slot, candidate);
@@ -554,11 +560,16 @@ function schemaReferences(value: unknown): SchemaReferences {
       for (const [name, child] of Object.entries(asObject(schema.properties) ?? {})) {
         collectChild(name, child, root);
       }
-      const tuple = draft07Schemas.has(schema) ? schema.items : schema.prefixItems;
+      const draft07 = draft07Schemas.has(schema);
+      const tuple = draft07 ? schema.items : schema.prefixItems;
       if (Array.isArray(tuple)) {
         for (const [position, child] of tuple.entries()) {
           collectChild(position, child, root);
         }
+      }
+      const itemRule = draft07 && Array.isArray(tuple) ? schema.additionalItems : schema.items;
+      for (const node of scope(itemRule, root)) {
+        itemRules.push({ start: Array.isArray(tuple) ? tuple.length : 0, node });
       }
     }
     // Exact property names and explicit tuple positions identify the same child
@@ -574,6 +585,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       }
       if (addedLink) groups.push({ node: first, revisit: true });
     }
+    if (itemRules.length) arrayOverlaps.push({ slots: childSlots, uncertainSlots, itemRules });
   }
   const propagate = (sources: ScopedSchema[], shareCredentialClassification = false) => {
     const sensitive = new Set<SchemaObject>();
@@ -623,9 +635,35 @@ function schemaReferences(value: unknown): SchemaReferences {
     if (hasReference) credentialSources.push(...(uncertain ? pending : targets));
   }
   const credentials = propagate(credentialSources, true);
+  const overlapSources: ScopedSchema[] = [];
+  const isSensitiveItem = (node: ScopedSchema) => {
+    const variants = schemaVariants([node], { isUnsupported, scope, resolve });
+    return !variants || variants.some(({ schema }) => credentials.has(schema));
+  };
+  for (const { slots, uncertainSlots, itemRules } of arrayOverlaps) {
+    let firstSensitiveItem = Infinity;
+    for (const { start, node } of itemRules) {
+      if (isSensitiveItem(node)) firstSensitiveItem = Math.min(firstSensitiveItem, start);
+    }
+    let lastSensitiveSlot = -1;
+    for (const slot of uncertainSlots) {
+      if (typeof slot === 'number') lastSensitiveSlot = Math.max(lastSensitiveSlot, slot);
+    }
+    for (const [slot, siblings] of slots) {
+      if (typeof slot !== 'number') continue;
+      if (slot >= firstSensitiveItem) overlapSources.push(...siblings);
+      if (siblings.some(isSensitiveItem)) lastSensitiveSlot = Math.max(lastSensitiveSlot, slot);
+    }
+    // Item rules may overlap without being equivalent. Mask a shared rule if it
+    // reaches a sensitive position, but do not use that mask to classify other positions.
+    for (const { start, node } of itemRules) {
+      if (firstSensitiveItem < Infinity || start <= lastSensitiveSlot) overlapSources.push(node);
+    }
+  }
+  const overlappingCredentials = propagate(overlapSources, true);
   const hiddenSamples = propagate(sampleSources);
   return {
-    isCredential: (schema) => credentials.has(schema),
+    isCredential: (schema) => credentials.has(schema) || overlappingCredentials.has(schema),
     hidesSamples: (schema) => hiddenSamples.has(schema),
     unsupportedDialect: unsupportedSchemas.size > 0,
     isUnsupported,
@@ -637,7 +675,7 @@ function schemaReferences(value: unknown): SchemaReferences {
 /** An unresolved reference prevents safe classification of literals at this location. */
 function schemaVariants(
   pending: ScopedSchema[],
-  references: SchemaReferences,
+  references: Pick<SchemaReferences, 'isUnsupported' | 'scope' | 'resolve'>,
   instance?: SchemaObject,
 ): ScopedSchema[] | undefined {
   const seen = new Map<unknown, Set<SchemaObject>>();
