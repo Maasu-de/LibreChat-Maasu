@@ -122,12 +122,13 @@ describe('GovernanceModelSelector', () => {
       );
       const trigger = screen.getByRole('button', { name: 'Select a model' });
       await userEvent.click(trigger);
-      await userEvent.click(await screen.findByRole('option', { name: 'sovereign-model' }));
+      const option = await screen.findByRole('option', { name: 'sovereign-model' });
+      await userEvent.click(option);
       expect(onSelect).toHaveBeenCalledWith('sovereign-model');
-      expect(screen.queryByRole('option', { name: 'sovereign-model' })).not.toBeInTheDocument();
+      await waitFor(() => expect(option).not.toBeInTheDocument());
 
       await userEvent.click(trigger);
-      expect(screen.getByRole('status')).toHaveTextContent('Loading');
+      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Loading'));
       expect(screen.queryByRole('option', { name: 'sovereign-model' })).not.toBeInTheDocument();
       expect(getGovernanceModels).toHaveBeenCalledTimes(2);
       finishRefresh();
