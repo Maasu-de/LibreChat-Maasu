@@ -151,10 +151,8 @@ const currentSchemaUri = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?
 // Credential patterns outside the recognized generic forms are masked and unverified.
 const genericCredentialPattern =
   /^(?:\^0(?:[xX]|\[xX\]|\[Xx\]))?(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;
-// A prefixed-first alternation is public only when both arms use the same
-// hex alphabet and exact length. The original pattern is still fingerprinted.
-const optionalHexPrefixAlternation =
-  /^\^\((?:\?:)?0(?:[xX]|\[xX\]|\[Xx\])(\[0-9(?:A-F(?:a-f)?|a-f)\]\{\d+\})\|\1\)\$$/;
+const anchoredTwoArmPattern = /^\^\((?:\?:)?([^|]+)\|([^|]+)\)\$$/;
+const hexLengthArm = /^(0(?:[xX]|\[xX\]|\[Xx\]))?(\[0-9(?:A-F(?:a-f)?|a-f)\]\{\d+\})$/;
 const explicitCredentialRanges = new Map([
   ['0123456789', '0-9'],
   ['ABCDEF', 'A-F'],
@@ -289,7 +287,14 @@ function isGenericCredentialPattern(pattern: string): boolean {
         return range ? `[${start}${range}${end}]` : original;
       },
     );
-  return genericCredentialPattern.test(normalized) || optionalHexPrefixAlternation.test(normalized);
+  if (genericCredentialPattern.test(normalized)) return true;
+  const alternation = anchoredTwoArmPattern.exec(normalized);
+  if (!alternation) return false;
+  const left = hexLengthArm.exec(alternation[1]);
+  const right = hexLengthArm.exec(alternation[2]);
+  // Exactly one arm has the prefix. Both arms must have the same hex alphabet
+  // and length, in either order. Fingerprint the original pattern.
+  return !!left && !!right && Boolean(left[1]) !== Boolean(right[1]) && left[2] === right[2];
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {

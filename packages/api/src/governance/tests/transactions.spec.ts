@@ -2559,7 +2559,8 @@ it.each([
   ...['(0x)', '(?:0x)', '(?:0[xX])', '(?:0x|0X)'].flatMap((prefix) =>
     ['?', '{0,1}'].map((optional) => [prefix + optional, `^${prefix}${optional}HEX$`] as const),
   ),
-  ['prefixed alternation', '^(?:0xHEX|HEX)$'] as const,
+  ['prefixed arm first', '^(?:0xHEX|HEX)$'] as const,
+  ['unprefixed arm first', '^(?:HEX|0xHEX)$'] as const,
 ])('audits changed hexadecimal lengths with the %s form', async (_, template) => {
   const serverName = await create();
   const inspect = async (length: number) => {
