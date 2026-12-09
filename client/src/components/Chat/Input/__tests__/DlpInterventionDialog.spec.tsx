@@ -653,6 +653,20 @@ describe('DlpInterventionDialog', () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
+  it('names the single model a comparison confirmation applies to', () => {
+    const { onConfirm } = renderDialog({
+      decision: 'WARN',
+      findings: [finding({ action: 'WARN', replacement: undefined })],
+      reviewedModel: 'internal-model',
+    });
+
+    expect(
+      screen.getByText('com_ui_dlp_comparison_review_model internal-model'),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_dlp_send_anyway' }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
   it('names the compared models the findings do not allow, with only a close action', () => {
     const onCancel = jest.fn();
 

@@ -103,6 +103,7 @@ const processAddedConvo = async ({
       modelsConfig,
       logViolation,
       agent: addedAgent,
+      allowDlpContinuation: true,
     });
 
     if (!addedValidation.isValid) {

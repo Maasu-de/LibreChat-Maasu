@@ -293,6 +293,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     modelsConfig,
     logViolation,
     agent: primaryAgent,
+    allowDlpContinuation: true,
   });
 
   if (!validationResult.isValid) {

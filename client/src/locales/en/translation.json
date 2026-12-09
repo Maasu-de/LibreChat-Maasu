@@ -1138,6 +1138,7 @@
   "com_ui_dlp_masked_prompt": "Masked prompt",
   "com_ui_dlp_model_restricted_description": "<model>{{models}}</model> can't receive prompts that contain: {{categories}}. Choose a different model or remove it from the comparison to continue with this prompt.",
   "com_ui_dlp_model_restricted_title": "Model not allowed for this prompt",
+  "com_ui_dlp_comparison_review_model": "This confirmation applies only to {{0}}.",
   "com_ui_dlp_model_blocked_description": "Your organization's policy doesn't allow {{0}} to receive this content. Nothing was sent.",
   "com_ui_dlp_model_blocked_no_tier": "No model may receive this content. Remove the sensitive information and send it again.",
   "com_ui_dlp_model_blocked_tiers": "Choose a model from one of these tiers and send it again:",

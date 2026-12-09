@@ -79,6 +79,8 @@ export interface GovernanceDlpResult {
   maskedPreview?: GovernanceMaskedContent[];
   fileFindings?: GovernanceFileFinding[];
   instructions?: GovernanceInstructionReview[];
+  /** The single model authorized by confirmation of a comparison review. */
+  reviewedModel?: string;
   /** Set on a blocked comparison when the findings do not allow some of the compared models. */
   modelRestriction?: GovernanceModelRestriction;
   /** Set when the content does not allow the selected model, which blocks the prompt. */

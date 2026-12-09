@@ -490,7 +490,7 @@ export default function DlpInterventionDialog({
   onConfirm: () => void;
 }) {
   const localize = useLocalize();
-  const { decision, modelNotAllowed, modelRestriction } = result;
+  const { decision, modelNotAllowed, modelRestriction, reviewedModel } = result;
   const copy = modelNotAllowed ? MODEL_BLOCK_COPY : DLP_COPY;
   const title = localize(modelRestriction ? 'com_ui_dlp_model_restricted_title' : copy.title);
   /** The restriction names the models in the text, which the dialog's plain description cannot. */
@@ -701,6 +701,11 @@ export default function DlpInterventionDialog({
             className="flex max-h-[65vh] min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-1"
             role="document"
           >
+            {reviewedModel && (
+              <p className="text-sm text-text-secondary">
+                {localize('com_ui_dlp_comparison_review_model', { 0: reviewedModel })}
+              </p>
+            )}
             {modelRestriction && (
               <p className="text-sm tracking-[-0.016em] text-text-secondary">
                 <Trans

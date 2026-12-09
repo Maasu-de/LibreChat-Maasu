@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { MAX_SUBAGENTS, ViolationTypes, ErrorTypes } from 'librechat-data-provider';
 import type { Agent, TModelsConfig } from 'librechat-data-provider';
 import type { Request, Response } from 'express';
+import type { ServerRequest } from '~/types/http';
+import { hasBoundDlpReview } from '~/governance/dlp';
 
 /**
  * Permissive Request alias used by {@link validateAgentModel}. Accepts either
@@ -1369,6 +1371,7 @@ export interface ValidateAgentModelParams {
   res: Response;
   agent: Agent;
   modelsConfig: TModelsConfig;
+  allowDlpContinuation?: boolean;
   logViolation: (
     req: LooseRequest,
     res: Response,
@@ -1396,7 +1399,7 @@ interface ValidateAgentModelResult {
 export async function validateAgentModel(
   params: ValidateAgentModelParams,
 ): Promise<ValidateAgentModelResult> {
-  const { req, res, agent, modelsConfig, logViolation } = params;
+  const { req, res, agent, modelsConfig, logViolation, allowDlpContinuation } = params;
   const { model, provider: endpoint } = agent;
 
   if (!model) {
@@ -1408,6 +1411,14 @@ export async function validateAgentModel(
     };
   }
 
+  const availableModels = modelsConfig?.[endpoint];
+  if (
+    availableModels?.includes(model) ||
+    (allowDlpContinuation &&
+      (await hasBoundDlpReview(req as ServerRequest, endpoint, model, agent.id)))
+  ) {
+    return { isValid: true };
+  }
   if (!modelsConfig) {
     return {
       isValid: false,
@@ -1416,8 +1427,6 @@ export async function validateAgentModel(
       },
     };
   }
-
-  const availableModels = modelsConfig[endpoint];
   if (!availableModels) {
     return {
       isValid: false,
@@ -1425,12 +1434,6 @@ export async function validateAgentModel(
         message: `{ "type": "${ErrorTypes.ENDPOINT_MODELS_NOT_LOADED}", "info": "${endpoint}" }`,
       },
     };
-  }
-
-  const validModel = !!availableModels.find((availableModel) => availableModel === model);
-
-  if (validModel) {
-    return { isValid: true };
   }
 
   const { ILLEGAL_MODEL_REQ_SCORE: score = 1 } = process.env ?? {};
