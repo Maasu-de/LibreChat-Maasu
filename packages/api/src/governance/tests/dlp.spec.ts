@@ -4,6 +4,8 @@ import { HumanMessage, SystemMessage } from '@librechat/agents/langchain/message
 import {
   Constants,
   ContentTypes,
+  ErrorTypes,
+  ViolationTypes,
   GOVERNANCE_ENDPOINT,
   GOVERNANCE_DLP_TEXT_LOCATION,
 } from 'librechat-data-provider';
@@ -631,24 +633,85 @@ describe('governed turn sent state', () => {
     expect(isDlpUnsent(req)).toBe(false);
   });
 
+  it.each([
+    { remaining: ['other-model'], agentId: Constants.EPHEMERAL_AGENT_ID, model: 'governed-model' },
+    { remaining: [], agentId: Constants.EPHEMERAL_AGENT_ID, model: 'governed-model' },
+    { remaining: undefined, agentId: Constants.EPHEMERAL_AGENT_ID, model: 'governed-model' },
+    { remaining: ['other-model'], agentId: 'agent_saved', model: 'governed-model' },
+    { remaining: ['other-model'], agentId: Constants.EPHEMERAL_AGENT_ID, model: 'auto' },
+  ])(
+    'rejects a governed discovery miss without scoring it (%j)',
+    async ({ remaining, agentId, model }) => {
+      process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+      const validation = {
+        req: governedRequest(),
+        res: {} as ValidateAgentModelParams['res'],
+        agent: {
+          id: agentId,
+          provider: GOVERNANCE_ENDPOINT,
+          model,
+        } as ValidateAgentModelParams['agent'],
+        modelsConfig: { [GOVERNANCE_ENDPOINT]: [model] },
+        logViolation: jest.fn(),
+      };
+      expect(await validateAgentModel(validation)).toEqual({ isValid: true });
+      const modelsConfig = remaining ? { [GOVERNANCE_ENDPOINT]: remaining } : {};
+      const type = ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE;
+      expect(await validateAgentModel({ ...validation, modelsConfig })).toEqual({
+        isValid: false,
+        error: { type, message: JSON.stringify({ type }) },
+      });
+      expect(validation.logViolation).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [GOVERNANCE_ENDPOINT, false],
+    ['openai', true],
+    ['openai', false],
+  ])('preserves violation scoring for %s with pilot mode set to %s', async (provider, pilot) => {
+    process.env.GOVERNANCE_PILOT_ENABLED = String(pilot);
+    const model = 'unknown-model';
+    const validation = {
+      req: governedRequest(),
+      res: {} as ValidateAgentModelParams['res'],
+      agent: {
+        id: Constants.EPHEMERAL_AGENT_ID,
+        provider,
+        model,
+      } as ValidateAgentModelParams['agent'],
+      modelsConfig: { [provider]: ['other-model'] },
+      logViolation: jest.fn(),
+    };
+    const type = ViolationTypes.ILLEGAL_MODEL_REQUEST;
+    expect(await validateAgentModel(validation)).toMatchObject({
+      isValid: false,
+      error: { message: expect.stringContaining(type) },
+    });
+    expect(validation.logViolation).toHaveBeenCalledWith(
+      validation.req,
+      validation.res,
+      type,
+      { type, model, endpoint: provider },
+      process.env.ILLEGAL_MODEL_REQ_SCORE ?? 1,
+    );
+  });
+
   it('continues a bound approval after its model disappears from discovery', async () => {
     process.env.GOVERNANCE_PILOT_ENABLED = 'true';
     process.env.GOVERNANCE_DLP_ENABLED = 'true';
     const req = governedRequest();
     const reviewId = randomUUID();
     const reviewedMessages = [{ role: 'user', content: 'Reviewed normal text' }];
-    await getReviewStore().set(
-      reviewId,
-      {
-        userId: req.user?.id ?? '',
-        model: 'governed-model',
-        text: req.body.text ?? '',
-        messages: reviewedMessages,
-        dlpToken: 'original-token',
-        expiresAt: Math.floor(Date.now() / 1000) + 600,
-      },
-      60_000,
-    );
+    const review = {
+      userId: req.user?.id ?? '',
+      model: 'governed-model',
+      text: req.body.text ?? '',
+      messages: reviewedMessages,
+      dlpToken: 'original-token',
+      expiresAt: Math.floor(Date.now() / 1000) + 600,
+    };
+    await getReviewStore().set(reviewId, review, 60_000);
     const agent = {
       id: Constants.EPHEMERAL_AGENT_ID,
       provider: GOVERNANCE_ENDPOINT,
@@ -662,14 +725,30 @@ describe('governed turn sent state', () => {
       logViolation: jest.fn(),
       allowDlpContinuation: true,
     };
-    expect(await validateAgentModel(validation)).toMatchObject({ isValid: false });
+    const unavailable = {
+      isValid: false,
+      error: { type: ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE },
+    };
+    expect(await validateAgentModel(validation)).toMatchObject(unavailable);
+    req.body.dlpReviewId = randomUUID();
+    expect(await validateAgentModel(validation)).toMatchObject(unavailable);
     req.body.dlpReviewId = reviewId;
     expect(
       await validateAgentModel({ ...validation, agent: { ...agent, model: 'unreviewed-model' } }),
-    ).toMatchObject({ isValid: false });
-    expect(await validateAgentModel({ ...validation, allowDlpContinuation: false })).toMatchObject({
-      isValid: false,
-    });
+    ).toMatchObject(unavailable);
+    expect(await validateAgentModel({ ...validation, allowDlpContinuation: false })).toMatchObject(
+      unavailable,
+    );
+    for (const invalidReview of [
+      { userId: 'different-user' },
+      { text: 'different text' },
+      { expiresAt: Math.floor(Date.now() / 1000) - 1 },
+    ]) {
+      await getReviewStore().set(reviewId, { ...review, ...invalidReview }, 60_000);
+      expect(await validateAgentModel(validation)).toMatchObject(unavailable);
+    }
+    expect(validation.logViolation).not.toHaveBeenCalled();
+    await getReviewStore().set(reviewId, review, 60_000);
     expect(await validateAgentModel(validation)).toEqual({ isValid: true });
 
     const gateway = jest.fn(

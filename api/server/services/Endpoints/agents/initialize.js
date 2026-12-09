@@ -4,6 +4,7 @@ const {
   loadSkillStates,
   initializeAgent,
   primeInvokedSkills,
+  hasBoundDlpReview,
   validateAgentModel,
   extractManualSkills,
   GenerationJobManager,
@@ -530,7 +531,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
   let edges = discoveredEdges;
 
   /** Multi-Convo: Process addedConvo for parallel agent execution */
-  const { userMCPAuthMap: updatedMCPAuthMap } = await processAddedConvo({
+  const { userMCPAuthMap: updatedMCPAuthMap, error: addedModelError } = await processAddedConvo({
     req,
     res,
     loadTools,
@@ -555,6 +556,18 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     codeEnvAvailable,
   });
 
+  if (
+    addedModelError &&
+    !(await hasBoundDlpReview(
+      req,
+      primaryAgent.provider,
+      primaryAgent.model,
+      primaryAgent.id,
+      'primary',
+    ))
+  ) {
+    throw new Error(addedModelError);
+  }
   if (updatedMCPAuthMap) {
     userMCPAuthMap = updatedMCPAuthMap;
   }

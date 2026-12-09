@@ -8,7 +8,7 @@ const {
   loadAddedAgent: loadAddedAgentFn,
   loadReviewedAddedAgent: loadReviewedAddedAgentFn,
 } = require('@librechat/api');
-const { isEphemeralAgentId } = require('librechat-data-provider');
+const { ErrorTypes, isEphemeralAgentId } = require('librechat-data-provider');
 const { filterFilesByAgentAccess } = require('~/server/services/Files/permissions');
 const { getMCPServerTools } = require('~/server/services/Config');
 const { canAuthorSkillFiles } = require('./skillDeps');
@@ -57,7 +57,7 @@ const loadReviewedAddedAgent = (params) =>
  * @param {boolean} [params.codeEnvAvailable] - `execute_code` capability flag;
  *   forwarded verbatim to the added agent's `initializeAgent`. @see
  *   InitializeAgentParams.codeEnvAvailable for full semantics.
- * @returns {Promise<{userMCPAuthMap: Object|undefined}>} The updated userMCPAuthMap
+ * @returns {Promise<{userMCPAuthMap: Object|undefined, error?: string}>}
  */
 const processAddedConvo = async ({
   req,
@@ -110,6 +110,9 @@ const processAddedConvo = async ({
     });
 
     if (!addedValidation.isValid) {
+      if (addedValidation.error?.type === ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE) {
+        return { userMCPAuthMap, error: addedValidation.error.message };
+      }
       logger.warn(
         `[processAddedConvo] Added agent validation failed: ${addedValidation.error?.message}`,
       );

@@ -8,6 +8,7 @@ const {
   MAX_SUBAGENT_DEPTH,
   MAX_SUBAGENT_GRAPH_NODES,
   Constants,
+  ErrorTypes,
   GOVERNANCE_ENDPOINT,
   encodeEphemeralAgentId,
 } = require('librechat-data-provider');
@@ -77,6 +78,7 @@ const { getModelsConfig } = require('~/server/controllers/ModelController');
 const { processAddedConvo } = require('./addedConvo');
 const { getSkillToolDeps } = require('./skillDeps');
 const { GenerationJobManager } = require('@librechat/api');
+const { logViolation } = require('~/cache');
 const { logger } = require('@librechat/data-schemas');
 const { User, AclEntry } = require('~/db/models');
 const { createAgent, createSkill } = require('~/models');
@@ -147,7 +149,7 @@ describe('initializeClient — processAgent ACL gate', () => {
     maxContextTokens: 4096,
   });
 
-  it('continues the reviewed second model when the unreviewed primary leaves discovery', async () => {
+  it.each(['added', 'primary'])('handles a stale peer for a %s review', async (reviewedSlot) => {
     const { createGovernanceDlpFetch, createRequestDlpFetch, validateAgentModel } =
       jest.requireActual('@librechat/api');
     const env = process.env;
@@ -160,7 +162,9 @@ describe('initializeClient — processAgent ACL gate', () => {
     try {
       const text = 'Please review this message';
       const model = 'reviewed-model';
-      const addedConvo = { endpoint: GOVERNANCE_ENDPOINT, model };
+      const primaryModel = reviewedSlot === 'primary' ? model : 'removed-model';
+      const addedModel = reviewedSlot === 'added' ? model : 'removed-model';
+      const addedConvo = { endpoint: GOVERNANCE_ENDPOINT, model: addedModel };
       const req = makeReq();
       req._resumableStreamId = 'comparison-stream';
       req.config.endpoints[GOVERNANCE_ENDPOINT] = {};
@@ -169,12 +173,12 @@ describe('initializeClient — processAgent ACL gate', () => {
         endpoint: GOVERNANCE_ENDPOINT,
         agent: Promise.resolve({
           id: Constants.EPHEMERAL_AGENT_ID,
-          model: 'removed-model',
+          model: primaryModel,
           provider: GOVERNANCE_ENDPOINT,
           tools: [],
         }),
         addedConvo,
-        model_parameters: { model: 'removed-model' },
+        model_parameters: { model: primaryModel },
       });
       const params = { req, res: {}, signal: new AbortController().signal };
       const messages = [{ role: 'user', content: text }];
@@ -195,7 +199,7 @@ describe('initializeClient — processAgent ACL gate', () => {
           userId: req.user.id,
           text,
           showReviewedModel: true,
-          comparisonSlot: 'added',
+          comparisonSlot: reviewedSlot,
           onReview,
           fetch: async () =>
             sse({
@@ -230,28 +234,39 @@ describe('initializeClient — processAgent ACL gate', () => {
         ...agent,
         endpoint: GOVERNANCE_ENDPOINT,
       }));
+      processAddedConvo.mockImplementation(jest.requireActual('./addedConvo').processAddedConvo);
 
       await expect(
         initializeClient({ ...params, endpointOption: endpointOption() }),
-      ).rejects.toThrow('illegal_model_request');
+      ).rejects.toThrow(ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE);
+      req.body.dlpReviewId = randomUUID();
+      await expect(
+        initializeClient({ ...params, endpointOption: endpointOption() }),
+      ).rejects.toThrow(ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE);
+      expect(agentClientArgs).toBeUndefined();
+      expect(logViolation).not.toHaveBeenCalled();
+      mockInitializeAgent.mockClear();
       req.body.dlpReviewId = reviewId;
       await initializeClient({ ...params, endpointOption: endpointOption() });
 
       expect(mockInitializeAgent).toHaveBeenCalledTimes(1);
       const [{ comparisonSlot }] = mockInitializeAgent.mock.calls[0];
-      expect(comparisonSlot).toBe('added');
-      expect(agentClientArgs.agent).toMatchObject({
-        id: encodeEphemeralAgentId({ endpoint: GOVERNANCE_ENDPOINT, model, sender: '', index: 1 }),
-        model,
-      });
-      expect(GenerationJobManager.updateMetadata).toHaveBeenCalledWith('comparison-stream', {
-        model,
-      });
-      expect(processAddedConvo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          endpointOption: expect.objectContaining({ addedConvo: undefined }),
-        }),
-      );
+      expect(comparisonSlot).toBe(reviewedSlot);
+      expect(agentClientArgs.agent.model).toBe(model);
+      expect(logViolation).not.toHaveBeenCalled();
+      if (reviewedSlot === 'added') {
+        expect(agentClientArgs.agent.id).toBe(
+          encodeEphemeralAgentId({ endpoint: GOVERNANCE_ENDPOINT, model, sender: '', index: 1 }),
+        );
+        expect(GenerationJobManager.updateMetadata).toHaveBeenCalledWith('comparison-stream', {
+          model,
+        });
+        expect(processAddedConvo).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            endpointOption: expect.objectContaining({ addedConvo: undefined }),
+          }),
+        );
+      }
       const upstream = jest.fn(async () => sse({ choices: [{ delta: { content: 'Hi' } }] }));
       expect(
         (
@@ -272,6 +287,7 @@ describe('initializeClient — processAgent ACL gate', () => {
       getModelsConfig.mockResolvedValue({});
       mockValidateAgentModel.mockReset();
       mockInitializeAgent.mockReset();
+      processAddedConvo.mockResolvedValue({ userMCPAuthMap: undefined });
     }
   });
 

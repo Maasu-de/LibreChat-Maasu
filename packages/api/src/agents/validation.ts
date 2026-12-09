@@ -3,6 +3,7 @@ import { MAX_SUBAGENTS, ViolationTypes, ErrorTypes } from 'librechat-data-provid
 import type { Agent, TModelsConfig } from 'librechat-data-provider';
 import type { Request, Response } from 'express';
 import type { ServerRequest } from '~/types/http';
+import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled } from '~/governance/mode';
 import { hasBoundDlpReview } from '~/governance/dlp';
 
 /**
@@ -1384,6 +1385,7 @@ export interface ValidateAgentModelParams {
 interface ValidateAgentModelResult {
   isValid: boolean;
   error?: {
+    type?: ErrorTypes;
     message: string;
   };
 }
@@ -1418,6 +1420,13 @@ export async function validateAgentModel(
       (await hasBoundDlpReview(req as ServerRequest, endpoint, model, agent.id)))
   ) {
     return { isValid: true };
+  }
+  if (endpoint === GOVERNANCE_ENDPOINT && isGovernancePilotEnabled()) {
+    const type = ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE;
+    return {
+      isValid: false,
+      error: { type, message: JSON.stringify({ type }) },
+    };
   }
   if (!modelsConfig) {
     return {

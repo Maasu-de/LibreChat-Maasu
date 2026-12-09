@@ -421,6 +421,7 @@
   "com_error_files_validation": "An error occurred while validating the file.",
   "com_error_google_tool_conflict": "Usage of built-in Google tools are not supported with external tools. Please disable either the built-in tools or the external tools.",
   "com_error_governance_model_not_allowed": "Your organization's AI governance policy doesn't allow the selected model for this content. Choose a model from these tiers: {{0}}.",
+  "com_error_governance_model_unavailable": "The selected model is unavailable. Please select a different model and try again.",
   "com_error_governance_no_model_allowed": "Your organization's AI governance policy doesn't allow any model to receive this content. Remove the sensitive information and send it again.",
   "com_error_heic_conversion": "Failed to convert HEIC image to JPEG. Please try converting the image manually or use a different format.",
   "com_error_illegal_model_request": "The model \"{{0}}\" is not available for {{1}}. Please select a different model.",
