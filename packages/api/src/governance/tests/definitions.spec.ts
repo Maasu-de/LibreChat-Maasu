@@ -790,6 +790,7 @@ it.each([
   ['^[0-9a-f]{8}-embedded-secret$', '[redacted]'],
   ['^[0-9a-f]{8}-?embedded-secret$', '[redacted]'],
   ['^123456$', '[redacted]'],
+  ['^(?:0x){0,1}literal-secret[0-9a-f]{32}$', '[redacted]'],
   ['^[1][2][3][4][5][6]$', '[redacted]'],
 ])(
   'keeps generic credential validation rules and masks literal patterns (%s)',
@@ -811,10 +812,14 @@ it.each([
   ['^[0123456789a-f]{32}$', '^[0123456789a-f]{64}$'],
   ['^[fEdCbA9876543210aBcDeF]{32}$', '^[fEdCbA9876543210aBcDeF]{64}$'],
   ['^0[xX][0-9a-fA-F]{32}$', '^0[xX][0-9a-fA-F]{64}$'],
-  ['^(?:0x)?[a-fA-F0-9]{32}$', '^(?:0x)?[a-fA-F0-9]{64}$'],
-  ['^(0x)?[A-Fa-f0-9]{32}$', '^(0x)?[A-Fa-f0-9]{64}$'],
-  ['^(?:0x|0X)?[A-Fa-f0-9]{32}$', '^(?:0x|0X)?[A-Fa-f0-9]{64}$'],
-  ['^(?:0X|0x)?[A-Fa-f0-9]{32}$', '^(?:0X|0x)?[A-Fa-f0-9]{64}$'],
+  ...['0x', '0X', '0[xX]', '0[Xx]', '0x|0X', '0X|0x'].flatMap((prefix) =>
+    ['', '?:'].flatMap((group) =>
+      ['?', '{0,1}'].map((optional) => [
+        '^(' + group + prefix + ')' + optional + '[A-Fa-f0-9]{32}$',
+        '^(' + group + prefix + ')' + optional + '[A-Fa-f0-9]{64}$',
+      ]),
+    ),
+  ),
   ['^[A-Fa-f0-9-]{32}$', '^[A-Fa-f0-9-]{36}$'],
   ['^[0-9a-f]{8}-[0-9a-f]{4}$', '^[0-9a-f]{8}-[0-9a-f]{8}$'],
   ['^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', '^(?:[0-9a-f]{2}:){7}[0-9a-f]{2}$'],
