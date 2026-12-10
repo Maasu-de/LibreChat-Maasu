@@ -71,7 +71,13 @@ interface GroupAuditDelivery {
     definition_change?: MCPDefinitionChange;
     actor: { issuer: string; user_id: string };
     resource:
-      | { type: 'group'; id: string; name: string; affected_subject_ref?: string }
+      | {
+          type: 'group';
+          id: string;
+          name: string;
+          affected_subject_ref?: string;
+          affected_subject_ref_kind?: 'user' | 'unresolved_member';
+        }
       | { type: 'mcp_connection'; id: string };
     cause?: 'member_removed' | 'group_deleted';
     before?: GroupDetails;
@@ -333,6 +339,7 @@ export async function mutateGovernanceGroup(
           membershipChanged && resolveMembers
             ? await resolveMembers([...new Set([...oldMembers, ...newMembers])], session)
             : new Map<string, Set<string>>();
+        const resolvedSubjects = new Set([...resolved.values()].flatMap((ids) => [...ids]));
         const subjects = (members: Set<string>): Set<string> =>
           new Set([...members].flatMap((id) => [...(resolved.get(id) ?? [id])]));
         const previousSubjects = subjects(oldMembers);
@@ -388,6 +395,9 @@ export async function mutateGovernanceGroup(
                 ...(event.userId
                   ? {
                       affected_subject_ref: affectedSubjectRef(event.userId),
+                      affected_subject_ref_kind: resolvedSubjects.has(event.userId)
+                        ? ('user' as const)
+                        : ('unresolved_member' as const),
                     }
                   : {}),
               },

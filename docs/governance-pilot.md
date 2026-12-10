@@ -190,5 +190,24 @@ Group audit comparisons follow the effective membership lookup: when a user has
 `idOnTheSource`, only that exact source identifier grants membership. A leftover
 native ObjectId alias does not keep the user in the group after the source alias
 is removed. Audit events reflect that effective change without changing the
-stored membership behavior. Unknown external identifiers still receive stable
-pseudonymous references without persisting the raw identifiers in the outbox.
+stored membership behavior. Every new membership event includes
+`resource.affected_subject_ref_kind`: `user` for resolved accounts and
+`unresolved_member` when no account was found for the stored identifier. Neither
+kind persists the raw member identifier in the outbox or Gateway audit event.
+
+Resolved accounts use the native LibreChat user ID for their tenant-scoped HMAC,
+matching the request/usage pseudonym with the same tenant and secret. Unknown
+member identifiers remain accepted. Their pseudonyms are stable only while the
+same identifier remains unresolved. If an account is provisioned later,
+subsequent membership events use the account's native ID, which may produce a
+different reference. Earlier events are immutable and cannot reliably be linked
+to that account or its request actor. This is an explicit limitation of the
+stability guarantee for membership created before provisioning, not an identity
+reconciliation mechanism. This scenario depends on unresolved member identifiers,
+not on the identity provider's brand; a pilot that never stores such identifiers
+does not encounter it.
+
+The Gateway preserves the kind in audit queries and CSV exports and displays a
+warning for unresolved references. Older events without a kind remain unspecified.
+Deploy the Gateway that accepts this optional field before the updated LibreChat
+producer; older Gateway versions reject unknown audit fields.

@@ -473,12 +473,81 @@ it('uses the native request actor pseudonym for external members through every m
   ]);
   for (const event of memberships) {
     expect(event.resource.affected_subject_ref).toBe(affectedSubjectRef(user._id.toString()));
+    expect(event.resource.affected_subject_ref_kind).toBe('user');
     expect(event.resource).not.toHaveProperty('affected_user_id');
   }
   expect(records.filter((record) => record.payload.action === 'group.deleted')).toHaveLength(1);
   expect(JSON.stringify(records)).not.toContain('external-member');
   expect(JSON.stringify(records)).not.toContain(user._id.toString());
 });
+
+it.each(['member_removed', 'group_deleted'] as const)(
+  'marks pre-provisioning references and preserves them through retries before %s',
+  async (cause) => {
+    const externalId = 'not-provisioned-yet';
+    const created = await request(app)
+      .post('/groups')
+      .send({ name: 'Future account', memberIds: [externalId] });
+    expect(created.status).toBe(201);
+    const id = created.body.group._id;
+    expect(created.body.group.memberIds).toEqual([externalId]);
+    const addition = await outbox().findOne({ 'payload.action': 'membership.added' });
+    expect(addition?.payload.resource).toMatchObject({
+      affected_subject_ref: affectedSubjectRef(externalId),
+      affected_subject_ref_kind: 'unresolved_member',
+    });
+
+    const user = await runAsSystem(() =>
+      models.User.create({
+        email: 'provisioned@test.example',
+        provider: 'openid',
+        role: 'USER',
+        idOnTheSource: externalId,
+      }),
+    );
+    const groups = await runAsSystem(() => methods.findGroupsByMemberId(user._id));
+    expect(groups.map((group) => group._id.toString())).toContain(id);
+    expect(
+      (await request(app).patch(`/groups/${id}`).send({ description: 'After login' })).status,
+    ).toBe(200);
+    expect(await outbox().countDocuments({ 'payload.action': 'membership.added' })).toBe(1);
+    expect(await outbox().countDocuments({ 'payload.action': 'membership.removed' })).toBe(0);
+    const removed = await request(app).delete(
+      cause === 'group_deleted' ? `/groups/${id}` : `/groups/${id}/members/${user._id}`,
+    );
+    expect(removed.status).toBe(200);
+    expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(0);
+    const removal = await outbox().findOne({ 'payload.action': 'membership.removed' });
+    expect(removal?.payload).toMatchObject({
+      cause,
+      resource: {
+        affected_subject_ref: affectedSubjectRef(user._id.toString()),
+        affected_subject_ref_kind: 'user',
+      },
+    });
+    expect(removal?.payload.resource.affected_subject_ref).not.toBe(
+      addition?.payload.resource.affected_subject_ref,
+    );
+    expect((await outbox().findOne({ _id: addition!._id }))?.payload).toEqual(addition?.payload);
+    const records = await outbox().find().toArray();
+    expect(JSON.stringify(records)).not.toContain(externalId);
+    expect(JSON.stringify(records)).not.toContain(user._id.toString());
+    const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 503 }));
+    await flushGovernanceGroupAudit();
+    expect(await outbox().countDocuments()).toBe(records.length);
+    await outbox().updateMany({}, { $set: { nextAttemptAt: new Date(0) } });
+    sink.mockResolvedValue(new Response(null, { status: 204 }));
+    await flushGovernanceGroupAudit();
+    expect(await outbox().countDocuments()).toBe(0);
+    const delivered = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+    for (const record of records) {
+      expect(delivered.filter((event) => event.mutation_id === record._id)).toEqual([
+        record.payload,
+        record.payload,
+      ]);
+    }
+  },
+);
 
 it('records one removal per former member on group deletion, including unresolved external IDs', async () => {
   const created = await request(app)
@@ -498,6 +567,7 @@ it('records one removal per former member on group deletion, including unresolve
   for (const record of records.filter((record) => record.payload.action === 'membership.removed')) {
     expect(record.payload.cause).toBe('group_deleted');
     expect(record.payload.resource.affected_subject_ref).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(record.payload.resource.affected_subject_ref_kind).toBe('unresolved_member');
   }
 });
 
