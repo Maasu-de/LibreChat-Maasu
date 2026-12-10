@@ -325,7 +325,7 @@ type ItemRule = {
 };
 
 interface SchemaReferences {
-  unevaluatedPropertyApplies: (schema: SchemaObject, key: string) => boolean;
+  unevaluatedPropertyRule: (schema: SchemaObject, key: string) => unknown;
   arrayRules: (node: ScopedSchema, index?: number) => ItemRule[];
   isCredential: (schema: SchemaObject) => boolean;
   isLiteralCredential: (schema: SchemaObject) => boolean;
@@ -467,6 +467,8 @@ function schemaReferences(value: unknown): SchemaReferences {
         keys?: undefined;
       }
   );
+  const unevaluatedPropertiesOf = (schema: SchemaObject) =>
+    draft07Schemas.has(schema) ? undefined : schema.unevaluatedProperties;
   const propertyRules = ({ schema, root }: ScopedSchema): PropertyRule[] => {
     const rules: PropertyRule[] = [];
     for (const keyword of ['properties', 'patternProperties'] as const) {
@@ -477,8 +479,11 @@ function schemaReferences(value: unknown): SchemaReferences {
           rules.push({ node, keyword, name, keys, owner: schema });
       }
     }
-    for (const keyword of ['additionalProperties', 'unevaluatedProperties'] as const) {
-      for (const node of scope(schema[keyword], root)) rules.push({ node, keyword, owner: schema });
+    for (const node of scope(schema.additionalProperties, root)) {
+      rules.push({ node, keyword: 'additionalProperties', owner: schema });
+    }
+    for (const node of scope(unevaluatedPropertiesOf(schema), root)) {
+      rules.push({ node, keyword: 'unevaluatedProperties', owner: schema });
     }
     return rules;
   };
@@ -621,10 +626,8 @@ function schemaReferences(value: unknown): SchemaReferences {
       const seen = new Set<SchemaObject>();
       const pending = scope(owner, roots.get(owner));
       for (const { schema, root } of pending) {
-        if (seen.has(schema) || isUnsupported(schema)) continue;
-        if (draft07Schemas.has(schema) && schema !== owner) continue;
+        if (seen.has(schema) || isUnsupported(schema) || draft07Schemas.has(schema)) continue;
         seen.add(schema);
-        if (draft07Schemas.has(schema)) continue;
         if (Array.isArray(schema.allOf)) {
           for (const branch of schema.allOf) pending.push(...scope(branch, root));
         }
@@ -733,7 +736,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       asObject(schema.contains) ||
       schema.patternProperties != null ||
       asObject(schema.additionalProperties) ||
-      asObject(schema.unevaluatedProperties)
+      asObject(unevaluatedPropertiesOf(schema))
     ) {
       classificationRoots.push(node);
     }
@@ -968,8 +971,12 @@ function schemaReferences(value: unknown): SchemaReferences {
   const overlappingCredentials = propagate(overlapSources, true);
   const hiddenSamples = propagate(sampleSources);
   return {
-    unevaluatedPropertyApplies: (owner, key) =>
-      !definitelyEvaluated(owner, { kind: 'exact', text: key }),
+    unevaluatedPropertyRule: (owner, key) => {
+      const rule = unevaluatedPropertiesOf(owner);
+      return rule != null && !definitelyEvaluated(owner, { kind: 'exact', text: key })
+        ? rule
+        : undefined;
+    },
     arrayRules,
     isCredential: (schema) => credentials.has(schema) || overlappingCredentials.has(schema),
     // Literal traversal follows applicable child paths itself. A projection mask
@@ -1078,13 +1085,10 @@ function redactSchemaLiteral(
             variants.flatMap(({ schema, root }) => {
               const { covered, children } = propertyCoverage(schema, key);
               if (!covered) {
-                children.push(schema.additionalProperties);
-                if (
-                  schema.unevaluatedProperties != null &&
-                  references.unevaluatedPropertyApplies(schema, key)
-                ) {
-                  children.push(schema.unevaluatedProperties);
-                }
+                children.push(
+                  schema.additionalProperties,
+                  references.unevaluatedPropertyRule(schema, key),
+                );
               }
               return children.flatMap((child) => references.scope(child, root));
             }),

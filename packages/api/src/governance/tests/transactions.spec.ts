@@ -2355,7 +2355,7 @@ describe.each([
   it.each([
     'whole object',
     'disjoint patterns',
-    ...(definitionsKey === '$defs' ? ['evaluated property'] : []),
+    definitionsKey === '$defs' ? 'evaluated property' : 'ignored Draft-07 fallback',
   ])('retains and audits a public literal (%s)', async (form) => {
     const serverName = await create();
     const inspect = async (value: string) => {
@@ -2369,7 +2369,9 @@ describe.each([
               patternProperties: { '^public$': { type: 'string' } },
               additionalProperties: privateFormat,
             }
-          : { patternProperties: { '^beta$': privateFormat } };
+          : form === 'ignored Draft-07 fallback'
+            ? { unevaluatedProperties: privateFormat }
+            : { patternProperties: { '^beta$': privateFormat } };
       const inputSchema = {
         type: 'object' as const,
         $schema: dialect,

@@ -650,6 +650,60 @@ it.each([
   }
 });
 
+it.each([
+  ['http://json-schema.org/draft-07/schema#', false],
+  ['https://json-schema.org/draft/2020-12/schema', true],
+] as const)('uses the effective dialect of the property rule (%s)', ($schema, masks) => {
+  const observe = (value: string) =>
+    observeMCPDefinitions(
+      [
+        {
+          ...lookup,
+          inputSchema: {
+            type: 'object',
+            properties: {
+              record: {
+                $schema,
+                allOf: [
+                  { unevaluatedProperties: { format: 'password' } },
+                  { properties: { label: { const: value } } },
+                ],
+                examples: [{ label: value }],
+              },
+            },
+          },
+        },
+      ],
+      remote,
+    ).tools;
+  const connection = connectionDefinition(remote);
+  const first = reconcileMCPDefinitions('connection', connection, observe('first'));
+  const second = reconcileMCPDefinitions(
+    'connection',
+    connection,
+    observe('second'),
+    first.definitions,
+    { previousToolParts: first.toolParts },
+  );
+  const [tool] = second.definitions.tools;
+  const expected = masks ? '[redacted]' : 'second';
+  expect(tool.definition.inputSchema).toMatchObject({
+    properties: {
+      record: {
+        allOf: expect.arrayContaining([{ properties: { label: { const: expected } } }]),
+        examples: [{ label: expected }],
+      },
+    },
+  });
+  expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
+    masks ? ['redacted-constraint'] : undefined,
+  );
+  expect(tool.fingerprint === first.definitions.tools[0].fingerprint).toBe(masks);
+  expect(second.changes).toEqual(
+    masks ? [] : [expect.objectContaining({ changed_fields: ['inputSchema'] })],
+  );
+});
+
 it.each(['mandatory', 'sibling', 'conditional'] as const)(
   'applies unevaluatedProperties only to keys without guaranteed coverage (%s)',
   (form) => {
