@@ -314,10 +314,12 @@ type ItemRule = {
 };
 
 interface SchemaReferences {
+  isDraft07Reference: (schema: SchemaObject) => boolean;
   dependencyRules: (schema: SchemaObject, sample?: boolean) => [string, unknown][];
   normalizeReference: (root: unknown, ref: string, keyword: string) => string;
   unevaluatedPropertyRule: (schema: SchemaObject, key: string) => unknown;
   arrayRules: (node: ScopedSchema, index?: number) => ItemRule[];
+  masksReferencedDefinition: (schema: SchemaObject) => boolean;
   isCredential: (schema: SchemaObject) => boolean;
   isLiteralCredential: (schema: SchemaObject) => boolean;
   literalContexts: (schema: SchemaObject) => ScopedSchema[];
@@ -434,6 +436,8 @@ function schemaReferences(value: unknown): SchemaReferences {
     return added;
   };
   const draft07Schemas = new Set<SchemaObject>();
+  const isDraft07Reference = (schema: SchemaObject) =>
+    draft07Schemas.has(schema) && typeof schema.$ref === 'string';
   const dependencyRules: SchemaReferences['dependencyRules'] = (schema, sample = false) => {
     const draft07 = draft07Schemas.has(schema);
     const entries = Object.entries(
@@ -474,6 +478,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const unevaluatedPropertiesOf = (schema: SchemaObject) =>
     draft07Schemas.has(schema) ? undefined : schema.unevaluatedProperties;
   const propertyRules = ({ schema, root }: ScopedSchema): PropertyRule[] => {
+    if (isDraft07Reference(schema)) return [];
     const rules: PropertyRule[] = [];
     for (const keyword of ['properties', 'patternProperties'] as const) {
       for (const [name, child] of Object.entries(asObject(schema[keyword]) ?? {})) {
@@ -552,7 +557,10 @@ function schemaReferences(value: unknown): SchemaReferences {
   for (const node of pending) {
     const { schema, root } = node;
     if (children.has(schema)) continue;
-    if (isCredentialSchema(schema)) credentialSources.push(node);
+    if (isCredentialSchema(schema)) {
+      // An ignored format can still be a privacy hint for examples and defaults.
+      (isDraft07Reference(schema) ? sampleSources : credentialSources).push(node);
+    }
     if (schema.writeOnly === true) sampleSources.push(node);
     for (const name of [schema.$anchor, schema.$dynamicAnchor]) {
       if (typeof name !== 'string') continue;
@@ -573,7 +581,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       if (!nestedSchemas.has(key) && !unorderedSchemaArrays.has(key)) return [];
       const entries = Array.isArray(entry) ? entry : [entry];
       const nodes = entries.flatMap((child) => indexSchema(child, root, draft07));
-      if (key === 'allOf' && Array.isArray(entry)) {
+      if (key === 'allOf' && Array.isArray(entry) && !isDraft07Reference(schema)) {
         classificationRoots.push(node);
         if (entry.some(isUnsupported)) credentialSources.push(node);
         for (const branch of nodes) {
@@ -716,6 +724,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const arrayRules: SchemaReferences['arrayRules'] = (owner, index) => {
     const { schema, root } = owner;
     const draft07 = draft07Schemas.has(schema);
+    if (isDraft07Reference(schema)) return [];
     const tuple = draft07 ? schema.items : schema.prefixItems;
     const positions = Array.isArray(tuple) ? tuple : [];
     const tail = draft07 && Array.isArray(tuple) ? schema.additionalItems : schema.items;
@@ -746,8 +755,17 @@ function schemaReferences(value: unknown): SchemaReferences {
   // An unresolved reference in a conjunction makes its sibling literals unsafe.
   const conditionals = new Map<SchemaObject, ScopedSchema[][]>();
   const uncertainReferences = new Set<SchemaObject>();
+  const referenceUses = new Map<SchemaObject, ScopedSchema[]>();
+  const sharedTargets = new Set<SchemaObject>();
   for (const node of pending) {
     const { schema, root } = node;
+    const targets = typeof schema.$ref === 'string' ? resolve(root, schema.$ref) : [];
+    for (const target of targets ?? []) {
+      add(referenceUses, target.schema, node);
+    }
+    if (!targets) uncertainReferences.add(schema);
+    if (targets?.length) classificationRoots.push(node);
+    if (isDraft07Reference(schema)) continue;
     const alternatives = Array.isArray(schema.oneOf)
       ? schema.oneOf.flatMap((branch) => scope(branch, root))
       : [];
@@ -761,12 +779,10 @@ function schemaReferences(value: unknown): SchemaReferences {
       conditionals.set(schema, choices);
       classificationRoots.push(node);
     }
-    const targets = typeof schema.$ref === 'string' ? resolve(root, schema.$ref) : [];
-    if (!targets || schema.$dynamicRef != null || schema.$recursiveRef != null) {
+    if (schema.$dynamicRef != null || schema.$recursiveRef != null) {
       uncertainReferences.add(schema);
     }
     if (
-      targets?.length ||
       asObject(schema.contains) ||
       schema.patternProperties != null ||
       asObject(schema.additionalProperties) ||
@@ -774,10 +790,17 @@ function schemaReferences(value: unknown): SchemaReferences {
     ) {
       classificationRoots.push(node);
     }
-    for (const target of targets ?? []) {
-      link(node, target);
-      link(target, node);
+  }
+  // A reused target applies separately at each use. Joining its callers into
+  // one conjunction would classify independent instance values as the same value.
+  for (const [schema, uses] of referenceUses) {
+    if (uses.length > 1) {
+      sharedTargets.add(schema);
+      continue;
     }
+    const [target] = scope(schema, roots.get(schema));
+    link(uses[0], target);
+    link(target, uses[0]);
   }
   const conjunctionMembers = new Set<SchemaObject>();
   const related = (schema: SchemaObject) => sameValue.get(schema)?.values() ?? [];
@@ -850,7 +873,11 @@ function schemaReferences(value: unknown): SchemaReferences {
       arrayOverlaps.push(itemRules);
     }
   }
-  const propagate = (sources: ScopedSchema[], shareCredentialClassification = false) => {
+  const propagate = (
+    sources: ScopedSchema[],
+    shareCredentialClassification = false,
+    sharedMasks?: ScopedSchema[],
+  ) => {
     const sensitive = new Set<SchemaObject>();
     for (const { schema, root } of sources) {
       if (isUnsupported(schema) || sensitive.has(schema)) continue;
@@ -861,7 +888,13 @@ function schemaReferences(value: unknown): SchemaReferences {
       }
       for (const keyword of ['$ref', '$dynamicRef']) {
         const ref = schema[keyword];
-        if (typeof ref === 'string') sources.push(...(resolve(root, ref, keyword) ?? []));
+        if (typeof ref !== 'string') continue;
+        for (const target of resolve(root, ref, keyword) ?? []) {
+          // Mask the retained target, without making sensitivity from one caller
+          // an intrinsic validation rule inherited by every caller.
+          if (sharedMasks && sharedTargets.has(target.schema)) sharedMasks.push(target);
+          else sources.push(target);
+        }
       }
     }
     return sensitive;
@@ -897,7 +930,8 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
     if (hasReference) credentialSources.push(...(uncertain ? pending : targets));
   }
-  const credentials = propagate(credentialSources, true);
+  const callerMasks: ScopedSchema[] = [];
+  const credentials = propagate(credentialSources, true, callerMasks);
   const overlapSources: ScopedSchema[] = [];
   const pairs: [ScopedSchema, ScopedSchema][] = [];
   const visitedPairs = new Map<SchemaObject, Set<SchemaObject>>();
@@ -909,6 +943,12 @@ function schemaReferences(value: unknown): SchemaReferences {
     visitedPairs.set(left.schema, seen);
     pairs.push([left, right]);
   };
+  for (const schema of sharedTargets) {
+    const [target] = scope(schema, roots.get(schema));
+    for (const use of referenceUses.get(schema)!) {
+      for (const member of sameValueContexts.get(use.schema) ?? [use]) queuePair(member, target);
+    }
+  }
   const pairItemRules = (leftRules: ItemRule[], rightRules: ItemRule[]) => {
     for (const left of leftRules) {
       for (const right of rightRules) {
@@ -958,7 +998,11 @@ function schemaReferences(value: unknown): SchemaReferences {
   const view = (node: ScopedSchema) => {
     const cached = views.get(node.schema);
     if (cached) return cached;
-    const variants = schemaVariants([node], { isUnsupported, scope, resolve, dependencyRules }, {});
+    const variants = schemaVariants(
+      [node],
+      { isUnsupported, scope, resolve, dependencyRules, isDraft07Reference },
+      {},
+    );
     const result = {
       variants,
       sensitive: !variants || variants.some(({ schema }) => credentials.has(schema)),
@@ -996,15 +1040,19 @@ function schemaReferences(value: unknown): SchemaReferences {
     // using its direct counterpart even when it declares no matching child schema.
     for (const { schema } of leftView.variants ?? [left]) add(literalPeers, schema, right);
     for (const { schema } of rightView.variants ?? [right]) add(literalPeers, schema, left);
-    if (leftView.sensitive) overlapSources.push(right);
-    if (rightView.sensitive) overlapSources.push(left);
+    if (leftView.sensitive)
+      (sharedTargets.has(right.schema) ? callerMasks : overlapSources).push(right);
+    if (rightView.sensitive)
+      (sharedTargets.has(left.schema) ? callerMasks : overlapSources).push(left);
     if (leftView.sensitive || rightView.sensitive) continue;
     pairProperties(leftView.properties, rightView.properties);
     pairItemRules(leftView.items, rightView.items);
   }
-  const overlappingCredentials = propagate(overlapSources, true);
+  const overlappingCredentials = propagate(overlapSources, true, callerMasks);
+  const maskedDefinitions = propagate(callerMasks, true);
   const hiddenSamples = propagate(sampleSources);
   return {
+    isDraft07Reference,
     dependencyRules,
     normalizeReference,
     unevaluatedPropertyRule: (owner, key) => {
@@ -1014,6 +1062,7 @@ function schemaReferences(value: unknown): SchemaReferences {
         : undefined;
     },
     arrayRules,
+    masksReferencedDefinition: (schema) => maskedDefinitions.has(schema),
     isCredential: (schema) => credentials.has(schema) || overlappingCredentials.has(schema),
     // Literal traversal follows applicable child paths itself. A projection mask
     // on a shared item rule must not classify values at unrelated positions.
@@ -1033,7 +1082,10 @@ function schemaReferences(value: unknown): SchemaReferences {
 /** An unresolved reference prevents safe classification of literals at this location. */
 function schemaVariants(
   pending: ScopedSchema[],
-  references: Pick<SchemaReferences, 'isUnsupported' | 'scope' | 'resolve' | 'dependencyRules'>,
+  references: Pick<
+    SchemaReferences,
+    'isUnsupported' | 'scope' | 'resolve' | 'dependencyRules' | 'isDraft07Reference'
+  >,
   dependencies?: { instance?: SchemaObject; sample?: boolean },
 ): ScopedSchema[] | undefined {
   const seen = new Map<unknown, Set<SchemaObject>>();
@@ -1046,12 +1098,13 @@ function schemaVariants(
     atRoot.add(schema);
     seen.set(root, atRoot);
     variants.push(candidate);
-    if (schema.$dynamicRef != null || schema.$recursiveRef != null) return undefined;
     if (typeof schema.$ref === 'string') {
       const referenced = references.resolve(root, schema.$ref);
       if (!referenced) return undefined;
       pending.push(...referenced);
+      if (references.isDraft07Reference(schema)) continue;
     }
+    if (schema.$dynamicRef != null || schema.$recursiveRef != null) return undefined;
     for (const key of ['allOf', 'anyOf', 'oneOf']) {
       const branches = schema[key];
       if (Array.isArray(branches)) {
@@ -1117,6 +1170,7 @@ function redactSchemaLiteral(
             entry,
             redact,
             variants.flatMap(({ schema, root }) => {
+              if (references.isDraft07Reference(schema)) return [];
               const { covered, children } = propertyCoverage(schema, key);
               if (!covered) {
                 children.push(
@@ -1176,9 +1230,13 @@ function schemaDefinition(
   if (references.isUnsupported(schema)) return {};
   root = references.scope(schema, root)[0].root;
   const variants = schemaVariants([{ schema, root }], references);
+  const nestedCredential =
+    credential || references.masksReferencedDefinition(schema) || references.isCredential(schema);
   const sensitive =
-    credential || !variants || variants.some(({ schema }) => references.isCredential(schema));
-  const nestedCredential = credential || references.isCredential(schema);
+    nestedCredential ||
+    (references.isDraft07Reference(schema) && isCredentialSchema(schema)) ||
+    !variants ||
+    variants.some(({ schema }) => references.isCredential(schema));
   const nestedWriteOnly = withinWriteOnly || references.hidesSamples(schema);
   // Write-only annotations can contain private sample data, but writeOnly alone
   // does not make enum or const validation constraints credentials.

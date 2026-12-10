@@ -2411,6 +2411,71 @@ describe.each([
 });
 
 it.each([
+  { kind: 'shared public type', shared: true, draft07: false, masked: false },
+  { kind: 'shared password type', shared: true, draft07: false, masked: true },
+  { kind: 'Draft-07 reference siblings', shared: false, draft07: true, masked: false },
+  { kind: '2020-12 reference siblings', shared: false, draft07: false, masked: true },
+])('retains and audits constraints with $kind', async ({ shared, draft07, masked }) => {
+  const serverName = await create();
+  const definitions = draft07 ? 'definitions' : '$defs';
+  const ref = { $ref: '#/' + definitions + '/shared' };
+  const secret = 'synthetic-private-example';
+  const inspect = async (plan: string) => {
+    const publicRule = { properties: { plan: { const: plan } } };
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: draft07
+        ? 'http://json-schema.org/draft-07/schema#'
+        : 'https://json-schema.org/draft/2020-12/schema',
+      [definitions]: {
+        shared: shared
+          ? { type: 'string', default: secret, ...(masked && { format: 'password' }) }
+          : {},
+      },
+      ...(shared
+        ? { properties: { apiKey: ref, plan: { ...ref, const: plan } } }
+        : { allOf: [{ ...ref, properties: { plan: { format: 'password' } } }, publicRule] }),
+    };
+    mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
+      masked ? ['redacted-constraint'] : undefined,
+    );
+    const expectedPlan = masked ? '[redacted]' : plan;
+    expect(tool.definition.inputSchema).toMatchObject(
+      shared
+        ? { properties: { plan: { ...ref, const: expectedPlan } } }
+        : {
+            allOf: expect.arrayContaining([{ properties: { plan: { const: expectedPlan } } }]),
+          },
+    );
+    const retained = await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+      .expect(200);
+    expect(retained.body.snapshot.definition).toEqual(tool.definition);
+    expect(JSON.stringify([body, retained.body])).not.toContain(secret);
+    return tool;
+  };
+  const before = await inspect('standard');
+  const after = await inspect('premium');
+  expect(after.fingerprint === before.fingerprint).toBe(masked);
+  const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+  expect(events.map(({ payload }) => payload.definition_change)).toEqual(
+    masked
+      ? []
+      : [
+          {
+            tool_id: before.id,
+            previous_fingerprint: before.fingerprint,
+            current_fingerprint: after.fingerprint,
+            changed_fields: ['inputSchema'],
+          },
+        ],
+  );
+});
+
+it.each([
   ['http://json-schema.org/draft-07/schema#', 'definitions', 'dependentSchemas'],
   ['https://json-schema.org/draft/2020-12/schema', '$defs', 'dependencies'],
 ])(
