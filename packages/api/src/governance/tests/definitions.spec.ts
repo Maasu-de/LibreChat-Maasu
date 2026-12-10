@@ -614,6 +614,88 @@ describe.each([
 });
 
 it.each([
+  ['anyOf', { anyOf: [{ properties: { value: { format: 'password' } } }, {}] }],
+  ['oneOf', { oneOf: [{ properties: { value: { format: 'password' } } }, {}] }],
+  [
+    'conditional',
+    { if: { required: ['flag'] }, then: { properties: { value: { format: 'password' } } } },
+  ],
+] as const)('classifies potentially applicable %s child rules', (_, branch) => {
+  for (const dialect of [
+    'http://json-schema.org/draft-07/schema#',
+    'https://json-schema.org/draft/2020-12/schema',
+  ]) {
+    const inputSchema = {
+      type: 'object' as const,
+      $schema: dialect,
+      allOf: [
+        branch,
+        { properties: { value: { const: 'fixture-value' }, label: { const: 'public' } } },
+      ],
+    };
+    const { tools } = observeMCPDefinitions([{ ...lookup, inputSchema }], remote);
+    const { definitions } = reconcileMCPDefinitions(
+      'connection',
+      connectionDefinition(remote),
+      tools,
+    );
+    expect(definitions.tools[0].unverifiedSchemaReasons?.inputSchema).toEqual([
+      'redacted-constraint',
+    ]);
+    expect(definitions.tools[0].definition.inputSchema).toMatchObject({
+      allOf: expect.arrayContaining([
+        { properties: { value: { const: '[redacted]' }, label: { const: 'public' } } },
+      ]),
+    });
+  }
+});
+
+it.each(['mandatory', 'sibling', 'conditional'] as const)(
+  'applies unevaluatedProperties only to keys without guaranteed coverage (%s)',
+  (form) => {
+    const fallback = { unevaluatedProperties: { format: 'password' } };
+    const ref = { $ref: '#/$defs/rule' };
+    const observe = (value: string) => {
+      const inputSchema = {
+        type: 'object' as const,
+        $defs: { rule: { properties: { label: { const: value } } } },
+        ...(form === 'sibling'
+          ? { allOf: [fallback, ref] }
+          : { ...fallback, ...(form === 'mandatory' ? { allOf: [ref] } : { anyOf: [ref, {}] }) }),
+        examples: [{ label: value, other: 'fixture-other' }],
+      };
+      return observeMCPDefinitions([{ ...lookup, inputSchema }], remote).tools;
+    };
+    const connection = connectionDefinition(remote);
+    const first = reconcileMCPDefinitions('connection', connection, observe('first'));
+    const second = reconcileMCPDefinitions(
+      'connection',
+      connection,
+      observe('second'),
+      first.definitions,
+      {
+        previousToolParts: first.toolParts,
+      },
+    );
+    const [tool] = second.definitions.tools;
+    const expected = form === 'mandatory' ? 'second' : '[redacted]';
+    expect(tool.definition.inputSchema).toMatchObject({
+      $defs: { rule: { properties: { label: { const: expected } } } },
+      examples: [{ label: expected, other: '[redacted]' }],
+    });
+    if (form === 'mandatory') {
+      expect(tool.unverifiedSchemaReasons).toBeUndefined();
+      expect(tool.fingerprint).not.toBe(first.definitions.tools[0].fingerprint);
+      expect(second.changes).toEqual([
+        expect.objectContaining({ changed_fields: ['inputSchema'] }),
+      ]);
+    } else {
+      expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(['redacted-constraint']);
+    }
+  },
+);
+
+it.each([
   ['tuple in an allOf branch', { prefixItems: [{ const: 'public' }] }, true],
   ['contains in an allOf branch', { contains: { const: 'public' } }, true],
   ['contains in a sibling of the fallback', { contains: { const: 'public' } }, false],

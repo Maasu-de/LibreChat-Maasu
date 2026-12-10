@@ -496,18 +496,24 @@ describe('observeToolForDispatch', () => {
     jest.restoreAllMocks();
   });
 
-  function dispatchConnection(listTools: jest.Mock, assertOAuthGeneration = jest.fn()) {
+  function dispatchConnection(
+    listTools: jest.Mock,
+    assertOAuthGeneration = jest.fn(),
+    scopes?: { required: string; granted?: string },
+  ) {
     const serverConfig: ParsedServerConfig = {
       type: 'streamable-http',
       url: 'https://mcp.example/tools',
       dbId: 'a'.repeat(24),
       requiresOAuth: true,
+      ...(scopes && { oauth: { scope: scopes.required } }),
     };
     const connection = new MCPConnection({
       serverName: 'dispatch',
       serverConfig,
       oauthTokens: {
         access_token: 'synthetic-dispatch-token',
+        scope: scopes?.granted,
         token_type: 'Bearer',
         obtained_at: Date.now(),
       },
@@ -549,6 +555,37 @@ describe('observeToolForDispatch', () => {
       obtained_at: Date.now(),
     });
     await expect(approved.assertSameCredentials(first)).rejects.toThrow('credentials changed');
+  });
+
+  it.each([undefined, '', 'unrelated', 'read', 'read WRITE', 'read write-all'])(
+    'withholds dispatch evidence for insufficient configured OAuth scope (%s)',
+    async (granted) => {
+      const listTools = jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] });
+      const connection = dispatchConnection(listTools, jest.fn(), {
+        required: 'read write',
+        granted,
+      });
+      await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
+        status: 'unavailable',
+      });
+      expect(listTools).not.toHaveBeenCalled();
+      expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps extra granted scopes out of verified definition fingerprints', async () => {
+    const observe = (granted: string) =>
+      dispatchConnection(jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }), jest.fn(), {
+        required: 'read write',
+        granted,
+      }).observeToolForDispatch('lookup');
+    const first = await observe('write read');
+    if (first.status !== 'verified') throw new Error('Expected verified evidence');
+    await expect(observe('read extra write')).resolves.toMatchObject({
+      status: 'verified',
+      connection: { fingerprint: first.connection.fingerprint },
+      tool: { fingerprint: first.tool.fingerprint },
+    });
   });
 
   it('reports missing only after a complete discovery with the same credentials', async () => {

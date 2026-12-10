@@ -324,6 +324,7 @@ type ItemRule = {
 };
 
 interface SchemaReferences {
+  unevaluatedPropertyApplies: (schema: SchemaObject, key: string) => boolean;
   arrayRules: (node: ScopedSchema, index?: number) => ItemRule[];
   isCredential: (schema: SchemaObject) => boolean;
   isLiteralCredential: (schema: SchemaObject) => boolean;
@@ -480,20 +481,22 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
     return rules;
   };
-  // A catch-all excludes keys already covered by its own named or pattern rules.
+  const coversPropertyRule = (schema: SchemaObject, candidate?: PropertyKeys, pattern?: string) => {
+    if (candidate?.kind === 'exact') return propertyCoverage(schema, candidate.text).covered;
+    const patterns = Object.keys(asObject(schema.patternProperties) ?? {});
+    return patterns.some((name) => {
+      const keys = patternKeys(name);
+      return name === pattern || (!!keys && !!candidate && coversPropertyKeys(keys, candidate));
+    });
+  };
   const excludes = (rule: PropertyRule, other: PropertyRule) => {
-    if (rule.keyword === 'properties' || rule.keyword === 'patternProperties') return false;
     if (other.name === undefined) return false;
-    const candidate = other.keys;
-    if (candidate?.kind === 'exact') return propertyCoverage(rule.owner, candidate.text).covered;
-    const patterns = asObject(rule.owner.patternProperties) ?? {};
-    if (Object.prototype.hasOwnProperty.call(patterns, other.name)) return true;
+    if (rule.keyword === 'additionalProperties') {
+      return coversPropertyRule(rule.owner, other.keys, other.name);
+    }
     return (
-      !!candidate &&
-      Object.keys(patterns).some((pattern) => {
-        const keys = patternKeys(pattern);
-        return !!keys && coversPropertyKeys(keys, candidate);
-      })
+      rule.keyword === 'unevaluatedProperties' &&
+      definitelyEvaluated(rule.owner, other.keys, other.name)
     );
   };
   const propertyRulesOverlap = (left: PropertyRule, right: PropertyRule) => {
@@ -608,6 +611,37 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
     return targets;
   };
+  // Only mandatory, in-place applicators can prove that an outer fallback does
+  // not govern a key. A conditional or ambiguous target cannot establish coverage.
+  const propertyEvaluators = new Map<SchemaObject, SchemaObject[]>();
+  const definitelyEvaluated = (owner: SchemaObject, candidate?: PropertyKeys, pattern?: string) => {
+    let evaluators = propertyEvaluators.get(owner);
+    if (!evaluators) {
+      const seen = new Set<SchemaObject>();
+      const pending = scope(owner, roots.get(owner));
+      for (const { schema, root } of pending) {
+        if (seen.has(schema) || isUnsupported(schema)) continue;
+        if (draft07Schemas.has(schema) && schema !== owner) continue;
+        seen.add(schema);
+        if (draft07Schemas.has(schema)) continue;
+        if (Array.isArray(schema.allOf)) {
+          for (const branch of schema.allOf) pending.push(...scope(branch, root));
+        }
+        if (typeof schema.$ref === 'string') {
+          const targets = resolve(root, schema.$ref);
+          if (targets?.length === 1) pending.push(targets[0]);
+        }
+      }
+      evaluators = [...seen];
+      propertyEvaluators.set(owner, evaluators);
+    }
+    return evaluators.some(
+      (schema) =>
+        schema.additionalProperties != null ||
+        (schema !== owner && schema.unevaluatedProperties != null) ||
+        coversPropertyRule(schema, candidate, pattern),
+    );
+  };
   // A 2020-12 unevaluatedItems rule only reaches positions left open by this
   // schema and its mandatory in-place branches. Conditional coverage is uncertain.
   const evaluation = new Map<SchemaObject, { prefix: number; contains: Set<SchemaObject> }>();
@@ -670,9 +704,25 @@ function schemaReferences(value: unknown): SchemaReferences {
   };
   // allOf members and resolved static references constrain the same value.
   // An unresolved reference in a conjunction makes its sibling literals unsafe.
+  const conditionals = new Map<SchemaObject, ScopedSchema[][]>();
   const uncertainReferences = new Set<SchemaObject>();
   for (const node of pending) {
     const { schema, root } = node;
+    const alternatives = Array.isArray(schema.oneOf)
+      ? schema.oneOf.flatMap((branch) => scope(branch, root))
+      : [];
+    const choices = [
+      alternatives,
+      [...scope(schema.then, root), ...scope(schema.else, root)],
+      ...(Array.isArray(schema.anyOf) ? schema.anyOf.map((branch) => scope(branch, root)) : []),
+      ...Object.values(
+        asObject(draft07Schemas.has(schema) ? schema.dependencies : schema.dependentSchemas) ?? {},
+      ).map((branch) => scope(branch, root)),
+    ].filter((group) => group.length);
+    if (choices.length) {
+      conditionals.set(schema, choices);
+      classificationRoots.push(node);
+    }
     const targets = typeof schema.$ref === 'string' ? resolve(root, schema.$ref) : [];
     if (!targets || schema.$dynamicRef != null || schema.$recursiveRef != null) {
       uncertainReferences.add(schema);
@@ -697,6 +747,12 @@ function schemaReferences(value: unknown): SchemaReferences {
   const sameValueContexts = new Map<SchemaObject, ScopedSchema[]>();
   const propertyOverlaps: PropertyRule[][] = [];
   const arrayOverlaps: ItemRule[][] = [];
+  const conditionalOverlaps: {
+    choices: ScopedSchema[][];
+    members: ScopedSchema[];
+    properties: PropertyRule[];
+    items: ItemRule[];
+  }[] = [];
   for (const { node, revisit } of groups) {
     if (!revisit && conjunctionMembers.has(node.schema)) continue;
     const members = [node];
@@ -724,8 +780,17 @@ function schemaReferences(value: unknown): SchemaReferences {
         itemRules.push(rule);
       }
     }
+    const choices = [...seen].flatMap((schema) => conditionals.get(schema) ?? []);
+    const contexts = [...seen].flatMap((schema) => scope(schema, node.root));
+    if (choices.length) {
+      conditionalOverlaps.push({
+        choices,
+        members: contexts,
+        properties: objectRules,
+        items: itemRules,
+      });
+    }
     if (seen.size > 1) {
-      const contexts = [...seen].flatMap((schema) => scope(schema, node.root));
       for (const schema of seen) sameValueContexts.set(schema, contexts);
     }
     // Exact property names and explicit tuple positions identify the same child
@@ -855,7 +920,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const view = (node: ScopedSchema) => {
     const cached = views.get(node.schema);
     if (cached) return cached;
-    const variants = schemaVariants([node], { isUnsupported, scope, resolve });
+    const variants = schemaVariants([node], { isUnsupported, scope, resolve }, undefined, true);
     const result = {
       variants,
       sensitive: !variants || variants.some(({ schema }) => credentials.has(schema)),
@@ -866,6 +931,24 @@ function schemaReferences(value: unknown): SchemaReferences {
     return result;
   };
   const literalPeers = new Map<SchemaObject, ScopedSchema[]>();
+  // Conditional children may govern the same value as a mandatory rule. Pair
+  // matching paths without treating mutually exclusive branches as a conjunction.
+  for (const { choices, members, properties, items } of conditionalOverlaps) {
+    const previousChoices: ScopedSchema[] = [];
+    for (const group of choices) {
+      for (const branch of group) {
+        const possible = view(branch);
+        if (possible.sensitive) overlapSources.push(...members);
+        for (const variant of possible.variants ?? [branch]) {
+          for (const member of members) add(literalPeers, variant.schema, member);
+        }
+        pairProperties(possible.properties, properties);
+        pairItemRules(possible.items, items);
+        for (const other of previousChoices) queuePair(branch, other);
+      }
+      previousChoices.push(...group);
+    }
+  }
   // Follow the same child path on both sides of each actual overlap. These masks
   // never become sources for another pair because a shared rule covers other values too.
   for (const [left, right] of pairs) {
@@ -884,6 +967,8 @@ function schemaReferences(value: unknown): SchemaReferences {
   const overlappingCredentials = propagate(overlapSources, true);
   const hiddenSamples = propagate(sampleSources);
   return {
+    unevaluatedPropertyApplies: (owner, key) =>
+      !definitelyEvaluated(owner, { kind: 'exact', text: key }),
     arrayRules,
     isCredential: (schema) => credentials.has(schema) || overlappingCredentials.has(schema),
     // Literal traversal follows applicable child paths itself. A projection mask
@@ -906,6 +991,7 @@ function schemaVariants(
   pending: ScopedSchema[],
   references: Pick<SchemaReferences, 'isUnsupported' | 'scope' | 'resolve'>,
   instance?: SchemaObject,
+  includePossibleDependencies = false,
 ): ScopedSchema[] | undefined {
   const seen = new Map<unknown, Set<SchemaObject>>();
   const variants: ScopedSchema[] = [];
@@ -930,11 +1016,14 @@ function schemaVariants(
       }
     }
     for (const key of ['then', 'else']) pending.push(...references.scope(schema[key], root));
-    if (instance) {
+    if (instance || includePossibleDependencies) {
       for (const keyword of ['dependentSchemas', 'dependencies']) {
         const dependencies = asObject(schema[keyword]);
         for (const [trigger, child] of Object.entries(dependencies ?? {})) {
-          if (Object.prototype.hasOwnProperty.call(instance, trigger)) {
+          if (
+            includePossibleDependencies ||
+            Object.prototype.hasOwnProperty.call(instance, trigger)
+          ) {
             pending.push(...references.scope(child, root));
           }
         }
@@ -989,8 +1078,12 @@ function redactSchemaLiteral(
               const { covered, children } = propertyCoverage(schema, key);
               if (!covered) {
                 children.push(schema.additionalProperties);
-                if (schema.additionalProperties !== true)
+                if (
+                  schema.unevaluatedProperties != null &&
+                  references.unevaluatedPropertyApplies(schema, key)
+                ) {
                   children.push(schema.unevaluatedProperties);
+                }
               }
               return children.flatMap((child) => references.scope(child, root));
             }),

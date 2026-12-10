@@ -2363,14 +2363,19 @@ export class MCPConnection extends EventEmitter {
     const tokens = this.oauthTokens;
     const generation = this.getOAuthGeneration?.();
     const accessToken = tokens?.access_token;
-    if (
-      !this.options.apiKey &&
-      isOAuthServer(this.options) &&
-      (!accessToken || generation === undefined || !this.assertOAuthGeneration)
-    ) {
-      return { status: 'unavailable' };
-    }
     const scope = tokens?.scope;
+    if (!this.options.apiKey && isOAuthServer(this.options)) {
+      if (!accessToken || generation === undefined || !this.assertOAuthGeneration) {
+        return { status: 'unavailable' };
+      }
+      const required = this.options.oauth?.scope?.trim();
+      if (required) {
+        const granted = new Set(scope?.split(/\s+/));
+        if (!required.split(/\s+/).every((entry) => granted.has(entry))) {
+          return { status: 'unavailable' };
+        }
+      }
+    }
     const headers = { ...this.requestHeaders };
     const bindingUnchanged = () =>
       this.connectionState === 'connected' &&

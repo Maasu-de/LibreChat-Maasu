@@ -2270,6 +2270,25 @@ describe.each([
   const publicValue = { const: 'public-label' };
   it.each([
     [
+      'conditional child and a mandatory property',
+      { anyOf: [{ properties: { value: privateFormat } }, { type: 'object' }] },
+      { properties: { value: privateValue, label: publicValue } },
+    ],
+    [
+      'conditional rules in independent branches',
+      { oneOf: [{ properties: { value: privateFormat } }, {}] },
+      { anyOf: [{ properties: { value: privateValue, label: publicValue } }, {}] },
+    ],
+    [
+      'dependent property rule',
+      {
+        [definitionsKey === '$defs' ? 'dependentSchemas' : 'dependencies']: {
+          enabled: { properties: { value: privateFormat } },
+        },
+      },
+      { properties: { value: privateValue, label: publicValue } },
+    ],
+    [
       'matching patterns',
       { patternProperties: { '^v': privateFormat } },
       { patternProperties: { '^v': privateValue } },
@@ -2333,58 +2352,60 @@ describe.each([
     expect(JSON.stringify([body, retained, stored])).not.toContain(privateValue.const);
   });
 
-  it.each(['whole object', 'disjoint patterns'] as const)(
-    'retains and audits a public literal (%s)',
-    async (form) => {
-      const serverName = await create();
-      const inspect = async (value: string) => {
-        const publicBranch =
-          form === 'whole object'
-            ? { const: { public: value } }
-            : { patternProperties: { '^alpha$': { const: value } } };
-        const rules =
-          form === 'whole object'
-            ? {
-                patternProperties: { '^public$': { type: 'string' } },
-                additionalProperties: privateFormat,
-              }
-            : { patternProperties: { '^beta$': privateFormat } };
-        const inputSchema = {
-          type: 'object' as const,
-          $schema: dialect,
-          [definitionsKey]: { rules },
-          allOf: [{ $ref: '#/' + definitionsKey + '/rules' }, publicBranch],
-        };
-        mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
-        const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
-        const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
-        expect(tool.unverifiedSchemaReasons).toBeUndefined();
-        expect(tool.definition.inputSchema).toMatchObject({
-          allOf: expect.arrayContaining([publicBranch]),
-        });
-        return tool;
+  it.each([
+    'whole object',
+    'disjoint patterns',
+    ...(definitionsKey === '$defs' ? ['evaluated property'] : []),
+  ])('retains and audits a public literal (%s)', async (form) => {
+    const serverName = await create();
+    const inspect = async (value: string) => {
+      const publicBranch =
+        form === 'whole object'
+          ? { const: { public: value } }
+          : { patternProperties: { '^alpha$': { const: value } } };
+      const rules =
+        form === 'whole object'
+          ? {
+              patternProperties: { '^public$': { type: 'string' } },
+              additionalProperties: privateFormat,
+            }
+          : { patternProperties: { '^beta$': privateFormat } };
+      const inputSchema = {
+        type: 'object' as const,
+        $schema: dialect,
+        [definitionsKey]: { rules },
+        ...(form === 'evaluated property' && { unevaluatedProperties: privateFormat }),
+        allOf: [{ $ref: '#/' + definitionsKey + '/rules' }, publicBranch],
       };
-      const before = await inspect('first');
-      const after = await inspect('second');
-      expect(after.fingerprint).not.toBe(before.fingerprint);
-      for (const tool of [before, after]) {
-        const { body } = await request(app)
-          .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
-          .expect(200);
-        expect(body).toMatchObject({ status: 'FOUND', snapshot: { definition: tool.definition } });
-        expect(body.snapshot.unverified_schema_reasons).toBeUndefined();
-      }
-      const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
-      expect(events.map(({ payload }) => payload.definition_change)).toEqual([
-        {
-          tool_id: before.id,
-          previous_fingerprint: before.fingerprint,
-          current_fingerprint: after.fingerprint,
-          changed_fields: ['inputSchema'],
-        },
-      ]);
-    },
-  );
+      mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+      const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+      const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+      expect(tool.unverifiedSchemaReasons).toBeUndefined();
+      expect(tool.definition.inputSchema).toMatchObject({
+        allOf: expect.arrayContaining([publicBranch]),
+      });
+      return tool;
+    };
+    const before = await inspect('first');
+    const after = await inspect('second');
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+    for (const tool of [before, after]) {
+      const { body } = await request(app)
+        .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+        .expect(200);
+      expect(body).toMatchObject({ status: 'FOUND', snapshot: { definition: tool.definition } });
+      expect(body.snapshot.unverified_schema_reasons).toBeUndefined();
+    }
+    const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+    expect(events.map(({ payload }) => payload.definition_change)).toEqual([
+      {
+        tool_id: before.id,
+        previous_fingerprint: before.fingerprint,
+        current_fingerprint: after.fingerprint,
+        changed_fields: ['inputSchema'],
+      },
+    ]);
+  });
 });
 
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
@@ -3203,6 +3224,8 @@ it.each([
   ['inputSchema', 'embedded'],
   ['outputSchema', 'embedded'],
   ['inputSchema', 'masked pattern'],
+  ['inputSchema', 'conditional child'],
+  ['outputSchema', 'conditional child'],
 ] as const)(
   'rejects review and dispatch for matching fingerprints on unverified %s (%s)',
   async (field, location) => {
@@ -3228,8 +3251,23 @@ it.each([
       type: 'object' as const,
       properties: { token: { pattern: '^fixture-only-pattern$' } },
     };
-    const reason = location === 'masked pattern' ? 'redacted-constraint' : 'unsupported-dialect';
-    const providerSchemas = { root: unsupported, embedded: mixed, 'masked pattern': maskedPattern };
+    const conditional = (value: string) => ({
+      type: 'object' as const,
+      allOf: [
+        { anyOf: [{ properties: { value: { format: 'password' } } }, {}] },
+        { properties: { value: { const: value }, label: { const: 'public' } } },
+      ],
+    });
+    const reason =
+      location === 'root' || location === 'embedded'
+        ? 'unsupported-dialect'
+        : 'redacted-constraint';
+    const providerSchemas = {
+      root: unsupported,
+      embedded: mixed,
+      'masked pattern': maskedPattern,
+      'conditional child': conditional('fixture-conditional-value'),
+    };
     const projectedSchemas = {
       root: {},
       embedded: {
@@ -3237,6 +3275,7 @@ it.each([
         $defs: { credential: { enum: ['[redacted]'] } },
       },
       'masked pattern': { properties: { token: { pattern: '[redacted]' } } },
+      'conditional child': { allOf: expect.arrayContaining([conditional('[redacted]').allOf[1]]) },
     };
     const providerTool = {
       name: 'lookup',
@@ -3291,7 +3330,9 @@ it.each([
         unverified_schema_reasons: { [field]: [reason] },
       },
     });
-    expect(JSON.stringify([body, dispatch, retained])).not.toContain('synthetic-unsupported-');
+    expect(JSON.stringify([body, dispatch, retained])).not.toMatch(
+      /synthetic-unsupported-|fixture-conditional-value/,
+    );
   },
 );
 
