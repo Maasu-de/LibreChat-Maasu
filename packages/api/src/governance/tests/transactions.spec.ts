@@ -5,11 +5,13 @@ import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { Constants } from 'librechat-data-provider';
 import type { ClientSession } from 'mongoose';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
+import { liveOAuthToolDefinitions, observeMCPDefinitions } from '../definitions';
 
 let mockRegistry: MCPServersRegistry;
 const mockDisconnectUserConnection = jest.fn().mockResolvedValue(undefined);
@@ -2410,69 +2412,211 @@ describe.each([
   });
 });
 
-it.each([
-  { kind: 'shared public type', shared: true, draft07: false, masked: false },
-  { kind: 'shared password type', shared: true, draft07: false, masked: true },
-  { kind: 'Draft-07 reference siblings', shared: false, draft07: true, masked: false },
-  { kind: '2020-12 reference siblings', shared: false, draft07: false, masked: true },
-])('retains and audits constraints with $kind', async ({ shared, draft07, masked }) => {
-  const serverName = await create();
-  const definitions = draft07 ? 'definitions' : '$defs';
-  const ref = { $ref: '#/' + definitions + '/shared' };
-  const secret = 'synthetic-private-example';
-  const inspect = async (plan: string) => {
-    const publicRule = { properties: { plan: { const: plan } } };
-    const inputSchema = {
-      type: 'object' as const,
-      $schema: draft07
-        ? 'http://json-schema.org/draft-07/schema#'
-        : 'https://json-schema.org/draft/2020-12/schema',
-      [definitions]: {
-        shared: shared
-          ? { type: 'string', default: secret, ...(masked && { format: 'password' }) }
-          : {},
-      },
-      ...(shared
-        ? { properties: { apiKey: ref, plan: { ...ref, const: plan } } }
-        : { allOf: [{ ...ref, properties: { plan: { format: 'password' } } }, publicRule] }),
-    };
+describe('reference use and retained comparison status', () => {
+  const privateSample = 'synthetic-private-sample';
+  const draft07 = 'http://json-schema.org/draft-07/schema#';
+  const current = 'https://json-schema.org/draft/2020-12/schema';
+
+  async function inspectAndRecheck(
+    server: string,
+    inputSchema: Tool['inputSchema'],
+    verified: boolean,
+  ) {
     mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
-    const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+    const { body } = await request(app).get(`/servers/${server}/inspect`).expect(200);
     const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
-    expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(
-      masked ? ['redacted-constraint'] : undefined,
-    );
-    const expectedPlan = masked ? '[redacted]' : plan;
-    expect(tool.definition.inputSchema).toMatchObject(
-      shared
-        ? { properties: { plan: { ...ref, const: expectedPlan } } }
-        : {
-            allOf: expect.arrayContaining([{ properties: { plan: { const: expectedPlan } } }]),
-          },
-    );
+    const fingerprint = `sha256:${tool.fingerprint}`;
     const retained = await request(app)
-      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+      .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/${fingerprint}`)
       .expect(200);
     expect(retained.body.snapshot.definition).toEqual(tool.definition);
-    expect(JSON.stringify([body, retained.body])).not.toContain(secret);
+    expect(JSON.stringify([body, retained.body])).not.toContain(privateSample);
+    const reasons = verified ? undefined : ['redacted-constraint'];
+    expect(tool.unverifiedSchemaReasons?.inputSchema).toEqual(reasons);
+    expect(retained.body.snapshot.unverified_schema_reasons?.inputSchema).toEqual(reasons);
+    const observed = observeMCPDefinitions([{ name: 'lookup', inputSchema }], {
+      type: 'sse',
+      url: config.url,
+    });
+    const [caller] = liveOAuthToolDefinitions(
+      body.governance.connection.id,
+      observed.tools,
+      [tool],
+      {},
+    );
+    expect(caller.fingerprint).toBe(tool.fingerprint);
+    expect(caller.definition).toEqual(tool.definition);
+    expect(caller.unverifiedSchemaReasons?.inputSchema).toEqual(reasons);
+    const review = await request(app)
+      .post('/definitions/review')
+      .send({
+        administrator: { issuer: actor.openidIssuer, user_id: actor.openidId },
+        kind: 'MCP_TOOL',
+        resource_id: tool.id,
+        fingerprint,
+        observation_id: body.adminObservationId,
+      })
+      .expect(200);
+    expect(review.body).toMatchObject(
+      verified ? { status: 'MATCHED' } : { status: 'UNAVAILABLE', reason: 'UNVERIFIED' },
+    );
     return tool;
-  };
-  const before = await inspect('standard');
-  const after = await inspect('premium');
-  expect(after.fingerprint === before.fingerprint).toBe(masked);
-  const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
-  expect(events.map(({ payload }) => payload.definition_change)).toEqual(
-    masked
-      ? []
-      : [
-          {
-            tool_id: before.id,
-            previous_fingerprint: before.fingerprint,
-            current_fingerprint: after.fingerprint,
-            changed_fields: ['inputSchema'],
+  }
+
+  async function comparePlans(
+    inspect: (plan: string) => Promise<MCPGovernanceDefinitions['tools'][number]>,
+    changed: boolean,
+  ) {
+    const before = await inspect('standard');
+    const after = await inspect('premium');
+    expect(after.fingerprint !== before.fingerprint).toBe(changed);
+    const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+    expect(events.map(({ payload }) => payload.definition_change)).toEqual(
+      changed
+        ? [
+            {
+              tool_id: after.id,
+              previous_fingerprint: before.fingerprint,
+              current_fingerprint: after.fingerprint,
+              changed_fields: ['inputSchema'],
+            },
+          ]
+        : [],
+    );
+    return after;
+  }
+
+  it.each([
+    { kind: 'sample', verified: true },
+    { kind: 'active constraint', verified: false },
+  ])('isolates a child reference while masking its retained $kind', async ({ verified }) => {
+    const server = await create();
+    const parent = { $ref: '#/$defs/record' };
+    const inspect = (plan: string) =>
+      inspectAndRecheck(
+        server,
+        {
+          $schema: current,
+          type: 'object',
+          $defs: {
+            record: {
+              properties: {
+                value: {
+                  type: 'string',
+                  default: privateSample,
+                  ...(!verified && { const: privateSample }),
+                },
+              },
+            },
           },
-        ],
+          properties: {
+            protected: { ...parent, properties: { value: { format: 'password' } } },
+            unqualified: parent,
+            plan: { $ref: '#/$defs/record/properties/value', const: plan },
+          },
+        },
+        verified,
+      );
+    const after = await comparePlans(inspect, true);
+    expect(after.definition.inputSchema).toMatchObject({
+      properties: { plan: { const: 'premium' } },
+    });
+  });
+
+  it('keeps an active reference unverified if masking removes its target under an ignored sibling', async () => {
+    const server = await create();
+    const tool = await inspectAndRecheck(
+      server,
+      {
+        type: 'object',
+        $schema: draft07,
+        definitions: { text: { type: 'string' } },
+        properties: {
+          label: {
+            $ref: '#/definitions/text',
+            format: 'password',
+            const: { type: 'string', default: privateSample },
+          },
+          consumer: { $ref: '#/properties/label/const' },
+        },
+      },
+      false,
+    );
+    expect(tool.definition.inputSchema).toMatchObject({
+      properties: { consumer: { $ref: '#/properties/label/const' } },
+    });
+  });
+
+  it.each([
+    { dialect: draft07, targetFormat: 'plain', verified: true },
+    { dialect: draft07, targetFormat: 'password', verified: false },
+    { dialect: current, targetFormat: 'plain', verified: false },
+  ])(
+    'classifies reference siblings under $dialect with a $targetFormat target',
+    async ({ dialect, targetFormat, verified }) => {
+      const definitions = dialect === draft07 ? 'definitions' : '$defs';
+      const ref = { $ref: '#/' + definitions + '/subject' };
+      const server = await create();
+      const tool = await inspectAndRecheck(
+        server,
+        {
+          type: 'object',
+          $schema: dialect,
+          [definitions]: {
+            subject: {
+              type: 'string',
+              format: targetFormat,
+              ...(targetFormat === 'password' && { const: privateSample }),
+            },
+          },
+          properties: {
+            label: { ...ref, format: 'password', const: privateSample, default: privateSample },
+          },
+        },
+        verified,
+      );
+      expect(tool.definition.inputSchema).toMatchObject({ properties: { label: ref } });
+    },
   );
+
+  it.each([
+    { kind: 'shared public type', shared: true, draft07: false, masked: false },
+    { kind: 'shared password type', shared: true, draft07: false, masked: true },
+    { kind: 'Draft-07 reference siblings', shared: false, draft07: true, masked: false },
+    { kind: '2020-12 reference siblings', shared: false, draft07: false, masked: true },
+  ])('retains and audits constraints with $kind', async ({ shared, draft07, masked }) => {
+    const serverName = await create();
+    const definitions = draft07 ? 'definitions' : '$defs';
+    const ref = { $ref: '#/' + definitions + '/shared' };
+    const inspect = async (plan: string) => {
+      const publicRule = { properties: { plan: { const: plan } } };
+      const inputSchema = {
+        type: 'object' as const,
+        $schema: draft07
+          ? 'http://json-schema.org/draft-07/schema#'
+          : 'https://json-schema.org/draft/2020-12/schema',
+        [definitions]: {
+          shared: shared
+            ? { type: 'string', default: privateSample, ...(masked && { format: 'password' }) }
+            : {},
+        },
+        ...(shared
+          ? { properties: { apiKey: ref, plan: { ...ref, const: plan } } }
+          : { allOf: [{ ...ref, properties: { plan: { format: 'password' } } }, publicRule] }),
+      };
+      const tool = await inspectAndRecheck(serverName, inputSchema, !masked);
+      const expectedPlan = masked ? '[redacted]' : plan;
+      expect(tool.definition.inputSchema).toMatchObject(
+        shared
+          ? { properties: { plan: { ...ref, const: expectedPlan } } }
+          : {
+              allOf: expect.arrayContaining([{ properties: { plan: { const: expectedPlan } } }]),
+            },
+      );
+      return tool;
+    };
+    await comparePlans(inspect, !masked);
+  });
 });
 
 it.each([
