@@ -32,6 +32,7 @@
   "com_ui_mcp_view_saved_definitions": "View saved definitions",
   "com_ui_mcp_saved_definitions_unavailable": "Saved definitions could not be loaded.",
   "com_ui_mcp_inspection_saved": "Showing the last saved definitions.",
+  "com_ui_mcp_inspection_superseded": "A newer inspection completed for this OAuth grant. Inspect again to see current tool availability.",
   "com_ui_mcp_inspection_success": "Connection inspected successfully. No tools were executed.",
   "com_ui_mcp_connection_definition": "Connection definition",
   "com_ui_mcp_connection_definition_changed": "Connection definition changed",

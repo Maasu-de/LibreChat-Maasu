@@ -278,6 +278,10 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         sequence == null
           ? undefined
           : await recordInspection(request, config, sequence, observation, true);
+      if (recorded?.superseded) {
+        res.json({ success: false, superseded: true, tools: [] });
+        return;
+      }
       const { liveGovernance, adminObservationId } = recorded ?? {};
       const governance = liveGovernance ?? recorded?.governance;
       const reportedTools =

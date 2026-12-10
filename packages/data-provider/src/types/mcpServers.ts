@@ -125,6 +125,7 @@ export interface MCPInspectionResponse {
   success: boolean;
   oauthRequired?: boolean;
   incomplete?: boolean;
+  superseded?: boolean;
   governance?: MCPGovernanceDefinitions;
   toolInventoryScope?: 'oauth-grant';
   tools: { name: string; description?: string; inputSchema: JSONSchema7 }[];

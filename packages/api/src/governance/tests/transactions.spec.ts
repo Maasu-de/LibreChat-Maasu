@@ -4305,26 +4305,29 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
     }
     const late = await slow;
     const saved = await request(app).get(`/definitions/${dbId}`).expect(200);
-    if (!reinitialize) {
+    const liveGrant = !reinitialize && comparison !== 'same context';
+    if (comparison === 'same context') {
+      expect(late).toEqual({ success: false, superseded: true, tools: [] });
+    }
+    if (liveGrant) {
+      expect(late.success).toBe(true);
       expect(late.toolInventoryScope).toBe('oauth-grant');
       expect(late.adminObservationId).toBeUndefined();
       expect(late.governance.connection.definition.serverInstructions).toBe('older');
       expect(late.governance.connection.fingerprint).not.toBe(saved.body.connection.fingerprint);
+      const expectedLive = ['shared', 'unique-to-first'].map((name) =>
+        expect.objectContaining({ name, description: 'older' }),
+      );
+      expect(late.tools).toEqual(expectedLive);
+      expect(
+        (late.governance as MCPGovernanceDefinitions).tools.map(({ definition }) => definition),
+      ).toEqual(expectedLive);
     }
     expect(saved.body.connection.definition.serverInstructions).toBe('newer');
     const expected = [
       expect.objectContaining({ name: 'shared', description: 'newer' }),
       expect.objectContaining({ name: 'unique-to-first', description: 'older' }),
     ];
-    const expectedLive = ['shared', 'unique-to-first'].map((name) =>
-      expect.objectContaining({ name, description: 'older' }),
-    );
-    if (!reinitialize) {
-      expect(late.tools).toEqual(expectedLive);
-      expect(
-        (late.governance as MCPGovernanceDefinitions).tools.map(({ definition }) => definition),
-      ).toEqual(expectedLive);
-    }
     expect(
       saved.body.tools.map(
         ({ definition }: MCPGovernanceDefinitions['tools'][number]) => definition,
@@ -4352,7 +4355,7 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
         },
       });
     const connectionFingerprint = `sha256:${lateObserved.connection.fingerprint}`;
-    if (!reinitialize) {
+    if (liveGrant) {
       expect(`sha256:${late.governance.connection.fingerprint}`).toBe(connectionFingerprint);
     }
     await request(app)
@@ -4367,7 +4370,17 @@ it.each(['different owner', 'different scope', 'same context', 'reinitialize'] a
         },
       });
     expect(saved.body.tools[0].available).toBe(true);
-    expect(saved.body.tools[1].available).toBe(false);
+    const olderOnly = saved.body.tools[1];
+    expect(olderOnly.available).toBe(false);
+    await request(app)
+      .get(`/definitions/snapshot/MCP_TOOL/${olderOnly.id}/sha256:${olderOnly.fingerprint}`)
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({
+          status: 'FOUND',
+          snapshot: { definition: olderOnly.definition },
+        });
+      });
   },
 );
 

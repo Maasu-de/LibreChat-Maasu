@@ -71,6 +71,19 @@ describe('MCP connection inspection', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
+  it('explains a superseded OAuth inspection without reporting current availability', async () => {
+    jest.mocked(dataService.inspectMCPServer).mockResolvedValueOnce({
+      success: false,
+      superseded: true,
+      tools: [],
+    });
+    renderInspection();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('com_ui_mcp_inspection_superseded');
+    expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
+    expect(screen.queryByText('com_ui_mcp_no_tools')).not.toBeInTheDocument();
+  });
+
   it('distinguishes an incomplete inspection from a successful inspection with no tools', async () => {
     jest.mocked(dataService.inspectMCPServer).mockResolvedValue({
       success: false,

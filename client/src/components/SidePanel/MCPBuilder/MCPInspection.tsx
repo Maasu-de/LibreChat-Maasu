@@ -110,7 +110,11 @@ export default function MCPInspection({ serverName }: { serverName: string }) {
         <p role="alert">{localize('com_ui_mcp_saved_definitions_unavailable')}</p>
       )}
       {(inspection.isError || inspection.data?.success === false) && (
-        <p role="alert">{localize(failureMessage)}</p>
+        <p role="alert">
+          {localize(
+            inspection.data?.superseded ? 'com_ui_mcp_inspection_superseded' : failureMessage,
+          )}
+        </p>
       )}
       {waitingForDefinitions && (
         <div role="status" aria-label={localize('com_ui_loading')}>

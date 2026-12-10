@@ -553,6 +553,7 @@ export async function recordMCPDefinitionInspection(
 ): Promise<{
   governance: MCPGovernanceDefinitions;
   liveGovernance?: MCPGovernanceDefinitions;
+  superseded?: boolean;
   adminObservationId?: string;
 }> {
   requireComparableInventory(config.dbId!, discovered);
@@ -697,6 +698,9 @@ export async function recordMCPDefinitionInspection(
             observation.tools,
             session,
           );
+        }
+        if (showLiveTools && oauthContext && seq < lastComparableSeq) {
+          return { governance, superseded: true };
         }
         return {
           governance,
