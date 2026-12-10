@@ -258,17 +258,6 @@ function decodeSchemaFragment(fragment: string): string | undefined {
   }
 }
 
-function normalizeLocalSchemaPointer(reference: string): string {
-  if (!reference.startsWith('#')) return reference;
-  const pointer = decodeSchemaFragment(reference);
-  if (!pointer?.startsWith('/')) return reference;
-  try {
-    return '#' + encodeURI(pointer).replace(/#/g, '%23').replaceAll('%5Bredacted%5D', REDACTED);
-  } catch {
-    return reference;
-  }
-}
-
 function isCredentialProperty(name: string): boolean {
   return /(?:password|passphrase|secret|token|credential|authorization|apikey|privatekey|passwordhash|sessioncookie|pin)$/.test(
     name.replace(/[^a-z0-9]/gi, '').toLowerCase(),
@@ -325,6 +314,8 @@ type ItemRule = {
 };
 
 interface SchemaReferences {
+  dependencyRules: (schema: SchemaObject, sample?: boolean) => [string, unknown][];
+  normalizeReference: (root: unknown, ref: string, keyword: string) => string;
   unevaluatedPropertyRule: (schema: SchemaObject, key: string) => unknown;
   arrayRules: (node: ScopedSchema, index?: number) => ItemRule[];
   isCredential: (schema: SchemaObject) => boolean;
@@ -443,6 +434,19 @@ function schemaReferences(value: unknown): SchemaReferences {
     return added;
   };
   const draft07Schemas = new Set<SchemaObject>();
+  const dependencyRules: SchemaReferences['dependencyRules'] = (schema, sample = false) => {
+    const draft07 = draft07Schemas.has(schema);
+    const entries = Object.entries(
+      asObject(draft07 ? schema.dependencies : schema.dependentSchemas) ?? {},
+    );
+    // A provider's privacy hint still protects examples and defaults, even if
+    // written in the other dialect. Only active rules govern validation literals.
+    return sample
+      ? entries.concat(
+          Object.entries(asObject(draft07 ? schema.dependentSchemas : schema.dependencies) ?? {}),
+        )
+      : entries;
+  };
   const unsupportedSchemas = new Map<unknown, unknown>();
   const isUnsupported = (node: unknown) => unsupportedSchemas.has(node);
   const credentialSources: ScopedSchema[] = [];
@@ -617,6 +621,38 @@ function schemaReferences(value: unknown): SchemaReferences {
     }
     return targets;
   };
+  const normalizeReference: SchemaReferences['normalizeReference'] = (root, ref, keyword) => {
+    const fragmentAt = ref.indexOf('#');
+    if (fragmentAt < 0) return ref;
+    const pointer = decodeSchemaFragment(ref.slice(fragmentAt));
+    if (!pointer?.startsWith('/')) return ref;
+    let normalized: string;
+    try {
+      normalized =
+        ref.slice(0, fragmentAt + 1) +
+        encodeURI(pointer).replace(/#/g, '%23').replaceAll('%5Bredacted%5D', REDACTED);
+    } catch {
+      return ref;
+    }
+    if (normalized === ref) return ref;
+    const targets = resolve(root, ref, keyword);
+    if (!targets && fragmentAt > 0) return ref;
+    // Draft-07 identifiers can select a specific target by its exact fragment.
+    // Preserve that spelling if canonicalizing would change the selected schema.
+    if (legacyIdentifiers.size) {
+      const canonicalTargets = resolve(root, normalized, keyword);
+      if (
+        targets?.length !== canonicalTargets?.length ||
+        targets?.some(
+          (node, i) =>
+            node.schema !== canonicalTargets?.[i].schema ||
+            node.root !== canonicalTargets?.[i].root,
+        )
+      )
+        return ref;
+    }
+    return normalized;
+  };
   // Only mandatory, in-place applicators can prove that an outer fallback does
   // not govern a key. A conditional or ambiguous target cannot establish coverage.
   const propertyEvaluators = new Map<SchemaObject, SchemaObject[]>();
@@ -719,9 +755,7 @@ function schemaReferences(value: unknown): SchemaReferences {
       alternatives,
       [...scope(schema.then, root), ...scope(schema.else, root)],
       ...(Array.isArray(schema.anyOf) ? schema.anyOf.map((branch) => scope(branch, root)) : []),
-      ...Object.values(
-        asObject(draft07Schemas.has(schema) ? schema.dependencies : schema.dependentSchemas) ?? {},
-      ).map((branch) => scope(branch, root)),
+      ...dependencyRules(schema).map(([, branch]) => scope(branch, root)),
     ].filter((group) => group.length);
     if (choices.length) {
       conditionals.set(schema, choices);
@@ -924,7 +958,7 @@ function schemaReferences(value: unknown): SchemaReferences {
   const view = (node: ScopedSchema) => {
     const cached = views.get(node.schema);
     if (cached) return cached;
-    const variants = schemaVariants([node], { isUnsupported, scope, resolve }, undefined, true);
+    const variants = schemaVariants([node], { isUnsupported, scope, resolve, dependencyRules }, {});
     const result = {
       variants,
       sensitive: !variants || variants.some(({ schema }) => credentials.has(schema)),
@@ -971,6 +1005,8 @@ function schemaReferences(value: unknown): SchemaReferences {
   const overlappingCredentials = propagate(overlapSources, true);
   const hiddenSamples = propagate(sampleSources);
   return {
+    dependencyRules,
+    normalizeReference,
     unevaluatedPropertyRule: (owner, key) => {
       const rule = unevaluatedPropertiesOf(owner);
       return rule != null && !definitelyEvaluated(owner, { kind: 'exact', text: key })
@@ -997,9 +1033,8 @@ function schemaReferences(value: unknown): SchemaReferences {
 /** An unresolved reference prevents safe classification of literals at this location. */
 function schemaVariants(
   pending: ScopedSchema[],
-  references: Pick<SchemaReferences, 'isUnsupported' | 'scope' | 'resolve'>,
-  instance?: SchemaObject,
-  includePossibleDependencies = false,
+  references: Pick<SchemaReferences, 'isUnsupported' | 'scope' | 'resolve' | 'dependencyRules'>,
+  dependencies?: { instance?: SchemaObject; sample?: boolean },
 ): ScopedSchema[] | undefined {
   const seen = new Map<unknown, Set<SchemaObject>>();
   const variants: ScopedSchema[] = [];
@@ -1024,16 +1059,11 @@ function schemaVariants(
       }
     }
     for (const key of ['then', 'else']) pending.push(...references.scope(schema[key], root));
-    if (instance || includePossibleDependencies) {
-      for (const keyword of ['dependentSchemas', 'dependencies']) {
-        const dependencies = asObject(schema[keyword]);
-        for (const [trigger, child] of Object.entries(dependencies ?? {})) {
-          if (
-            includePossibleDependencies ||
-            Object.prototype.hasOwnProperty.call(instance, trigger)
-          ) {
-            pending.push(...references.scope(child, root));
-          }
+    if (dependencies) {
+      const { instance, sample } = dependencies;
+      for (const [trigger, child] of references.dependencyRules(schema, sample)) {
+        if (!instance || Object.prototype.hasOwnProperty.call(instance, trigger)) {
+          pending.push(...references.scope(child, root));
         }
       }
     }
@@ -1049,7 +1079,11 @@ function redactSchemaLiteral(
   redactWriteOnly = false,
 ): unknown {
   const object = asObject(value);
-  const variants = schemaVariants(schemas, references, object);
+  const variants = schemaVariants(
+    schemas,
+    references,
+    object && { instance: object, sample: redactWriteOnly },
+  );
   if (
     !variants ||
     variants.some(
@@ -1199,7 +1233,9 @@ function schemaDefinition(
       if (typeof entry === 'string' && schemaUriKeywords.has(key)) {
         if (previousMarks?.has(key) || key === '$recursiveRef') marks.add(key);
         const uri =
-          key === '$ref' || key === '$dynamicRef' ? normalizeLocalSchemaPointer(entry) : entry;
+          key === '$ref' || key === '$dynamicRef'
+            ? references.normalizeReference(root, entry, key)
+            : entry;
         return [[key, redactSchemaUri(uri, redact, () => marks.add(key))]];
       }
       if (key === '$vocabulary') {

@@ -2410,6 +2410,62 @@ describe.each([
   });
 });
 
+it.each([
+  ['http://json-schema.org/draft-07/schema#', 'definitions', 'dependentSchemas'],
+  ['https://json-schema.org/draft/2020-12/schema', '$defs', 'dependencies'],
+])(
+  'audits a public dependency literal only when its value changes under %s',
+  async ($schema, defs, inactive) => {
+    const serverName = await create();
+    const id = 'https://schemas.example/catalog';
+    const inspect = async (label: string, fragment: string) => {
+      const inputSchema = {
+        type: 'object' as const,
+        $schema,
+        $id: id,
+        properties: { choice: { $ref: id + fragment } },
+        [defs]: {
+          choice: {
+            [inactive]: { enabled: { properties: { label: { format: 'password' } } } },
+            const: { enabled: true, label },
+          },
+        },
+      };
+      mockDiscover.mockResolvedValueOnce({ tools: [{ name: 'lookup', inputSchema }] });
+      const { body } = await request(app).get(`/servers/${serverName}/inspect`).expect(200);
+      const [tool] = (body.governance as MCPGovernanceDefinitions).tools;
+      expect(tool.unverifiedSchemaReasons).toBeUndefined();
+      expect(tool.definition.inputSchema).toMatchObject({
+        [defs]: { choice: { const: { enabled: true, label } } },
+        properties: { choice: { $ref: id + '#/' + defs + '/choice' } },
+      });
+      return tool;
+    };
+    const encoded = '#%2F' + encodeURIComponent(defs) + '%2Fchoice';
+    const first = await inspect('standard', '#/' + defs + '/choice');
+    const equivalent = await inspect('standard', encoded);
+    expect(equivalent.definition).toEqual(first.definition);
+    expect(equivalent.fingerprint).toBe(first.fingerprint);
+    const changed = await inspect('premium', encoded);
+    expect(changed.fingerprint).not.toBe(first.fingerprint);
+    for (const tool of [first, changed]) {
+      const { body } = await request(app)
+        .get(`/definitions/snapshot/MCP_TOOL/${tool.id}/sha256:${tool.fingerprint}`)
+        .expect(200);
+      expect(body).toMatchObject({ status: 'FOUND', snapshot: { definition: tool.definition } });
+    }
+    const events = await outbox().find({ 'payload.action': 'mcp.definition.changed' }).toArray();
+    expect(events.map(({ payload }) => payload.definition_change)).toEqual([
+      {
+        tool_id: first.id,
+        previous_fingerprint: first.fingerprint,
+        current_fingerprint: changed.fingerprint,
+        changed_fields: ['inputSchema'],
+      },
+    ]);
+  },
+);
+
 it('redacts old saved tool constraints on both reads and removes them on refresh', async () => {
   const { dbId, serverName } = (await request(app).post('/servers').send({ config }).expect(201))
     .body;
