@@ -27,6 +27,7 @@ import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '
 import { runOutsideTracing } from '~/utils/tracing';
 import { observeMCPDefinitions } from '~/governance/definitions';
 import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
+import { selectAuthorizationScopes } from './oauth/scopes';
 import { MCPOAuthHandler } from './oauth/handler';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { isAddressAllowed } from '~/auth/domain';
@@ -2295,14 +2296,7 @@ export class MCPConnection extends EventEmitter {
     );
   }
 
-  public async governanceInspection(
-    tools: MCPTool[],
-    signal?: AbortSignal,
-  ): Promise<{
-    tools: MCPTool[];
-    serverInstructions?: string;
-    governanceObservation: MCPDefinitionObservation;
-  }> {
+  private async prepareGovernanceInspection(signal?: AbortSignal) {
     const tokens = this.oauthTokens;
     const generation = this.getOAuthGeneration?.();
     const url = 'url' in this.options ? this.options.url : undefined;
@@ -2326,16 +2320,35 @@ export class MCPConnection extends EventEmitter {
     if (requiresDiscovery && (!discovery?.authorizationServer || !discovery.tokenEndpoint)) {
       throw new MCPToolDiscoveryIncompleteError();
     }
-    const governanceObservation = observeMCPDefinitions(
-      tools,
-      this.options,
-      this.client.getInstructions(),
-      [tokens?.access_token, tokens?.refresh_token, tokens?.id_token],
-      {
-        ...discovery,
-        grant: tokens && generation != null ? { generation, scope: tokens.scope } : undefined,
-      },
-    );
+    return {
+      requiredScopes: selectAuthorizationScopes(
+        this.options.oauth?.scope,
+        requiresDiscovery ? discovery?.authorizationScope : [],
+      ),
+      observe: (tools: MCPTool[]) =>
+        observeMCPDefinitions(
+          tools,
+          this.options,
+          this.client.getInstructions(),
+          [tokens?.access_token, tokens?.refresh_token, tokens?.id_token],
+          {
+            ...discovery,
+            grant: tokens && generation != null ? { generation, scope: tokens.scope } : undefined,
+          },
+        ),
+    };
+  }
+
+  public async governanceInspection(
+    tools: MCPTool[],
+    signal?: AbortSignal,
+  ): Promise<{
+    tools: MCPTool[];
+    serverInstructions?: string;
+    governanceObservation: MCPDefinitionObservation;
+  }> {
+    const inspection = await this.prepareGovernanceInspection(signal);
+    const governanceObservation = inspection.observe(tools);
     return {
       tools: governanceObservation.tools.map(({ definition }) => definition),
       serverInstructions: governanceObservation.serverInstructions,
@@ -2364,17 +2377,9 @@ export class MCPConnection extends EventEmitter {
     const generation = this.getOAuthGeneration?.();
     const accessToken = tokens?.access_token;
     const scope = tokens?.scope;
-    if (!this.options.apiKey && isOAuthServer(this.options)) {
-      if (!accessToken || generation === undefined || !this.assertOAuthGeneration) {
-        return { status: 'unavailable' };
-      }
-      const required = this.options.oauth?.scope?.trim();
-      if (required) {
-        const granted = new Set(scope?.split(/\s+/));
-        if (!required.split(/\s+/).every((entry) => granted.has(entry))) {
-          return { status: 'unavailable' };
-        }
-      }
+    const oauth = !this.options.apiKey && isOAuthServer(this.options);
+    if (oauth && (!accessToken || generation === undefined || !this.assertOAuthGeneration)) {
+      return { status: 'unavailable' };
     }
     const headers = { ...this.requestHeaders };
     const bindingUnchanged = () =>
@@ -2398,19 +2403,20 @@ export class MCPConnection extends EventEmitter {
 
     try {
       await assertSameCredentials(this);
+      const inspection = await this.prepareGovernanceInspection(signal);
+      if (oauth) {
+        const granted = new Set(scope?.split(/\s+/));
+        if (!inspection.requiredScopes?.every((entry) => granted.has(entry))) {
+          return { status: 'unavailable' };
+        }
+      }
       const tools = await this.fetchTools(true, () => assertSameCredentials(this));
       await assertSameCredentials(this);
       const matches = tools.filter((tool) => tool.name === name);
       if (matches.length === 0) return { status: 'missing' };
       if (matches.length !== 1) return { status: 'unavailable' };
-      const { governanceObservation } = await this.governanceInspection(matches, signal);
-      if (
-        governanceObservation.unverifiedOAuthDestination ||
-        (this.requiresOAuthDefinitionDiscovery() &&
-          (!governanceObservation.authorizationServer || !governanceObservation.tokenEndpoint))
-      ) {
-        return { status: 'unavailable' };
-      }
+      const governanceObservation = inspection.observe(matches);
+      if (governanceObservation.unverifiedOAuthDestination) return { status: 'unavailable' };
       await assertSameCredentials(this);
       const { connection, tool } = await projectMCPDispatchDefinitions(
         connectionId,

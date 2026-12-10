@@ -30,6 +30,7 @@ import {
   selectRegistrationAuthMethod,
   inferClientAuthMethod,
 } from './methods';
+import { advertisedAuthorizationScopes, selectAuthorizationScopes } from './scopes';
 import { isSSRFTarget, resolveHostnameSSRF, isOAuthUrlAllowed } from '~/auth';
 import { probeResourceMetadataHint } from './resourceHint';
 import { createHardenedOAuthFetch } from './hardenedFetch';
@@ -180,12 +181,11 @@ export class MCPOAuthHandler {
     signal?.throwIfAborted();
     if (!resourceDiscoveryComplete) return undefined;
 
-    const resourceScopes = resourceMetadata?.scopes_supported;
     // A failed lookup is not evidence that an advertised scope was removed.
-    let authorizationScope: string[] | undefined;
-    if (resourceScopes?.length) authorizationScope = resourceScopes;
-    else if (discovered || authorizationMetadataAbsent)
-      authorizationScope = metadata.scopes_supported ?? [];
+    const authorizationScope = advertisedAuthorizationScopes(
+      resourceMetadata?.scopes_supported,
+      discovered || authorizationMetadataAbsent ? (metadata.scopes_supported ?? []) : undefined,
+    );
     // Complete resource discovery establishes the selected server, even when it selects
     // the MCP URL as a fallback and that server has no separate authorization metadata.
     const tokenEndpoint =
@@ -848,10 +848,13 @@ export class MCPOAuthHandler {
       }
 
       /** Authorization Scope */
-      const scope =
-        config?.scope ||
-        resourceMetadata?.scopes_supported?.join(' ') ||
-        metadata.scopes_supported?.join(' ');
+      const scope = selectAuthorizationScopes(
+        config?.scope,
+        advertisedAuthorizationScopes(
+          resourceMetadata?.scopes_supported,
+          metadata.scopes_supported,
+        ),
+      )?.join(' ');
 
       logger.debug(`[MCPOAuth] Starting authorization with scope: ${scope}`);
 

@@ -487,6 +487,7 @@ describe('observeToolForDispatch', () => {
         return { connection: definitions.connection, tool };
       });
     jest.spyOn(MCPOAuthHandler, 'discoverAuthorizationDefinition').mockResolvedValue({
+      authorizationScope: [],
       authorizationServer: 'https://identity.example',
       tokenEndpoint: 'https://identity.example/token',
     });
@@ -499,7 +500,7 @@ describe('observeToolForDispatch', () => {
   function dispatchConnection(
     listTools: jest.Mock,
     assertOAuthGeneration = jest.fn(),
-    scopes?: { required: string; granted?: string },
+    scopes?: { required?: string; granted?: string },
   ) {
     const serverConfig: ParsedServerConfig = {
       type: 'streamable-http',
@@ -572,6 +573,39 @@ describe('observeToolForDispatch', () => {
       expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    [undefined, 'read', 'unavailable'],
+    [undefined, 'write read', 'verified'],
+    ['read', 'read', 'verified'],
+    ['read write audit', 'write read', 'unavailable'],
+  ] as const)(
+    'checks the selected scope with configuration %s and grant %s',
+    async (required, granted, status) => {
+      jest.mocked(MCPOAuthHandler.discoverAuthorizationDefinition).mockResolvedValueOnce({
+        authorizationScope: ['read', 'write'],
+        authorizationServer: 'https://identity.example',
+        tokenEndpoint: 'https://identity.example/token',
+      });
+      const listTools = jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] });
+      const connection = dispatchConnection(listTools, jest.fn(), { required, granted });
+      await expect(connection.observeToolForDispatch('lookup')).resolves.toMatchObject({ status });
+      expect(listTools).toHaveBeenCalledTimes(status === 'verified' ? 1 : 0);
+      expect(projectMCPDispatchDefinitions).toHaveBeenCalledTimes(status === 'verified' ? 1 : 0);
+    },
+  );
+
+  it('withholds dispatch evidence when discovery cannot establish the requested scopes', async () => {
+    jest.mocked(MCPOAuthHandler.discoverAuthorizationDefinition).mockResolvedValueOnce({
+      authorizationServer: 'https://identity.example',
+      tokenEndpoint: 'https://identity.example/token',
+    });
+    const listTools = jest.fn();
+    await expect(dispatchConnection(listTools).observeToolForDispatch('lookup')).resolves.toEqual({
+      status: 'unavailable',
+    });
+    expect(listTools).not.toHaveBeenCalled();
+  });
 
   it('keeps extra granted scopes out of verified definition fingerprints', async () => {
     const observe = (granted: string) =>

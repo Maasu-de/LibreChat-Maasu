@@ -13,6 +13,7 @@ import type {
   MCPGovernanceToolSchemaField,
   MCPOptions,
 } from 'librechat-data-provider';
+import { selectAuthorizationScopes } from '~/mcp/oauth/scopes';
 import { getForcedTokenEndpointAuthMethod } from '~/mcp/oauth/methods';
 import { isOAuthServer } from '~/mcp/utils';
 import type { MCPRedactedField } from './redactions';
@@ -1302,18 +1303,16 @@ function connectionConfig(
   const pinnedOAuthClient = oauth?.authorization_url && oauth.token_url && oauth.client_id;
   let authorizationScope: string[] | undefined;
   if (!apiKey && oauthMode) {
-    const configuredScope = oauth?.scope?.trim();
-    const advertised = config.oauthMetadata?.scopes_supported;
-    if (configuredScope) {
-      authorizationScope = configuredScope.split(/\s+/);
-    } else if (!pinnedOAuthClient) {
-      authorizationScope = discovery?.authorizationScope;
-      if (authorizationScope === undefined && Array.isArray(advertised)) {
-        authorizationScope = advertised.filter(
-          (entry): entry is string => typeof entry === 'string',
-        );
-      }
-    }
+    const stored = config.oauthMetadata?.scopes_supported;
+    const advertised =
+      discovery?.authorizationScope ??
+      (Array.isArray(stored)
+        ? stored.filter((entry): entry is string => typeof entry === 'string')
+        : undefined);
+    authorizationScope = selectAuthorizationScopes(
+      oauth?.scope,
+      pinnedOAuthClient ? undefined : advertised,
+    );
   }
   const url = (value?: string) => (value ? redact(new URL(value).href) : undefined);
   const list = (values?: string[]) => values && orderedSet(values.map(redact));
