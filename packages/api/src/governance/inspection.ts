@@ -8,10 +8,14 @@ import type { ServerRequest } from '~/types/http';
 import type { queueGovernanceMCPAudit } from './audit';
 import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from './mcp';
 import { getGovernanceMCPOAuthAttemptId } from './callback';
+import { beginMCPDefinitionInspection, recordMCPDefinitionInspection } from './fingerprints';
+import { observeMCPDefinitions } from './definitions';
+import { isGovernancePilotEnabled } from './mode';
 import { createSafeUser } from '~/utils/env';
 import { bindGovernanceMCPOAuthBrowser } from './browser';
 
-type InitializationResult = Pick<ToolDiscoveryResult, 'oauthRequired' | 'oauthUrl'> & {
+type InitializationResult = Omit<ToolDiscoveryResult, 'tools'> & {
+  tools?: ToolDiscoveryResult['tools'];
   success: boolean;
 };
 
@@ -24,9 +28,11 @@ interface GovernanceMCPReinitializationDependencies {
     serverConfig: ParsedServerConfig;
     configServers?: undefined;
     userMCPAuthMap?: undefined;
+    observeGovernance: true;
   }) => Promise<InitializationResult | undefined>;
   getFlowId: (userId: string, serverName: string) => Promise<string>;
   queueAudit: typeof queueGovernanceMCPAudit;
+  beginInspection?: typeof beginMCPDefinitionInspection;
 }
 
 export function createGovernanceMCPReinitialization(
@@ -52,9 +58,22 @@ export function createGovernanceMCPReinitialization(
         res.status(400).json({ success: false, error: 'MCP routing is not allowed' });
         return;
       }
+      let sequence: number | undefined;
       let result: InitializationResult | undefined;
       let oauthAttempt: MCPOAuthAttempt | undefined;
+      const recordFailure = async () => {
+        if (sequence != null) {
+          const recorded = await recordMCPDefinitionInspection(request, config, sequence).catch(
+            () => undefined,
+          );
+          if (recorded) return;
+        }
+        await deps.queueAudit(request, 'mcp.inspected', connectionId, 'failure');
+      };
       try {
+        if (isGovernancePilotEnabled()) {
+          sequence = await (deps.beginInspection ?? beginMCPDefinitionInspection)(config);
+        }
         await deps.getManager().disconnectUserConnection(user.id, serverName);
         result = await deps.reinitialize({
           user,
@@ -62,7 +81,17 @@ export function createGovernanceMCPReinitialization(
           serverConfig: config,
           configServers: undefined,
           userMCPAuthMap: undefined,
+          observeGovernance: true,
         });
+        if (sequence != null && result?.success && !result.oauthRequired && result.tools != null) {
+          await recordMCPDefinitionInspection(
+            request,
+            config,
+            sequence,
+            result.governanceObservation ??
+              observeMCPDefinitions(result.tools, config, result.serverInstructions),
+          );
+        }
         if (result?.success && result.oauthRequired && result.oauthUrl) {
           const authorizationUrl = new URL(result.oauthUrl);
           if (!['http:', 'https:'].includes(authorizationUrl.protocol)) {
@@ -75,23 +104,19 @@ export function createGovernanceMCPReinitialization(
           oauthAttempt = { flowId, id };
         }
       } catch (error) {
-        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        await recordFailure();
         throw error;
       }
       if (!result) {
-        await deps.queueAudit(request, 'mcp.inspected', config.dbId, 'failure');
+        await recordFailure();
         res.status(500).json({ error: 'Failed to reinitialize MCP server for user' });
         return;
       }
       const { success, oauthRequired, oauthUrl } = result;
       const inspected = success && !oauthRequired;
-      if (!oauthAttempt) {
-        await deps.queueAudit(
-          request,
-          'mcp.inspected',
-          config.dbId,
-          inspected ? 'success' : 'failure',
-        );
+      if (!oauthAttempt && !(sequence != null && inspected && result.tools != null)) {
+        if (!inspected) await recordFailure();
+        else await deps.queueAudit(request, 'mcp.inspected', connectionId, 'success');
       }
       const inspectionMessage = inspected ? 'Connection inspected' : 'Connection inspection failed';
       res.json({

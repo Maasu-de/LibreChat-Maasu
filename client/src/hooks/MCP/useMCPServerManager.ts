@@ -30,7 +30,10 @@ import type { ConfigFieldDetail } from '~/common';
 import { useLocalize, useHasAccess, useMCPSelect, useMCPConnectionStatus } from '~/hooks';
 import { useGetStartupConfig, useMCPServersQuery } from '~/data-provider';
 import { useMCPAdministration } from '~/components/SidePanel/MCPBuilder/administration';
-import { useRevokeMCPAuthorizationMutation } from '~/data-provider/MCP';
+import {
+  refreshMCPServerDefinitions,
+  useRevokeMCPAuthorizationMutation,
+} from '~/data-provider/MCP';
 import { mcpServerInitStatesAtom, getServerInitState } from '~/store/mcp';
 
 export interface MCPServerDefinition {
@@ -439,6 +442,7 @@ export function useMCPServerManager({
             queryClient.invalidateQueries([QueryKeys.mcpTools]),
             queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
             queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
+            ...(administration ? [refreshMCPServerDefinitions(queryClient, serverName)] : []),
           ]);
 
           showToast({

@@ -1086,6 +1086,11 @@ function requireGovernanceMCPPilot(_req, res, next) {
 }
 
 router.get('/servers/:serverName/inspect', requireGovernanceMCPPilot, governanceMCP.inspect);
+router.get(
+  '/servers/:serverName/definitions',
+  requireGovernanceMCPPilot,
+  governanceMCP.definitions,
+);
 router.post('/:serverName/oauth/revoke', requireGovernanceMCPPilot, governanceMCP.revoke);
 
 /**

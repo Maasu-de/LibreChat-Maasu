@@ -92,6 +92,8 @@ export interface MCPOAuthFlowMetadata extends FlowMetadata {
   serverUrl: string;
   state: string;
   codeVerifier?: string;
+  /** Scope actually included in the initial authorization request. */
+  requestedScope?: string;
   clientInfo?: OAuthClientInformation;
   metadata?: OAuthMetadata;
   resourceMetadata?: OAuthProtectedResourceMetadata;

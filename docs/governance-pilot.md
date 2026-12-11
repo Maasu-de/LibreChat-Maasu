@@ -122,6 +122,16 @@ must return 403 even when invoked directly. No live-provider calls are required
 by the regression tests.
 
 
+## MCP schema comparison
+
+MCP Connections compares tool input and output schemas that use JSON Schema
+2020-12 or Draft-07. A schema without a `$schema` declaration uses 2020-12.
+
+If a tool uses another dialect, MCP Connections marks the affected input or
+output schema as unverified and omits that schema's contents. The safe parts
+of the tool definition remain visible. Draft review and dispatch require
+verified comparison evidence even when the displayed fingerprint matches.
+
 ## Group audit delivery and recovery
 
 MongoDB must support transactions (replica set). A group mutation and its outbox

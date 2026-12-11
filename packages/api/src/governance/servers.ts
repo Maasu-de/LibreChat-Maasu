@@ -3,7 +3,7 @@ import { MCPServerUserInputSchema } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { RequestHandler, Response } from 'express';
 import type { ServerRequest } from '~/types/http';
-import { createGovernanceMCPMutation, recordGovernanceMCPFailure } from './audit';
+import { recordGovernanceMCPFailure } from './audit';
 import { isGovernanceRemoteMCP, rejectGovernanceMCPUpdate } from './mcp';
 import {
   isMCPDomainNotAllowedError,
@@ -13,6 +13,11 @@ import {
   MCPOAuthRevocationRequiredError,
   MCPOAuthSecretReentryRequiredError,
 } from '~/mcp/errors';
+import {
+  beginMCPDefinitionUpdate,
+  createMCPDefinitionMutation,
+  deleteMCPDefinitionMutation,
+} from './fingerprints';
 import { redactServerSecrets } from '~/mcp/utils';
 
 interface GovernanceMCPServerDependencies {
@@ -105,7 +110,7 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           'DB',
           request.user?.id,
           await deps.resolveReservedNames(request),
-          createGovernanceMCPMutation(request, 'mcp.created'),
+          createMCPDefinitionMutation(request, 'mcp.created'),
         );
       committed = true;
       res.status(201).json({
@@ -181,16 +186,20 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           revocation_endpoint_auth_methods_supported: undefined,
         };
       }
-      const config = await deps
-        .getRegistry()
-        .updateServer(
-          serverName,
-          input,
-          'DB',
-          request.user?.id,
-          createGovernanceMCPMutation(request, 'mcp.updated', closeLocalConnections(serverName)),
-          ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
-        );
+      if (!connectionId) throw new MCPConnectionNotFoundError();
+      const inspectionSeq = await beginMCPDefinitionUpdate(connectionId);
+      const config = await deps.getRegistry().updateServer(
+        serverName,
+        input,
+        'DB',
+        request.user?.id,
+        createMCPDefinitionMutation(request, 'mcp.updated', {
+          connectionId,
+          inspectionSeq,
+          closeLocalConnections: closeLocalConnections(serverName),
+        }),
+        ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
+      );
       committed = true;
       res.status(200).json(redactServerSecrets(config, { canEdit: true }));
     } catch (error) {
@@ -217,7 +226,7 @@ export function createGovernanceMCPServerHandlers(deps: GovernanceMCPServerDepen
           serverName,
           'DB',
           request.user?.id,
-          createGovernanceMCPMutation(request, 'mcp.deleted', closeLocalConnections(serverName)),
+          deleteMCPDefinitionMutation(request, closeLocalConnections(serverName)),
           ...(disconnectOAuthLocallyFor ? [disconnectOAuthLocallyFor] : []),
         );
       committed = true;

@@ -2,6 +2,7 @@ import { logger } from '@librechat/data-schemas';
 import { Constants } from 'librechat-data-provider';
 import type { JsonSchemaType } from '@librechat/data-schemas';
 import type { MCPConnection } from '~/mcp/connection';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type * as t from '~/mcp/types';
 import {
   hasCustomUserVars,
@@ -46,6 +47,7 @@ export class MCPServerInspector {
     connection?: MCPConnection,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    observe?: (observation: MCPDefinitionObservation) => void,
   ): Promise<t.ParsedServerConfig> {
     // Validate domain against allowlist BEFORE attempting connection
     const isDomainAllowed = await isMCPDomainAllowed(rawConfig, allowedDomains, allowedAddresses);
@@ -64,12 +66,24 @@ export class MCPServerInspector {
       allowedDomains,
       allowedAddresses,
     );
-    await inspector.inspectServer();
+    await inspector.inspectServer(observe);
     inspector.config.initDuration = Date.now() - start;
     return inspector.config;
   }
 
-  private async inspectServer(): Promise<void> {
+  private async inspectServer(
+    observe?: (observation: MCPDefinitionObservation) => void,
+  ): Promise<void> {
+    const governed = observe != null || (isGovernancePilotEnabled() && isUserSourced(this.config));
+    if (governed) {
+      // The governed snapshot is the only store for inspected provider metadata.
+      delete this.config.capabilities;
+      delete this.config.tools;
+      delete this.config.toolFunctions;
+      if (typeof this.config.serverInstructions === 'string') {
+        delete this.config.serverInstructions;
+      }
+    }
     this.warnOnUnrestrictedRuntimeUrl();
     await this.detectOAuth();
 
@@ -94,11 +108,15 @@ export class MCPServerInspector {
       }
 
       try {
-        await Promise.allSettled([
-          this.fetchServerInstructions(),
-          this.fetchServerCapabilities(),
-          this.fetchToolFunctions(),
-        ]);
+        if (observe) {
+          await Promise.allSettled([this.inspectGovernedTools(this.connection, observe)]);
+        } else if (!governed) {
+          await Promise.allSettled([
+            this.fetchServerInstructions(),
+            this.fetchServerCapabilities(),
+            this.fetchToolFunctions(),
+          ]);
+        }
       } finally {
         if (tempConnection) await this.connection.dispose();
       }
@@ -119,6 +137,24 @@ export class MCPServerInspector {
       `[MCP][${this.serverName}] Server URL contains runtime placeholders but no domain allowlist is configured; ` +
         'the resolved URL is partially user/request-controlled. Set mcpSettings.allowedDomains to restrict targets.',
     );
+  }
+
+  private async inspectGovernedTools(
+    connection: MCPConnection,
+    observe: (observation: MCPDefinitionObservation) => void,
+  ): Promise<void> {
+    const capabilities = connection.client.getServerCapabilities();
+    let complete = true;
+    const tools = await connection.fetchTools(false, undefined, () => {
+      complete = false;
+    });
+    const noToolsCapability = capabilities != null && capabilities.tools == null;
+    if (complete || noToolsCapability) {
+      const { governanceObservation } = await connection.governanceInspection(
+        noToolsCapability ? [] : tools,
+      );
+      observe(governanceObservation);
+    }
   }
 
   private async detectOAuth(): Promise<void> {
@@ -179,8 +215,13 @@ export class MCPServerInspector {
     serverName: string,
     connection: MCPConnection,
   ): Promise<t.LCAvailableTools> {
-    const tools = await connection.fetchTools();
+    return MCPServerInspector.toToolFunctions(serverName, await connection.fetchTools());
+  }
 
+  private static toToolFunctions(
+    serverName: string,
+    tools: Awaited<ReturnType<MCPConnection['fetchTools']>>,
+  ): t.LCAvailableTools {
     const toolFunctions: t.LCAvailableTools = {};
     tools.forEach((tool) => {
       const name = `${tool.name}${Constants.mcp_delimiter}${serverName}`;

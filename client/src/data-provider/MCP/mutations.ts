@@ -2,6 +2,7 @@ import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
 import { useMutation, useQueryClient, UseMutationResult } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
 import { saveMCPServer } from './saveError';
+import { mcpServerDefinitionsKey, refreshMCPServerDefinitions } from './queries';
 
 /**
  * Hook for creating a new MCP server
@@ -107,6 +108,10 @@ export const useUpdateMCPServerMutation = (options?: {
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
 
+        if (options?.administration) {
+          void refreshMCPServerDefinitions(queryClient, variables.serverName);
+        }
+
         return options?.onSuccess?.(updatedServer, variables, context);
       },
     },
@@ -149,6 +154,7 @@ export const useDeleteMCPServerMutation = (options?: {
 
         // Remove from specific server query cache
         queryClient.removeQueries([QueryKeys.mcpServer, serverName]);
+        queryClient.removeQueries(mcpServerDefinitionsKey(serverName));
 
         // Invalidate list query to ensure consistency
         queryClient.invalidateQueries([QueryKeys.mcpServers]);
@@ -168,11 +174,27 @@ export const useInspectMCPServerMutation = (): UseMutationResult<
   string
 > => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.inspectMCPServer(serverName), {
-    onSuccess: () => {
-      queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+  return useMutation(
+    async (serverName: string) => {
+      try {
+        return await dataService.inspectMCPServer(serverName);
+      } catch (error) {
+        const governance = await dataService
+          .getMCPServerDefinitions(serverName)
+          .catch(() => undefined);
+        if (!governance) throw error;
+        return { success: false, tools: [], governance };
+      }
     },
-  });
+    {
+      onSuccess: (result, serverName) => {
+        queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+        if (result.governance) {
+          void refreshMCPServerDefinitions(queryClient, serverName);
+        }
+      },
+    },
+  );
 };
 
 export const useRevokeMCPAuthorizationMutation = (): UseMutationResult<

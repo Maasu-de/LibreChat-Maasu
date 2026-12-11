@@ -47,6 +47,7 @@ async function reinitMCPServer({
   requestBody,
   requestScopedConnections,
   oauthEnd,
+  observeGovernance = false,
 }) {
   /** @type {MCPConnection | null} */
   let connection = null;
@@ -221,7 +222,9 @@ async function reinitMCPServer({
       tools = await connection.fetchTools(isGovernancePilotEnabled());
     }
 
-    if (tools && tools.length > 0) {
+    const governedInspection = observeGovernance && isGovernancePilotEnabled();
+    // Governed inspection has its own persisted inventory and must not cache raw discovery.
+    if (!governedInspection && tools && tools.length > 0) {
       availableTools = await updateMCPServerTools({
         userId: user.id,
         serverName,
@@ -258,7 +261,9 @@ async function reinitMCPServer({
       oauthRequired,
       serverName,
       oauthUrl,
-      tools,
+      ...(governedInspection && tools != null && connection && !oauthRequired
+        ? await connection.governanceInspection(tools)
+        : { tools }),
     };
 
     logger.debug(`[MCP Reinitialize] Response for ${serverName}:`, {
