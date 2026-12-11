@@ -245,6 +245,8 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await mongoose.connection.db.collection('governance_group_audit_outbox').deleteMany({});
+  // Backend CI sets NODE_ENV=CI. The execution gate only accepts the test environment.
+  process.env.NODE_ENV = 'test';
   process.env.TEST_GOVERNANCE_MCP_EXECUTION = 'true';
   currentPolicy = structuredClone(originalPolicy);
   description = 'Look up a record';
@@ -357,7 +359,7 @@ it.each(['REJECTED', 'EXPIRED', 'CANCELLED', 'INVALID'])(
   },
 );
 
-it('fails closed on abort, missing decisions, governance outage and the default release gate', async () => {
+it('fails closed on abort, missing decisions and governance outage', async () => {
   await expect(
     executeGovernedMCP({ user: caller }, connectionId, 'lookup', {}, AbortSignal.abort()),
   ).rejects.toBeInstanceOf(GovernedMCPDenial);
@@ -365,12 +367,26 @@ it('fails closed on abort, missing decisions, governance outage and the default 
   expect((await direct(other)).status).toBe(403);
   currentPolicy = { policy: null, connections: {} };
   expect((await direct()).status).toBe(403);
+  currentPolicy = structuredClone(originalPolicy);
   outage = true;
-  expect((await direct()).status).toBe(403);
-  delete process.env.TEST_GOVERNANCE_MCP_EXECUTION;
   expect((await direct()).status).toBe(403);
   expect(calls).toHaveLength(0);
 });
+
+it.each(['test', 'CI', 'production'])(
+  'requires both the test environment and explicit opt-in for execution (NODE_ENV=%s)',
+  async (nodeEnv) => {
+    process.env.NODE_ENV = nodeEnv;
+    if (nodeEnv === 'test') {
+      delete process.env.TEST_GOVERNANCE_MCP_EXECUTION;
+    }
+    expect((await direct()).status).toBe(403);
+    await expect(
+      executeGovernedMCP({ user: caller }, connectionId, 'lookup', {}),
+    ).rejects.toBeInstanceOf(GovernedMCPDenial);
+    expect(calls).toHaveLength(0);
+  },
+);
 
 async function runGovernedChat() {
   const req = {
