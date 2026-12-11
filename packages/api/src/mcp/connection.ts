@@ -1335,6 +1335,7 @@ export class MCPConnection extends EventEmitter {
     baseUrl?: string,
     guardStreamableHTTPResponses = false,
   ): (input: UndiciRequestInfo, init?: UndiciRequestInit) => Promise<UndiciResponse> {
+    const allowMethodPreservingRedirect = !(this.ephemeralConnection && isGovernancePilotEnabled());
     const proxyConfig = this.proxyConfig;
     const useSSRFProtection = this.useSSRFProtection;
     const allowedAddresses = this.allowedAddresses;
@@ -1464,7 +1465,11 @@ export class MCPConnection extends EventEmitter {
           requestIds: getJSONRPCRequestIds(currentInit?.body),
         };
 
-        if (!isMethodPreservingRedirect || redirects >= MAX_REDIRECTS) {
+        if (
+          !isMethodPreservingRedirect ||
+          !allowMethodPreservingRedirect ||
+          redirects >= MAX_REDIRECTS
+        ) {
           return guardStreamableHTTPResponses
             ? guardMCPStreamableHTTPResponse(response, responseContext)
             : response;
@@ -2361,6 +2366,15 @@ export class MCPConnection extends EventEmitter {
     name: string,
     signal?: AbortSignal,
   ): Promise<MCPToolDispatchObservation> {
+    const observed = await this.observeToolsForDispatch((toolName) => toolName === name, signal);
+    return observed?.get(name) ?? { status: observed ? 'missing' : 'unavailable' };
+  }
+
+  /** Use one live, credential-bound discovery for the selected tool definitions. */
+  public async observeToolsForDispatch(
+    includes: (name: string) => boolean,
+    signal?: AbortSignal,
+  ): Promise<Map<string, MCPToolDispatchObservation> | undefined> {
     const config = this.options as t.ParsedServerConfig;
     const connectionId = config.dbId;
     const transport = this.transport;
@@ -2370,7 +2384,7 @@ export class MCPConnection extends EventEmitter {
       !transport ||
       this.connectionState !== 'connected'
     ) {
-      return { status: 'unavailable' };
+      return;
     }
     const client = this.client;
     const tokens = this.oauthTokens;
@@ -2379,7 +2393,7 @@ export class MCPConnection extends EventEmitter {
     const scope = tokens?.scope;
     const oauth = !this.options.apiKey && isOAuthServer(this.options);
     if (oauth && (!accessToken || generation === undefined || !this.assertOAuthGeneration)) {
-      return { status: 'unavailable' };
+      return;
     }
     const headers = { ...this.requestHeaders };
     const bindingUnchanged = () =>
@@ -2407,28 +2421,40 @@ export class MCPConnection extends EventEmitter {
       if (oauth) {
         const granted = new Set(scope?.split(/\s+/));
         if (!inspection.requiredScopes?.every((entry) => granted.has(entry))) {
-          return { status: 'unavailable' };
+          return;
         }
       }
       const tools = await this.fetchTools(true, () => assertSameCredentials(this));
       await assertSameCredentials(this);
-      const matches = tools.filter((tool) => tool.name === name);
-      if (matches.length === 0) return { status: 'missing' };
-      if (matches.length !== 1) return { status: 'unavailable' };
-      const governanceObservation = inspection.observe(matches);
-      if (governanceObservation.unverifiedOAuthDestination) return { status: 'unavailable' };
+      const matches = new Map<string, MCPTool | null>();
+      for (const tool of tools) {
+        if (includes(tool.name)) matches.set(tool.name, matches.has(tool.name) ? null : tool);
+      }
+      const observed = new Map<string, MCPToolDispatchObservation>();
+      for (const [name, match] of matches) {
+        if (!match) {
+          observed.set(name, { status: 'unavailable' });
+          continue;
+        }
+        const governanceObservation = inspection.observe([match]);
+        if (governanceObservation.unverifiedOAuthDestination) return;
+        await assertSameCredentials(this);
+        const { connection, tool } = await projectMCPDispatchDefinitions(
+          connectionId,
+          config,
+          governanceObservation,
+        );
+        observed.set(
+          name,
+          tool.unverifiedSchemaFields?.length
+            ? { status: 'unverified', tool }
+            : { status: 'verified', connection, tool, assertSameCredentials },
+        );
+      }
       await assertSameCredentials(this);
-      const { connection, tool } = await projectMCPDispatchDefinitions(
-        connectionId,
-        config,
-        governanceObservation,
-      );
-      await assertSameCredentials(this);
-      return tool.unverifiedSchemaFields?.length
-        ? { status: 'unverified', tool }
-        : { status: 'verified', connection, tool, assertSameCredentials };
+      return observed;
     } catch {
-      return { status: 'unavailable' };
+      return;
     }
   }
 

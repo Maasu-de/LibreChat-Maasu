@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
-import type { IGroup } from '@librechat/data-schemas';
+import type { IGroup, IUser } from '@librechat/data-schemas';
 import type { MCPProviderRevocation } from 'librechat-data-provider';
 import type { MCPDefinitionChange, MCPDefinitionObservation } from './definitions';
 import type { ParsedServerConfig } from '~/mcp/types';
@@ -41,8 +41,9 @@ interface GroupAuditDelivery {
   payload: {
     mutation_id: string;
     occurred_at: string;
-    action: GroupMutationAction | MCPAuditAction;
-    outcome: 'success' | 'failure';
+    action: GroupMutationAction | MCPAuditAction | MCPExecutionAction;
+    outcome?: 'success' | 'failure' | MCPExecutionOutcome;
+    execution?: MCPExecutionDetails;
     reason?: MCPProviderRevocation['reason'];
     http_status?: number;
     definition_change?: MCPDefinitionChange;
@@ -149,6 +150,56 @@ export async function queueGovernanceMCPAudit(
     },
     { session },
   );
+}
+
+type MCPExecutionAction =
+  | 'mcp.policy.decided'
+  | 'mcp.execution.attempted'
+  | 'mcp.execution.completed';
+type MCPExecutionOutcome = 'SUCCESS' | 'FAILURE' | 'CANCELLED' | 'NOT_EXECUTED';
+
+export interface MCPExecutionDetails {
+  tool_id: string;
+  call_id: string;
+  policy: { id: string; version: number } | null;
+  decision: 'ALLOWED' | 'DENIED' | 'CONFIRMATION_REQUIRED';
+  conversation_id?: string;
+  run_id?: string;
+}
+
+export async function queueGovernanceMCPExecutionAudit(
+  actor: IUser,
+  connectionId: string,
+  action: MCPExecutionAction,
+  execution: MCPExecutionDetails,
+  outcome?: MCPExecutionOutcome,
+): Promise<void> {
+  if (
+    !getGovernanceAuditUrl('mcp') ||
+    !process.env.LIBRECHAT_SERVICE_CREDENTIAL ||
+    !actor.openidIssuer ||
+    !actor.openidId
+  ) {
+    throw new Error('Governance MCP audit is unavailable');
+  }
+  const occurredAt = new Date();
+  const id = randomUUID();
+  await outbox().insertOne({
+    _id: id,
+    createdAt: occurredAt,
+    status: 'pending',
+    retryCount: 0,
+    nextAttemptAt: occurredAt,
+    payload: {
+      mutation_id: id,
+      occurred_at: occurredAt.toISOString(),
+      action,
+      outcome,
+      execution,
+      actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
+      resource: { type: 'mcp_connection', id: connectionId },
+    },
+  });
 }
 
 export type RecordLocalMCPDisconnect = (connectionId: string, owners: string[]) => Promise<void>;

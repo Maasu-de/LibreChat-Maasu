@@ -86,6 +86,7 @@ export class MCPConnectionFactory {
   protected oauthStart?: t.OAuthStartHandler;
   protected oauthEnd?: () => Promise<void>;
   protected returnOnOAuth?: boolean;
+  protected readonly allowInteractiveOAuth: boolean;
   protected readonly connectionTimeout?: number;
   protected readonly oboTokenResolver?: OboTokenResolver;
   protected readonly oboTrustChecker?: OboTrustChecker;
@@ -428,6 +429,8 @@ export class MCPConnectionFactory {
       : `[MCP][${basic.serverName}]`;
 
     this.user = options?.user;
+    this.allowInteractiveOAuth =
+      options == null || !('useOAuth' in options) || options.allowInteractiveOAuth !== false;
 
     if (options != null && 'useOAuth' in options) {
       this.useOAuth = true;
@@ -545,6 +548,7 @@ export class MCPConnectionFactory {
 
     try {
       if (this.shouldInitiateOAuthBeforeConnect(oauthTokens)) {
+        if (!this.allowInteractiveOAuth) throw new Error('A usable OAuth grant is required');
         await this.initiateOAuthBeforeConnect(connection);
       }
       await this.attemptToConnect(connection);
@@ -1118,6 +1122,11 @@ export class MCPConnectionFactory {
           connection.emit('oauthHandled');
           return;
         }
+      }
+
+      if (!this.allowInteractiveOAuth) {
+        connection.emit('oauthFailed', new Error('A usable OAuth grant is required'));
+        return;
       }
 
       // Silent refresh failed and we're about to fall through to interactive

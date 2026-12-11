@@ -228,6 +228,8 @@ export interface OAuthConnectionOptions extends UserConnectionContext {
   oauthStart?: OAuthStartHandler;
   oauthEnd?: () => Promise<void>;
   returnOnOAuth?: boolean;
+  /** Permit a new interactive OAuth flow when no usable grant exists. */
+  allowInteractiveOAuth?: boolean;
   oboTokenResolver?: OboTokenResolver;
   oboTrustChecker?: OboTrustChecker;
 }
@@ -244,6 +246,8 @@ export interface UserMCPConnectionOptions extends UserConnectionContext {
   oauthStart?: OAuthStartHandler;
   oauthEnd?: () => Promise<void>;
   returnOnOAuth?: boolean;
+  /** Permit a new interactive OAuth flow when no usable grant exists. */
+  allowInteractiveOAuth?: boolean;
   oboTokenResolver?: OboTokenResolver;
   oboTrustChecker?: OboTrustChecker;
 }

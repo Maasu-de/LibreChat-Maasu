@@ -1,6 +1,7 @@
 import pick from 'lodash/pick';
 import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import { isGovernancePilotEnabled } from '~/governance/mode';
+import { isGovernanceMCPExecutionEnabled, isGovernancePilotEnabled } from '~/governance/mode';
+import { callGovernedMCPTool, GovernedMCPDenial } from '~/governance/execution';
 import { logger } from '@librechat/data-schemas';
 import { Permissions, PermissionTypes } from 'librechat-data-provider';
 import { CallToolResultSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
@@ -389,6 +390,8 @@ Please follow these instructions when using tools from the respective MCP server
     graphTokenResolver,
     oboTokenResolver,
     oboTrustChecker,
+    governedConnectionId,
+    governanceCorrelation,
   }: {
     user?: IUser;
     serverName: string;
@@ -408,9 +411,33 @@ Please follow these instructions when using tools from the respective MCP server
     graphTokenResolver?: GraphTokenResolver;
     oboTokenResolver?: OboTokenResolver;
     oboTrustChecker?: OboTrustChecker;
+    governedConnectionId?: string;
+    governanceCorrelation?: { conversationId?: string; runId?: string };
   }): Promise<t.FormattedToolResponse> {
-    if (isGovernancePilotEnabled())
-      throw new Error('MCP tool execution requires an active governance policy');
+    if (isGovernancePilotEnabled()) {
+      if (
+        !isGovernanceMCPExecutionEnabled() ||
+        !user ||
+        !governedConnectionId ||
+        !/^[a-f0-9]{24}$/.test(governedConnectionId)
+      ) {
+        throw new GovernedMCPDenial();
+      }
+      return callGovernedMCPTool(
+        {
+          user,
+          connectionId: governedConnectionId,
+          toolName,
+          toolArguments,
+          provider,
+          options,
+          tokenMethods,
+          flowManager,
+          ...governanceCorrelation,
+        },
+        (params) => this.getUserConnection(params),
+      );
+    }
     /** User-specific connection */
     let connection: MCPConnection | undefined;
     let cleanupRequestOAuthHandler: (() => void) | undefined;

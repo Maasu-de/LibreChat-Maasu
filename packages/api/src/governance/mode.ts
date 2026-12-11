@@ -6,6 +6,11 @@ export function isGovernancePilotEnabled(): boolean {
   return isEnabled(process.env.GOVERNANCE_PILOT_ENABLED);
 }
 
+/** Release gate. Verified approvals and argument/result protection must be integrated first. */
+export function isGovernanceMCPExecutionEnabled(): boolean {
+  return process.env.NODE_ENV === 'test' && process.env.TEST_GOVERNANCE_MCP_EXECUTION === 'true';
+}
+
 /**
  * Allows text attachments in pilot mode (#150): files of `GOVERNANCE_ATTACHMENT_MIME_TYPES` are
  * uploaded as text and sent inside the message, so the gateway's DLP scan covers them. Every

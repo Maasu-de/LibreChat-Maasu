@@ -309,6 +309,12 @@ export class MCPServersRegistry {
     return base ? { ...candidate, source: base.source } : candidate;
   }
 
+  public getGovernedRuntimeConfigs(
+    connectionIds: string[],
+  ): Promise<Record<string, t.ParsedServerConfig>> {
+    return this.dbConfigsRepo.getGovernedRuntimeConfigs(connectionIds);
+  }
+
   public lockGovernanceMCPOAuthConnection(
     serverName: string,
     connectionId: string,

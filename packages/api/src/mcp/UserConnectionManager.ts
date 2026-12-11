@@ -96,7 +96,9 @@ export abstract class UserConnectionManager {
         `[MCP][User: ${userId}][${serverName}] Request body field(s) required to resolve runtime MCP placeholders: ${missingBodyFields.join(', ')}.`,
       );
     }
-    const ephemeralConnection = config ? requiresEphemeralUserConnection(config) : false;
+    const ephemeralConnection =
+      opts.ephemeralConnection === true ||
+      (config != null && requiresEphemeralUserConnection(config));
     const requestScopedConnections = ephemeralConnection
       ? opts.requestScopedConnections
       : undefined;
@@ -408,6 +410,7 @@ export abstract class UserConnectionManager {
       oboTrustChecker,
       signal,
       returnOnOAuth = false,
+      allowInteractiveOAuth,
       connectionTimeout,
       graphTokenResolver,
       ephemeralConnection = false,
@@ -543,6 +546,7 @@ export abstract class UserConnectionManager {
           oboTrustChecker: oboTrustChecker,
           graphTokenResolver,
           returnOnOAuth: returnOnOAuth,
+          allowInteractiveOAuth,
           requestBody: requestBody,
           connectionTimeout: connectionTimeout,
         };
@@ -600,7 +604,10 @@ export abstract class UserConnectionManager {
         );
       });
       // Ensure cleanup even if connection attempt fails
-      if (!attempt || this.userConnections.get(userId)?.get(serverName) === connection) {
+      if (
+        !ephemeralConnection &&
+        (!attempt || this.userConnections.get(userId)?.get(serverName) === connection)
+      ) {
         this.removeUserConnection(userId, serverName);
       }
       throw error; // Re-throw the error to the caller

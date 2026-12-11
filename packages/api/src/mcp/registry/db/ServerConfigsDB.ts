@@ -1,7 +1,7 @@
 import { Types } from 'mongoose';
 import type { ClientSession, Model } from 'mongoose';
 import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '../binding';
-import { logger, encryptV2, decryptV2, createMethods } from '@librechat/data-schemas';
+import { logger, encryptV2, decryptV2, createMethods, getTenantId } from '@librechat/data-schemas';
 import {
   ResourceType,
   SystemRoles,
@@ -461,6 +461,25 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       return;
     }
     logger.warn(`[ServerConfigsDB.remove] server with serverName ${serverName} does not exist`);
+  }
+
+  /** Read managed runtime configs only for policy-selected connection IDs in this tenant. */
+  public async getGovernedRuntimeConfigs(
+    connectionIds: string[],
+  ): Promise<Record<string, ParsedServerConfig>> {
+    const servers = await this.mongoose.models.MCPServer.find({
+      _id: { $in: connectionIds.map((id) => new Types.ObjectId(id)) },
+      tenantId: getTenantId() ?? null,
+      managedByGovernance: true,
+    }).lean<MCPServerDocument[]>();
+    const configs: [string, ParsedServerConfig][] = [];
+    for (const server of servers) {
+      if (!isGovernanceRemoteMCP(server.config)) continue;
+      const config = await this.mapDBServerToParsedConfig(server);
+      if (server.config.oauth?.client_secret && !config.oauth?.client_secret) continue;
+      configs.push([server.serverName, config]);
+    }
+    return Object.fromEntries(configs);
   }
 
   /**

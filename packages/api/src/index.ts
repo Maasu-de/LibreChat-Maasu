@@ -65,6 +65,9 @@ export * from './governance/callback';
 export * from './governance/browser';
 export * from './governance/servers';
 export * from './governance/connections';
+export * from './governance/tools';
+export * from './governance/access';
+export { GovernedMCPDenial } from './governance/execution';
 export * from './governance/inspection';
 export * from './governance/oauth';
 export * from './mcp/disconnect';
@@ -82,7 +85,11 @@ export {
   getGovernanceMCPOAuthBinding,
   getGovernanceMCPPermissions,
 } from './governance/authorization';
-export { startGovernanceGroupAuditDelivery, replayGovernanceGroupAudit } from './governance/audit';
+export {
+  flushGovernanceGroupAudit,
+  startGovernanceGroupAuditDelivery,
+  replayGovernanceGroupAudit,
+} from './governance/audit';
 export { createReviewEvent, createApprovalRetryEvent } from './governance/review';
 /* Files */
 export * from './files';
