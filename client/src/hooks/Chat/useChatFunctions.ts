@@ -41,8 +41,8 @@ import { startupConfigKey, useDeleteFilesMutation } from '~/data-provider';
 import useSetFilesToDelete from '~/hooks/Files/useSetFilesToDelete';
 import useGetSender from '~/hooks/Conversations/useGetSender';
 import store, { useGetEphemeralAgent } from '~/store';
-import useUserKey from '~/hooks/Input/useUserKey';
 import { useAuthContext, useLocalize } from '~/hooks';
+import useUserKey from '~/hooks/Input/useUserKey';
 
 /** A review is kept while the chat stays on its conversation; a new chat has no ID yet. */
 const dlpConversationKey = (conversationId?: string | null) =>
@@ -86,6 +86,18 @@ const hasPendingAssistantParent = (message: TMessage | null) =>
   message.createdAt == null &&
   message.updatedAt == null &&
   !hasStreamStartFailed(message);
+
+function hasSavedToolResult(messages: TMessage[], parentId: string): boolean {
+  const byId = new Map(messages.map((message) => [message.messageId, message]));
+  const visited = new Set<string>();
+  let message = byId.get(parentId);
+  while (message && !visited.has(message.messageId)) {
+    if (message.content?.some((part) => part?.type === ContentTypes.TOOL_CALL)) return true;
+    visited.add(message.messageId);
+    message = byId.get(message.parentMessageId ?? '');
+  }
+  return false;
+}
 
 type RegenerateTargetResponseArgs = {
   messages: TMessage[];
@@ -333,6 +345,25 @@ export default function useChatFunctions({
     }
 
     const ephemeralAgent = getEphemeralAgent(conversationId ?? Constants.NEW_CONVO);
+    const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
+    const selectedMCP = startupConfig?.governanceMCPExecutionEnabled
+      ? ephemeralAgent?.mcp
+      : undefined;
+    let currentMessages: TMessage[] = overrideMessages ?? getMessages() ?? [];
+    parentMessageId ??= getAppendParentMessageId({ latestMessage, currentMessages });
+    if (startupConfig?.governancePilotEnabled) {
+      if (addedConvo && selectedMCP?.length) {
+        showToast({ message: localize('com_ui_mcp_comparison_deselect'), status: 'warning' });
+        return false;
+      }
+      if (
+        conversationId !== Constants.NEW_CONVO &&
+        hasSavedToolResult(currentMessages, parentMessageId)
+      ) {
+        showToast({ message: localize('com_ui_mcp_history_unavailable'), status: 'warning' });
+        return false;
+      }
+    }
     /**
      * Manual skill selection resolution:
      *  - Explicit `overrideManualSkills` wins (regenerate / save-and-submit
@@ -374,8 +405,6 @@ export default function useChatFunctions({
     }
     const isEditOrContinue = isEdited || isContinued;
 
-    let currentMessages: TMessage[] = overrideMessages ?? getMessages() ?? [];
-
     if (conversation?.promptPrefix) {
       conversation.promptPrefix = replaceSpecialVars({
         text: conversation.promptPrefix,
@@ -393,10 +422,6 @@ export default function useChatFunctions({
     // construct the query message
     // this is not a real messageId, it is used as placeholder before real messageId returned
     const intermediateId = overrideUserMessageId ?? v4();
-    if (parentMessageId == null) {
-      parentMessageId = getAppendParentMessageId({ latestMessage, currentMessages });
-    }
-
     logChatRequest({
       index,
       conversation,
@@ -439,7 +464,6 @@ export default function useChatFunctions({
     }
 
     const endpointsConfig = queryClient.getQueryData<TEndpointsConfig>([QueryKeys.endpoints]);
-    const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
     const endpointType = getEndpointField(endpointsConfig, endpoint, 'type');
     const iconURL = conversation?.iconURL;
     const defaultParamsEndpoint = getDefaultParamsEndpoint(endpointsConfig, endpoint);
@@ -622,9 +646,6 @@ export default function useChatFunctions({
       : currentMessages;
     const regenerateMessages = isRegenerate ? [...currentMessages] : undefined;
 
-    const selectedMCP = startupConfig?.governanceMCPExecutionEnabled
-      ? ephemeralAgent?.mcp
-      : undefined;
     const governedSelection = selectedMCP?.length ? { mcp: selectedMCP } : undefined;
 
     logger.log('message_state', initialResponse);

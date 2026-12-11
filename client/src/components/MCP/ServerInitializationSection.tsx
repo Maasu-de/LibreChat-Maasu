@@ -30,10 +30,12 @@ export default function ServerInitializationSection({
     initializeServer,
     availableMCPServers,
     revokeOAuthForServer,
+    governedRuntime,
   } = useMCPServerManager({ conversationId, storageContextKey });
 
   const { connectionStatus } = useMCPConnectionStatus({
     enabled: !!availableMCPServers && availableMCPServers.length > 0,
+    runtime: governedRuntime,
   });
 
   const serverStatus = connectionStatus?.[serverName];

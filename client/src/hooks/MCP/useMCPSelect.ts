@@ -16,11 +16,13 @@ export function useMCPSelect({
   storageContextKey,
   servers,
   enabled = true,
+  discardUnavailable = false,
 }: {
   conversationId?: string | null;
   storageContextKey?: string;
   servers: MCPServerDefinition[];
   enabled?: boolean;
+  discardUnavailable?: boolean;
 }) {
   const key = conversationId ?? Constants.NEW_CONVO;
   const configuredServers = useMemo(() => {
@@ -79,8 +81,15 @@ export function useMCPSelect({
       return;
     }
     const mcps = ephemeralAgent?.mcp;
-    if (Array.isArray(mcps) && mcps.length > 0 && configuredServers.size > 0) {
+    if (
+      Array.isArray(mcps) &&
+      mcps.length > 0 &&
+      (configuredServers.size > 0 || discardUnavailable)
+    ) {
       const activeMcps = mcps.filter((mcp) => configuredServers.has(mcp));
+      if (discardUnavailable && activeMcps.length !== mcps.length) {
+        setEphemeralAgent((previous) => ({ ...previous, mcp: activeMcps }));
+      }
       if (!isEqual(activeMcps, mcpValues)) {
         setMCPValuesRaw(activeMcps);
       }
@@ -88,7 +97,15 @@ export function useMCPSelect({
       // Ephemeral agent explicitly has empty MCP (e.g., spec with no MCP servers) — clear atom
       setMCPValuesRaw([]);
     }
-  }, [enabled, ephemeralAgent?.mcp, setMCPValuesRaw, configuredServers, mcpValues]);
+  }, [
+    enabled,
+    discardUnavailable,
+    ephemeralAgent?.mcp,
+    setMCPValuesRaw,
+    setEphemeralAgent,
+    configuredServers,
+    mcpValues,
+  ]);
 
   // Write timestamp when MCP values change
   useEffect(() => {

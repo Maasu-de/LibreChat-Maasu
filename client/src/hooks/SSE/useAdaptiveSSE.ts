@@ -21,6 +21,7 @@ export default function useAdaptiveSSE(
   chatHelpers: ChatHelpers,
   isAddedRequest = false,
   runIndex = 0,
+  onGovernedMCPRejected?: Parameters<typeof useResumableSSE>[4],
 ) {
   const endpoint = submission?.conversation?.endpoint;
   const endpointType = submission?.conversation?.endpointType;
@@ -35,6 +36,7 @@ export default function useAdaptiveSSE(
     chatHelpers,
     isAddedRequest,
     runIndex,
+    onGovernedMCPRejected,
   );
 
   return { streamId, resumableEnabled };

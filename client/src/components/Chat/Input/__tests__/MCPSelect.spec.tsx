@@ -8,6 +8,7 @@ const mockToggleServerSelection = jest.fn();
 const defaultMcpServerManager = {
   localize: (key: string) => key,
   isPinned: true,
+  governedRuntime: false,
   mcpValues: [] as string[],
   placeholderText: 'MCP Servers',
   selectableServers: [
@@ -68,6 +69,22 @@ describe('MCPSelect', () => {
   it('renders the menu button', () => {
     render(<MCPSelect />);
     expect(screen.getByRole('button', { name: /MCP Servers/i })).toBeInTheDocument();
+  });
+
+  it('lets a governed user select eligible servers without administration permissions', async () => {
+    mockCanUseMcp = false;
+    mockMcpServerManager = {
+      ...defaultMcpServerManager,
+      governedRuntime: true,
+      isPinned: false,
+      selectableServers: [defaultMcpServerManager.selectableServers[0]],
+    };
+    const user = userEvent.setup();
+    render(<MCPSelect />);
+    await user.click(screen.getByRole('button', { name: 'MCP Servers' }));
+    expect(screen.queryByRole('menuitemcheckbox', { name: /Server B/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('menuitemcheckbox', { name: /Server A/ }));
+    expect(mockToggleServerSelection).toHaveBeenCalledWith('server-a');
   });
 
   it('opens menu on button click and shows server items', async () => {

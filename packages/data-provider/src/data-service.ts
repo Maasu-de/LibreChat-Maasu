@@ -1427,9 +1427,10 @@ export const getMCPServerDefinitions = (
 export const revokeMCPOAuth = (
   serverName: string,
   discardPendingProviderRevocation = false,
+  runtime = false,
 ): Promise<q.MCPRevocationResponse> =>
   request.post(
-    endpoints.mcpOAuthRevoke(serverName),
+    mcpRuntimeView(endpoints.mcpOAuthRevoke(serverName), runtime),
     discardPendingProviderRevocation ? { discardPendingProviderRevocation: true } : undefined,
   );
 

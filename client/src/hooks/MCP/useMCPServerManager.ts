@@ -27,15 +27,15 @@ import type {
 } from 'librechat-data-provider';
 import type { MCPServerInitState } from '~/store/mcp';
 import type { ConfigFieldDetail } from '~/common';
-import { useLocalize, useHasAccess, useMCPSelect, useMCPConnectionStatus } from '~/hooks';
-import { mcpConnectionStatusKey } from '~/data-provider/Tools/queries';
-import { useGetStartupConfig, useMCPServersQuery } from '~/data-provider';
-import { useMCPAdministration } from '~/components/SidePanel/MCPBuilder/administration';
 import {
   refreshMCPServerDefinitions,
   useRevokeMCPAuthorizationMutation,
 } from '~/data-provider/MCP';
+import { useLocalize, useHasAccess, useMCPSelect, useMCPConnectionStatus } from '~/hooks';
+import { useMCPAdministration } from '~/components/SidePanel/MCPBuilder/administration';
+import { useGetStartupConfig, useMCPServersQuery } from '~/data-provider';
 import { mcpServerInitStatesAtom, getServerInitState } from '~/store/mcp';
+import { mcpConnectionStatusKey } from '~/data-provider/Tools/queries';
 
 export interface MCPServerDefinition {
   serverName: string;
@@ -77,6 +77,7 @@ export function useMCPServerManager({
     data: loadedServers,
     isLoading,
     isError,
+    isSuccess,
     isFetching: isFetchingServers,
     refetch: refetchServers,
   } = useMCPServersQuery({
@@ -134,7 +135,8 @@ export function useMCPServerManager({
     conversationId,
     storageContextKey,
     servers: selectableServers,
-    enabled: !administration && startupConfig != null && !governedChat,
+    enabled: !administration && startupConfig != null && (!governedChat || runtime),
+    discardUnavailable: runtime && isSuccess && !isError,
   });
   const mcpValuesRef = useRef(mcpValues);
 
@@ -152,7 +154,7 @@ export function useMCPServerManager({
   );
 
   const reinitializeMutation = useReinitializeMCPServerMutation(runtime);
-  const revokeAuthorizationMutation = useRevokeMCPAuthorizationMutation();
+  const revokeAuthorizationMutation = useRevokeMCPAuthorizationMutation(runtime);
   const cancelOAuthMutation = useCancelMCPOAuthMutation(runtime);
 
   const updateUserPluginsMutation = useUpdateUserPluginsMutation({
@@ -324,6 +326,15 @@ export function useMCPServerManager({
             if (timeoutId) {
               clearTimeout(timeoutId);
             }
+            const usable =
+              !runtime ||
+              queryClient.getQueryData<MCPConnectionStatusResponse>(mcpConnectionStatusKey(true))
+                ?.connectionStatus?.[serverName]?.connectionState === 'connected';
+            if (!usable) {
+              showToast({ message: localize('com_ui_mcp_init_failed'), status: 'error' });
+              cleanupServerState(serverName);
+              return;
+            }
 
             showToast({
               message: localize('com_ui_mcp_authenticated_success', { 0: serverName }),
@@ -416,7 +427,7 @@ export function useMCPServerManager({
         const response = await reinitializeMutation.mutateAsync(serverName);
         if (
           !response.success ||
-          (administration &&
+          ((administration || runtime) &&
             response.oauthRequired &&
             (!response.oauthUrl || !response.oauthAttempt))
         ) {
@@ -440,7 +451,10 @@ export function useMCPServerManager({
             window.open(response.oauthUrl, '_blank', 'noopener,noreferrer');
           }
 
-          startServerPolling(serverName, administration ? response.oauthAttempt : undefined);
+          startServerPolling(
+            serverName,
+            administration || runtime ? response.oauthAttempt : undefined,
+          );
         } else {
           await Promise.all([
             queryClient.invalidateQueries([QueryKeys.mcpServers]),
@@ -474,6 +488,7 @@ export function useMCPServerManager({
     },
     [
       administration,
+      runtime,
       updateServerInitState,
       reinitializeMutation,
       startServerPolling,
@@ -592,7 +607,7 @@ export function useMCPServerManager({
   /** Standalone revoke function for OAuth servers - doesn't require selectedToolForConfig */
   const revokeOAuthForServer = useCallback(
     (serverName: string) => {
-      if (administration) {
+      if (administration || runtime) {
         revokeAuthorizationMutation.mutate(
           { serverName },
           {
@@ -624,7 +639,14 @@ export function useMCPServerManager({
       };
       updateUserPluginsMutation.mutate(payload);
     },
-    [administration, revokeAuthorizationMutation, updateUserPluginsMutation, showToast, localize],
+    [
+      administration,
+      runtime,
+      revokeAuthorizationMutation,
+      updateUserPluginsMutation,
+      showToast,
+      localize,
+    ],
   );
 
   const handleSave = useCallback(
@@ -718,9 +740,18 @@ export function useMCPServerManager({
         canCancel: canCancelOAuth,
         onCancel: handleCancelClick,
         hasCustomUserVars,
+        manageOAuth: runtime,
       };
     },
-    [queryClient, isCancellable, isInitializing, cancelOAuthFlow, connectionStatus, loadedServers],
+    [
+      queryClient,
+      isCancellable,
+      isInitializing,
+      cancelOAuthFlow,
+      connectionStatus,
+      loadedServers,
+      runtime,
+    ],
   );
 
   const getConfigDialogProps = useCallback(() => {
