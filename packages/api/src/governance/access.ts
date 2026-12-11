@@ -1,14 +1,17 @@
 import { z } from 'zod';
 import mongoose from 'mongoose';
-import { createMethods, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
+import { createMethods } from '@librechat/data-schemas';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPToolDispatchObservation } from '~/mcp/connection';
-import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
-import { getGovernanceMCPOAuthBinding } from './authorization';
-import { isGovernanceMCPOAuthAuthorized } from './oauth';
 import type { ParsedServerConfig } from '~/mcp/types';
-import { isOAuthServer } from '~/mcp/utils';
+import { getGovernanceMCPOAuthBinding, getGovernedMCPTenant } from './authorization';
+import { connectionDefinition, reconcileMCPDefinitions } from './definitions';
+import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import { isGovernanceMCPOAuthAuthorized } from './oauth';
+import { getReviewedMCPConnection } from './snapshots';
+import { MCPOAuthHandler } from '~/mcp/oauth/handler';
 import { createGetUserGroupIds } from './groups';
+import { isOAuthServer } from '~/mcp/utils';
 
 const connectionId = z.string().regex(/^[a-f0-9]{24}$/);
 const toolId = z.string().regex(/^[a-f0-9]{64}$/);
@@ -50,24 +53,12 @@ const accessResponse: z.ZodType<GovernedMCPAccess> = z
 export async function loadGovernedMCPAccess(
   user: IUser,
   signal?: AbortSignal,
-): Promise<GovernedMCPAccess> {
+): Promise<GovernedMCPAccess & { groupIds: string[] }> {
   const base = process.env.GOVERNANCE_API_BASE_URL;
   const credential = process.env.LIBRECHAT_SERVICE_CREDENTIAL;
-  const tenantId = getTenantId();
   const userId = user.id ?? user._id?.toString();
-  if (
-    !base ||
-    !credential ||
-    !userId ||
-    user.provider !== 'openid' ||
-    !user.openidIssuer ||
-    !user.openidId ||
-    tenantId === SYSTEM_TENANT_ID ||
-    (tenantId != null && tenantId !== process.env.PILOT_TENANT_ID) ||
-    (user.tenantId ?? undefined) !== tenantId
-  ) {
-    throw new Error('MCP policy context is unavailable');
-  }
+  const tenantId = getGovernedMCPTenant(user);
+  if (!base || !credential || !userId) throw new Error('MCP policy context is unavailable');
   const url = new URL(base);
   if (
     !['http:', 'https:'].includes(url.protocol) ||
@@ -87,11 +78,11 @@ export async function loadGovernedMCPAccess(
     authenticated.provider !== user.provider ||
     authenticated.openidId !== user.openidId ||
     authenticated.openidIssuer !== user.openidIssuer ||
-    (authenticated.tenantId ?? undefined) !== tenantId
+    (authenticated.tenantId ?? null) !== tenantId
   ) {
     throw new Error('MCP actor is unavailable');
   }
-  const groups = await createGetUserGroupIds(methods)(userId);
+  const groups = (await createGetUserGroupIds(methods)(userId)).sort();
   const timeout = AbortSignal.timeout(5000);
   const response = await fetch(url, {
     cache: 'no-store',
@@ -104,7 +95,7 @@ export async function loadGovernedMCPAccess(
     },
   });
   if (!response.ok) throw new Error('MCP policy service is unavailable');
-  return accessResponse.parse(await response.json());
+  return { ...accessResponse.parse(await response.json()), groupIds: groups };
 }
 
 export async function loadGovernedMCPConfigs(
@@ -121,22 +112,61 @@ export function matchesGovernedTool(
   toolId: string,
   evidence: MCPToolDispatchObservation,
 ): boolean {
-  if (
-    evidence.status !== 'verified' ||
-    evidence.connection.id !== connectionId ||
-    evidence.tool.id !== toolId ||
-    !evidence.connection.available ||
-    !evidence.tool.available
-  ) {
-    return false;
-  }
+  return evaluateGovernedTool(access, connectionId, toolId, evidence) === undefined;
+}
+
+export type MCPDispatchDenial = {
+  reason:
+    | 'NOT_IN_POLICY'
+    | 'MISSING'
+    | 'UNVERIFIED'
+    | 'UNAVAILABLE'
+    | 'STALE'
+    | 'FINGERPRINT_MISMATCH'
+    | 'CREDENTIALS_UNAVAILABLE'
+    | 'DECISION_UNAVAILABLE'
+    | 'INSUFFICIENT_SCOPE'
+    | 'CREDENTIAL_CONTEXT_CHANGED'
+    | 'CANCELLED';
+  resource: 'MCP_CONNECTION' | 'MCP_TOOL';
+  id: string;
+};
+
+export function evaluateGovernedTool(
+  access: GovernedMCPAccess,
+  connectionId: string,
+  toolId: string,
+  evidence?: MCPToolDispatchObservation,
+): MCPDispatchDenial | undefined {
+  const connectionDenied = (reason: MCPDispatchDenial['reason']): MCPDispatchDenial => ({
+    reason,
+    resource: 'MCP_CONNECTION',
+    id: connectionId,
+  });
+  const toolDenied = (reason: MCPDispatchDenial['reason']): MCPDispatchDenial => ({
+    reason,
+    resource: 'MCP_TOOL',
+    id: toolId,
+  });
   const connection = access.connections[connectionId];
-  const tool = connection?.tools[toolId];
-  return (
-    !!access.policy &&
-    connection?.reviewed_fingerprint === `sha256:${evidence.connection.fingerprint}` &&
-    tool?.reviewed_fingerprint === `sha256:${evidence.tool.fingerprint}`
-  );
+  if (!access.policy || !connection) return connectionDenied('NOT_IN_POLICY');
+  const tool = connection.tools[toolId];
+  if (!tool) return toolDenied('NOT_IN_POLICY');
+  if (!evidence) return;
+  if (evidence.status === 'unavailable') {
+    return evidence.resource === 'MCP_CONNECTION'
+      ? connectionDenied(evidence.reason)
+      : toolDenied(evidence.reason);
+  }
+  if (evidence.status === 'missing') return toolDenied('MISSING');
+  if (evidence.status === 'unverified') return toolDenied('UNVERIFIED');
+  if (evidence.connection.id !== connectionId || !evidence.connection.available)
+    return connectionDenied('UNAVAILABLE');
+  if (connection.reviewed_fingerprint !== `sha256:${evidence.connection.fingerprint}`)
+    return connectionDenied('FINGERPRINT_MISMATCH');
+  if (evidence.tool.id !== toolId || !evidence.tool.available) return toolDenied('UNAVAILABLE');
+  if (tool.reviewed_fingerprint !== `sha256:${evidence.tool.fingerprint}`)
+    return toolDenied('FINGERPRINT_MISMATCH');
 }
 
 export async function hasGovernedMCPCredentials(
@@ -154,10 +184,56 @@ export async function hasGovernedMCPCredentials(
 export async function getEligibleGovernedMCPConfig(
   user: IUser,
   serverName: string,
+  tokenEndpoint?: string,
 ): Promise<ParsedServerConfig | undefined> {
   const access = await loadGovernedMCPAccess(user);
   const configs = await loadGovernedMCPConfigs(access);
-  return Object.prototype.hasOwnProperty.call(configs, serverName)
-    ? configs[serverName]
-    : undefined;
+  if (!Object.prototype.hasOwnProperty.call(configs, serverName)) return;
+  const config = configs[serverName];
+  if (!(await matchesReviewedOAuthConnection(access, config, tokenEndpoint))) return;
+  if (config.oauth?.authorization_url && config.oauth.token_url && config.oauth.client_id) {
+    return config;
+  }
+  if (!config.url) return;
+  const { allowedDomains, allowedAddresses } =
+    await MCPServersRegistry.getInstance().resolveAllowlists({
+      userId: user.id ?? user._id?.toString(),
+      role: user.role,
+    });
+  const discovery = await MCPOAuthHandler.discoverAuthorizationDefinition(
+    config.url,
+    allowedDomains,
+    allowedAddresses,
+    AbortSignal.timeout(5000),
+  );
+  if (!discovery?.authorizationServer || !discovery.tokenEndpoint) return;
+  if (await matchesReviewedOAuthConnection(access, config, tokenEndpoint, discovery)) return config;
+}
+
+/** Compare configured routing before there is a grant with which to inspect the server. */
+export async function matchesReviewedOAuthConnection(
+  access: GovernedMCPAccess,
+  config: ParsedServerConfig,
+  tokenEndpoint?: string,
+  discovery?: NonNullable<
+    Awaited<ReturnType<typeof MCPOAuthHandler.discoverAuthorizationDefinition>>
+  >,
+): Promise<boolean> {
+  if (!config.dbId || config.apiKey || !isOAuthServer(config)) return false;
+  const fingerprint = access.connections[config.dbId]?.reviewed_fingerprint;
+  if (!fingerprint) return false;
+  const reviewed = await getReviewedMCPConnection(config.dbId, fingerprint);
+  if (reviewed?.authentication.mode !== 'oauth') return false;
+  if (tokenEndpoint && new URL(tokenEndpoint).href !== reviewed.oauth?.token_url) return false;
+  const projected = connectionDefinition(config, {
+    instructions:
+      typeof reviewed.serverInstructions === 'string' ? reviewed.serverInstructions : undefined,
+    ...(discovery ?? {
+      authorizationScope: reviewed.authorizationScope,
+      authorizationServer: reviewed.authorizationServer,
+      tokenEndpoint: config.oauth?.token_url ?? reviewed.oauth?.token_url,
+    }),
+  });
+  const { definitions } = reconcileMCPDefinitions(config.dbId, projected, null);
+  return `sha256:${definitions.connection.fingerprint}` === fingerprint;
 }

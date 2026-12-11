@@ -85,6 +85,7 @@ export interface MCPOAuthState {
 }
 
 export interface MCPOAuthFlowMetadata extends FlowMetadata {
+  governedRuntime?: true;
   /** Managed connection identity and authorization target captured at initiation. */
   binding?: string;
   serverName: string;

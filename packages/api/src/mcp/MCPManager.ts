@@ -1,15 +1,14 @@
 import pick from 'lodash/pick';
-import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import { isGovernanceMCPExecutionEnabled, isGovernancePilotEnabled } from '~/governance/mode';
-import { callGovernedMCPTool, GovernedMCPDenial } from '~/governance/execution';
 import { logger } from '@librechat/data-schemas';
 import { Permissions, PermissionTypes } from 'librechat-data-provider';
 import { CallToolResultSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { TokenMethods, IUser } from '@librechat/data-schemas';
 import type { OboTokenResolver, OboTrustChecker } from '~/mcp/oauth/obo';
+import type { MCPApprovalCheck } from '~/governance/execution';
 import type { GraphTokenResolver } from '~/utils/graph';
 import type { FlowStateManager } from '~/flow/manager';
+import type { GovernedTool } from '~/governance/tools';
 import type { MCPOAuthTokens } from './oauth';
 import type { RequestBody } from '~/types';
 import type * as t from './types';
@@ -22,6 +21,9 @@ import {
   requiresUserScopedConnection,
   sanitizeMCPErrorForLogging,
 } from './utils';
+import { isGovernanceMCPExecutionEnabled, isGovernancePilotEnabled } from '~/governance/mode';
+import { callGovernedMCPTool, GovernedMCPDenial } from '~/governance/execution';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { MCPServersInitializer } from './registry/MCPServersInitializer';
 import { OboTokenResolutionError, resolveOboToken } from '~/mcp/oauth';
 import { MCPServerInspector } from './registry/MCPServerInspector';
@@ -56,11 +58,16 @@ function createOboToolCallErrorMessage(
  */
 export class MCPManager extends UserConnectionManager {
   private static instance: MCPManager | null;
+  private checkGovernedApproval?: MCPApprovalCheck;
 
   /** Creates and initializes the singleton MCPManager instance */
-  public static async createInstance(configs: t.MCPServers): Promise<MCPManager> {
+  public static async createInstance(
+    configs: t.MCPServers,
+    checkGovernedApproval?: MCPApprovalCheck,
+  ): Promise<MCPManager> {
     if (MCPManager.instance) throw new Error('MCPManager has already been initialized.');
     MCPManager.instance = new MCPManager();
+    MCPManager.instance.checkGovernedApproval = checkGovernedApproval;
     await MCPManager.instance.initialize(configs);
     return MCPManager.instance;
   }
@@ -391,6 +398,7 @@ Please follow these instructions when using tools from the respective MCP server
     oboTokenResolver,
     oboTrustChecker,
     governedConnectionId,
+    expectedGovernedTool,
     governanceCorrelation,
   }: {
     user?: IUser;
@@ -412,6 +420,7 @@ Please follow these instructions when using tools from the respective MCP server
     oboTokenResolver?: OboTokenResolver;
     oboTrustChecker?: OboTrustChecker;
     governedConnectionId?: string;
+    expectedGovernedTool?: Pick<GovernedTool, 'connectionFingerprint' | 'toolFingerprint'>;
     governanceCorrelation?: { conversationId?: string; runId?: string };
   }): Promise<t.FormattedToolResponse> {
     if (isGovernancePilotEnabled()) {
@@ -419,7 +428,8 @@ Please follow these instructions when using tools from the respective MCP server
         !isGovernanceMCPExecutionEnabled() ||
         !user ||
         !governedConnectionId ||
-        !/^[a-f0-9]{24}$/.test(governedConnectionId)
+        !/^[a-f0-9]{24}$/.test(governedConnectionId) ||
+        !/^[a-f0-9]{64}$/.test(toolName)
       ) {
         throw new GovernedMCPDenial();
       }
@@ -427,7 +437,8 @@ Please follow these instructions when using tools from the respective MCP server
         {
           user,
           connectionId: governedConnectionId,
-          toolName,
+          toolId: toolName,
+          expected: expectedGovernedTool,
           toolArguments,
           provider,
           options,
@@ -436,6 +447,7 @@ Please follow these instructions when using tools from the respective MCP server
           ...governanceCorrelation,
         },
         (params) => this.getUserConnection(params),
+        this.checkGovernedApproval,
       );
     }
     /** User-specific connection */

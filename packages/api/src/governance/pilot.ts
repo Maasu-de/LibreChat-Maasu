@@ -1,14 +1,14 @@
-import { isGovernanceMCPApi } from './mcp';
 import { Constants, isEphemeralAgentId } from 'librechat-data-provider';
 import type { IUser, IMessage } from '@librechat/data-schemas';
 import type { RequestHandler, Response } from 'express';
-import { isGovernanceAgentConfiguration } from './agents';
 import {
   GOVERNANCE_ENDPOINT,
   isGovernancePilotEnabled,
   isGovernanceMCPExecutionEnabled,
   isGovernanceAttachmentsEnabled,
 } from './mode';
+import { isGovernanceAgentConfiguration } from './agents';
+import { isGovernanceMCPApi } from './mcp';
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 type Submission = { [key: string]: JsonValue };
@@ -158,7 +158,7 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
   if (
     isGovernanceMCPExecutionEnabled() &&
     req.method === 'POST' &&
-    /^\/agents\/tools\/mcp:[a-f0-9]{24}:[^/]+\/call$/.test(path)
+    /^\/agents\/tools\/mcp:[a-f0-9]{24}:[a-f0-9]{64}\/call$/.test(path)
   ) {
     next();
     return;
@@ -194,6 +194,20 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
       return;
     }
     const body: Submission = req.body;
+    const selection = req.body?.ephemeralAgent?.mcp;
+    if (
+      req.method === 'POST' &&
+      path === `${chat}/${GOVERNANCE_ENDPOINT.toLowerCase()}` &&
+      body?.addedConvo != null &&
+      Array.isArray(selection) &&
+      selection.length > 0
+    ) {
+      res.status(403).json({
+        type: 'governance_mcp_comparison_tools_selected',
+        message: 'Deselect MCP connections before sending a comparison.',
+      });
+      return;
+    }
     const agentChat =
       (path === chat || path === `${chat}/agents`) &&
       body?.endpoint === 'agents' &&
@@ -289,28 +303,40 @@ function isGovernanceTextMessage(message: HistoryMessage): boolean {
   );
 }
 
-export function isGovernanceTextHistory(
+function findUnsupportedHistory(
   messages: HistoryMessage[],
   parentMessageId?: string | null,
-): boolean {
+): 'tool_result' | 'unsupported' | undefined {
   if (!parentMessageId || parentMessageId === Constants.NO_PARENT) {
-    return true;
+    return;
   }
   const byId = new Map(messages.map((message) => [message.messageId, message]));
   const visited = new Set<string>();
   let currentId: string | null | undefined = parentMessageId;
   while (currentId && currentId !== Constants.NO_PARENT) {
     if (visited.has(currentId)) {
-      return false;
+      return 'unsupported';
     }
     const message = byId.get(currentId);
-    if (!message || !isGovernanceTextMessage(message)) {
-      return false;
+    if (!message) return 'unsupported';
+    if (!isGovernanceTextMessage(message)) {
+      return message.content?.some(
+        (part) =>
+          part != null && typeof part === 'object' && 'type' in part && part.type === 'tool_call',
+      )
+        ? 'tool_result'
+        : 'unsupported';
     }
     visited.add(currentId);
     currentId = message.parentMessageId;
   }
-  return true;
+}
+
+export function isGovernanceTextHistory(
+  messages: HistoryMessage[],
+  parentMessageId?: string | null,
+): boolean {
+  return findUnsupportedHistory(messages, parentMessageId) == null;
 }
 
 /** Check saved content before initialization can reload files or retrieve tool resources. */
@@ -334,7 +360,16 @@ export function createGovernanceHistoryGuard(
         { conversationId: req.body.conversationId, user: (req.user as IUser).id },
         'messageId parentMessageId text content files attachments',
       );
-      if (!isGovernanceTextHistory(messages, req.body.parentMessageId)) {
+      const unsupported = findUnsupportedHistory(messages, req.body.parentMessageId);
+      if (unsupported === 'tool_result') {
+        res.status(403).json({
+          type: 'governance_mcp_history_unavailable',
+          message:
+            'Saved tool results cannot be verified for the selected models. Start a new chat or comparison.',
+        });
+        return;
+      }
+      if (unsupported) {
         deny(res);
         return;
       }

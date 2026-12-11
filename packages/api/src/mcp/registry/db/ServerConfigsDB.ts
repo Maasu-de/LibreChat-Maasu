@@ -1,6 +1,4 @@
 import { Types } from 'mongoose';
-import type { ClientSession, Model } from 'mongoose';
-import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '../binding';
 import { logger, encryptV2, decryptV2, createMethods, getTenantId } from '@librechat/data-schemas';
 import {
   ResourceType,
@@ -10,22 +8,23 @@ import {
   PermissionBits,
 } from 'librechat-data-provider';
 import type { AllMethods, IUser, MCPServerDocument } from '@librechat/data-schemas';
-import type { RecordLocalMCPDisconnect } from '~/governance/audit';
-
+import type { ClientSession, Model } from 'mongoose';
 import type { IServerConfigsRepositoryInterface } from '~/mcp/registry/ServerConfigsRepositoryInterface';
 import type { ParsedServerConfig, AddServerResult } from '~/mcp/types';
-import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
+import type { RecordLocalMCPDisconnect } from '~/governance/audit';
 import {
   advanceGovernanceMCPOAuthGeneration,
   getGovernanceMCPOAuthGrantOwners,
   GovernanceMCPOAuthStaleError,
 } from '~/governance/oauth';
-import { MCPConnectionNotFoundError, MCPOAuthRevocationRequiredError } from '~/mcp/errors';
 import { discardPendingMCPRevocations, getPendingMCPRevocationOwners } from '~/mcp/revocationStore';
-import { MCPTokenStorage } from '~/mcp/oauth/tokens';
+import { MCPConnectionNotFoundError, MCPOAuthRevocationRequiredError } from '~/mcp/errors';
+import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '../binding';
 import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from '~/governance/mcp';
-import { isGovernancePilotEnabled } from '~/governance/mode';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { AccessControlService } from '~/acl/accessControlService';
+import { isGovernancePilotEnabled } from '~/governance/mode';
+import { MCPTokenStorage } from '~/mcp/oauth/tokens';
 import { isOAuthServer } from '~/mcp/utils';
 
 /**
@@ -480,6 +479,20 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       configs.push([server.serverName, config]);
     }
     return Object.fromEntries(configs);
+  }
+
+  public async getGovernedOAuthTerminationConfig(
+    serverName: string,
+  ): Promise<ParsedServerConfig | undefined> {
+    const server = await this.mongoose.models.MCPServer.findOne({
+      serverName,
+      tenantId: getTenantId() ?? null,
+      managedByGovernance: true,
+    }).lean<MCPServerDocument>();
+    if (!server || !isGovernanceStoredRemoteMCP(server.config) || !isOAuthServer(server.config)) {
+      return;
+    }
+    return this.mapDBServerToParsedConfig(server);
   }
 
   /**

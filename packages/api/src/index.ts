@@ -67,7 +67,7 @@ export * from './governance/servers';
 export * from './governance/connections';
 export * from './governance/tools';
 export * from './governance/access';
-export { GovernedMCPDenial } from './governance/execution';
+export { GovernedMCPDenial, GovernedMCPExecutionFailure } from './governance/execution';
 export * from './governance/inspection';
 export * from './governance/oauth';
 export * from './mcp/disconnect';

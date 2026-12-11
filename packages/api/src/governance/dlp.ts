@@ -16,10 +16,10 @@ import type {
   ReviewStore,
   StoredReview,
 } from './review';
+import type { GovernedMCPConnections, GovernedTool } from './tools';
+import type { GovernanceAgentRequest } from './agents';
 import type { FileContext } from '~/files/context';
 import type { ServerRequest } from '~/types/http';
-import type { GovernanceAgentRequest } from './agents';
-import { createGovernanceAgentFetch, agentRequestHeaders } from './agents';
 import {
   readReview,
   reviewTtl,
@@ -34,7 +34,7 @@ import {
   findingsInSubmittedText,
 } from './review';
 import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled, hasGovernanceFileReferences } from './mode';
-import type { GovernedTool } from './tools';
+import { createGovernanceAgentFetch, agentRequestHeaders } from './agents';
 import { getGovernanceMasking } from './mask';
 import { isEnabled } from '~/utils/common';
 
@@ -97,6 +97,13 @@ export interface GovernanceChatCompletionRequest {
     };
   }[];
   tool_choice?: 'auto' | 'none' | 'required';
+  mcp_access?: {
+    policy: GovernedTool['policy'];
+    tools: Record<
+      string,
+      { connection_id: string; connection_fingerprint: string; tool_fingerprint: string }
+    >;
+  };
   /** Return a review instead of calling the model when DLP finds anything. */
   require_user_approval?: boolean;
   /** Approval token of the stage 1 review being completed. */
@@ -112,7 +119,7 @@ export interface GovernanceFetchParams {
   /** The user's LibreChat group IDs, so the gateway can apply group-scoped policy overrides. */
   groupIds?: string[];
   mcpTools?: Map<string, GovernedTool>;
-  refreshMCPTools?: (signal?: AbortSignal) => Promise<Map<string, GovernedTool>>;
+  refreshMCPTools?: (signal?: AbortSignal) => Promise<GovernedMCPConnections>;
   fetch?: GovernanceFetch;
   /** The user's submitted text, which reviews and approvals are bound to. */
   text?: string;
@@ -815,25 +822,52 @@ export function createGovernanceDlpFetch({
     if (!request) {
       return rejectCompletion('dlp_unsupported_request');
     }
-    if (request.tools && refreshMCPTools) {
+    let currentGroupIds = groupIds;
+    if (request.tools) {
+      if (!refreshMCPTools) return rejectCompletion('dlp_unsupported_request');
       const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-      const current = await refreshMCPTools(signal ?? undefined);
-      request.tools = request.tools.filter(({ function: { name } }) => {
+      const current = await refreshMCPTools(signal ?? undefined).catch(() => undefined);
+      signal?.throwIfAborted();
+      if (!current) return rejectCompletion('dlp_unsupported_request');
+      currentGroupIds = current.groupIds;
+      const references: NonNullable<GovernanceChatCompletionRequest['mcp_access']>['tools'] = {};
+      const verified = new Map<string, GovernedTool>();
+      const tools = [];
+      let policy: GovernedTool['policy'] | undefined;
+      for (const definition of request.tools) {
+        const { name } = definition.function;
         const before = mcpTools?.get(name);
-        const after = current.get(name);
-        return (
-          before &&
-          after &&
-          before.connectionId === after.connectionId &&
-          before.connectionFingerprint === after.connectionFingerprint &&
-          before.toolFingerprint === after.toolFingerprint
-        );
-      });
-      if (request.tools.length === 0) {
+        const after = current.tools.get(name);
+        if (
+          !before ||
+          !after ||
+          before.connectionId !== after.connectionId ||
+          before.connectionFingerprint !== after.connectionFingerprint ||
+          before.toolFingerprint !== after.toolFingerprint ||
+          (policy && (policy.id !== after.policy.id || policy.version !== after.policy.version))
+        ) {
+          continue;
+        }
+        verified.set(name, after);
+        tools.push(definition);
+        policy = after.policy;
+        references[name] = {
+          connection_id: after.connectionId,
+          connection_fingerprint: `sha256:${after.connectionFingerprint}`,
+          tool_fingerprint: `sha256:${after.toolFingerprint}`,
+        };
+      }
+      if (!policy) {
         if (!request.messages.every(isTextMessage))
           return rejectCompletion('dlp_unsupported_request');
         delete request.tools;
         delete request.tool_choice;
+      } else {
+        if (!request.messages.every((message) => toGovernedMCPMessage(message, verified))) {
+          return rejectCompletion('dlp_unsupported_request');
+        }
+        request.tools = tools;
+        request.mcp_access = { policy, tools: references };
       }
     }
 
@@ -868,7 +902,7 @@ export function createGovernanceDlpFetch({
             onAgentApproval,
             conversationCreatedAt,
           })
-        : await fetch(input, withGovernanceRequest(input, init, request, userId, groupIds));
+        : await fetch(input, withGovernanceRequest(input, init, request, userId, currentGroupIds));
     if (response.ok) {
       if (agentRequest?.(init)) {
         pendingReviewId = undefined;

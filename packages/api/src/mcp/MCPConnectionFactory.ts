@@ -1,5 +1,4 @@
 import { logger, getTenantId, tenantStorage } from '@librechat/data-schemas';
-import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { OAuthClientInformation } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { TokenMethods, TenantContext } from '@librechat/data-schemas';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -9,9 +8,16 @@ import type {
   MCPOAuthFlowMetadata,
   OAuthProtectedResourceMetadata,
 } from '~/mcp/oauth';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { OboTokenResolver, OboTrustChecker } from '~/mcp/oauth/obo';
 import type { FlowStateManager } from '~/flow/manager';
 import type * as t from './types';
+import {
+  GovernanceMCPOAuthStaleError,
+  getGovernanceMCPOAuthAuthorizedGeneration,
+  isGovernanceMCPOAuthAuthorized,
+  withGovernanceMCPOAuthGeneration,
+} from '~/governance/oauth';
 import {
   MCPTokenStorage,
   MCPOAuthHandler,
@@ -25,15 +31,9 @@ import {
   isClientRejectionMessage,
   isOAuthServer,
 } from './utils';
-import { isGovernancePilotEnabled } from '~/governance/mode';
 import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import {
-  GovernanceMCPOAuthStaleError,
-  getGovernanceMCPOAuthAuthorizedGeneration,
-  isGovernanceMCPOAuthAuthorized,
-  withGovernanceMCPOAuthGeneration,
-} from '~/governance/oauth';
 import { PENDING_STALE_MS, normalizeExpiresAt } from '~/flow/manager';
+import { isGovernancePilotEnabled } from '~/governance/mode';
 import { preProcessGraphTokens } from '~/utils/graph';
 import { withTimeout } from '~/utils/promise';
 import { MCPConnection } from './connection';
@@ -87,6 +87,7 @@ export class MCPConnectionFactory {
   protected oauthEnd?: () => Promise<void>;
   protected returnOnOAuth?: boolean;
   protected readonly allowInteractiveOAuth: boolean;
+  private readonly forceOAuthAuthorization: boolean;
   protected readonly connectionTimeout?: number;
   protected readonly oboTokenResolver?: OboTokenResolver;
   protected readonly oboTrustChecker?: OboTrustChecker;
@@ -431,6 +432,11 @@ export class MCPConnectionFactory {
     this.user = options?.user;
     this.allowInteractiveOAuth =
       options == null || !('useOAuth' in options) || options.allowInteractiveOAuth !== false;
+    this.forceOAuthAuthorization = !!(
+      options &&
+      'useOAuth' in options &&
+      options.forceOAuthAuthorization
+    );
 
     if (options != null && 'useOAuth' in options) {
       this.useOAuth = true;
@@ -509,7 +515,7 @@ export class MCPConnectionFactory {
       if (!oauthTokens) {
         throw new Error(`OBO token exchange failed for "${this.serverName}".`);
       }
-    } else if (this.useOAuth) {
+    } else if (this.useOAuth && !this.forceOAuthAuthorization) {
       oauthTokens = await this.getOAuthTokens();
     }
 
@@ -547,7 +553,7 @@ export class MCPConnectionFactory {
     }
 
     try {
-      if (this.shouldInitiateOAuthBeforeConnect(oauthTokens)) {
+      if (this.forceOAuthAuthorization || this.shouldInitiateOAuthBeforeConnect(oauthTokens)) {
         if (!this.allowInteractiveOAuth) throw new Error('A usable OAuth grant is required');
         await this.initiateOAuthBeforeConnect(connection);
       }
@@ -1159,7 +1165,8 @@ export class MCPConnectionFactory {
 
           if (
             existingFlow?.status === 'PENDING' &&
-            existingFlow.metadata.binding === this.oauthBinding
+            existingFlow.metadata.binding === this.oauthBinding &&
+            Boolean(existingFlow.metadata.governedRuntime) === this.forceOAuthAuthorization
           ) {
             const pendingAge = existingFlow.createdAt
               ? Date.now() - existingFlow.createdAt
@@ -1225,7 +1232,12 @@ export class MCPConnectionFactory {
           }
 
           // Store flow state BEFORE redirecting so the callback can find it
-          const metadataWithUrl = { ...flowMetadata, authorizationUrl, tenantId: this.tenantId };
+          const metadataWithUrl: MCPOAuthFlowMetadata = {
+            ...flowMetadata,
+            authorizationUrl,
+            tenantId: this.tenantId,
+            ...(this.forceOAuthAuthorization && { governedRuntime: true }),
+          };
           await this.flowManager!.initFlow(newFlowId, 'mcp_oauth', metadataWithUrl);
           await MCPOAuthHandler.storeStateMapping(flowMetadata.state, newFlowId, this.flowManager!);
 

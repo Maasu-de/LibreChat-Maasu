@@ -3,7 +3,7 @@ process.env.CREDS_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456
 process.env.CREDS_IV = '0123456789abcdef0123456789abcdef';
 
 const http = require('node:http');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const express = require('express');
 const mongoose = require('mongoose');
 const request = require('supertest');
@@ -71,6 +71,17 @@ let modelRequests;
 let onModelRequest;
 let deliveries;
 let group;
+let onAccessLookup;
+let onToolsList;
+let onToolCall;
+let reviewedName;
+let includeLookup;
+let modelToolId;
+const approvalCheck = jest.fn();
+const resourceId = (id, name) =>
+  createHash('sha256')
+    .update(JSON.stringify([id, name]))
+    .digest('hex');
 
 const read = async (req) => {
   const chunks = [];
@@ -96,16 +107,23 @@ function serveMCP() {
       { name: 'records', version: '1' },
       { capabilities: { tools: {} }, instructions },
     );
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: [
-        { name: 'lookup', description, inputSchema: { type: 'object' } },
-        { name: 'search', description: 'Search records', inputSchema: { type: 'object' } },
-        { name: 'unreviewed', inputSchema: { type: 'object' } },
-      ],
-    }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      onToolsList?.();
+      return {
+        tools: [
+          ...(includeLookup
+            ? [{ name: reviewedName, description, inputSchema: { type: 'object' } }]
+            : []),
+          { name: 'search', description: 'Search records', inputSchema: { type: 'object' } },
+          { name: 'unreviewed', inputSchema: { type: 'object' } },
+        ],
+      };
+    });
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       calls.push({ name: request.params.name, authorization: req.headers.authorization });
-      return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+      return onToolCall
+        ? onToolCall(res)
+        : { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
     });
     res.on('close', () => void server.close());
     await server.connect(transport);
@@ -124,7 +142,7 @@ function serveGovernanceFixture() {
       res.writeHead(204).end();
       return;
     }
-    if (outage) {
+    if (outage && req.url === '/api/v1/internal/mcp-access') {
       res.writeHead(503).end();
       return;
     }
@@ -132,7 +150,10 @@ function serveGovernanceFixture() {
     if (req.url === '/api/v1/internal/mcp-access') {
       const groups = JSON.parse(req.headers['x-librechat-group-ids']);
       const allowed = !groupsRequired || groups.includes(group.id);
-      res.end(JSON.stringify(allowed ? currentPolicy : { ...currentPolicy, connections: {} }));
+      const decision = allowed ? currentPolicy : { ...currentPolicy, connections: {} };
+      const snapshot = JSON.stringify(decision);
+      onAccessLookup?.();
+      res.end(snapshot);
       return;
     }
     if (req.url === '/v1/models') {
@@ -151,7 +172,7 @@ function serveGovernanceFixture() {
     lastModelRequest = await read(req);
     modelRequests.push(lastModelRequest);
     const proposed = lastModelRequest.tools?.some(
-      ({ function: tool }) => tool.name === 'lookup_mcp_records',
+      ({ function: tool }) => tool.name === modelToolId,
     );
     const continuing = lastModelRequest.messages.some(({ role }) => role === 'tool');
     const toolCall = proposed && !continuing;
@@ -164,7 +185,7 @@ function serveGovernanceFixture() {
               index: 0,
               type: 'function',
               id: 'call_lookup',
-              function: { name: 'lookup_mcp_records', arguments: '{}' },
+              function: { name: modelToolId, arguments: '{}' },
             },
           ],
         }
@@ -207,10 +228,12 @@ beforeAll(async () => {
   group = await models.Group.create({ name: 'Finance', source: 'local', memberIds: [caller.id] });
   instructions = 'Use safe records';
   description = 'Look up a record';
+  includeLookup = true;
+  reviewedName = 'lookup';
   remote = serveMCP();
   remoteUrl = await listen(remote);
   MCPServersRegistry.createInstance(mongoose, [remoteUrl]);
-  manager = await MCPManager.createInstance({});
+  manager = await MCPManager.createInstance({}, approvalCheck);
   const config = await managedConfig('records', {});
   connectionId = config.dbId;
   const live = await manager.getUserConnection({
@@ -258,6 +281,13 @@ beforeEach(async () => {
   lastModelRequest = undefined;
   modelRequests = [];
   onModelRequest = undefined;
+  onAccessLookup = undefined;
+  onToolsList = undefined;
+  onToolCall = undefined;
+  includeLookup = true;
+  reviewedName = 'lookup';
+  modelToolId = lookupId;
+  approvalCheck.mockReset();
 });
 
 afterAll(async () => {
@@ -282,12 +312,17 @@ function direct(user = caller, name = 'lookup', args = {}, target = connectionId
   );
   app.post('/agents/tools/:toolId/call', callTool);
   return request(app)
-    .post(`/agents/tools/${encodeURIComponent(`mcp:${target}:${name}`)}/call`)
+    .post(`/agents/tools/${encodeURIComponent(`mcp:${target}:${resourceId(target, name)}`)}/call`)
     .send(args);
 }
 
 it('dispatches one direct call and delivers only metadata', async () => {
-  const response = await direct(caller, 'lookup', { query: 'synthetic-private-input' });
+  const response = await direct(caller, 'lookup', {
+    query: 'synthetic-private-input',
+    text: 'normal tool argument',
+    conversationId: 'a'.repeat(500),
+    runId: randomUUID(),
+  });
   expect(response.status).toBe(200);
   expect(calls).toEqual([{ name: 'lookup', authorization: undefined }]);
   await flushGovernanceGroupAudit();
@@ -297,6 +332,9 @@ it('dispatches one direct call and delivers only metadata', async () => {
     'mcp.policy.decided',
   ]);
   expect(new Set(deliveries.map(({ execution }) => execution.call_id)).size).toBe(1);
+  expect(deliveries.every(({ execution }) => !execution.conversation_id && !execution.run_id)).toBe(
+    true,
+  );
   expect(JSON.stringify(deliveries)).not.toMatch(/synthetic-private-input|synthetic-tool-result/);
   expect(deliveries.find(({ outcome }) => outcome === 'SUCCESS')).toMatchObject({
     actor: { user_id: 'caller' },
@@ -340,28 +378,53 @@ it('uses only activated fingerprints across review, draft save, later changes an
 });
 
 it.each(['REJECTED', 'EXPIRED', 'CANCELLED', 'INVALID'])(
-  'rejects a client-supplied %s approval at the direct execution boundary',
+  'enforces a trusted %s resolution through direct calls and the chat graph',
   async (status) => {
     currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
-    const resolution = {
+    approvalCheck.mockImplementation(async () => ({
       approval_id: randomUUID(),
       status,
       ...(status !== 'INVALID' && { stage: 'MCP_ARGUMENTS' }),
-    };
-    const response = await direct(caller, 'lookup', { approval: resolution, approved: true });
+    }));
+    const response = await direct(caller, 'lookup', { approval: { status: 'APPROVED' } });
     expect(response.status).toBe(409);
     expect(response.body).toEqual({
       status: 'UNSUPPORTED',
       stage: 'MCP_ARGUMENTS',
       confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
     });
+    await runGovernedChat();
+    expect(approvalCheck).toHaveBeenCalledTimes(2);
     expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    for (const [binding] of approvalCheck.mock.calls) {
+      expect(binding).toMatchObject({
+        userId: caller.id,
+        connectionId,
+        toolId: lookupId,
+        policy: originalPolicy.policy,
+      });
+      const events = deliveries.filter(({ execution }) => execution.call_id === binding.callId);
+      expect(events).toHaveLength(2);
+      expect(events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            action: 'mcp.policy.decided',
+            execution: expect.objectContaining({
+              decision: 'CONFIRMATION_REQUIRED',
+              approval_status: status,
+            }),
+          }),
+          expect.objectContaining({ action: 'mcp.execution.completed', outcome: 'NOT_EXECUTED' }),
+        ]),
+      );
+    }
   },
 );
 
 it('fails closed on abort, missing decisions and governance outage', async () => {
   await expect(
-    executeGovernedMCP({ user: caller }, connectionId, 'lookup', {}, AbortSignal.abort()),
+    executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, AbortSignal.abort()),
   ).rejects.toBeInstanceOf(GovernedMCPDenial);
   groupsRequired = true;
   expect((await direct(other)).status).toBe(403);
@@ -369,7 +432,7 @@ it('fails closed on abort, missing decisions and governance outage', async () =>
   expect((await direct()).status).toBe(403);
   currentPolicy = structuredClone(originalPolicy);
   outage = true;
-  expect((await direct()).status).toBe(403);
+  expect((await direct()).status).toBe(503);
   expect(calls).toHaveLength(0);
 });
 
@@ -382,13 +445,13 @@ it.each(['test', 'CI', 'production'])(
     }
     expect((await direct()).status).toBe(403);
     await expect(
-      executeGovernedMCP({ user: caller }, connectionId, 'lookup', {}),
+      executeGovernedMCP({ user: caller }, connectionId, lookupId, {}),
     ).rejects.toBeInstanceOf(GovernedMCPDenial);
     expect(calls).toHaveLength(0);
   },
 );
 
-async function runGovernedChat() {
+async function runGovernedChat(serverName = 'records') {
   const req = {
     user: caller,
     governanceGroupIds: [group.id],
@@ -396,7 +459,7 @@ async function runGovernedChat() {
       endpoint: GOVERNANCE_ENDPOINT,
       conversationId: randomUUID(),
       text: 'Look up a record',
-      ephemeralAgent: { mcp: ['records'] },
+      ephemeralAgent: { mcp: [serverName] },
     },
     config: {
       endpoints: {
@@ -446,16 +509,28 @@ async function runGovernedChat() {
   } finally {
     count.mockRestore();
   }
+  return req;
 }
 
 it('uses the real governed chat initializer and agent graph to dispatch a streamed tool call', async () => {
-  await runGovernedChat();
+  const chat = await runGovernedChat();
   expect(calls).toEqual([{ name: 'lookup', authorization: undefined }]);
-  expect(modelRequests[0].tools.map(({ function: tool }) => tool.name).sort()).toEqual([
-    'lookup_mcp_records',
-    'search_mcp_records',
-  ]);
+  expect(modelRequests[0].tools.map(({ function: tool }) => tool.name).sort()).toEqual(
+    [lookupId, resourceId(connectionId, 'search')].sort(),
+  );
+  expect(modelRequests[0].mcp_access).toMatchObject({
+    policy: originalPolicy.policy,
+    tools: { [lookupId]: { connection_id: connectionId } },
+  });
   expect(lastModelRequest.messages.some(({ role }) => role === 'tool')).toBe(true);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toHaveLength(3);
+  for (const { execution } of deliveries) {
+    expect(execution).toMatchObject({
+      conversation_id: chat.body.conversationId,
+      run_id: chat.governanceMCPRunId,
+    });
+  }
 });
 
 it.each(['policy', 'fingerprint', 'confirmation'])(
@@ -502,7 +577,7 @@ async function managedConfig(serverName, settings) {
   return configs[serverName];
 }
 
-async function reviewAsCaller(serverName, serverConfig) {
+async function reviewAsCaller(serverName, serverConfig, toolName = 'lookup') {
   const connection = await manager.getUserConnection({
     user: caller,
     serverName,
@@ -513,7 +588,7 @@ async function reviewAsCaller(serverName, serverConfig) {
     tokenMethods: createMethods(mongoose),
   });
   try {
-    const observed = await connection.observeToolForDispatch('lookup');
+    const observed = await connection.observeToolForDispatch(toolName);
     expect(observed.status).toBe('verified');
     currentPolicy.connections[serverConfig.dbId] = {
       reviewed_fingerprint: `sha256:${observed.connection.fingerprint}`,
@@ -586,13 +661,338 @@ it('gates OAuth by policy and uses the executing user’s scoped grant', async (
   expect(started.body).toMatchObject({ success: true, oauthRequired: true });
   expect(new URL(started.body.oauthUrl).pathname).toBe('/authorize');
   expect(started.body.oauthAttempt.flowId).toContain(other.id);
+  const policy = currentPolicy;
+  currentPolicy = { policy: policy.policy, connections: {} };
+  outage = true;
   await otherBrowser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(200);
+  const attempt = await otherBrowser
+    .get(`/mcp/oauth/status/${encodeURIComponent(started.body.oauthAttempt.flowId)}`)
+    .expect(200);
+  expect(attempt.body).toMatchObject({ failed: true, attemptId: started.body.oauthAttempt.id });
+  outage = false;
+  currentPolicy = policy;
   await store(other, 'synthetic-other-token', 'records:write');
   expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(403);
+  await withRuntimeRoutes(other)
+    .get('/mcp/tools?view=runtime')
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.servers[serverName]).toMatchObject({ authenticated: false, tools: [] });
+    });
+  await store(other, 'synthetic-other-token', 'records:read');
+  await models.Token.updateMany(
+    { userId: other.id, type: 'mcp_oauth' },
+    { $set: { expiresAt: new Date(0) } },
+  );
+  await otherBrowser
+    .get('/mcp/servers?view=runtime')
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body[serverName]).toBeDefined();
+    });
+  await otherBrowser
+    .get('/mcp/connection/status?view=runtime')
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.connectionStatus[serverName]).toMatchObject({
+        connectionState: 'disconnected',
+        requiresOAuth: true,
+      });
+    });
+  await otherBrowser
+    .post(`/mcp/${serverName}/reinitialize?view=runtime`)
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.oauthAttempt).toBeDefined();
+    });
+  await otherBrowser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(200);
   await store(other, 'synthetic-other-token', 'records:read');
   expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(200);
+  outage = true;
+  await otherBrowser
+    .post(`/mcp/${serverName}/oauth/revoke?view=runtime`)
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.local_disconnection).toMatchObject({ outcome: 'success' });
+    });
+  outage = false;
+  expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(403);
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(200);
   expect(calls.map(({ authorization }) => authorization)).toEqual([
     'Bearer synthetic-caller-token',
     'Bearer synthetic-other-token',
+    'Bearer synthetic-caller-token',
+  ]);
+  await models.MCPServer.updateOne(
+    { _id: config.dbId },
+    { $set: { 'config.oauth.authorization_url': `${remoteUrl}/unreviewed-destination` } },
+  );
+  for (const scopedBrowser of [browser, otherBrowser]) {
+    await scopedBrowser
+      .get('/mcp/servers?view=runtime')
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body[serverName]).toBeUndefined();
+      });
+    await scopedBrowser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
+  }
+}, 50000);
+
+it.each(['credential', 'slash'])(
+  'uses opaque identities for %s provider names in listings, chat and direct calls',
+  async (variant) => {
+    const secret = 'syntheticsecret';
+    const serverName = `opaque_${variant}`;
+    reviewedName = variant === 'credential' ? `lookup-${secret}` : 'records/lookup';
+    const config = await managedConfig(serverName, {
+      apiKey: { source: 'admin', authorization_type: 'bearer', key: await encryptV2(secret) },
+    });
+    modelToolId = await reviewAsCaller(serverName, config, reviewedName);
+    const listing = await withRuntimeRoutes(caller).get('/mcp/tools?view=runtime').expect(200);
+    expect(listing.body.servers[serverName].tools[0].pluginKey).toBe(
+      `mcp:${config.dbId}:${modelToolId}`,
+    );
+    expect(JSON.stringify(listing.body)).not.toContain(secret);
+    expect((await direct(caller, reviewedName, {}, config.dbId)).status).toBe(200);
+    await runGovernedChat(serverName);
+    expect(modelRequests[0].tools[0].function.name).toBe(modelToolId);
+    expect(JSON.stringify(modelRequests)).not.toContain(reviewedName);
+    expect(calls.map(({ name }) => name)).toEqual([reviewedName, reviewedName]);
+  },
+);
+
+it.each([
+  [
+    'instructions',
+    () => {
+      instructions = 'New instructions';
+    },
+    'FINGERPRINT_MISMATCH',
+    'MCP_CONNECTION',
+  ],
+  [
+    'definition',
+    () => {
+      description = 'New description';
+    },
+    'FINGERPRINT_MISMATCH',
+    'MCP_TOOL',
+  ],
+  [
+    'withdrawal',
+    () => {
+      includeLookup = false;
+    },
+    'MISSING',
+    'MCP_TOOL',
+  ],
+  [
+    'policy',
+    () => {
+      currentPolicy.connections = {};
+    },
+    'NOT_IN_POLICY',
+    'MCP_CONNECTION',
+  ],
+  [
+    'outage',
+    () => {
+      outage = true;
+    },
+    'DECISION_UNAVAILABLE',
+    'MCP_CONNECTION',
+  ],
+])(
+  'records the final denial for late %s through direct and chat dispatch',
+  async (variant, change, reason, resource) => {
+    const arm = () => {
+      let lookups = 0;
+      onAccessLookup = () => {
+        const trigger = variant === 'policy' || variant === 'outage' ? 1 : 2;
+        if (++lookups === trigger) change();
+      };
+    };
+    arm();
+    expect((await direct()).status).toBe(variant === 'outage' ? 503 : 403);
+    currentPolicy = structuredClone(originalPolicy);
+    outage = false;
+    includeLookup = true;
+    instructions = 'Use safe records';
+    description = 'Look up a record';
+    onAccessLookup = undefined;
+    onModelRequest = arm;
+    await runGovernedChat();
+    expect(calls).toHaveLength(0);
+    outage = false;
+    await flushGovernanceGroupAudit();
+    expect(deliveries.map(({ action }) => action).sort()).toEqual([
+      'mcp.execution.completed',
+      'mcp.execution.completed',
+      'mcp.policy.decided',
+      'mcp.policy.decided',
+    ]);
+    expect(
+      deliveries.every(
+        ({ execution }) =>
+          execution.decision === 'DENIED' &&
+          execution.denial?.reason === reason &&
+          execution.denial?.resource === resource,
+      ),
+    ).toBe(true);
+  },
+);
+
+it('keeps a tenant mismatch out of the configured audit stream', async () => {
+  const foreign = { ...caller.toObject(), id: caller.id, tenantId: randomUUID() };
+  expect((await direct(foreign)).status).toBe(503);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+it.each(['direct', 'chat'])(
+  'reports a lost response after %s dispatch exactly once',
+  async (path) => {
+    onToolCall = (res) => {
+      res.destroy();
+    };
+    if (path === 'direct') {
+      const response = await direct();
+      expect(response.status).toBe(502);
+      expect(response.body).toMatchObject({ status: 'OUTCOME_UNKNOWN' });
+    } else {
+      await runGovernedChat();
+      expect(lastModelRequest.messages).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            role: 'tool',
+            content: expect.stringContaining('OUTCOME_UNKNOWN'),
+          }),
+        ]),
+      );
+    }
+    expect(calls).toHaveLength(1);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: 'UNKNOWN' }),
+    ]);
+  },
+);
+
+it.each([false, true])(
+  'recovers a terminal enqueue failure without repeating dispatch (failed call: %s)',
+  async (failed) => {
+    const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
+    let rejected = false;
+    const spy = jest
+      .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
+      .mockImplementation(function (operations, options) {
+        if (
+          !rejected &&
+          this.collectionName === 'governance_group_audit_outbox' &&
+          operations.some(
+            ({ updateOne }) =>
+              updateOne?.update?.$setOnInsert?.payload?.action === 'mcp.execution.completed',
+          )
+        ) {
+          rejected = true;
+          return Promise.reject(new Error('Synthetic transient write error'));
+        }
+        return bulkWrite.call(this, operations, options);
+      });
+    if (failed)
+      onToolCall = (res) => {
+        res.destroy();
+      };
+    try {
+      expect((await direct()).status).toBe(failed ? 502 : 200);
+      expect(rejected).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    await flushGovernanceGroupAudit();
+    expect(calls).toHaveLength(1);
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: failed ? 'UNKNOWN' : 'SUCCESS' }),
+    ]);
+  },
+);
+
+it.each(['direct', 'chat'])(
+  'records one failure when a %s result cannot be formatted',
+  async (path) => {
+    process.env.MCP_IMAGE_DATA_MAX_BYTES = '1';
+    onToolCall = () => ({ content: [{ type: 'image', data: 'YWJj', mimeType: 'image/png' }] });
+    try {
+      if (path === 'direct') {
+        const response = await direct();
+        expect(response.status).toBe(502);
+        expect(response.body).toMatchObject({ status: 'FAILED' });
+      } else {
+        await runGovernedChat();
+        expect(lastModelRequest.messages).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              role: 'tool',
+              content: expect.stringContaining('"status":"FAILED"'),
+            }),
+          ]),
+        );
+      }
+      expect(calls).toHaveLength(1);
+      await flushGovernanceGroupAudit();
+      expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+        expect.objectContaining({ outcome: 'FAILURE' }),
+      ]);
+    } finally {
+      delete process.env.MCP_IMAGE_DATA_MAX_BYTES;
+    }
+  },
+);
+
+it('reports cancellation after provider receipt as an unknown outcome', async () => {
+  const controller = new AbortController();
+  onToolCall = () => {
+    controller.abort();
+    return { content: [{ type: 'text', text: 'response after cancellation' }] };
+  };
+  await expect(
+    executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, controller.signal),
+  ).rejects.toMatchObject({ status: 'OUTCOME_UNKNOWN' });
+  expect(calls).toHaveLength(1);
+  await flushGovernanceGroupAudit();
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+    expect.objectContaining({ outcome: 'UNKNOWN' }),
   ]);
 });
+
+it.each(['direct', 'chat'])(
+  'checks policy again after the final provider observation in %s',
+  async (path) => {
+    const arm = () => {
+      let lookups = 0;
+      onAccessLookup = () => {
+        if (++lookups !== 2) return;
+        onToolsList = () => {
+          currentPolicy.connections = {};
+          onToolsList = undefined;
+        };
+      };
+    };
+    if (path === 'direct') {
+      arm();
+      expect((await direct()).status).toBe(403);
+    } else {
+      onModelRequest = arm;
+      await runGovernedChat();
+    }
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.find(({ action }) => action === 'mcp.policy.decided')).toMatchObject({
+      execution: {
+        decision: 'DENIED',
+        denial: { reason: 'NOT_IN_POLICY', resource: 'MCP_CONNECTION' },
+      },
+    });
+  },
+);

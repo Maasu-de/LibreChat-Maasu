@@ -1,6 +1,6 @@
 import { isIP } from 'node:net';
-import { isDeepStrictEqual } from 'node:util';
 import { EventEmitter } from 'events';
+import { isDeepStrictEqual } from 'node:util';
 import { logger } from '@librechat/data-schemas';
 import { fetch as undiciFetch, Agent, ProxyAgent } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -12,28 +12,29 @@ import {
   StdioClientTransport,
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
-import type { MCPDefinitionObservation } from '~/governance/definitions';
-import type { MCPGovernanceDefinitions, MCPGovernanceTool } from 'librechat-data-provider';
 import type {
   RequestInit as UndiciRequestInit,
   RequestInfo as UndiciRequestInfo,
   Response as UndiciResponse,
   Dispatcher,
 } from 'undici';
+import type { MCPGovernanceDefinitions, MCPGovernanceTool } from 'librechat-data-provider';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { MCPOAuthTokens } from './oauth/types';
 import type * as t from './types';
-import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
-import { runOutsideTracing } from '~/utils/tracing';
-import { observeMCPDefinitions } from '~/governance/definitions';
-import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
-import { selectAuthorizationScopes } from './oauth/scopes';
-import { MCPOAuthHandler } from './oauth/handler';
-import { isGovernancePilotEnabled } from '~/governance/mode';
-import { isAddressAllowed } from '~/auth/domain';
 import { isOAuthServer, sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
-import { withAbort, withTimeout } from '~/utils/promise';
+import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
+import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
+import { observeMCPDefinitions } from '~/governance/definitions';
+import { isGovernancePilotEnabled } from '~/governance/mode';
+import { selectAuthorizationScopes } from './oauth/scopes';
 import { MCPToolDiscoveryIncompleteError } from './errors';
+import { withAbort, withTimeout } from '~/utils/promise';
+import { runOutsideTracing } from '~/utils/tracing';
+import { normalizeExpiresAt } from '~/flow/manager';
+import { MCPOAuthHandler } from './oauth/handler';
+import { isAddressAllowed } from '~/auth/domain';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
@@ -1142,7 +1143,14 @@ export type MCPToolDispatchObservation =
       assertSameCredentials: (connection: MCPConnection) => Promise<void>;
     }
   | { status: 'unverified'; tool: MCPGovernanceTool }
-  | { status: 'missing' | 'unavailable' };
+  | { status: 'missing' }
+  | {
+      status: 'unavailable';
+      reason: 'UNAVAILABLE' | 'STALE' | 'INSUFFICIENT_SCOPE' | 'CREDENTIAL_CONTEXT_CHANGED';
+      resource: 'MCP_CONNECTION' | 'MCP_TOOL';
+    };
+
+type MCPDispatchUnavailable = Extract<MCPToolDispatchObservation, { status: 'unavailable' }>;
 
 export class MCPConnection extends EventEmitter {
   public client: Client;
@@ -2367,14 +2375,18 @@ export class MCPConnection extends EventEmitter {
     signal?: AbortSignal,
   ): Promise<MCPToolDispatchObservation> {
     const observed = await this.observeToolsForDispatch((toolName) => toolName === name, signal);
-    return observed?.get(name) ?? { status: observed ? 'missing' : 'unavailable' };
+    if (!(observed instanceof Map)) return observed;
+    return observed.get(name) ?? { status: 'missing' };
   }
 
   /** Use one live, credential-bound discovery for the selected tool definitions. */
   public async observeToolsForDispatch(
     includes: (name: string) => boolean,
     signal?: AbortSignal,
-  ): Promise<Map<string, MCPToolDispatchObservation> | undefined> {
+  ): Promise<Map<string, MCPToolDispatchObservation> | MCPDispatchUnavailable> {
+    const unavailable = (
+      reason: MCPDispatchUnavailable['reason'] = 'UNAVAILABLE',
+    ): MCPDispatchUnavailable => ({ status: 'unavailable', reason, resource: 'MCP_CONNECTION' });
     const config = this.options as t.ParsedServerConfig;
     const connectionId = config.dbId;
     const transport = this.transport;
@@ -2384,7 +2396,7 @@ export class MCPConnection extends EventEmitter {
       !transport ||
       this.connectionState !== 'connected'
     ) {
-      return;
+      return unavailable();
     }
     const client = this.client;
     const tokens = this.oauthTokens;
@@ -2393,35 +2405,46 @@ export class MCPConnection extends EventEmitter {
     const scope = tokens?.scope;
     const oauth = !this.options.apiKey && isOAuthServer(this.options);
     if (oauth && (!accessToken || generation === undefined || !this.assertOAuthGeneration)) {
-      return;
+      return unavailable('CREDENTIAL_CONTEXT_CHANGED');
     }
+    const grantExpired = () =>
+      oauth && tokens?.expires_at != null && normalizeExpiresAt(tokens.expires_at) <= Date.now();
+    if (grantExpired()) return unavailable('STALE');
     const headers = { ...this.requestHeaders };
     const bindingUnchanged = () =>
       this.connectionState === 'connected' &&
       this.transport === transport &&
       this.client === client &&
       this.getOAuthGeneration?.() === generation &&
+      !grantExpired() &&
       this.oauthTokens === tokens &&
       this.oauthTokens?.access_token === accessToken &&
       this.oauthTokens?.scope === scope &&
       isDeepStrictEqual(this.requestHeaders ?? {}, headers);
+    let credentialsChanged = false;
     const assertSameCredentials = async (connection: MCPConnection) => {
       signal?.throwIfAborted();
-      if (connection !== this || !bindingUnchanged()) {
-        throw new Error('MCP dispatch credentials changed');
+      try {
+        if (connection !== this || !bindingUnchanged()) {
+          throw new Error('MCP dispatch credentials changed');
+        }
+        if (generation !== undefined) await this.assertOAuthGeneration?.(generation);
+        signal?.throwIfAborted();
+        if (!bindingUnchanged()) throw new Error('MCP dispatch credentials changed');
+      } catch (error) {
+        credentialsChanged = !signal?.aborted;
+        throw error;
       }
-      if (generation !== undefined) await this.assertOAuthGeneration?.(generation);
-      signal?.throwIfAborted();
-      if (!bindingUnchanged()) throw new Error('MCP dispatch credentials changed');
     };
 
     try {
       await assertSameCredentials(this);
       const inspection = await this.prepareGovernanceInspection(signal);
       if (oauth) {
+        if (!inspection.requiredScopes) return unavailable();
         const granted = new Set(scope?.split(/\s+/));
-        if (!inspection.requiredScopes?.every((entry) => granted.has(entry))) {
-          return;
+        if (!inspection.requiredScopes.every((entry) => granted.has(entry))) {
+          return unavailable('INSUFFICIENT_SCOPE');
         }
       }
       const tools = await this.fetchTools(true, () => assertSameCredentials(this));
@@ -2433,11 +2456,15 @@ export class MCPConnection extends EventEmitter {
       const observed = new Map<string, MCPToolDispatchObservation>();
       for (const [name, match] of matches) {
         if (!match) {
-          observed.set(name, { status: 'unavailable' });
+          observed.set(name, {
+            status: 'unavailable',
+            reason: 'UNAVAILABLE',
+            resource: 'MCP_TOOL',
+          });
           continue;
         }
         const governanceObservation = inspection.observe([match]);
-        if (governanceObservation.unverifiedOAuthDestination) return;
+        if (governanceObservation.unverifiedOAuthDestination) return unavailable();
         await assertSameCredentials(this);
         const { connection, tool } = await projectMCPDispatchDefinitions(
           connectionId,
@@ -2454,7 +2481,8 @@ export class MCPConnection extends EventEmitter {
       await assertSameCredentials(this);
       return observed;
     } catch {
-      return;
+      if (signal?.aborted) return unavailable('STALE');
+      return unavailable(credentialsChanged ? 'CREDENTIAL_CONTEXT_CHANGED' : 'UNAVAILABLE');
     }
   }
 

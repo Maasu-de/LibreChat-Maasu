@@ -1,12 +1,14 @@
 import mongoose from 'mongoose';
 import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
-import type { ClientSession } from 'mongoose';
-import type { IGroup, IUser } from '@librechat/data-schemas';
 import type { MCPProviderRevocation } from 'librechat-data-provider';
+import type { IGroup, IUser } from '@librechat/data-schemas';
+import type { ClientSession } from 'mongoose';
 import type { MCPDefinitionChange, MCPDefinitionObservation } from './definitions';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
+import type { MCPDispatchDenial } from './access';
+import { getGovernedMCPTenant } from './authorization';
 import { isGovernancePilotEnabled } from './mode';
 
 export type GroupMutationAction =
@@ -30,6 +32,7 @@ export type MCPAuditAction =
 
 interface GroupAuditDelivery {
   _id: string;
+  destinationTenant?: string | null;
   createdAt: Date;
   status?: 'pending' | 'quarantined';
   retryCount?: number;
@@ -156,7 +159,7 @@ type MCPExecutionAction =
   | 'mcp.policy.decided'
   | 'mcp.execution.attempted'
   | 'mcp.execution.completed';
-type MCPExecutionOutcome = 'SUCCESS' | 'FAILURE' | 'CANCELLED' | 'NOT_EXECUTED';
+type MCPExecutionOutcome = 'SUCCESS' | 'FAILURE' | 'UNKNOWN' | 'NOT_EXECUTED';
 
 export interface MCPExecutionDetails {
   tool_id: string;
@@ -165,41 +168,103 @@ export interface MCPExecutionDetails {
   decision: 'ALLOWED' | 'DENIED' | 'CONFIRMATION_REQUIRED';
   conversation_id?: string;
   run_id?: string;
+  denial?: Pick<MCPDispatchDenial, 'reason' | 'resource'>;
+  approval_status?: 'INVALID' | 'REJECTED' | 'EXPIRED' | 'CANCELLED';
 }
 
-export async function queueGovernanceMCPExecutionAudit(
+const pendingExecutions = new Map<string, GroupAuditDelivery[]>();
+const maxPendingExecutions = 1000;
+
+interface MCPExecutionAudit {
+  record(
+    action: MCPExecutionAction,
+    execution: MCPExecutionDetails,
+    outcome?: MCPExecutionOutcome,
+  ): void;
+  flush(): Promise<void>;
+}
+
+export function createGovernanceMCPExecutionAudit(
   actor: IUser,
   connectionId: string,
-  action: MCPExecutionAction,
-  execution: MCPExecutionDetails,
-  outcome?: MCPExecutionOutcome,
-): Promise<void> {
+  callId: string,
+): MCPExecutionAudit {
+  const tenant = getGovernedMCPTenant(actor);
+  const destinationTenant = process.env.PILOT_TENANT_ID ?? null;
+  const issuer = actor.openidIssuer;
+  const userId = actor.openidId;
   if (
     !getGovernanceAuditUrl('mcp') ||
     !process.env.LIBRECHAT_SERVICE_CREDENTIAL ||
-    !actor.openidIssuer ||
-    !actor.openidId
+    !issuer ||
+    !userId ||
+    (tenant !== null && tenant !== destinationTenant) ||
+    pendingExecutions.size >= maxPendingExecutions
   ) {
     throw new Error('Governance MCP audit is unavailable');
   }
-  const occurredAt = new Date();
-  const id = randomUUID();
-  await outbox().insertOne({
-    _id: id,
-    createdAt: occurredAt,
-    status: 'pending',
-    retryCount: 0,
-    nextAttemptAt: occurredAt,
-    payload: {
-      mutation_id: id,
-      occurred_at: occurredAt.toISOString(),
-      action,
-      outcome,
-      execution,
-      actor: { issuer: actor.openidIssuer, user_id: actor.openidId },
-      resource: { type: 'mcp_connection', id: connectionId },
+  outbox();
+  const events: GroupAuditDelivery[] = [];
+  pendingExecutions.set(callId, events);
+  return {
+    record(
+      action: MCPExecutionAction,
+      execution: MCPExecutionDetails,
+      outcome?: MCPExecutionOutcome,
+    ) {
+      const occurredAt = new Date();
+      const id = randomUUID();
+      events.push({
+        _id: id,
+        destinationTenant,
+        createdAt: occurredAt,
+        status: 'pending',
+        retryCount: 0,
+        nextAttemptAt: occurredAt,
+        payload: {
+          mutation_id: id,
+          occurred_at: occurredAt.toISOString(),
+          action,
+          outcome,
+          execution: { ...execution },
+          actor: { issuer, user_id: userId },
+          resource: { type: 'mcp_connection', id: connectionId },
+        },
+      });
     },
-  });
+    async flush() {
+      if (executionFlush) await executionFlush;
+      await flushMCPExecutionAudit();
+    },
+  };
+}
+
+let executionFlush: Promise<void> | undefined;
+
+function flushMCPExecutionAudit(): Promise<void> {
+  executionFlush ??= persistPendingMCPExecutionAudit()
+    .catch(() => {
+      logger.warn('[Governance MCP] Execution audit enqueue pending');
+    })
+    .finally(() => {
+      executionFlush = undefined;
+    });
+  return executionFlush;
+}
+
+async function persistPendingMCPExecutionAudit() {
+  for (const [callId, events] of pendingExecutions) {
+    if (!events.length) continue;
+    const queued = [...events];
+    await outbox().bulkWrite(
+      queued.map((event) => ({
+        updateOne: { filter: { _id: event._id }, update: { $setOnInsert: event }, upsert: true },
+      })),
+    );
+    events.splice(0, queued.length);
+    if (queued[queued.length - 1]?.payload.action === 'mcp.execution.completed')
+      pendingExecutions.delete(callId);
+  }
 }
 
 export type RecordLocalMCPDisconnect = (connectionId: string, owners: string[]) => Promise<void>;
@@ -402,6 +467,7 @@ async function deliverPendingAudit(): Promise<void> {
     mongoose.connection.readyState !== 1
   )
     return;
+  await flushMCPExecutionAudit();
   for (let i = 0; i < 100; i++) {
     const now = new Date();
     const leaseId = randomUUID();
@@ -409,6 +475,12 @@ async function deliverPendingAudit(): Promise<void> {
       {
         status: { $ne: 'quarantined' },
         $and: [
+          {
+            $or: [
+              { destinationTenant: { $exists: false } },
+              { destinationTenant: process.env.PILOT_TENANT_ID ?? null },
+            ],
+          },
           { $or: [{ nextAttemptAt: { $exists: false } }, { nextAttemptAt: { $lte: now } }] },
           { $or: [{ leaseUntil: { $exists: false } }, { leaseUntil: { $lte: now } }] },
         ],

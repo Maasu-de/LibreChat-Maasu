@@ -11,15 +11,15 @@ import {
   requiresOAuthMachinery,
   sanitizeMCPErrorForLogging,
 } from './utils';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { detectOAuthRequirement, MCPOAuthHandler } from '~/mcp/oauth';
 import { ConnectionsRepository } from '~/mcp/ConnectionsRepository';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
+import { GovernanceMCPOAuthStaleError } from '~/governance/oauth';
 import { preProcessGraphTokens } from '~/utils/graph';
 import { isMCPDomainAllowed } from '~/auth/domain';
 import { PENDING_STALE_MS } from '~/flow/manager';
-import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import { GovernanceMCPOAuthStaleError } from '~/governance/oauth';
 import { MCPConnection } from './connection';
 import { processMCPEnv } from '~/utils/env';
 import { mcpConfig } from './mcpConfig';
@@ -411,6 +411,7 @@ export abstract class UserConnectionManager {
       signal,
       returnOnOAuth = false,
       allowInteractiveOAuth,
+      forceOAuthAuthorization,
       connectionTimeout,
       graphTokenResolver,
       ephemeralConnection = false,
@@ -547,6 +548,7 @@ export abstract class UserConnectionManager {
           graphTokenResolver,
           returnOnOAuth: returnOnOAuth,
           allowInteractiveOAuth,
+          forceOAuthAuthorization,
           requestBody: requestBody,
           connectionTimeout: connectionTimeout,
         };

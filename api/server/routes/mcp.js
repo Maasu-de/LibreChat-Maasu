@@ -12,6 +12,7 @@ const {
   isGovernancePilotEnabled,
   isGovernanceMCPExecutionEnabled,
   getEligibleGovernedMCPConfig,
+  getGovernanceMCPOAuthBinding,
   bindGovernanceMCPOAuthBrowser,
   isOAuthServer,
   createGovernanceMCPReinitialization,
@@ -57,6 +58,7 @@ const {
   getMCPManager,
 } = require('~/config');
 const {
+  checkOAuthFlowStatus,
   getServerConnectionStatus,
   resolveAllMcpConfigs,
   resolveConfigServers,
@@ -79,9 +81,9 @@ function governedRuntimeRequest(req) {
   );
 }
 
-function regularOAuthConfig(user, serverName) {
+function regularOAuthConfig(user, serverName, tokenEndpoint) {
   if (!isGovernanceMCPExecutionEnabled() || user?.provider !== 'openid') return;
-  return getEligibleGovernedMCPConfig(user, serverName);
+  return getEligibleGovernedMCPConfig(user, serverName, tokenEndpoint);
 }
 
 router.use((req, res, next) => {
@@ -92,15 +94,20 @@ router.use((req, res, next) => {
     return next();
   return requireJwtAuth(req, res, () => {
     if (
+      req.query.view === 'runtime' &&
+      req.method === 'POST' &&
+      (/^\/[^/]+\/oauth\/revoke\/?$/.test(req.path) || /^\/oauth\/cancel\/[^/]+\/?$/.test(req.path))
+    ) {
+      return next();
+    }
+    if (
       isGovernanceMCPExecutionEnabled() &&
       ((req.method === 'POST' && /^\/[^/]+\/oauth\/callback\/?$/.test(req.path)) ||
         (req.method === 'GET' && /^\/oauth\/status\/[^/]+\/?$/.test(req.path)) ||
         (governedRuntimeRequest(req) &&
           ((req.method === 'GET' &&
             ['/servers', '/tools', '/connection/status'].includes(req.path)) ||
-            (req.method === 'POST' &&
-              (/^\/[^/]+\/reinitialize$/.test(req.path) ||
-                /^\/oauth\/cancel\/[^/]+$/.test(req.path))))))
+            (req.method === 'POST' && /^\/[^/]+\/reinitialize$/.test(req.path)))))
     )
       return next();
     return requireGovernanceMCPAdministrator(req, res, next);
@@ -119,9 +126,9 @@ const failGovernanceMCPOAuth = createGovernanceMCPOAuthFailureHandler({
 
 const cancelGovernanceMCPOAuth = createGovernanceMCPOAuthCancellation({
   getFlowManager: () => getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
-  getServerConfig: async (serverName, userId) =>
-    (await getMCPServersRegistry().getServerConfig(serverName, userId)) ??
-    regularOAuthConfig(await db.findUser({ _id: userId }), serverName),
+  getServerConfig: (...args) => getMCPServersRegistry().getServerConfig(...args),
+  getTerminationConfig: (serverName) =>
+    getMCPServersRegistry().getGovernedOAuthTerminationConfig(serverName),
 });
 
 const completeGovernanceMCPOAuth = createGovernanceMCPOAuthCompletion({
@@ -176,7 +183,7 @@ const canAccessOAuthFlow = (flowId, userId) => {
   if (!parsed) {
     return false;
   }
-  if (parsed.tenantId && parsed.tenantId !== getTenantId()) {
+  if ((isGovernancePilotEnabled() || parsed.tenantId) && parsed.tenantId !== getTenantId()) {
     return false;
   }
   return parsed.userId === userId || (!isGovernancePilotEnabled() && parsed.userId === 'system');
@@ -233,12 +240,12 @@ router.get('/tools', requireJwtAuth, checkMCPRuntimeOrUse, async (req, res) => {
       tools: [],
     };
   }
-  for (const { serverName, connectionId, definition } of available.tools.values()) {
+  for (const { serverName, connectionId, definition, name } of available.tools.values()) {
     const server = servers[serverName];
     server.authenticated = true;
     server.tools.push({
       name: definition.name,
-      pluginKey: `mcp:${connectionId}:${definition.name}`,
+      pluginKey: `mcp:${connectionId}:${name}`,
       description: definition.description ?? '',
     });
   }
@@ -891,33 +898,54 @@ router.post(
         if (!config || config.apiKey || !isOAuthServer(config)) {
           return res.status(403).json({ success: false, error: 'OAuth is unavailable' });
         }
-        const result = await reinitMCPServer({
-          user: createSafeUser(req.user),
-          serverName,
-          serverConfig: config,
-          observeGovernance: true,
-        });
-        if (!result?.oauthRequired || !result.oauthUrl) {
-          return res.json({ success: result?.success === true, serverName });
-        }
-        const currentConfig = await regularOAuthConfig(req.user, serverName);
+        const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+        let oauthUrl;
+        const connection = await getMCPManager()
+          .getUserConnection({
+            user: req.user,
+            serverName,
+            serverConfig: config,
+            flowManager,
+            tokenMethods: {
+              findToken: db.findToken,
+              createToken: db.createToken,
+              updateToken: db.updateToken,
+              deleteTokens: db.deleteTokens,
+            },
+            ephemeralConnection: true,
+            forceOAuthAuthorization: true,
+            returnOnOAuth: true,
+            oauthStart: async (url) => {
+              oauthUrl = url;
+            },
+          })
+          .catch((error) => {
+            if (!oauthUrl) throw error;
+          });
+        await connection?.dispose();
+        if (!oauthUrl) return res.sendStatus(503);
+        const flowId = await getMCPAuthorizationFlowId(req.user.id, serverName, async () => config);
+        const flow = await flowManager.getFlowState(flowId, 'mcp_oauth');
+        const tokenEndpoint = flow?.metadata?.metadata?.token_endpoint;
+        const state = new URL(oauthUrl).searchParams.get('state');
+        const currentConfig =
+          tokenEndpoint && (await regularOAuthConfig(req.user, serverName, tokenEndpoint));
         if (
           !currentConfig ||
           currentConfig.dbId !== config.dbId ||
-          currentConfig.updatedAt !== config.updatedAt
+          currentConfig.updatedAt !== config.updatedAt ||
+          !flow?.metadata?.governedRuntime ||
+          flow.metadata.state !== state
         ) {
           return res.status(403).json({ success: false, error: 'OAuth is unavailable' });
         }
-        const flowId = await getMCPAuthorizationFlowId(req.user.id, serverName, async () => config);
-        const id = getGovernanceMCPOAuthAttemptId(
-          new URL(result.oauthUrl).searchParams.get('state'),
-        );
+        const id = getGovernanceMCPOAuthAttemptId(state);
         if (!id) return res.sendStatus(503);
         bindGovernanceMCPOAuthBrowser(req, res, flowId);
         return res.json({
           success: true,
           oauthRequired: true,
-          oauthUrl: result.oauthUrl,
+          oauthUrl,
           serverName,
           oauthAttempt: { id, flowId },
         });
@@ -1016,23 +1044,39 @@ router.get('/connection/status', requireJwtAuth, async (req, res) => {
       );
       const connected = new Set([...available.tools.values()].map(({ serverName }) => serverName));
       const entries = await Promise.all(
-        Object.entries(available.configs).map(async ([name, config]) => [
-          name,
-          connected.has(name)
-            ? {
+        Object.entries(available.configs).map(async ([name, config]) => {
+          if (connected.has(name)) {
+            return [
+              name,
+              {
                 connectionState: 'connected',
                 requiresOAuth: oauthServers.has(name),
                 ...(oauthServers.has(name) && { authorizationComplete: true }),
-              }
-            : await getServerConnectionStatus(
-                req.user.id,
-                name,
-                config,
-                new Map(),
-                userConnections,
-                oauthServers,
-              ),
-        ]),
+              },
+            ];
+          }
+          const status = await getServerConnectionStatus(
+            req.user.id,
+            name,
+            config,
+            new Map(),
+            userConnections,
+            oauthServers,
+          );
+          if (available.reauthorization.has(name)) {
+            const { hasActiveFlow } = await checkOAuthFlowStatus(
+              req.user.id,
+              name,
+              getTenantId(),
+              getGovernanceMCPOAuthBinding(config),
+            );
+            return [
+              name,
+              { ...status, connectionState: hasActiveFlow ? 'connecting' : 'disconnected' },
+            ];
+          }
+          return [name, status];
+        }),
       );
       return res.json({
         success: true,
@@ -1208,6 +1252,8 @@ async function getOAuthHeaders(serverName, userId, configServers) {
 }
 
 const governanceMCP = createGovernanceMCPHandlers({
+  getTerminationConfig: (serverName) =>
+    getMCPServersRegistry().getGovernedOAuthTerminationConfig(serverName),
   getRegistry: getMCPServersRegistry,
   getManager: getMCPManager,
   discover: ({ user, serverName, serverConfig }) =>

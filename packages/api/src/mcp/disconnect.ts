@@ -1,19 +1,19 @@
-import { getTenantId, logger } from '@librechat/data-schemas';
-import { Constants } from 'librechat-data-provider';
 import mongoose from 'mongoose';
+import { Constants } from 'librechat-data-provider';
+import { getTenantId, logger } from '@librechat/data-schemas';
 import type { AppConfig, TokenMethods } from '@librechat/data-schemas';
 import type { MCPProviderRevocation } from 'librechat-data-provider';
-import type { FlowStateManager } from '~/flow/manager';
 import type { ClientSession } from 'mongoose';
 import type { MCPAllowlistResolver, MCPServersRegistry } from './registry/MCPServersRegistry';
-import type { ParsedServerConfig } from './types';
+import type { MCPRevocationCredentials, PendingRevocation } from './revocationStore';
 import type { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
+import type { MCPOAuthHandler, MCPTokenStorage } from './oauth';
+import type { FlowStateManager } from '~/flow/manager';
+import type { ParsedServerConfig } from './types';
 import { isGovernanceMCPRoutingUrl } from '~/governance/mcp';
 import { isGovernancePilotEnabled } from '~/governance/mode';
-import type { MCPOAuthHandler, MCPTokenStorage } from './oauth';
 import { mergeMCPRevocationFailure } from './revocation';
 import { mcpRevocationStore } from './revocationStore';
-import type { MCPRevocationCredentials, PendingRevocation } from './revocationStore';
 import { sanitizeMCPErrorForLogging } from './utils';
 
 type TokenCommit = NonNullable<Parameters<typeof MCPTokenStorage.getTokens>[0]['commitTokens']>;
@@ -65,6 +65,7 @@ export function createMCPOAuthDisconnect(
   commitTokenDeletion?: TokenCommit,
   recordProviderOutcome?: RecordProviderOutcome,
   retryPendingConnectionId?: string,
+  terminationConfig?: ParsedServerConfig,
 ) => Promise<MCPProviderRevocation | void> {
   const clearStoredState = async (
     userId: string,
@@ -287,6 +288,7 @@ export function createMCPOAuthDisconnect(
     commitTokenDeletion,
     recordProviderOutcome,
     retryPendingConnectionId,
+    terminationConfig,
   ) => {
     if (!pluginKey.startsWith(Constants.mcp_prefix)) return;
     const finish = async (outcome: MCPProviderRevocation) => {
@@ -296,7 +298,9 @@ export function createMCPOAuthDisconnect(
     const serverName = pluginKey.replace(Constants.mcp_prefix, '');
     const registry = deps.getRegistry();
     const serverConfig =
-      (await registry.getServerConfig(serverName, userId)) ?? appConfig?.mcpServers?.[serverName];
+      terminationConfig ??
+      (await registry.getServerConfig(serverName, userId)) ??
+      appConfig?.mcpServers?.[serverName];
     if (retryPendingConnectionId != null) {
       if (!isGovernancePilotEnabled() || serverConfig?.dbId !== retryPendingConnectionId) return;
       // Retry the isolated records without reading or disconnecting the current grant.

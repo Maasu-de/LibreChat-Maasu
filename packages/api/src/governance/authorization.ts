@@ -1,12 +1,27 @@
 import { createHash } from 'node:crypto';
-import { SystemCapabilities } from '@librechat/data-schemas';
 import { Permissions } from 'librechat-data-provider';
+import { getTenantId, SystemCapabilities, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import type { IUser, SystemCapability } from '@librechat/data-schemas';
 import type { TMcpServersPermissions } from 'librechat-data-provider';
 import type { CapabilityUser, HasCapabilityFn } from '../middleware/capabilities';
 import type { ParsedServerConfig } from '~/mcp/types';
 import { GOVERNANCE_ADMIN_ROLE } from '../auth/administrator';
 import { isGovernancePilotEnabled } from './mode';
+
+export function getGovernedMCPTenant(user: IUser): string | null {
+  const tenantId = getTenantId();
+  if (
+    user.provider !== 'openid' ||
+    !user.openidIssuer ||
+    !user.openidId ||
+    tenantId === SYSTEM_TENANT_ID ||
+    (tenantId != null && tenantId !== process.env.PILOT_TENANT_ID) ||
+    (user.tenantId ?? undefined) !== tenantId
+  ) {
+    throw new Error('MCP policy context is unavailable');
+  }
+  return tenantId ?? null;
+}
 
 export function governanceGroupCapabilities(): SystemCapability[] {
   return [

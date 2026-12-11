@@ -6,6 +6,7 @@ const {
   isGovernancePilotEnabled,
   loadGovernedMCPConnections,
   GovernedMCPDenial,
+  GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
   hasPendingMCPProviderRevocation,
@@ -1088,19 +1089,19 @@ function listGovernedMCP(req, serverNames, signal) {
   return loadGovernedMCPConnections({ ...governedMCPRuntime(req), serverNames, signal });
 }
 
-function executeGovernedMCP(req, connectionId, toolName, toolArguments, signal) {
+function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, chat) {
   return getMCPManager().callTool({
     ...governedMCPRuntime(req),
     serverName: '',
     governedConnectionId: connectionId,
-    toolName,
+    toolName: toolId,
     toolArguments,
     provider: Providers.OPENAI,
     options: { signal },
-    governanceCorrelation: {
-      conversationId: req.body?.text ? req.body.conversationId : undefined,
-      runId: req.governanceAgentRun?.runId,
-    },
+    ...(chat && {
+      expectedGovernedTool: chat.tool,
+      governanceCorrelation: chat.correlation,
+    }),
   });
 }
 
@@ -1114,10 +1115,26 @@ function createGovernedMCPTool(req, entry, signal) {
           signal && config?.signal
             ? AbortSignal.any([signal, config.signal])
             : (signal ?? config?.signal);
-        return await executeGovernedMCP(req, connectionId, definition.name, args, callSignal);
+        return await executeGovernedMCP(req, connectionId, name, args, callSignal, {
+          tool: entry,
+          correlation: {
+            conversationId: config?.configurable?.thread_id,
+            runId: req.governanceMCPRunId,
+          },
+        });
       } catch (error) {
         if (error instanceof GovernedMCPDenial) {
-          return [JSON.stringify(error.approval ?? { status: 'DENIED' }), undefined];
+          return [
+            JSON.stringify(
+              error.approval ?? {
+                status: error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED',
+              },
+            ),
+            undefined,
+          ];
+        }
+        if (error instanceof GovernedMCPExecutionFailure) {
+          return [JSON.stringify({ status: error.status, message: error.message }), undefined];
         }
         throw error;
       }

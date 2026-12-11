@@ -1,9 +1,8 @@
+import { Keyv } from 'keyv';
 import express from 'express';
 import request from 'supertest';
-import { Keyv } from 'keyv';
 import type { IUser } from '@librechat/data-schemas';
 import type { ServerRequest } from '~/types/http';
-
 import { createOAuthTestFixture, failAuditWrites, outbox } from './oauth.helper';
 
 let fixture: Awaited<ReturnType<typeof createOAuthTestFixture>>;
@@ -42,7 +41,16 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-it.each(['success', 'audit failure', 'cancelled', 'cancellation audit failure'] as const)(
+const callbackOutcomes = [
+  'success',
+  'audit failure',
+  'cancelled',
+  'cancellation audit failure',
+  'runtime destination changed before exchange',
+  'runtime destination changed during exchange',
+] as const;
+
+it.each(callbackOutcomes)(
   'completes the typed callback atomically with outcome %s',
   async (outcome) => {
     const { createGovernanceMCPOAuthCancellation, createGovernanceMCPOAuthCompletion } =
@@ -59,6 +67,8 @@ it.each(['success', 'audit failure', 'cancelled', 'cancellation audit failure'] 
       new Keyv(),
       { ttl: 60000, ci: true },
     );
+    const runtime = outcome.startsWith('runtime destination');
+    const tokenEndpoint = 'https://mcp.example/token';
     const flowState = {
       userId: actor.id,
       serverName,
@@ -67,6 +77,14 @@ it.each(['success', 'audit failure', 'cancelled', 'cancellation audit failure'] 
       binding,
       state: 'callback-state',
       clientInfo: { client_id: 'client', client_secret: 'client-secret' },
+      ...(runtime && {
+        governedRuntime: true as const,
+        metadata: {
+          issuer: 'https://mcp.example',
+          authorization_endpoint: 'https://mcp.example/authorize',
+          token_endpoint: tokenEndpoint,
+        },
+      }),
     };
     await flowManager.initFlow(flowId, 'mcp_oauth', flowState);
     const app = express();
@@ -79,12 +97,21 @@ it.each(['success', 'audit failure', 'cancelled', 'cancellation audit failure'] 
       return cancel(req, res, next);
     });
     let cancelResponse: request.Response | undefined;
+    const getEligibleConfig = jest
+      .fn()
+      .mockResolvedValueOnce(
+        outcome === 'runtime destination changed during exchange' ? config : undefined,
+      )
+      .mockResolvedValue(undefined);
+    const exchange = jest.fn();
     const complete = createGovernanceMCPOAuthCompletion({
       findUser: fixture.methods.findUser,
+      getEligibleConfig,
       getServerConfig: async () => config,
       tokenMethods: fixture.methods,
       handler: {
         completeOAuthFlow: async () => {
+          exchange();
           if (outcome === 'cancelled' || outcome === 'cancellation audit failure') {
             const auditFailure =
               outcome === 'cancellation audit failure' ? failAuditWrites() : null;
@@ -136,6 +163,16 @@ it.each(['success', 'audit failure', 'cancelled', 'cancellation audit failure'] 
       expect(await fixture.models.Token.countDocuments()).toBe(success ? 3 : 0);
       const flow = await flowManager.getFlowState(flowId, 'mcp_oauth');
       expect(flow?.status).toBe(success ? 'COMPLETED' : 'FAILED');
+      if (runtime) {
+        expect(getEligibleConfig).toHaveBeenCalledWith(
+          expect.objectContaining({ _id: actor._id }),
+          serverName,
+          tokenEndpoint,
+        );
+        expect(exchange).toHaveBeenCalledTimes(
+          outcome === 'runtime destination changed during exchange' ? 1 : 0,
+        );
+      }
       if (outcome === 'cancelled') {
         expect(flow?.error).toBe('User cancelled OAuth flow');
         const cancellation = await outbox().findOne({ 'payload.action': 'mcp.oauth.cancelled' });

@@ -18,9 +18,9 @@ import type { ServerRequest } from '~/types';
 import { restrictGovernanceConfig, restrictGovernanceAppConfig } from '../config';
 import { enforceGovernancePilot, createGovernanceHistoryGuard } from '../pilot';
 import { createEndpointsConfigService } from '~/endpoints/config/endpoints';
+import { isMCPDomainAllowed } from '~/auth/domain';
 import { createGovernanceDlpFetch } from '../dlp';
 import { GOVERNANCE_ENDPOINT } from '../mode';
-import { isMCPDomainAllowed } from '~/auth/domain';
 
 const savedEnv = { ...process.env };
 const chatPath = `/api/agents/chat/${encodeURIComponent(GOVERNANCE_ENDPOINT)}`;
@@ -57,6 +57,18 @@ function app() {
 }
 
 describe('pilot HTTP boundary', () => {
+  it('prompts for deselection before a governed comparison can start model calls', async () => {
+    const addedConvo = { endpoint: GOVERNANCE_ENDPOINT, model: 'second-model' };
+    const selected = await request(app())
+      .post(chatPath)
+      .send({ ...plain, addedConvo, ephemeralAgent: { mcp: ['records'] } });
+    expect(selected.status).toBe(403);
+    expect(selected.body).toMatchObject({ type: 'governance_mcp_comparison_tools_selected' });
+    await request(app())
+      .post(chatPath)
+      .send({ ...plain, addedConvo })
+      .expect(204);
+  });
   it.each(GOVERNANCE_AGENT_MODEL_PARAMETERS)(
     'allows saving the visible Agent Builder parameter %s',
     async (key) => {
@@ -432,6 +444,21 @@ describe('saved history boundary', () => {
     });
     return server;
   }
+
+  it.each([undefined, { endpoint: GOVERNANCE_ENDPOINT }])(
+    'stops saved tool results before the model path can start for comparison %j',
+    async (addedConvo) => {
+      const server = historyApp(async () => [
+        { messageId: 'root', parentMessageId: null, content: [{ type: 'tool_call' }] },
+        { messageId: 'leaf', parentMessageId: 'root', text: 'Later text' },
+      ]);
+      const result = await request(server)
+        .post('/')
+        .send({ addedConvo, conversationId: 'existing', parentMessageId: 'leaf' });
+      expect(result.status).toBe(403);
+      expect(result.body).toMatchObject({ type: 'governance_mcp_history_unavailable' });
+    },
+  );
 
   it.each([{ content: [{ type: 'text', text: 'Saved text' }] }, { text: 'Saved text' }])(
     'preserves text-only history: %j',

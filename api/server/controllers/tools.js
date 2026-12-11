@@ -5,6 +5,7 @@ const {
   loadWebSearchAuth,
   isGovernancePilotEnabled,
   GovernedMCPDenial,
+  GovernedMCPExecutionFailure,
 } = require('@librechat/api');
 const {
   Tools,
@@ -110,7 +111,11 @@ async function callGovernedTool(req, res, connectionId, toolName) {
   } catch (error) {
     if (error instanceof GovernedMCPDenial) {
       if (error.approval) return res.status(409).json(error.approval);
+      if (error.decisionUnavailable) return res.status(503).json({ status: 'UNAVAILABLE' });
       return res.status(403).json({ status: 'DENIED' });
+    }
+    if (error instanceof GovernedMCPExecutionFailure) {
+      return res.status(502).json({ status: error.status, message: error.message });
     }
     return res.status(503).json({ status: 'UNAVAILABLE' });
   } finally {
@@ -129,7 +134,7 @@ const callTool = async (req, res) => {
     const appConfig = req.config;
     const { toolId = '' } = req.params;
     if (isGovernancePilotEnabled()) {
-      const governed = /^mcp:([a-f0-9]{24}):([^/]+)$/.exec(toolId);
+      const governed = /^mcp:([a-f0-9]{24}):([a-f0-9]{64})$/.exec(toolId);
       if (governed) return callGovernedTool(req, res, governed[1], governed[2]);
       return res.sendStatus(403);
     }

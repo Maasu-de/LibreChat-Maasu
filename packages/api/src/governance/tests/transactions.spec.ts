@@ -1,13 +1,13 @@
-import { createServer } from 'node:http';
 import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
-import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { createServer } from 'node:http';
 import { Constants } from 'librechat-data-provider';
-import type { ClientSession } from 'mongoose';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { IUser } from '@librechat/data-schemas';
-import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
+import type { ClientSession } from 'mongoose';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
@@ -3024,6 +3024,8 @@ it.each([
       schemas.tenantStorage.run({ tenantId: 'another-tenant' }, observe),
     ).resolves.toEqual({
       status: 'unavailable',
+      reason: 'UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
     });
 
     const stored = await schemas.runAsSystem(() =>
@@ -3696,7 +3698,11 @@ it('restores the same safe MCP definition after A returns through credential rot
   expect(JSON.stringify([saved.body, exact.body, privateRecords, audit])).not.toContain(retired);
 
   process.env.GOVERNANCE_MCP_COMPARISON_KEY = '7'.repeat(64);
-  await expect(observe()).resolves.toEqual({ status: 'unavailable' });
+  await expect(observe()).resolves.toEqual({
+    status: 'unavailable',
+    reason: 'UNAVAILABLE',
+    resource: 'MCP_CONNECTION',
+  });
 });
 
 it('returns the newer definition when an older inspection finishes late and does not audit a reversal', async () => {

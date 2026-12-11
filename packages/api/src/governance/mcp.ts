@@ -1,22 +1,21 @@
-import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
-import { Constants, SystemRoles } from 'librechat-data-provider';
 import mongoose from 'mongoose';
-import type { MCPManager } from '~/mcp/MCPManager';
-import type { AllMethods, IUser } from '@librechat/data-schemas';
-import type { createMCPOAuthDisconnect } from '~/mcp/disconnect';
-import type { MCPOAuthTokens } from '~/mcp/oauth';
-import type { FlowStateManager } from '~/flow/manager';
-import type { ZodIssue } from 'zod';
-import type { ParsedServerConfig, ToolDiscoveryResult } from '~/mcp/types';
-import type { RequestHandler, Response } from 'express';
-import type { ClientSession } from 'mongoose';
-import type { ServerRequest } from '~/types/http';
+import { Constants, SystemRoles } from 'librechat-data-provider';
+import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
 import type {
   MCPProviderRevocation,
   MCPOptions,
   MCPServerUserInput,
 } from 'librechat-data-provider';
-import { observeMCPDefinitions } from './definitions';
+import type { AllMethods, IUser } from '@librechat/data-schemas';
+import type { RequestHandler, Response } from 'express';
+import type { ClientSession } from 'mongoose';
+import type { ZodIssue } from 'zod';
+import type { ParsedServerConfig, ToolDiscoveryResult } from '~/mcp/types';
+import type { createMCPOAuthDisconnect } from '~/mcp/disconnect';
+import type { FlowStateManager } from '~/flow/manager';
+import type { MCPManager } from '~/mcp/MCPManager';
+import type { MCPOAuthTokens } from '~/mcp/oauth';
+import type { ServerRequest } from '~/types/http';
 import {
   beginMCPDefinitionInspection,
   createMCPAdminReviewReader,
@@ -24,35 +23,37 @@ import {
   readMCPDefinitionSnapshot,
   recordMCPDefinitionInspection,
 } from './fingerprints';
-import { isGovernancePilotEnabled, isGovernanceMCPExecutionEnabled } from './mode';
+import {
+  getGovernanceMCPOAuthGeneration,
+  isGovernanceMCPOAuthAuthorized,
+  claimGovernanceMCPOAuthGeneration,
+  advanceGovernanceMCPOAuthGeneration,
+} from './oauth';
 import {
   isGovernanceMCPAuditConfigured,
   queueGovernanceMCPAudit,
   mutateGovernanceMCP,
   recordGovernanceMCPFailure,
 } from './audit';
-import { createSafeUser } from '~/utils/env';
-import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
-import { MCPOAuthHandler, MCPTokenStorage } from '~/mcp/oauth';
-import { validateGovernanceMCPOAuthBrowser } from './browser';
-import { PENDING_STALE_MS } from '~/flow/manager';
-import { getBasePath } from '~/utils/path';
-import {
-  getGovernanceMCPOAuthGeneration,
-  claimGovernanceMCPOAuthGeneration,
-  advanceGovernanceMCPOAuthGeneration,
-} from './oauth';
-
-import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '~/mcp/registry/binding';
-import { isOAuthServer } from '~/mcp/utils';
-import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
-import { isMCPDomainAllowed } from '~/auth/domain';
-import { mcpRevocationStore } from '~/mcp/revocationStore';
 import {
   isGovernanceMCPRoutingUrl,
   isGovernanceMCPUrl,
   isNonSecretRoutingParameter,
 } from './routing';
+import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '~/mcp/registry/binding';
+import { getGovernanceMCPOAuthBinding, getGovernedMCPTenant } from './authorization';
+import { isGovernancePilotEnabled, isGovernanceMCPExecutionEnabled } from './mode';
+import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
+import { MCPOAuthHandler, MCPTokenStorage } from '~/mcp/oauth';
+import { validateGovernanceMCPOAuthBrowser } from './browser';
+import { mcpRevocationStore } from '~/mcp/revocationStore';
+import { observeMCPDefinitions } from './definitions';
+import { isMCPDomainAllowed } from '~/auth/domain';
+import { PENDING_STALE_MS } from '~/flow/manager';
+import { createSafeUser } from '~/utils/env';
+import { isOAuthServer } from '~/mcp/utils';
+import { getBasePath } from '~/utils/path';
 
 export { isGovernanceMCPRoutingUrl } from './routing';
 
@@ -226,6 +227,7 @@ export async function storeGovernanceMCPOAuth(
 
 interface GovernanceMCPDependencies {
   getRegistry: () => Pick<MCPServersRegistry, 'getServerConfig'>;
+  getTerminationConfig?: MCPServersRegistry['getGovernedOAuthTerminationConfig'];
   getManager: () => Pick<MCPManager, 'disconnectUserConnection'>;
   discover: (params: {
     user: ReturnType<typeof createSafeUser>;
@@ -350,10 +352,15 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
   const revoke: RequestHandler<{ serverName: string }> = async (req, res) => {
     const request = req as ServerRequest;
     const { serverName } = req.params;
+    const runtime = req.query.view === 'runtime';
     const discardPending =
       isGovernancePilotEnabled() && req.body?.discardPendingProviderRevocation === true;
     const retryPending =
       isGovernancePilotEnabled() && req.body?.retryPendingProviderRevocation === true;
+    if (runtime && (discardPending || retryPending)) {
+      res.sendStatus(403);
+      return;
+    }
     if (discardPending && retryPending) {
       res.status(400).json({ message: 'Choose either retry or discard for pending revocation' });
       return;
@@ -362,7 +369,25 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
     let revocationCommitted = false;
     let provider: MCPProviderRevocation = { outcome: 'failure', reason: 'not_attempted' };
     try {
-      config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
+      if (runtime) {
+        if (!request.user?.id) {
+          res.sendStatus(401);
+          return;
+        }
+        getGovernedMCPTenant(request.user);
+        config = await deps.getTerminationConfig?.(serverName);
+        const binding = getGovernanceMCPOAuthBinding(config);
+        if (
+          !config?.dbId ||
+          !binding ||
+          !(await isGovernanceMCPOAuthAuthorized(request.user.id, config.dbId, binding))
+        ) {
+          res.status(404).json({ message: 'MCP authorization not found' });
+          return;
+        }
+      } else {
+        config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
+      }
       if (!config?.dbId || !request.user?.id) {
         res.status(404).json({ message: 'MCP connection not found' });
         return;
@@ -459,6 +484,8 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
               revocationCommitted = true;
             },
             recordProviderOutcome,
+            undefined,
+            runtime ? config : undefined,
           )) ?? provider;
       } else {
         await deps.revoke(userId, `${Constants.mcp_prefix}${serverName}`, request.config);
