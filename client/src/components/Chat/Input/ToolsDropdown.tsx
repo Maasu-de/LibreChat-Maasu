@@ -305,7 +305,11 @@ const ToolsDropdown = ({ disabled }: ToolsDropdownProps) => {
   }
 
   const { availableMCPServers } = mcpServerManager ?? {};
-  if (canUseMcp && availableMCPServers && availableMCPServers.length > 0) {
+  if (
+    (canUseMcp || startupConfig?.governanceMCPExecutionEnabled) &&
+    availableMCPServers &&
+    availableMCPServers.length > 0
+  ) {
     dropdownItems.push({
       hideOnClick: false,
       render: (props) => <MCPSubMenu {...props} placeholder={mcpPlaceholder} />,

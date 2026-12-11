@@ -2,7 +2,7 @@ import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
 import { Constants, SystemRoles } from 'librechat-data-provider';
 import mongoose from 'mongoose';
 import type { MCPManager } from '~/mcp/MCPManager';
-import type { AllMethods } from '@librechat/data-schemas';
+import type { AllMethods, IUser } from '@librechat/data-schemas';
 import type { createMCPOAuthDisconnect } from '~/mcp/disconnect';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
 import type { FlowStateManager } from '~/flow/manager';
@@ -24,7 +24,7 @@ import {
   readMCPDefinitionSnapshot,
   recordMCPDefinitionInspection,
 } from './fingerprints';
-import { isGovernancePilotEnabled } from './mode';
+import { isGovernancePilotEnabled, isGovernanceMCPExecutionEnabled } from './mode';
 import {
   isGovernanceMCPAuditConfigured,
   queueGovernanceMCPAudit,
@@ -60,6 +60,7 @@ export { isGovernanceMCPRoutingUrl } from './routing';
 export function isGovernanceMCPApi(method: string, path: string): boolean {
   const normalized = path.replace(/\/+$/, '');
   if (method === 'GET') {
+    if (isGovernanceMCPExecutionEnabled() && normalized === '/mcp/tools') return true;
     return (
       /^\/mcp\/servers(?:\/[^/]+(?:\/(?:inspect|definitions))?)?$/.test(normalized) ||
       /^\/mcp\/connection\/status(?:\/[^/]+)?$/.test(normalized) ||
@@ -511,10 +512,11 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
 interface GovernanceMCPOAuthFailureDependencies {
   getFlowManager: () => FlowStateManager<MCPOAuthTokens | null>;
   findUser: AllMethods['findUser'];
+  getEligibleConfig?: (user: IUser, serverName: string) => Promise<ParsedServerConfig | undefined>;
   getServerConfig: MCPServersRegistry['getServerConfig'];
 }
 
-/** Only a browser-bound, pending administrator flow may produce a failed authorization event. */
+/** Only a browser-bound, pending user flow may produce a failed authorization event. */
 export function createGovernanceMCPOAuthFailureHandler(
   deps: GovernanceMCPOAuthFailureDependencies,
 ): RequestHandler<{ serverName: string }> {
@@ -562,14 +564,12 @@ export function createGovernanceMCPOAuthFailureHandler(
       }
       const fail = async () => {
         const actor = await deps.findUser({ _id: parsed.userId });
-        const connection = await deps.getServerConfig(serverName, parsed.userId);
-        if (
-          actor?.provider !== 'openid' ||
-          actor.role !== SystemRoles.GOVERNANCE_ADMIN ||
-          !connection?.dbId ||
-          !isGovernanceStoredRemoteMCP(connection)
-        )
-          return;
+        if (actor?.provider !== 'openid') return;
+        const connection =
+          actor.role === SystemRoles.GOVERNANCE_ADMIN
+            ? await deps.getServerConfig(serverName, parsed.userId)
+            : await deps.getEligibleConfig?.(actor, serverName);
+        if (!connection?.dbId || !isGovernanceStoredRemoteMCP(connection)) return;
         await queueGovernanceMCPAudit(
           { user: actor } as ServerRequest,
           'mcp.oauth.authorized',

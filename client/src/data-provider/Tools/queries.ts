@@ -41,12 +41,17 @@ export const useGetToolCalls = <TData = t.ToolCallResults>(
   );
 };
 
+export function mcpConnectionStatusKey(runtime = false) {
+  return runtime ? [QueryKeys.mcpConnectionStatus, 'runtime'] : [QueryKeys.mcpConnectionStatus];
+}
+
 export const useMCPConnectionStatusQuery = (
   config?: UseQueryOptions<t.MCPConnectionStatusResponse>,
+  runtime = false,
 ): QueryObserverResult<t.MCPConnectionStatusResponse> => {
   return useQuery<t.MCPConnectionStatusResponse>(
-    [QueryKeys.mcpConnectionStatus],
-    () => dataService.getMCPConnectionStatus(),
+    mcpConnectionStatusKey(runtime),
+    () => dataService.getMCPConnectionStatus(runtime),
     {
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,

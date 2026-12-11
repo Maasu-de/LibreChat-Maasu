@@ -4,6 +4,8 @@ const { Providers, Constants: AgentConstants } = require('@librechat/agents');
 const {
   sendEvent,
   isGovernancePilotEnabled,
+  loadGovernedMCPConnections,
+  GovernedMCPDenial,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
   hasPendingMCPProviderRevocation,
@@ -1076,7 +1078,63 @@ async function getServerConnectionStatus(
   };
 }
 
+const governedMCPRuntime = (req) => ({
+  user: req.user,
+  flowManager: getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+  tokenMethods: { findToken, createToken, updateToken, deleteTokens },
+});
+
+function listGovernedMCP(req, serverNames, signal) {
+  return loadGovernedMCPConnections({ ...governedMCPRuntime(req), serverNames, signal });
+}
+
+function executeGovernedMCP(req, connectionId, toolName, toolArguments, signal) {
+  return getMCPManager().callTool({
+    ...governedMCPRuntime(req),
+    serverName: '',
+    governedConnectionId: connectionId,
+    toolName,
+    toolArguments,
+    provider: Providers.OPENAI,
+    options: { signal },
+    governanceCorrelation: {
+      conversationId: req.body?.text ? req.body.conversationId : undefined,
+      runId: req.governanceAgentRun?.runId,
+    },
+  });
+}
+
+function createGovernedMCPTool(req, entry, signal) {
+  const { definition, name, connectionId } = entry;
+  const schema = normalizeJsonSchema(resolveJsonSchemaRefs(definition.inputSchema));
+  return tool(
+    async (args, config) => {
+      try {
+        const callSignal =
+          signal && config?.signal
+            ? AbortSignal.any([signal, config.signal])
+            : (signal ?? config?.signal);
+        return await executeGovernedMCP(req, connectionId, definition.name, args, callSignal);
+      } catch (error) {
+        if (error instanceof GovernedMCPDenial) {
+          return [JSON.stringify(error.approval ?? { status: 'DENIED' }), undefined];
+        }
+        throw error;
+      }
+    },
+    {
+      name,
+      description: definition.description ?? '',
+      schema,
+      responseFormat: AgentConstants.CONTENT_AND_ARTIFACT,
+    },
+  );
+}
+
 module.exports = {
+  listGovernedMCP,
+  executeGovernedMCP,
+  createGovernedMCPTool,
   createMCPTool,
   createMCPTools,
   createMCPPermissionContext,

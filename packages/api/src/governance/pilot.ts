@@ -6,6 +6,7 @@ import { isGovernanceAgentConfiguration } from './agents';
 import {
   GOVERNANCE_ENDPOINT,
   isGovernancePilotEnabled,
+  isGovernanceMCPExecutionEnabled,
   isGovernanceAttachmentsEnabled,
 } from './mode';
 
@@ -54,10 +55,25 @@ function populated(value: JsonValue): boolean {
   );
 }
 
-function hasUnsupportedSettings(body: Submission, agentChat = false): boolean {
+function hasUnsupportedSettings(body: Submission, agentChat = false, allowMcp = false): boolean {
   return Object.entries(body).some(([key, value]) => {
     if (key === 'files' && isGovernanceAttachmentsEnabled()) {
       return false;
+    }
+    if (
+      key === 'ephemeralAgent' &&
+      allowMcp &&
+      value != null &&
+      typeof value === 'object' &&
+      !Array.isArray(value)
+    ) {
+      const { mcp, ...settings } = value;
+      return (
+        (mcp != null &&
+          (!Array.isArray(mcp) ||
+            !mcp.every((name) => typeof name === 'string' && name.length > 0))) ||
+        hasUnsupportedSettings(settings, agentChat)
+      );
     }
     if (key === 'addedConvo' && agentChat && value != null) {
       return true;
@@ -139,6 +155,14 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
     next();
     return;
   }
+  if (
+    isGovernanceMCPExecutionEnabled() &&
+    req.method === 'POST' &&
+    /^\/agents\/tools\/mcp:[a-f0-9]{24}:[^/]+\/call$/.test(path)
+  ) {
+    next();
+    return;
+  }
   const readOnly = req.method === 'GET' || req.method === 'HEAD';
   if (readOnly && path === '/agents/categories') {
     next();
@@ -183,7 +207,14 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
       (!agentChat && body.endpoint !== GOVERNANCE_ENDPOINT) ||
       typeof body.text !== 'string' ||
       !body.text.trim() ||
-      hasUnsupportedSettings(body, agentChat)
+      hasUnsupportedSettings(
+        body,
+        agentChat,
+        isGovernanceMCPExecutionEnabled() &&
+          !agentChat &&
+          body.addedConvo == null &&
+          body.dlpReviewId == null,
+      )
     ) {
       deny(res);
       return;

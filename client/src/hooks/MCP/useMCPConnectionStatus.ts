@@ -13,14 +13,18 @@ function pendingOAuthInterval(data?: MCPConnectionStatusResponse): number | fals
 export function useMCPConnectionStatus({
   enabled,
   recoverPendingOAuth = false,
-}: { enabled?: boolean; recoverPendingOAuth?: boolean } = {}) {
-  const { data, isError, isFetching, refetch } = useMCPConnectionStatusQuery({
-    enabled,
-    ...(recoverPendingOAuth && {
-      refetchOnMount: 'always',
-      refetchInterval: pendingOAuthInterval,
-    }),
-  });
+  runtime = false,
+}: { enabled?: boolean; recoverPendingOAuth?: boolean; runtime?: boolean } = {}) {
+  const { data, isError, isFetching, refetch } = useMCPConnectionStatusQuery(
+    {
+      enabled,
+      ...(recoverPendingOAuth && {
+        refetchOnMount: 'always',
+        refetchInterval: pendingOAuthInterval,
+      }),
+    },
+    runtime,
+  );
 
   return {
     connectionStatus: data?.connectionStatus,

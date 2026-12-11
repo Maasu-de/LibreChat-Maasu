@@ -2,6 +2,8 @@ const { logger } = require('@librechat/data-schemas');
 const { createContentAggregator } = require('@librechat/agents');
 const {
   loadSkillStates,
+  isGovernancePilotEnabled,
+  isGovernanceMCPExecutionEnabled,
   initializeAgent,
   primeInvokedSkills,
   hasBoundDlpReview,
@@ -30,6 +32,7 @@ const {
   createToolEndCallback,
   getDefaultHandlers,
 } = require('~/server/controllers/agents/callbacks');
+const { listGovernedMCP, createGovernedMCPTool } = require('~/server/services/MCP');
 const { loadAgentTools, loadToolsForExecution } = require('~/server/services/ToolService');
 const { filterFilesByAgentAccess } = require('~/server/services/Files/permissions');
 const {
@@ -82,6 +85,17 @@ function createToolLoader(signal, streamId = null, definitionsOnly = false) {
     tool_options,
     tool_resources,
   }) {
+    if (req.governanceMCPTools) {
+      return {
+        toolDefinitions: [...req.governanceMCPTools.values()].map(({ name, definition }) => ({
+          name,
+          description: definition.description ?? '',
+          parameters: definition.inputSchema,
+        })),
+        tools: [],
+        toolContextMap: {},
+      };
+    }
     const agent = { id: agentId, tools, provider, model, tool_options };
     try {
       return await loadAgentTools({
@@ -194,6 +208,13 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
 
   const toolExecuteOptions = {
     loadTools: async (toolNames, agentId) => {
+      if (req.governanceMCPTools) {
+        const loadedTools = toolNames.flatMap((name) => {
+          const entry = req.governanceMCPTools.get(name);
+          return entry ? [createGovernedMCPTool(req, entry, signal)] : [];
+        });
+        return { loadedTools, configurable: {} };
+      }
       const ctx = agentToolContexts.get(agentId) ?? {};
       logger.debug(`[ON_TOOL_EXECUTE] ctx found: ${!!ctx.userMCPAuthMap}, agent: ${ctx.agent?.id}`);
       logger.debug(`[ON_TOOL_EXECUTE] toolRegistry size: ${ctx.toolRegistry?.size ?? 'undefined'}`);
@@ -321,6 +342,26 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
 
   if (!validationResult.isValid) {
     throw new Error(validationResult.error?.message);
+  }
+
+  const selectedMCP = req.body?.ephemeralAgent?.mcp;
+  if (
+    isGovernancePilotEnabled() &&
+    isGovernanceMCPExecutionEnabled() &&
+    isEphemeralAgentId(primaryAgent.id) &&
+    req.body.addedConvo == null &&
+    Array.isArray(selectedMCP) &&
+    selectedMCP.length > 0
+  ) {
+    const { tools } = await listGovernedMCP(req, selectedMCP, signal);
+    if (tools.size > 0) {
+      req.governanceMCPTools = tools;
+      req.refreshGovernanceMCPTools = async (fetchSignal) => {
+        const refreshed = await listGovernedMCP(req, selectedMCP, fetchSignal ?? signal);
+        return refreshed.tools;
+      };
+      primaryAgent = { ...primaryAgent, tools: [...tools.keys()] };
+    }
   }
 
   const agentConfigs = new Map();

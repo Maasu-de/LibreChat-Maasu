@@ -622,6 +622,11 @@ export default function useChatFunctions({
       : currentMessages;
     const regenerateMessages = isRegenerate ? [...currentMessages] : undefined;
 
+    const selectedMCP = startupConfig?.governanceMCPExecutionEnabled
+      ? ephemeralAgent?.mcp
+      : undefined;
+    const governedSelection = selectedMCP?.length ? { mcp: selectedMCP } : undefined;
+
     logger.log('message_state', initialResponse);
     const submission: TSubmission = {
       conversation: {
@@ -642,7 +647,7 @@ export default function useChatFunctions({
       isRegenerate,
       initialResponse,
       isTemporary,
-      ephemeralAgent: startupConfig?.governancePilotEnabled ? undefined : ephemeralAgent,
+      ephemeralAgent: startupConfig?.governancePilotEnabled ? governedSelection : ephemeralAgent,
       editedContent,
       addedConvo,
       manualSkills:

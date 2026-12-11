@@ -120,6 +120,7 @@ export async function getMCPAuthorizationFlowId(
 
 interface GovernanceMCPOAuthCompletionDependencies {
   findUser: AllMethods['findUser'];
+  getEligibleConfig?: (user: IUser, serverName: string) => Promise<ParsedServerConfig | undefined>;
   getServerConfig: MCPServersRegistry['getServerConfig'];
   tokenMethods: Pick<TokenMethods, 'createToken' | 'updateToken' | 'findToken'>;
   handler: Pick<
@@ -157,10 +158,14 @@ export function createGovernanceMCPOAuthCompletion(
       let committed = false;
       try {
         administrator = await deps.findUser({ _id: flowState.userId });
-        config = await deps.getServerConfig(serverName, flowState.userId);
+        const isAdministrator = administrator?.role === SystemRoles.GOVERNANCE_ADMIN;
+        if (administrator?.provider === 'openid') {
+          config = isAdministrator
+            ? await deps.getServerConfig(serverName, flowState.userId)
+            : await deps.getEligibleConfig?.(administrator, serverName);
+        }
         if (
           administrator?.provider !== 'openid' ||
-          administrator.role !== SystemRoles.GOVERNANCE_ADMIN ||
           flowState.userId === 'system' ||
           flowState.serverName !== serverName ||
           !config?.dbId ||
@@ -169,7 +174,7 @@ export function createGovernanceMCPOAuthCompletion(
           getGovernanceMCPOAuthBinding(config) !== flowState.binding ||
           !isGovernanceMCPAuditConfigured({ user: administrator } as ServerRequest)
         ) {
-          throw new Error('OIDC administrator entitlement required');
+          throw new Error('OIDC MCP authorization is unavailable');
         }
         const attemptId = getGovernanceMCPOAuthAttemptId(state);
         const generation = await deps.getGeneration(flowState.userId, config.dbId);

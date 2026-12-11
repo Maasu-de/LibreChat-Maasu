@@ -27,18 +27,28 @@ function MCPSelectContent() {
   }, [manager?.selectableServers, manager?.mcpValues]);
 
   const displayText = useMemo(() => {
-    const selectedCount = manager?.mcpValues?.length ?? 0;
+    const count = manager?.governedRuntime ? selectedServers?.length : manager?.mcpValues?.length;
+    const selectedCount = count ?? 0;
     if (selectedCount === 0) {
       return null;
     }
     if (selectedCount === 1) {
+      if (manager?.governedRuntime) {
+        return selectedServers?.[0]?.config?.title ?? selectedServers?.[0]?.serverName;
+      }
       const server = manager?.selectableServers?.find(
         (s) => s.serverName === manager?.mcpValues?.[0],
       );
       return server?.config?.title || manager?.mcpValues?.[0];
     }
     return localize('com_ui_x_selected', { 0: selectedCount });
-  }, [manager?.selectableServers, manager?.mcpValues, localize]);
+  }, [
+    manager?.selectableServers,
+    manager?.mcpValues,
+    manager?.governedRuntime,
+    selectedServers,
+    localize,
+  ]);
 
   if (!manager) {
     return null;
@@ -135,13 +145,13 @@ function MCPSelectContent() {
 
 function MCPSelect() {
   const context = useBadgeRowContext();
-  const { selectableServers } = context?.mcpServerManager ?? {};
+  const { selectableServers, governedRuntime } = context?.mcpServerManager ?? {};
   const canUseMcp = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,
     permission: Permissions.USE,
   });
 
-  if (!canUseMcp || !selectableServers || selectableServers.length === 0) {
+  if ((!canUseMcp && !governedRuntime) || !selectableServers || selectableServers.length === 0) {
     return null;
   }
 

@@ -1,3 +1,4 @@
+import type { GovernedTool } from '~/governance/tools';
 import type {
   TConversation,
   GovernanceMask,
@@ -49,6 +50,8 @@ export type ServerRequest = Request<unknown, unknown, RequestBody> & {
   governanceDlpReviewedInstructions?: Set<string>;
   /** Server-resolved LibreChat group IDs used by the governed completion. */
   governanceGroupIds?: string[];
+  governanceMCPTools?: Map<string, GovernedTool>;
+  refreshGovernanceMCPTools?: (signal?: AbortSignal) => Promise<Map<string, GovernedTool>>;
   /** The user message this turn's gateway calls are correlated with. */
   governanceMessageId?: string;
   /** The attached-document blocks this turn added to messages, for naming files in DLP findings. */
