@@ -12,6 +12,7 @@ const {
   isGovernancePilotEnabled,
   isGovernanceMCPExecutionEnabled,
   getEligibleGovernedMCPConfig,
+  sameGovernedMCPRuntimeConfig,
   getGovernanceMCPOAuthBinding,
   bindGovernanceMCPOAuthBrowser,
   isOAuthServer,
@@ -81,9 +82,9 @@ function governedRuntimeRequest(req) {
   );
 }
 
-function regularOAuthConfig(user, serverName, tokenEndpoint) {
+function regularOAuthConfig(user, serverName, tokenEndpoint, authorizationServer) {
   if (!isGovernanceMCPExecutionEnabled() || user?.provider !== 'openid') return;
-  return getEligibleGovernedMCPConfig(user, serverName, tokenEndpoint);
+  return getEligibleGovernedMCPConfig(user, serverName, tokenEndpoint, authorizationServer);
 }
 
 router.use((req, res, next) => {
@@ -118,10 +119,11 @@ const OAUTH_CSRF_COOKIE_PATH = '/api/mcp';
 const setMCPSession = (req, res, next) =>
   isGovernancePilotEnabled() ? next() : setOAuthSession(req, res, next);
 const failGovernanceMCPOAuth = createGovernanceMCPOAuthFailureHandler({
-  getEligibleConfig: regularOAuthConfig,
   getFlowManager: () => getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
   findUser: db.findUser,
   getServerConfig: (...args) => getMCPServersRegistry().getServerConfig(...args),
+  getTerminationConfig: (serverName) =>
+    getMCPServersRegistry().getGovernedOAuthTerminationConfig(serverName),
 });
 
 const cancelGovernanceMCPOAuth = createGovernanceMCPOAuthCancellation({
@@ -929,11 +931,15 @@ router.post(
         const tokenEndpoint = flow?.metadata?.metadata?.token_endpoint;
         const state = new URL(oauthUrl).searchParams.get('state');
         const currentConfig =
-          tokenEndpoint && (await regularOAuthConfig(req.user, serverName, tokenEndpoint));
+          tokenEndpoint &&
+          (await regularOAuthConfig(
+            req.user,
+            serverName,
+            tokenEndpoint,
+            flow.metadata.authorizationServer,
+          ));
         if (
-          !currentConfig ||
-          currentConfig.dbId !== config.dbId ||
-          currentConfig.updatedAt !== config.updatedAt ||
+          !sameGovernedMCPRuntimeConfig(config, currentConfig || undefined) ||
           !flow?.metadata?.governedRuntime ||
           flow.metadata.state !== state
         ) {

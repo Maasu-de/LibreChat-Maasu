@@ -69,6 +69,7 @@ it.each(callbackOutcomes)(
     );
     const runtime = outcome.startsWith('runtime destination');
     const tokenEndpoint = 'https://mcp.example/token';
+    const authorizationServer = 'https://mcp.example/';
     const flowState = {
       userId: actor.id,
       serverName,
@@ -79,6 +80,7 @@ it.each(callbackOutcomes)(
       clientInfo: { client_id: 'client', client_secret: 'client-secret' },
       ...(runtime && {
         governedRuntime: true as const,
+        authorizationServer,
         metadata: {
           issuer: 'https://mcp.example',
           authorization_endpoint: 'https://mcp.example/authorize',
@@ -168,6 +170,7 @@ it.each(callbackOutcomes)(
           expect.objectContaining({ _id: actor._id }),
           serverName,
           tokenEndpoint,
+          authorizationServer,
         );
         expect(exchange).toHaveBeenCalledTimes(
           outcome === 'runtime destination changed during exchange' ? 1 : 0,

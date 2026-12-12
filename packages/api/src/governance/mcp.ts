@@ -539,8 +539,8 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
 interface GovernanceMCPOAuthFailureDependencies {
   getFlowManager: () => FlowStateManager<MCPOAuthTokens | null>;
   findUser: AllMethods['findUser'];
-  getEligibleConfig?: (user: IUser, serverName: string) => Promise<ParsedServerConfig | undefined>;
   getServerConfig: MCPServersRegistry['getServerConfig'];
+  getTerminationConfig?: MCPServersRegistry['getGovernedOAuthTerminationConfig'];
 }
 
 /** Only a browser-bound, pending user flow may produce a failed authorization event. */
@@ -582,20 +582,28 @@ export function createGovernanceMCPOAuthFailureHandler(
         res.redirect(`${redirect}authorization_failed`);
         return;
       }
+      const request = req as ServerRequest;
       if (
-        (req as ServerRequest).user?.id !== parsed.userId ||
+        request.user?.id !== parsed.userId ||
         !validateGovernanceMCPOAuthBrowser(req, res, flowId)
       ) {
         res.redirect(`${redirect}authorization_failed`);
         return;
       }
       const fail = async () => {
+        if (flow.metadata.governedRuntime) {
+          getGovernedMCPTenant(request.user as IUser);
+          if (!parsed.binding || flow.metadata.binding !== parsed.binding) return;
+          if (!(await manager.failFlow(flowId, 'mcp_oauth', 'authorization_failed', state))) return;
+          const config = await deps.getTerminationConfig?.(serverName);
+          if (config?.dbId && getGovernanceMCPOAuthBinding(config) === parsed.binding) {
+            await queueGovernanceMCPAudit(request, 'mcp.oauth.authorized', config.dbId, 'failure');
+          }
+          return;
+        }
         const actor = await deps.findUser({ _id: parsed.userId });
-        if (actor?.provider !== 'openid') return;
-        const connection =
-          actor.role === SystemRoles.GOVERNANCE_ADMIN
-            ? await deps.getServerConfig(serverName, parsed.userId)
-            : await deps.getEligibleConfig?.(actor, serverName);
+        if (actor?.provider !== 'openid' || actor.role !== SystemRoles.GOVERNANCE_ADMIN) return;
+        const connection = await deps.getServerConfig(serverName, parsed.userId);
         if (!connection?.dbId || !isGovernanceStoredRemoteMCP(connection)) return;
         await queueGovernanceMCPAudit(
           { user: actor } as ServerRequest,
@@ -603,7 +611,7 @@ export function createGovernanceMCPOAuthFailureHandler(
           connection.dbId,
           'failure',
         );
-        await manager.failFlow(flowId, 'mcp_oauth', 'authorization_failed');
+        await manager.failFlow(flowId, 'mcp_oauth', 'authorization_failed', state);
       };
       if (parsed.tenantId && !tenantId)
         await tenantStorage.run({ tenantId: parsed.tenantId }, fail);

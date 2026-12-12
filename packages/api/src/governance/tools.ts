@@ -12,6 +12,7 @@ import {
   loadGovernedMCPConfigs,
   matchesGovernedTool,
   matchesReviewedOAuthConnection,
+  sameGovernedMCPRuntimeConfig,
 } from './access';
 import { isGovernanceMCPExecutionEnabled } from './mode';
 import { getMCPToolResourceId } from './definitions';
@@ -65,14 +66,17 @@ export async function loadGovernedMCPConnections({
     let connection: MCPConnection | undefined;
     const oauth = !serverConfig.apiKey && isOAuthServer(serverConfig);
     try {
-      if (oauth && !(await matchesReviewedOAuthConnection(access, serverConfig))) continue;
-      const requireAuthorization = () => {
-        if (!oauth) return;
+      const requireAuthorization = async () => {
+        if (
+          !oauth ||
+          !(await matchesReviewedOAuthConnection(user, access, serverConfig, { signal }))
+        )
+          return;
         configs[serverName] = serverConfig;
         reauthorization.add(serverName);
       };
       if (!(await hasGovernedMCPCredentials(user.id, serverConfig))) {
-        requireAuthorization();
+        await requireAuthorization();
         continue;
       }
       try {
@@ -88,7 +92,7 @@ export async function loadGovernedMCPConnections({
         });
       } catch {
         signal?.throwIfAborted();
-        requireAuthorization();
+        await requireAuthorization();
         continue;
       }
       const eligible = access.connections[connectionId].tools;
@@ -97,7 +101,7 @@ export async function loadGovernedMCPConnections({
         signal,
       );
       if (!(observations instanceof Map)) {
-        requireAuthorization();
+        await requireAuthorization();
         continue;
       }
       for (const [toolName, evidence] of observations) {
@@ -130,10 +134,13 @@ export async function loadGovernedMCPConnections({
   }
   const currentConfigs = await loadGovernedMCPConfigs(latest);
   for (const [name, config] of Object.entries(configs)) {
-    if (!isDeepStrictEqual(config, currentConfigs[name])) {
-      delete configs[name];
-      reauthorization.delete(name);
+    const current = currentConfigs[name];
+    if (sameGovernedMCPRuntimeConfig(config, current)) {
+      configs[name] = current;
+      continue;
     }
+    delete configs[name];
+    reauthorization.delete(name);
   }
   for (const [name, tool] of tools) {
     if (!Object.prototype.hasOwnProperty.call(configs, tool.serverName)) tools.delete(name);

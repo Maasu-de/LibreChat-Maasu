@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import mongoose from 'mongoose';
 import { createMethods } from '@librechat/data-schemas';
@@ -9,6 +10,7 @@ import { connectionDefinition, reconcileMCPDefinitions } from './definitions';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { isGovernanceMCPOAuthAuthorized } from './oauth';
 import { getReviewedMCPConnection } from './snapshots';
+import { selectAuthorizationScopes } from '~/mcp/oauth/scopes';
 import { MCPOAuthHandler } from '~/mcp/oauth/handler';
 import { createGetUserGroupIds } from './groups';
 import { isOAuthServer } from '~/mcp/utils';
@@ -106,6 +108,23 @@ export async function loadGovernedMCPConfigs(
   return MCPServersRegistry.getInstance().getGovernedRuntimeConfigs(ids);
 }
 
+export function sameGovernedMCPRuntimeConfig(
+  left: ParsedServerConfig,
+  right?: ParsedServerConfig,
+): boolean {
+  if (!right) return false;
+  const runtimeConfig = ({
+    title: _title,
+    description: _description,
+    iconPath: _iconPath,
+    chatMenu: _chatMenu,
+    updatedAt: _updatedAt,
+    author: _author,
+    ...runtime
+  }: ParsedServerConfig) => runtime;
+  return isDeepStrictEqual(runtimeConfig(left), runtimeConfig(right));
+}
+
 export function matchesGovernedTool(
   access: GovernedMCPAccess,
   connectionId: string,
@@ -185,54 +204,66 @@ export async function getEligibleGovernedMCPConfig(
   user: IUser,
   serverName: string,
   tokenEndpoint?: string,
+  authorizationServer?: string,
 ): Promise<ParsedServerConfig | undefined> {
   const access = await loadGovernedMCPAccess(user);
   const configs = await loadGovernedMCPConfigs(access);
   if (!Object.prototype.hasOwnProperty.call(configs, serverName)) return;
   const config = configs[serverName];
-  if (!(await matchesReviewedOAuthConnection(access, config, tokenEndpoint))) return;
-  if (config.oauth?.authorization_url && config.oauth.token_url && config.oauth.client_id) {
+  if (
+    await matchesReviewedOAuthConnection(user, access, config, {
+      tokenEndpoint,
+      authorizationServer,
+    })
+  )
     return config;
-  }
-  if (!config.url) return;
-  const { allowedDomains, allowedAddresses } =
-    await MCPServersRegistry.getInstance().resolveAllowlists({
-      userId: user.id ?? user._id?.toString(),
-      role: user.role,
-    });
-  const discovery = await MCPOAuthHandler.discoverAuthorizationDefinition(
-    config.url,
-    allowedDomains,
-    allowedAddresses,
-    AbortSignal.timeout(5000),
-  );
-  if (!discovery?.authorizationServer || !discovery.tokenEndpoint) return;
-  if (await matchesReviewedOAuthConnection(access, config, tokenEndpoint, discovery)) return config;
 }
 
-/** Compare configured routing before there is a grant with which to inspect the server. */
+/** Verify OAuth routing before collecting a grant with which to inspect tools and instructions. */
 export async function matchesReviewedOAuthConnection(
+  user: IUser,
   access: GovernedMCPAccess,
   config: ParsedServerConfig,
-  tokenEndpoint?: string,
-  discovery?: NonNullable<
-    Awaited<ReturnType<typeof MCPOAuthHandler.discoverAuthorizationDefinition>>
-  >,
+  {
+    tokenEndpoint,
+    authorizationServer,
+    signal,
+  }: { tokenEndpoint?: string; authorizationServer?: string; signal?: AbortSignal } = {},
 ): Promise<boolean> {
-  if (!config.dbId || config.apiKey || !isOAuthServer(config)) return false;
+  if (!config.dbId || !config.url || config.apiKey || !isOAuthServer(config)) return false;
   const fingerprint = access.connections[config.dbId]?.reviewed_fingerprint;
   if (!fingerprint) return false;
   const reviewed = await getReviewedMCPConnection(config.dbId, fingerprint);
   if (reviewed?.authentication.mode !== 'oauth') return false;
   if (tokenEndpoint && new URL(tokenEndpoint).href !== reviewed.oauth?.token_url) return false;
+  if (authorizationServer && authorizationServer !== reviewed.authorizationServer) return false;
+
+  let discovery;
+  if (!(config.oauth?.authorization_url && config.oauth.token_url && config.oauth.client_id)) {
+    const { allowedDomains, allowedAddresses } =
+      await MCPServersRegistry.getInstance().resolveAllowlists({
+        userId: user.id ?? user._id?.toString(),
+        role: user.role,
+      });
+    const timeout = AbortSignal.timeout(5000);
+    discovery = await MCPOAuthHandler.discoverAuthorizationDefinition(
+      config.url,
+      allowedDomains,
+      allowedAddresses,
+      signal ? AbortSignal.any([signal, timeout]) : timeout,
+    );
+    if (
+      !discovery?.authorizationServer ||
+      !discovery.tokenEndpoint ||
+      !selectAuthorizationScopes(config.oauth?.scope, discovery.authorizationScope)
+    )
+      return false;
+  }
+  signal?.throwIfAborted();
   const projected = connectionDefinition(config, {
     instructions:
       typeof reviewed.serverInstructions === 'string' ? reviewed.serverInstructions : undefined,
-    ...(discovery ?? {
-      authorizationScope: reviewed.authorizationScope,
-      authorizationServer: reviewed.authorizationServer,
-      tokenEndpoint: config.oauth?.token_url ?? reviewed.oauth?.token_url,
-    }),
+    ...discovery,
   });
   const { definitions } = reconcileMCPDefinitions(config.dbId, projected, null);
   return `sha256:${definitions.connection.fingerprint}` === fingerprint;

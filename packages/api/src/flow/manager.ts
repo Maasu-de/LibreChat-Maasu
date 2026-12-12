@@ -350,11 +350,20 @@ export class FlowStateManager<T = unknown> {
   /**
    * Marks a flow as failed
    */
-  async failFlow(flowId: string, type: string, error: Error | string): Promise<boolean> {
+  async failFlow(
+    flowId: string,
+    type: string,
+    error: Error | string,
+    expectedState?: string,
+  ): Promise<boolean> {
     const flowKey = this.getFlowKey(flowId, type);
     const flowState = await this.storage.get(flowKey);
 
-    if (!flowState) {
+    if (
+      !flowState ||
+      (expectedState !== undefined &&
+        (flowState.status !== 'PENDING' || flowState.metadata.state !== expectedState))
+    ) {
       return false;
     }
 

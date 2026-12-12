@@ -21,6 +21,7 @@ import {
   recordGovernanceMCPFailure,
 } from './audit';
 import { getGovernanceMCPOAuthBinding, getGovernedMCPTenant } from './authorization';
+import { sameGovernedMCPRuntimeConfig } from './access';
 import { isGovernancePilotEnabled } from './mode';
 import { isGovernanceRemoteMCP } from './mcp';
 import { MCPOAuthHandler } from '~/mcp/oauth';
@@ -69,12 +70,14 @@ export function createGovernanceMCPOAuthCancellation(
       const flowId = MCPOAuthHandler.generateFlowId(userId, serverName, getTenantId(), binding);
       const manager = deps.getFlowManager();
       const flow = await manager.getFlowState(flowId, 'mcp_oauth');
-      const attemptId = getGovernanceMCPOAuthAttemptId(flow?.metadata.state);
+      const state = flow?.metadata.state;
+      const attemptId = getGovernanceMCPOAuthAttemptId(state);
       if (
         flow?.status !== 'PENDING' ||
         flow.metadata.binding !== binding ||
         flow.metadata.userId !== userId ||
         (runtime && !flow.metadata.governedRuntime) ||
+        typeof state !== 'string' ||
         !attemptId
       ) {
         res.json({ success: true, message: 'No active OAuth flow to cancel' });
@@ -98,10 +101,7 @@ export function createGovernanceMCPOAuthCancellation(
         id,
       );
       try {
-        const current = await manager.getFlowState(flowId, 'mcp_oauth');
-        if (current?.status === 'PENDING' && current.metadata.state === flow.metadata.state) {
-          await manager.failFlow(flowId, 'mcp_oauth', 'User cancelled OAuth flow');
-        }
+        await manager.failFlow(flowId, 'mcp_oauth', 'User cancelled OAuth flow', state);
       } catch {
         logger.warn('[MCP OAuth] Committed cancellation could not be published');
       }
@@ -139,6 +139,7 @@ interface GovernanceMCPOAuthCompletionDependencies {
     user: IUser,
     serverName: string,
     tokenEndpoint?: string,
+    authorizationServer?: string,
   ) => Promise<ParsedServerConfig | undefined>;
   getServerConfig: MCPServersRegistry['getServerConfig'];
   tokenMethods: Pick<TokenMethods, 'createToken' | 'updateToken' | 'findToken'>;
@@ -186,6 +187,7 @@ export function createGovernanceMCPOAuthCompletion(
                 administrator,
                 serverName,
                 flowState.metadata?.token_endpoint,
+                flowState.authorizationServer,
               );
         }
         if (
@@ -228,10 +230,15 @@ export function createGovernanceMCPOAuthCompletion(
             administrator,
             serverName,
             flowState.metadata?.token_endpoint,
+            flowState.authorizationServer,
           );
-          if (getGovernanceMCPOAuthBinding(current) !== flowState.binding) {
+          if (!sameGovernedMCPRuntimeConfig(config, current)) {
             throw new Error('MCP OAuth authorization is no longer eligible');
           }
+        }
+        const currentFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
+        if (currentFlow?.status !== 'PENDING' || currentFlow.metadata?.state !== state) {
+          throw new GovernanceMCPOAuthStaleError();
         }
         await deps.storeAuthorization(
           { user: administrator } as ServerRequest,
@@ -282,10 +289,7 @@ export function createGovernanceMCPOAuthCompletion(
           );
           try {
             if (!(error instanceof GovernanceMCPOAuthStaleError)) {
-              const current = await flowManager.getFlowState(flowId, 'mcp_oauth');
-              if (current?.status === 'PENDING' && current.metadata.state === state) {
-                await flowManager.failFlow(flowId, 'mcp_oauth', 'OAuth authorization failed');
-              }
+              await flowManager.failFlow(flowId, 'mcp_oauth', 'OAuth authorization failed', state);
             }
           } catch {
             logger.warn('[MCP OAuth] Failed authorization flow could not be cleared');

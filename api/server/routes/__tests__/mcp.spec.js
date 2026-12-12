@@ -753,7 +753,12 @@ describe('MCP Routes', () => {
           .set('Cookie', [browserCsrfCookie(flowId)])
           .send({ state, error: 'confidential-provider-error' });
         expect(response.headers.location).toContain('/oauth/error?error=authorization_failed');
-        expect(manager.failFlow).toHaveBeenCalledWith(flowId, 'mcp_oauth', 'authorization_failed');
+        expect(manager.failFlow).toHaveBeenCalledWith(
+          flowId,
+          'mcp_oauth',
+          'authorization_failed',
+          state,
+        );
         expect((await outbox().findOne()).payload).toMatchObject({
           action: 'mcp.oauth.authorized',
           outcome: 'failure',
@@ -1181,6 +1186,7 @@ describe('MCP Routes', () => {
             flowId,
             'mcp_oauth',
             'OAuth authorization failed',
+            flowId,
           );
         } else {
           expect(manager.completeFlow).toHaveBeenCalledWith(flowId, 'mcp_oauth', null);
