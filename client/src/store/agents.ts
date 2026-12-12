@@ -49,18 +49,22 @@ export function useApplyNewAgentTemplate() {
           return;
         }
 
+        const source = ephemeralAgentByConvoId(sourceId);
+        const target = ephemeralAgentByConvoId(targetId);
+        if (preserveMCPSelection) {
+          const sourceAgent = snapshot.getLoadable(source).getValue();
+          const template = ephemeralAgentState ?? sourceAgent;
+          set(target, (current) => ({
+            ...template,
+            mcp: current?.mcp ?? sourceAgent?.mcp ?? template?.mcp ?? [],
+          }));
+          return;
+        }
+
         try {
           // 1. Get the current agent state from the "new" conversation template using snapshot
           // getPromise reads the value without subscribing
-          const agentTemplate =
-            ephemeralAgentState ?? (await snapshot.getPromise(ephemeralAgentByConvoId(sourceId)));
-          const target = ephemeralAgentByConvoId(targetId);
-          if (preserveMCPSelection) {
-            set(target, (current) =>
-              current?.mcp == null ? agentTemplate : { ...agentTemplate, mcp: current.mcp },
-            );
-            return;
-          }
+          const agentTemplate = ephemeralAgentState ?? (await snapshot.getPromise(source));
 
           // 2. Check if a template state actually exists
           if (agentTemplate) {

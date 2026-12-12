@@ -849,17 +849,18 @@ export default function useEventHandlers({
             return update;
           });
 
-          if (conversation.conversationId && submission.ephemeralAgent) {
-            const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
+          const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
+          const preserveMCPSelection =
+            startupConfig?.governanceMCPExecutionEnabled &&
+            submissionConvo.endpoint === GOVERNANCE_ENDPOINT;
+          if (conversation.conversationId && (submission.ephemeralAgent || preserveMCPSelection)) {
             applyAgentTemplate({
               targetId: conversation.conversationId,
               sourceId: submissionConvo.conversationId,
               ephemeralAgent: submission.ephemeralAgent,
               specName: submission.conversation?.spec,
               startupConfig,
-              preserveMCPSelection:
-                startupConfig?.governanceMCPExecutionEnabled &&
-                submissionConvo.endpoint === GOVERNANCE_ENDPOINT,
+              preserveMCPSelection,
             });
           }
 
