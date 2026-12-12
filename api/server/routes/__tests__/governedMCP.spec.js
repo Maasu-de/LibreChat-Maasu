@@ -1106,10 +1106,22 @@ it.each(
         refresh_token: 'unused-test-refresh',
         token_type: 'Bearer',
         scope: 'records:read',
-        expires_in: unusable === 'expired' ? -60 : 3600,
+        expires_in: 3600,
       },
     });
-    if (unusable === 'rejected') rejectedBearer = 'old-access';
+    if (unusable === 'expired') {
+      const accessToken = await models.Token.updateOne(
+        {
+          userId: other.id,
+          type: 'mcp_oauth',
+          identifier: `mcp:${serverName}:${getGovernanceMCPOAuthBinding(config)}`,
+        },
+        { $set: { expiresAt: new Date(0) } },
+      );
+      expect(accessToken.modifiedCount).toBe(1);
+    } else {
+      rejectedBearer = 'old-access';
+    }
 
     const browser = withRuntimeRoutes(other);
     if (mode === 'discovered') {
@@ -1179,15 +1191,26 @@ it('does not renew a grant rejected after publishing model definitions', async (
     },
   });
   modelToolId = await reviewAsCaller(serverName, config);
+  let accessLookupsAfterPublication = 0;
   onModelRequest = () => {
     rejectedBearer = 'old-access';
+    onAccessLookup = () => {
+      accessLookupsAfterPublication++;
+    };
   };
   await runGovernedChat(serverName);
-  expect(modelRequests).toHaveLength(2);
+  expect(modelRequests).toHaveLength(1);
   expect(modelRequests[0].tools[0].function.name).toBe(modelToolId);
-  expect(modelRequests[1].tools).toBeUndefined();
+  expect(accessLookupsAfterPublication).toBeGreaterThanOrEqual(3);
   expect(calls).toHaveLength(0);
   expect(exchangedCodes).toBe(0);
+  await flushGovernanceGroupAudit();
+  expect(deliveries.find(({ action }) => action === 'mcp.policy.decided').execution.denial).toEqual(
+    {
+      reason: 'CREDENTIALS_UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
+    },
+  );
 });
 
 it('checks live OAuth destinations before offering, starting, or exchanging a grant', async () => {
