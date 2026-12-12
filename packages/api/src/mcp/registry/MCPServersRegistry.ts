@@ -315,6 +315,12 @@ export class MCPServersRegistry {
     return this.dbConfigsRepo.getGovernedRuntimeConfigs(connectionIds);
   }
 
+  public lookupGovernedRuntimeConfigs(
+    connectionIds: string[],
+  ): ReturnType<ServerConfigsDB['lookupGovernedRuntimeConfigs']> {
+    return this.dbConfigsRepo.lookupGovernedRuntimeConfigs(connectionIds);
+  }
+
   public getGovernedOAuthTerminationConfig(
     serverName: string,
   ): Promise<t.ParsedServerConfig | undefined> {

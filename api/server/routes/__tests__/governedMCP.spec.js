@@ -808,6 +808,74 @@ it('stops an in-flight call when its service key rotates under the same reviewed
   expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer new-key' }]);
 });
 
+it.each([1, 2, 3])(
+  'distinguishes unreadable OAuth credentials at dispatch lookup %s',
+  async (lookup) => {
+    const serverName = `unreadable_oauth_${lookup}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+        client_secret: await encryptV2('fixture-secret'),
+      },
+    });
+    await storeGrant(caller, serverName, config, 'fixture-access', 'records:read');
+    modelToolId = await reviewAsCaller(serverName, config);
+    const arm = () => {
+      let reads = 0;
+      onAccessLookup = async () => {
+        if (++reads !== lookup) return;
+        await models.MCPServer.updateOne(
+          { _id: config.dbId },
+          { $set: { 'config.oauth.client_secret': '00:00' } },
+        );
+      };
+    };
+    arm();
+    await direct(caller, 'lookup', {}, config.dbId).expect(403);
+    await withRuntimeRoutes(caller)
+      .get('/mcp/servers?view=runtime')
+      .expect(200)
+      .expect(({ body }) => expect(body[serverName]).toBeUndefined());
+    await models.MCPServer.updateOne(
+      { _id: config.dbId },
+      { $set: { 'config.oauth.client_secret': await encryptV2('fixture-secret') } },
+    );
+    onAccessLookup = undefined;
+    onModelRequest = arm;
+    await runGovernedChat(serverName);
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries).toHaveLength(4);
+    for (const { execution, resource } of deliveries) {
+      expect(resource.id).toBe(config.dbId);
+      expect(execution.denial).toEqual({
+        reason: 'CREDENTIALS_UNAVAILABLE',
+        resource: 'MCP_CONNECTION',
+      });
+    }
+  },
+);
+
+it('audits a missing reviewed connection separately from a credential failure', async () => {
+  const missing = 'cafebabecafebabecafebabe';
+  currentPolicy.connections[missing] = {
+    ...currentPolicy.connections[connectionId],
+    tools: {
+      [resourceId(missing, 'lookup')]: currentPolicy.connections[connectionId].tools[lookupId],
+    },
+  };
+  await direct(caller, 'lookup', {}, missing).expect(403);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toHaveLength(2);
+  for (const { execution, resource } of deliveries) {
+    expect(resource.id).toBe(missing);
+    expect(execution.denial).toEqual({ reason: 'MISSING', resource: 'MCP_CONNECTION' });
+  }
+});
+
 it('gates OAuth by policy and uses the executing user’s scoped grant', async () => {
   const serverName = 'oauth_records';
   const config = await managedConfig(serverName, {

@@ -13,13 +13,13 @@ import {
   evaluateGovernedTool,
   hasGovernedMCPCredentials,
   loadGovernedMCPAccess,
-  loadGovernedMCPConfigs,
   sameGovernedMCPRuntimeConfig,
 } from './access';
 import { createGovernanceMCPExecutionAudit } from './audit';
 import { getGovernedMCPTenant } from './authorization';
 import { getMCPToolResourceId } from './definitions';
 import { GovernanceMCPOAuthStaleError } from './oauth';
+import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { ReauthenticationRequiredError } from '~/mcp/oauth/tokens';
 import { MCPDispatchEvidenceError } from '~/mcp/errors';
 import { formatToolContent } from '~/mcp/parsers';
@@ -132,11 +132,15 @@ export async function callGovernedMCPTool(
   try {
     signal?.throwIfAborted();
     const initial = await readPolicy();
-    const configs = await loadGovernedMCPConfigs(initial);
-    const entry = Object.entries(configs).find(([, config]) => config.dbId === connectionId);
-    if (!entry) throw connectionDenial('MISSING');
-
-    const [serverName, serverConfig] = entry;
+    const readConfig = async () => {
+      const result = (
+        await MCPServersRegistry.getInstance().lookupGovernedRuntimeConfigs([connectionId])
+      ).get(connectionId);
+      if (!result) throw connectionDenial('MISSING');
+      if ('reason' in result) throw connectionDenial(result.reason);
+      return result;
+    };
+    const { serverName, config: serverConfig } = await readConfig();
     const open = async () => {
       if (!(await hasGovernedMCPCredentials(user.id, serverConfig))) {
         throw connectionDenial('CREDENTIALS_UNAVAILABLE');
@@ -160,16 +164,15 @@ export async function callGovernedMCPTool(
         throw connectionDenial('UNAVAILABLE');
       });
     };
-    const assertCurrentConfig = async (access: GovernedMCPAccess) => {
-      const config = (await loadGovernedMCPConfigs(access))[serverName];
-      if (!config) throw connectionDenial('MISSING');
+    const assertCurrentConfig = async () => {
+      const { serverName: currentName, config } = await readConfig();
       if (
         config.apiKey?.key !== serverConfig.apiKey?.key ||
         config.oauth?.client_secret !== serverConfig.oauth?.client_secret
       ) {
         throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
       }
-      if (!sameGovernedMCPRuntimeConfig(serverConfig, config)) {
+      if (currentName !== serverName || !sameGovernedMCPRuntimeConfig(serverConfig, config)) {
         throw connectionDenial('FINGERPRINT_MISMATCH');
       }
     };
@@ -212,7 +215,7 @@ export async function callGovernedMCPTool(
     await connection.dispose();
     connection = undefined;
     const current = await readPolicy();
-    await assertCurrentConfig(current);
+    await assertCurrentConfig();
     // MCP server instructions arrive during initialization. A new session
     // refreshes that evidence as well as the final tools/list response.
     connection = await open();
@@ -226,7 +229,7 @@ export async function callGovernedMCPTool(
     const latest = await readPolicy();
     const denial = evaluateGovernedTool(latest, connectionId, toolId, evidence);
     if (denial) throw new GovernedMCPDenial(denial);
-    await assertCurrentConfig(latest);
+    await assertCurrentConfig();
     await evidence.assertSameCredentials(connection).catch((error) => {
       throw connectionDenial(
         error instanceof MCPDispatchEvidenceError ? error.reason : 'UNAVAILABLE',

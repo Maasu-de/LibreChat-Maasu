@@ -27,6 +27,10 @@ import { isGovernancePilotEnabled } from '~/governance/mode';
 import { MCPTokenStorage } from '~/mcp/oauth/tokens';
 import { isOAuthServer } from '~/mcp/utils';
 
+type GovernedRuntimeConfigResult =
+  | { serverName: string; config: ParsedServerConfig }
+  | { reason: 'UNAVAILABLE' | 'CREDENTIALS_UNAVAILABLE' };
+
 /**
  * Regex patterns for credential/env placeholders that should not be allowed in user-provided configs.
  * These would substitute server credentials or the CALLING user's data, creating exfiltration risks
@@ -462,23 +466,44 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     logger.warn(`[ServerConfigsDB.remove] server with serverName ${serverName} does not exist`);
   }
 
-  /** Read managed runtime configs only for policy-selected connection IDs in this tenant. */
   public async getGovernedRuntimeConfigs(
     connectionIds: string[],
   ): Promise<Record<string, ParsedServerConfig>> {
+    const results = await this.lookupGovernedRuntimeConfigs(connectionIds);
+    return Object.fromEntries(
+      [...results.values()].flatMap((result) =>
+        'config' in result ? [[result.serverName, result.config] as const] : [],
+      ),
+    );
+  }
+
+  /** Existing but unusable rows carry a reason for dispatch. An absent ID means missing. */
+  public async lookupGovernedRuntimeConfigs(
+    connectionIds: string[],
+  ): Promise<Map<string, GovernedRuntimeConfigResult>> {
     const servers = await this.mongoose.models.MCPServer.find({
       _id: { $in: connectionIds.map((id) => new Types.ObjectId(id)) },
       tenantId: getTenantId() ?? null,
       managedByGovernance: true,
     }).lean<MCPServerDocument[]>();
-    const configs: [string, ParsedServerConfig][] = [];
-    for (const server of servers) {
-      if (!isGovernanceRemoteMCP(server.config)) continue;
-      const config = await this.mapDBServerToParsedConfig(server);
-      if (server.config.oauth?.client_secret && !config.oauth?.client_secret) continue;
-      configs.push([server.serverName, config]);
-    }
-    return Object.fromEntries(configs);
+    return new Map<string, GovernedRuntimeConfigResult>(
+      await Promise.all(
+        servers.map(async (server) => {
+          const id = server._id.toString();
+          if (!isGovernanceRemoteMCP(server.config)) {
+            return [id, { reason: 'UNAVAILABLE' }] as const;
+          }
+          const config = await this.mapDBServerToParsedConfig(server);
+          if (
+            (server.config.oauth?.client_secret && !config.oauth?.client_secret) ||
+            (config.apiKey?.source === 'admin' && !config.apiKey.key)
+          ) {
+            return [id, { reason: 'CREDENTIALS_UNAVAILABLE' }] as const;
+          }
+          return [id, { serverName: server.serverName, config }] as const;
+        }),
+      ),
+    );
   }
 
   public async getGovernedOAuthTerminationConfig(
