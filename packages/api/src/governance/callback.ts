@@ -59,8 +59,8 @@ export function createGovernanceMCPOAuthCancellation(
           : deps.getServerConfig(serverName, userId);
       let flowId: string;
       let binding: string;
-      if (req.body?.flowId != null || req.body?.attemptId != null) {
-        const requestedFlowId = req.body.flowId;
+      if (runtime || req.body?.flowId != null || req.body?.attemptId != null) {
+        const requestedFlowId = req.body?.flowId;
         const parsed =
           typeof requestedFlowId === 'string' && MCPOAuthHandler.parseFlowId(requestedFlowId);
         if (
@@ -69,7 +69,8 @@ export function createGovernanceMCPOAuthCancellation(
           parsed.serverName !== serverName ||
           parsed.tenantId !== getTenantId() ||
           !parsed.binding ||
-          typeof req.body.attemptId !== 'string'
+          typeof req.body?.attemptId !== 'string' ||
+          !req.body.attemptId
         ) {
           res.status(409).json({ error: 'MCP OAuth authorization is no longer pending' });
           return;
@@ -80,8 +81,7 @@ export function createGovernanceMCPOAuthCancellation(
         const config = await resolveConfig();
         const currentBinding = getGovernanceMCPOAuthBinding(config);
         if (!currentBinding) {
-          if (runtime) res.json({ success: true, message: 'No active OAuth flow to cancel' });
-          else res.status(404).json({ error: 'MCP connection not found' });
+          res.status(404).json({ error: 'MCP connection not found' });
           return;
         }
         binding = currentBinding;
@@ -95,7 +95,7 @@ export function createGovernanceMCPOAuthCancellation(
         flow?.status !== 'PENDING' ||
         flow.metadata.binding !== binding ||
         flow.metadata.userId !== userId ||
-        (runtime && !flow.metadata.governedRuntime) ||
+        runtime !== Boolean(flow.metadata.governedRuntime) ||
         typeof state !== 'string' ||
         !attemptId
       ) {

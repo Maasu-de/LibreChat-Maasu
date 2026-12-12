@@ -1007,7 +1007,10 @@ it('gates OAuth by policy and uses the executing user’s scoped grant', async (
   const policy = currentPolicy;
   currentPolicy = { policy: policy.policy, connections: {} };
   outage = true;
-  await otherBrowser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(200);
+  await otherBrowser
+    .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+    .send({ flowId: started.body.oauthAttempt.flowId, attemptId: started.body.oauthAttempt.id })
+    .expect(200);
   const attempt = await otherBrowser
     .get(`/mcp/oauth/status/${encodeURIComponent(started.body.oauthAttempt.flowId)}`)
     .expect(200);
@@ -1042,13 +1045,13 @@ it('gates OAuth by policy and uses the executing user’s scoped grant', async (
         requiresOAuth: true,
       });
     });
-  await otherBrowser
+  const pending = await otherBrowser
     .post(`/mcp/${serverName}/reinitialize?view=runtime`)
-    .expect(200)
-    .expect(({ body }) => {
-      expect(body.oauthAttempt).toBeDefined();
-    });
-  await otherBrowser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(200);
+    .expect(200);
+  await otherBrowser
+    .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+    .send({ flowId: pending.body.oauthAttempt.flowId, attemptId: pending.body.oauthAttempt.id })
+    .expect(200);
   await store(other, 'synthetic-other-token', 'records:read');
   expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(200);
   outage = true;
@@ -1489,9 +1492,16 @@ it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'succes
     const browser = withRuntimeRoutes(other);
     const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
     const initial = await start();
-    const { flowId, id } = initial.body.oauthAttempt;
+    const reloaded = withRuntimeRoutes(other);
+    const status = await reloaded.get('/mcp/connection/status?view=runtime').expect(200);
+    const { flowId, id } = status.body.connectionStatus[serverName].oauthAttempt;
+    expect({ flowId, id }).toEqual(initial.body.oauthAttempt);
     const cancel = () =>
-      browser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId: id });
+      reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId: id });
+    await withRuntimeRoutes(caller)
+      .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+      .send({ flowId, attemptId: id })
+      .expect(409);
     const callback = (attempt, body) =>
       browser
         .post(`/mcp/${serverName}/oauth/callback`)
@@ -1533,6 +1543,7 @@ it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'succes
       const next = replacement.body.oauthAttempt;
       expect(next).toMatchObject({ flowId });
       expect(next.id).not.toBe(id);
+      await reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(409);
       await cancel().expect(409);
       await browser
         .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)

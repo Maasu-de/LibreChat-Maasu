@@ -4,7 +4,8 @@ import { useMCPConnectionStatusQuery } from '~/data-provider/Tools/queries';
 function pendingOAuthInterval(data?: MCPConnectionStatusResponse): number | false {
   const statuses = Object.values(data?.connectionStatus ?? {});
   return statuses.some(
-    ({ requiresOAuth, connectionState }) => requiresOAuth && connectionState === 'connecting',
+    ({ requiresOAuth, connectionState, oauthAttempt }) =>
+      requiresOAuth && (oauthAttempt != null || connectionState === 'connecting'),
   )
     ? 5000
     : false;

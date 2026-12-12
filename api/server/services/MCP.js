@@ -9,6 +9,7 @@ const {
   GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
+  getGovernanceMCPOAuthAttemptId,
   hasPendingMCPProviderRevocation,
   isGovernanceMCPOAuthAuthorized,
   PENDING_STALE_MS,
@@ -1013,7 +1014,18 @@ async function checkOAuthFlowStatus(userId, serverName, tenantId = getTenantId()
         flowAge,
         flowTTL,
       });
-      return { hasActiveFlow: true, hasFailedFlow: false };
+      const id =
+        binding &&
+        flowState.metadata?.governedRuntime &&
+        flowState.metadata.binding === binding &&
+        flowState.metadata.userId === userId
+          ? getGovernanceMCPOAuthAttemptId(flowState.metadata.state)
+          : undefined;
+      return {
+        hasActiveFlow: true,
+        hasFailedFlow: false,
+        ...(id && { oauthAttempt: { id, flowId } }),
+      };
     }
 
     return { hasActiveFlow: false, hasFailedFlow: false };

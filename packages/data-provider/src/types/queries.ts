@@ -198,6 +198,7 @@ export interface MCPServerStatus {
   connectionState: 'disconnected' | 'connecting' | 'connected' | 'error';
   authorizationComplete?: boolean;
   providerRevocationPending?: boolean;
+  oauthAttempt?: MCPOAuthAttempt;
 }
 
 export interface MCPOAuthAttempt {

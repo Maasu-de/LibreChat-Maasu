@@ -1057,13 +1057,23 @@ router.get('/connection/status', requireJwtAuth, async (req, res) => {
       const connected = new Set([...available.tools.values()].map(({ serverName }) => serverName));
       const entries = await Promise.all(
         Object.entries(available.configs).map(async ([name, config]) => {
+          const requiresOAuth = oauthServers.has(name);
+          const { oauthAttempt } = requiresOAuth
+            ? await checkOAuthFlowStatus(
+                req.user.id,
+                name,
+                getTenantId(),
+                getGovernanceMCPOAuthBinding(config),
+              )
+            : {};
           if (connected.has(name)) {
             return [
               name,
               {
                 connectionState: 'connected',
-                requiresOAuth: oauthServers.has(name),
-                ...(oauthServers.has(name) && { authorizationComplete: true }),
+                requiresOAuth,
+                ...(requiresOAuth && { authorizationComplete: true }),
+                ...(oauthAttempt && { oauthAttempt }),
               },
             ];
           }
@@ -1076,15 +1086,13 @@ router.get('/connection/status', requireJwtAuth, async (req, res) => {
             oauthServers,
           );
           if (available.reauthorization.has(name)) {
-            const { hasActiveFlow } = await checkOAuthFlowStatus(
-              req.user.id,
-              name,
-              getTenantId(),
-              getGovernanceMCPOAuthBinding(config),
-            );
             return [
               name,
-              { ...status, connectionState: hasActiveFlow ? 'connecting' : 'disconnected' },
+              {
+                ...status,
+                connectionState: oauthAttempt ? 'connecting' : 'disconnected',
+                ...(oauthAttempt && { oauthAttempt }),
+              },
             ];
           }
           return [name, status];

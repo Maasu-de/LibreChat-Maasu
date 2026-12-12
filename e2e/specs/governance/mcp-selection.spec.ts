@@ -126,7 +126,7 @@ test('a stale sign-in stops and users can clear a hidden selection without losin
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Authenticate', exact: true }).click();
   await expect(
-    page.getByText('Sign in is no longer available for this MCP connection'),
+    page.getByText('Sign in is no longer available for this MCP connection', { exact: true }),
   ).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Continue with OAuth' })).toHaveCount(0);
   await page.keyboard.press('Escape');
@@ -146,4 +146,75 @@ test('a stale sign-in stops and users can clear a hidden selection without losin
   ]);
   expect(submitted.postDataJSON()).toMatchObject({ text: 'Keep this draft' });
   expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual([]);
+});
+
+test('the composer cancels only the OAuth attempt displayed after reload', async ({ page }) => {
+  await page.route('**/api/config', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: { ...(await response.json()), governanceMCPExecutionEnabled: true },
+    });
+  });
+  await page.route('**/api/mcp/servers?view=runtime', (route) =>
+    route.fulfill({ json: { personal: { title: 'Personal records', requiresOAuth: true } } }),
+  );
+  const original = { flowId: 'same-flow', id: 'attempt-before-reload' };
+  const replacement = { ...original, id: 'replacement-attempt' };
+  let pending = original;
+  let connectionState = 'connecting';
+  await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+    route.fulfill({
+      json: {
+        success: true,
+        connectionStatus: {
+          personal: {
+            connectionState,
+            requiresOAuth: true,
+            ...(connectionState === 'connecting' && { oauthAttempt: pending }),
+          },
+        },
+      },
+    }),
+  );
+  await page.route('**/api/mcp/oauth/cancel/personal?view=runtime', (route) => {
+    pending = replacement;
+    const { flowId, attemptId } = route.request().postDataJSON();
+    if (flowId !== pending.flowId || attemptId !== pending.id) {
+      return route.fulfill({ status: 409, json: { error: 'OAuth attempt is no longer pending' } });
+    }
+    connectionState = 'disconnected';
+    return route.fulfill({ json: { success: true } });
+  });
+
+  await newGovernedChat(page);
+  await page.reload();
+  await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+  const server = page.getByRole('menuitemcheckbox', { name: /Personal records/ });
+  const cancel = server.getByRole('button', { name: 'Cancel' });
+  await expect(cancel).toBeVisible();
+  const [first, refreshed] = await Promise.all([
+    page.waitForResponse((response) => response.url().includes('/api/mcp/oauth/cancel/')),
+    page.waitForResponse((response) =>
+      response.url().includes('/api/mcp/connection/status?view=runtime'),
+    ),
+    cancel.click(),
+  ]);
+  expect(first.status()).toBe(409);
+  expect(first.request().postDataJSON()).toEqual({
+    flowId: original.flowId,
+    attemptId: original.id,
+  });
+  const status = await refreshed.json();
+  expect(status.connectionStatus.personal.oauthAttempt).toEqual(replacement);
+  const [second] = await Promise.all([
+    page.waitForResponse((response) => response.url().includes('/api/mcp/oauth/cancel/')),
+    cancel.click(),
+  ]);
+  expect(second.status()).toBe(200);
+  expect(second.request().postDataJSON()).toEqual({
+    flowId: replacement.flowId,
+    attemptId: replacement.id,
+  });
+  await expect(cancel).toHaveCount(0);
 });
