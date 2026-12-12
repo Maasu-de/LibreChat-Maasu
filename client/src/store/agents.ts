@@ -55,11 +55,10 @@ export function useApplyNewAgentTemplate() {
           const agentTemplate =
             ephemeralAgentState ?? (await snapshot.getPromise(ephemeralAgentByConvoId(sourceId)));
           const target = ephemeralAgentByConvoId(targetId);
-          const mcp = preserveMCPSelection
-            ? snapshot.getLoadable(target).valueMaybe()?.mcp
-            : undefined;
-          if (mcp != null) {
-            set(target, { ...agentTemplate, mcp });
+          if (preserveMCPSelection) {
+            set(target, (current) =>
+              current?.mcp == null ? agentTemplate : { ...agentTemplate, mcp: current.mcp },
+            );
             return;
           }
 
