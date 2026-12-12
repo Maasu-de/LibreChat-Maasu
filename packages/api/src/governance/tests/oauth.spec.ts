@@ -1,5 +1,6 @@
 import { Keyv } from 'keyv';
 import express from 'express';
+import mongoose from 'mongoose';
 import request from 'supertest';
 import type { IUser } from '@librechat/data-schemas';
 import type { ServerRequest } from '~/types/http';
@@ -351,6 +352,71 @@ it.each(['legacy', 'versioned'])(
       ).resolves.toBe(true);
     });
   },
+);
+
+it.each(['rejected grant', 'newer grant'])(
+  'retries an invalidation without a reader and preserves the correct state for the %s',
+  async (grantState) => {
+    await fixture.runAsSystem(async () => {
+      const binding = 'grant-binding';
+      const commit = async () =>
+        administration.storeGovernanceMCPOAuth(
+          { user: actor } as ServerRequest,
+          connectionId,
+          { ...tokenData(), binding },
+          await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId),
+        );
+      await commit();
+      const { grantGeneration } = await authorization.getGovernanceMCPOAuthAuthorizedGrant(
+        actor.id,
+        connectionId,
+        binding,
+      );
+      const collection = fixture.models.Token.db.db!.collection(
+        'governance_mcp_oauth_authorizations',
+      );
+      const update = mongoose.mongo.Collection.prototype.updateOne;
+      let unavailable = true;
+      let signalRetried!: () => void;
+      const retried = new Promise<void>((resolve) => {
+        signalRetried = resolve;
+      });
+      jest
+        .spyOn(mongoose.mongo.Collection.prototype, 'updateOne')
+        .mockImplementation(async function (this: typeof collection, ...args) {
+          const [filter, change] = args;
+          if (
+            this.collectionName !== collection.collectionName ||
+            filter.grantGeneration !== grantGeneration ||
+            !('$set' in change) ||
+            change.$set?.authorized !== false
+          ) {
+            return update.apply(this, args);
+          }
+          if (unavailable) throw new Error('Synthetic invalidation outage');
+          const result = await update.apply(this, args);
+          signalRetried();
+          return result;
+        });
+
+      await authorization.rejectGovernanceMCPOAuthGrant(
+        actor.id,
+        connectionId,
+        binding,
+        grantGeneration,
+      );
+      expect((await collection.findOne())?.authorized).toBe(true);
+      await expect(
+        authorization.getGovernanceMCPOAuthAuthorizedGrant(actor.id, connectionId, binding),
+      ).rejects.toBeInstanceOf(authorization.GovernanceMCPOAuthStaleError);
+
+      if (grantState === 'newer grant') await commit();
+      unavailable = false;
+      await retried;
+      expect((await collection.findOne())?.authorized).toBe(grantState === 'newer grant');
+    });
+  },
+  15000,
 );
 
 it('cancels a new OAuth attempt without erasing an earlier grant', async () => {
