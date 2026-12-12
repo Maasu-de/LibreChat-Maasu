@@ -186,7 +186,7 @@ import useResumableSSE from '~/hooks/SSE/useResumableSSE';
 const CONV_ID = 'conv-abc-123';
 
 type PartialSubmission = {
-  conversation: TSubmission['conversation'];
+  conversation: { conversationId?: string; endpoint?: string };
   ephemeralAgent: TSubmission['ephemeralAgent'];
   userMessage: Record<string, unknown>;
   messages: TMessage[];
