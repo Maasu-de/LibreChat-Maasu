@@ -1138,6 +1138,7 @@ interface MCPConnectionParams {
   oauthTokens?: MCPOAuthTokens | null;
   getOAuthGeneration?: () => number | undefined;
   assertOAuthGeneration?: (generation: number) => Promise<void>;
+  rejectOAuthGrant?: () => Promise<void>;
   useSSRFProtection?: boolean;
   allowedDomains?: string[] | null;
   allowedAddresses?: string[] | null;
@@ -1186,6 +1187,7 @@ export class MCPConnection extends EventEmitter {
   private oauthTokens?: MCPOAuthTokens | null;
   private readonly getOAuthGeneration?: () => number | undefined;
   private readonly assertOAuthGeneration?: (generation: number) => Promise<void>;
+  private readonly rejectOAuthGrant?: () => Promise<void>;
   private requestHeaders?: Record<string, string> | null;
   private oauthRequired = false;
   private oauthRecovery = false;
@@ -1309,6 +1311,7 @@ export class MCPConnection extends EventEmitter {
     this.userId = params.userId;
     this.getOAuthGeneration = params.getOAuthGeneration;
     this.assertOAuthGeneration = params.assertOAuthGeneration;
+    this.rejectOAuthGrant = params.rejectOAuthGrant;
     this.useSSRFProtection = params.useSSRFProtection === true;
     this.allowedDomains = params.allowedDomains;
     this.allowedAddresses = params.allowedAddresses ?? null;
@@ -1341,6 +1344,27 @@ export class MCPConnection extends EventEmitter {
     return `[MCP]${userPart}[${this.serverName}]`;
   }
 
+  private async observeBearerRefusal(
+    response: UndiciResponse,
+    requestInit: UndiciRequestInit,
+  ): Promise<void> {
+    const token = this.oauthTokens?.access_token;
+    if (!this.rejectOAuthGrant || !token) return;
+    const challenge = response.headers.get('www-authenticate');
+    const invalidToken =
+      challenge &&
+      /^Bearer\s/i.test(challenge) &&
+      /\berror\s*=\s*(?:"invalid_token"|invalid_token)(?=\s*(?:,|$))/i.test(challenge);
+    if (response.status !== 401 && (response.status !== 403 || !invalidToken)) return;
+    const authorization = new Headers(normalizeInitHeaders(requestInit)).get('authorization');
+    if (authorization !== `Bearer ${token}`) return;
+    try {
+      await this.rejectOAuthGrant();
+    } catch {
+      logger.warn('[MCP] Could not persist rejected OAuth credential');
+    }
+  }
+
   /**
    * Factory function to create fetch functions without capturing the entire `this` context.
    * This helps prevent memory leaks by only passing necessary dependencies.
@@ -1367,6 +1391,8 @@ export class MCPConnection extends EventEmitter {
     const effectiveTimeout = timeout || DEFAULT_TIMEOUT;
     const requestDispatchers = new Map<string, ManagedDispatcher>();
     const ssrfConnects = new Map<string, ReturnType<typeof createSSRFSafeUndiciConnect>>();
+    const getToolRequest = () => this.governedToolRequest;
+    const observeBearerRefusal = this.observeBearerRefusal.bind(this);
 
     const getSSRFConnect = (
       targetPort: string,
@@ -1478,6 +1504,7 @@ export class MCPConnection extends EventEmitter {
           useSSRFProtection,
           currentAllowedAddresses,
         );
+        const toolRequest = getToolRequest();
         const response = await undiciFetch(currentUrlString, currentInit);
         const isMethodPreservingRedirect = response.status === 307 || response.status === 308;
         const responseContext = {
@@ -1486,6 +1513,15 @@ export class MCPConnection extends EventEmitter {
           url: currentUrlString,
           requestIds: getJSONRPCRequestIds(currentInit?.body),
         };
+        if (
+          (response.status === 401 || response.status === 403) &&
+          toolRequest?.id != null &&
+          !toolRequest.signal?.aborted &&
+          responseContext.requestIds.includes(toolRequest.id)
+        ) {
+          toolRequest.providerRejected = true;
+        }
+        await observeBearerRefusal(response, currentInit);
 
         if (
           !isMethodPreservingRedirect ||
@@ -1721,12 +1757,15 @@ export class MCPConnection extends EventEmitter {
                   resolvedInit?.headers,
                   headers,
                 );
-                return undiciFetch(urlString, {
+                const requestInit = {
                   ...resolvedInit,
-                  redirect: 'manual',
+                  redirect: 'manual' as const,
                   dispatcher: getSSEDispatcher(urlString),
                   headers: fetchHeaders,
-                });
+                };
+                const response = await undiciFetch(urlString, requestInit);
+                await this.observeBearerRefusal(response, requestInit);
+                return response;
               },
             },
             fetch: this.createFetchFunction(

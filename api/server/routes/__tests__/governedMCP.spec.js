@@ -90,6 +90,8 @@ let registrations;
 let exchangedCodes;
 let onTokenExchange;
 let rejectedBearer;
+let onBearerRefused;
+let refusedRequest;
 let providerUnavailable;
 const approvalCheck = jest.fn();
 const resourceId = (id, name) =>
@@ -158,7 +160,13 @@ function serveMCP() {
       return;
     }
     if (rejectedBearer && req.headers.authorization === `Bearer ${rejectedBearer}`) {
+      await onBearerRefused?.();
       res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end();
+      return;
+    }
+    const message = refusedRequest && req.method === 'POST' ? await read(req) : undefined;
+    if (message?.method === refusedRequest?.method && refusedRequest) {
+      res.writeHead(refusedRequest.status, refusedRequest.headers).end();
       return;
     }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -186,7 +194,7 @@ function serveMCP() {
     });
     res.on('close', () => void server.close());
     await server.connect(transport);
-    await transport.handleRequest(req, res);
+    await transport.handleRequest(req, res, message);
   });
 }
 
@@ -358,6 +366,8 @@ beforeEach(async () => {
   exchangedCodes = 0;
   onTokenExchange = undefined;
   rejectedBearer = undefined;
+  onBearerRefused = undefined;
+  refusedRequest = undefined;
   providerUnavailable = false;
   approvalCheck.mockReset();
 });
@@ -1144,6 +1154,7 @@ it.each(
       connectionState: 'disconnected',
       requiresOAuth: true,
     });
+    rejectedBearer = undefined;
     await direct(other, 'lookup', {}, config.dbId).expect(403);
     await runGovernedChat(serverName, undefined, other);
     expect(modelRequests[0].tools).toBeUndefined();
@@ -1173,6 +1184,64 @@ it.each(
     expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer new-access' }]);
   },
   30000,
+);
+
+it.each(['configured', 'discovered'])(
+  'keeps a newer %s OAuth grant when the provider rejects its predecessor',
+  async (mode) => {
+    const serverName = `rejected_predecessor_${mode}`;
+    const oauth = { client_id: 'test-client' };
+    if (mode === 'configured') {
+      oauth.authorization_url = `${remoteUrl}/authorize`;
+      oauth.token_url = `${remoteUrl}/token`;
+      oauth.scope = 'records:read';
+    } else {
+      advertisedTokenPath = '/token';
+    }
+    const config = await managedConfig(serverName, { requiresOAuth: true, oauth });
+    await storeGrant(caller, serverName, config, 'review-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'predecessor-access', 'records:read');
+    rejectedBearer = 'predecessor-access';
+    onBearerRefused = async () => {
+      onBearerRefused = undefined;
+      await storeGrant(other, serverName, config, 'replacement-access', 'records:read');
+    };
+    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await direct(other, 'lookup', {}, config.dbId).expect(200);
+    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer replacement-access' }]);
+  },
+);
+
+it.each(['tools/list', 'tools/call'])(
+  'requires fresh sign-in after an invalid bearer response to %s',
+  async (method) => {
+    const serverName = `invalid_bearer_${method.split('/')[1]}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'test-client',
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+      },
+    });
+    await storeGrant(caller, serverName, config, 'review-access', '');
+    await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'rejected-access', '');
+    refusedRequest = {
+      method,
+      status: 403,
+      headers: { 'WWW-Authenticate': 'Bearer realm="mcp", error="invalid_token"' },
+    };
+    const response = await direct(other, 'lookup', {}, config.dbId);
+    expect(response.status).toBe(method === 'tools/call' ? 502 : 403);
+    if (method === 'tools/call') expect(response.body.status).toBe('FAILED');
+    refusedRequest = undefined;
+    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await direct(caller, 'lookup', {}, config.dbId).expect(200);
+    expect(exchangedCodes).toBe(0);
+    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer review-access' }]);
+  },
 );
 
 it('does not renew a grant rejected after publishing model definitions', async () => {
@@ -1770,13 +1839,20 @@ it('keeps a tenant mismatch out of the configured audit stream', async () => {
 
 it.each(
   ['direct', 'chat'].flatMap((path) =>
-    ['lost response', 'invalid params', 'provider timeout code', 'tool error'].map((variant) => [
-      path,
-      variant,
-    ]),
+    [
+      'lost response',
+      'invalid params',
+      'provider timeout code',
+      'tool error',
+      'HTTP 401',
+      'HTTP 403',
+      'HTTP 503',
+    ].map((variant) => [path, variant]),
   ),
 )('reports a %s dispatch with %s exactly once', async (path, variant) => {
-  const unknown = variant === 'lost response';
+  const httpRefusal = variant.startsWith('HTTP');
+  if (httpRefusal) refusedRequest = { method: 'tools/call', status: Number(variant.slice(5)) };
+  const unknown = variant === 'lost response' || variant === 'HTTP 503';
   const expected = unknown ? 'OUTCOME_UNKNOWN' : 'FAILED';
   onToolCall = (res) => {
     if (unknown) {
@@ -1808,7 +1884,7 @@ it.each(
     );
     expect(JSON.stringify(lastModelRequest.messages)).not.toContain('synthetic-private-error');
   }
-  expect(calls).toHaveLength(1);
+  expect(calls).toHaveLength(httpRefusal ? 0 : 1);
   await flushGovernanceGroupAudit();
   expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
     expect.objectContaining({ outcome: unknown ? 'UNKNOWN' : 'FAILURE' }),

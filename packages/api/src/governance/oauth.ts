@@ -6,6 +6,7 @@ import type { ClientSession } from 'mongoose';
 interface Authorization {
   _id: string;
   generation: number;
+  grantGeneration?: number;
   authorized?: boolean;
   binding?: string;
   publications?: number;
@@ -180,18 +181,40 @@ export async function isGovernanceMCPOAuthAuthorized(
   );
 }
 
-export async function getGovernanceMCPOAuthAuthorizedGeneration(
+export async function getGovernanceMCPOAuthAuthorizedGrant(
   userId: string,
   connectionId: string,
   binding: string,
-): Promise<number> {
+): Promise<{ generation: number; grantGeneration?: number }> {
   const authorization = await authorizations().findOne({
     _id: governanceMCPOAuthScope(userId, connectionId),
     authorized: true,
     binding,
   });
   if (!authorization) throw new GovernanceMCPOAuthStaleError();
-  return authorization.generation;
+  return {
+    generation: authorization.generation,
+    grantGeneration: authorization.grantGeneration,
+  };
+}
+
+/** Invalidate only the credential used by the refused request, keeping registration and attempts. */
+export async function rejectGovernanceMCPOAuthGrant(
+  userId: string,
+  connectionId: string,
+  binding: string,
+  grantGeneration: number | undefined,
+): Promise<void> {
+  await authorizations().updateOne(
+    {
+      _id: governanceMCPOAuthScope(userId, connectionId),
+      authorized: true,
+      binding,
+      grantGeneration: grantGeneration ?? { $exists: false },
+    },
+    { $set: { authorized: false } },
+    { writeConcern: { w: 'majority' } },
+  );
 }
 
 /** Serialize authorization commits and revocation across backend processes. */
@@ -214,6 +237,7 @@ export async function claimGovernanceMCPOAuthGeneration(
       $inc: { generation: 1 },
       $set: {
         authorized: true,
+        grantGeneration: generation + 1,
         ...(binding && { binding }),
         ...(attemptId && { committedAttempt: attemptId }),
       },

@@ -17,8 +17,9 @@ import {
   GovernanceMCPOAuthStaleError,
   beginGovernanceMCPOAuthAttempt,
   getGovernanceMCPOAuthAttemptId,
-  getGovernanceMCPOAuthAuthorizedGeneration,
+  getGovernanceMCPOAuthAuthorizedGrant,
   isGovernanceMCPOAuthAuthorized,
+  rejectGovernanceMCPOAuthGrant,
   withGovernanceMCPOAuthGeneration,
 } from '~/governance/oauth';
 import {
@@ -83,6 +84,7 @@ export class MCPConnectionFactory {
   protected readonly oauthBinding?: string;
   protected readonly oauthConnectionId?: string;
   private oauthGeneration?: number;
+  private rejectOAuthGrant?: () => Promise<void>;
   private static readonly governedConnections = new WeakMap<MCPConnection, MCPConnectionFactory>();
   protected signal?: AbortSignal;
   protected oauthStart?: t.OAuthStartHandler;
@@ -233,7 +235,10 @@ export class MCPConnectionFactory {
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
-      ...(governed && { getOAuthGeneration: () => this.oauthGeneration }),
+      ...(governed && {
+        getOAuthGeneration: () => this.oauthGeneration,
+        rejectOAuthGrant: this.rejectOAuthGrant,
+      }),
       useSSRFProtection: this.useSSRFProtection,
       allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
@@ -535,6 +540,7 @@ export class MCPConnectionFactory {
       ...(governedOAuth && {
         getOAuthGeneration: () => this.oauthGeneration,
         assertOAuthGeneration: (generation: number) => this.assertOAuthGeneration(generation),
+        rejectOAuthGrant: this.rejectOAuthGrant,
       }),
       useSSRFProtection: this.useSSRFProtection,
       allowedDomains: this.allowedDomains,
@@ -704,17 +710,6 @@ export class MCPConnectionFactory {
     return generation === undefined ? flowId : `${flowId}:generation:${generation}`;
   }
 
-  private async getOAuthGeneration(): Promise<number | undefined> {
-    if (!this.oauthBinding || !this.oauthConnectionId) return;
-    return this.runWithCapturedTenant(() =>
-      getGovernanceMCPOAuthAuthorizedGeneration(
-        this.userId!,
-        this.oauthConnectionId!,
-        this.oauthBinding!,
-      ),
-    );
-  }
-
   private async assertOAuthGeneration(generation?: number): Promise<void> {
     if (generation === undefined) return;
     const authorized = await this.runWithCapturedTenant(() =>
@@ -747,7 +742,14 @@ export class MCPConnectionFactory {
     if (!this.tokenMethods?.findToken) return null;
 
     try {
-      const generation = await this.getOAuthGeneration();
+      const { oauthBinding, oauthConnectionId, userId } = this;
+      const grant =
+        oauthBinding && oauthConnectionId && userId
+          ? await this.runWithCapturedTenant(() =>
+              getGovernanceMCPOAuthAuthorizedGrant(userId, oauthConnectionId, oauthBinding),
+            )
+          : undefined;
+      const generation = grant?.generation;
       const flowId = this.getTokenFlowId(generation);
       const tokens = await this.flowManager!.createFlowWithHandler(
         flowId,
@@ -771,7 +773,20 @@ export class MCPConnectionFactory {
       );
 
       await this.assertOAuthGeneration(generation);
-      if (tokens) this.oauthGeneration = generation;
+      if (tokens) {
+        this.oauthGeneration = generation;
+        if (grant && userId && oauthConnectionId && oauthBinding) {
+          this.rejectOAuthGrant = () =>
+            this.runWithCapturedTenant(() =>
+              rejectGovernanceMCPOAuthGrant(
+                userId,
+                oauthConnectionId,
+                oauthBinding,
+                grant.grantGeneration,
+              ),
+            );
+        }
+      }
       if (tokens) logger.info(`${this.logPrefix} Loaded OAuth tokens`);
       return tokens;
     } catch (error) {
