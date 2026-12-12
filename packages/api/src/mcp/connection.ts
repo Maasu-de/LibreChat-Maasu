@@ -1142,6 +1142,7 @@ export type MCPToolDispatchObservation =
       connection: MCPGovernanceDefinitions['connection'];
       tool: MCPGovernanceTool;
       assertSameCredentials: (connection: MCPConnection) => Promise<void>;
+      assertCurrentGrant?: () => Promise<void>;
     }
   | { status: 'unverified'; tool: MCPGovernanceTool }
   | { status: 'missing' }
@@ -2430,17 +2431,19 @@ export class MCPConnection extends EventEmitter {
         throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
       }
     };
+    const assertCurrentGrant = async () => {
+      try {
+        if (generation !== undefined) await this.assertOAuthGeneration?.(generation);
+      } catch {
+        throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+      }
+      if (grantExpired()) throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+    };
     const assertSameCredentials = async (connection: MCPConnection) => {
       signal?.throwIfAborted();
       if (connection !== this) throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
       assertBinding();
-      if (generation !== undefined) {
-        try {
-          await this.assertOAuthGeneration?.(generation);
-        } catch {
-          throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
-        }
-      }
+      await assertCurrentGrant();
       signal?.throwIfAborted();
       assertBinding();
     };
@@ -2488,7 +2491,13 @@ export class MCPConnection extends EventEmitter {
           name,
           tool.hasUnverifiedSchemaReferences || tool.unverifiedSchemaFields?.length
             ? { status: 'unverified', tool }
-            : { status: 'verified', connection, tool, assertSameCredentials },
+            : {
+                status: 'verified',
+                connection,
+                tool,
+                assertSameCredentials,
+                ...(oauth && { assertCurrentGrant }),
+              },
         );
       }
       await assertSameCredentials(this);

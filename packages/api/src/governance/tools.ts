@@ -61,6 +61,7 @@ export async function loadGovernedMCPConnections({
     string,
     { serverName: string; evidence: Extract<MCPToolDispatchObservation, { status: 'verified' }> }
   >();
+  const grantChecks = new Map<string, () => Promise<void>>();
 
   for (const [serverName, serverConfig] of Object.entries(candidates)) {
     const connectionId = serverConfig.dbId;
@@ -105,7 +106,9 @@ export async function loadGovernedMCPConnections({
       }
       for (const [toolName, evidence] of observations) {
         const id = getMCPToolResourceId(connectionId, toolName);
-        if (evidence.status === 'verified') observed.set(id, { serverName, evidence });
+        if (evidence.status !== 'verified') continue;
+        observed.set(id, { serverName, evidence });
+        if (evidence.assertCurrentGrant) grantChecks.set(serverName, evidence.assertCurrentGrant);
       }
     } catch {
       signal?.throwIfAborted();
@@ -115,6 +118,17 @@ export async function loadGovernedMCPConnections({
   }
   const latest = await loadGovernedMCPAccess(user, signal);
   const currentConfigs = await loadGovernedMCPConfigs(latest);
+  const staleGrants = new Set<string>();
+  await Promise.all(
+    Array.from(grantChecks, async ([name, check]) => {
+      try {
+        await check();
+      } catch {
+        staleGrants.add(name);
+      }
+    }),
+  );
+  signal?.throwIfAborted();
   for (const name of reauthorization) {
     const config = candidates[name];
     const current = currentConfigs[name];
@@ -133,6 +147,7 @@ export async function loadGovernedMCPConnections({
     const connectionId = evidence.connection.id;
     if (
       !latest.policy ||
+      staleGrants.has(serverName) ||
       !sameGovernedMCPRuntimeConfig(candidates[serverName], current) ||
       !matchesGovernedTool(latest, connectionId, id, evidence)
     ) {

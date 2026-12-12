@@ -841,6 +841,48 @@ it('stops an in-flight call when its service key rotates under the same reviewed
   expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer new-key' }]);
 });
 
+it.each([
+  '/mcp/servers',
+  '/mcp/tools',
+  '/mcp/connection/status',
+  'initial model',
+  'refreshed model',
+])(
+  'discards caller grant evidence revoked before publishing %s',
+  async (view) => {
+    const serverName = `revoked_for_${view.replace(/[^a-z]+/g, '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    modelToolId = await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(caller);
+    let lookups = 0;
+    const finalLookup = view === 'refreshed model' ? 4 : 2;
+    onAccessLookup = async () => {
+      if (++lookups === finalLookup) {
+        await browser.post(`/mcp/${serverName}/oauth/revoke?view=runtime`).expect(200);
+      }
+    };
+    if (view.startsWith('/')) {
+      const { body } = await browser.get(`${view}?view=runtime`).expect(200);
+      expect((body.servers ?? body.connectionStatus ?? body)[serverName]).toBeUndefined();
+    } else {
+      await runGovernedChat(serverName);
+      expect(modelRequests).toHaveLength(1);
+      expect(modelRequests[0].tools).toBeUndefined();
+      expect(calls).toHaveLength(0);
+    }
+    expect(lookups).toBeGreaterThanOrEqual(finalLookup);
+  },
+  40000,
+);
+
 it.each([1, 2, 3])(
   'distinguishes unreadable OAuth credentials at dispatch lookup %s',
   async (lookup) => {
