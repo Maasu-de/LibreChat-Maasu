@@ -8,6 +8,7 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
 import {
   CallToolResultSchema,
+  JSONRPCErrorResponseSchema,
   ResourceListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -53,6 +54,7 @@ interface GovernedToolRequest {
   id?: RequestId;
   signal?: AbortSignal;
   providerRejected: boolean;
+  responseBlocked?: boolean;
 }
 
 const BIGINT_ZERO = BigInt(0);
@@ -140,7 +142,10 @@ function isStreamableHTTPOptions(options: t.MCPOptions): options is t.Streamable
 const FIVE_MINUTES = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT = 60000;
 /** HTTP responses that explicitly refuse the correlated request before processing it. */
-const MCP_HTTP_REFUSALS = new Set([401, 403, 405, 411, 413, 414, 415, 417, 428, 431]);
+const MCP_HTTP_REFUSALS = new Set([
+  401, 403, 405, 411, 412, 413, 414, 415, 417, 421, 425, 426, 428, 431,
+]);
+const MAX_MCP_HTTP_ERROR_BYTES = 16 * 1024;
 /** SSE connections through proxies may need longer initial handshake time */
 const SSE_CONNECT_TIMEOUT = 120000;
 const DEFAULT_INIT_TIMEOUT = 30000;
@@ -314,6 +319,36 @@ function getMCPStreamableHTTPResponseLimits(): {
   };
 }
 
+async function isCorrelatedMCPHttpError(
+  response: UndiciResponse,
+  requestId: RequestId,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!response.body) return false;
+  const { maxResponseBytes } = getMCPStreamableHTTPResponseLimits();
+  const limit = Math.min(maxResponseBytes || MAX_MCP_HTTP_ERROR_BYTES, MAX_MCP_HTTP_ERROR_BYTES);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await withAbort(() => reader.read(), signal);
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) return false;
+      chunks.push(value);
+    }
+    const parsed = JSONRPCErrorResponseSchema.safeParse(
+      JSON.parse(textDecoder.decode(concatBytes(chunks))),
+    );
+    return parsed.success && parsed.data.id === requestId;
+  } catch {
+    return false;
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+}
+
 async function guardMCPStreamableHTTPResponse(
   response: UndiciResponse,
   context: {
@@ -321,6 +356,7 @@ async function guardMCPStreamableHTTPResponse(
     method: string;
     url: string;
     requestIds?: JSONRPCRequestId[];
+    onBlockedResponse?: (requestIds: JSONRPCRequestId[]) => void;
   },
 ): Promise<UndiciResponse> {
   if (context.method === 'GET' || !response.body) {
@@ -422,6 +458,7 @@ async function guardMCPStreamableHTTPResponse(
     const error = buildAndLogBlockedError(reason, details);
     const fallbackRequestIds = [...unresolvedRequestIds];
     if (canEmitFallbackSSEError && fallbackRequestIds.length > 0) {
+      context.onBlockedResponse?.(fallbackRequestIds);
       controller.enqueue(buildBlockedMCPResponseSSE(fallbackRequestIds, error.message));
       controller.terminate();
       return;
@@ -1518,14 +1555,27 @@ export class MCPConnection extends EventEmitter {
           url: currentUrlString,
           requestIds: getJSONRPCRequestIds(currentInit?.body),
         };
-        if (
-          MCP_HTTP_REFUSALS.has(response.status) &&
+        const correlatedRequest =
           responseContext.method === 'POST' &&
           toolRequest?.id != null &&
-          !toolRequest.signal?.aborted &&
           responseContext.requestIds.includes(toolRequest.id)
-        ) {
-          toolRequest.providerRejected = true;
+            ? { request: toolRequest, id: toolRequest.id }
+            : undefined;
+        if (correlatedRequest && response.status >= 400) {
+          const { request, id } = correlatedRequest;
+          const deadline = AbortSignal.timeout(effectiveTimeout);
+          const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
+          request.providerRejected =
+            !signal.aborted &&
+            (MCP_HTTP_REFUSALS.has(response.status) ||
+              (await isCorrelatedMCPHttpError(response, id, signal)));
+          await observeBearerRefusal(response, currentInit);
+          if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
+          return new Response(null, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers as unknown as HeadersInit,
+          }) as unknown as UndiciResponse;
         }
         await observeBearerRefusal(response, currentInit);
 
@@ -1535,7 +1585,16 @@ export class MCPConnection extends EventEmitter {
           redirects >= MAX_REDIRECTS
         ) {
           return guardStreamableHTTPResponses
-            ? guardMCPStreamableHTTPResponse(response, responseContext)
+            ? guardMCPStreamableHTTPResponse(response, {
+                ...responseContext,
+                onBlockedResponse: correlatedRequest
+                  ? (ids) => {
+                      if (ids.includes(correlatedRequest.id)) {
+                        correlatedRequest.request.responseBlocked = true;
+                      }
+                    }
+                  : undefined,
+              })
             : response;
         }
 
@@ -2197,6 +2256,7 @@ export class MCPConnection extends EventEmitter {
         id != null &&
         id === request.id &&
         'error' in msg &&
+        !request.responseBlocked &&
         !request.signal?.aborted
       ) {
         request.providerRejected = true;

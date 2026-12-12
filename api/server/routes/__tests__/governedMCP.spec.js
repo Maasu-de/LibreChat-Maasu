@@ -168,7 +168,9 @@ function serveMCP() {
     }
     const message = refusedRequest && req.method === 'POST' ? await read(req) : undefined;
     if (message?.method === refusedRequest?.method && refusedRequest) {
-      res.writeHead(refusedRequest.status, refusedRequest.headers).end();
+      res
+        .writeHead(refusedRequest.status, refusedRequest.headers)
+        .end(refusedRequest.body?.(message));
       return;
     }
     const url = new URL(req.url, 'http://localhost');
@@ -2009,10 +2011,14 @@ it.each(
       'HTTP 403',
       'HTTP 405',
       'HTTP 411',
+      'HTTP 412',
       'HTTP 413',
       'HTTP 414',
       'HTTP 415',
       'HTTP 417',
+      'HTTP 421',
+      'HTTP 425',
+      'HTTP 426',
       'HTTP 428',
       'HTTP 431',
       'HTTP 409',
@@ -2061,7 +2067,7 @@ it.each(
   ]);
 });
 
-it.each([405, 413, 415, 503])(
+it.each([405, 412, 413, 415, 421, 425, 426, 503])(
   'correlates SSE tool POST refusal %s through direct and chat dispatch',
   async (status) => {
     const serverName = `sse_http_${status}`;
@@ -2089,6 +2095,85 @@ it.each([405, 413, 415, 503])(
     ]);
   },
 );
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    ['correlated', 'untyped', 'mismatched', 'oversized', 'malformed', 'result'].map((body) => [
+      transport,
+      body,
+    ]),
+  ),
+)(
+  'uses only verifiable %s JSON-RPC refusal evidence in an HTTP 400 with %s content',
+  async (transport, body) => {
+    const serverName = `rpc_refusal_${transport}_${body}`;
+    const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    });
+    modelToolId = await reviewAsCaller(serverName, config);
+    refusedRequest = {
+      method: 'tools/call',
+      status: 400,
+      headers: body === 'untyped' ? {} : { 'Content-Type': 'application/json' },
+      body: ({ id }) => {
+        if (body === 'malformed') return '{"jsonrpc":"2.0",';
+        return JSON.stringify({
+          jsonrpc: '2.0',
+          id: body === 'mismatched' ? 'unrelated' : id,
+          ...(body === 'result'
+            ? { result: {} }
+            : {
+                error: {
+                  code: ErrorCode.InvalidParams,
+                  message: body === 'oversized' ? 'x'.repeat(20_000) : 'synthetic-private-error',
+                },
+              }),
+        });
+      },
+    };
+    const correlated = body === 'correlated' || body === 'untyped';
+    const status = correlated ? 'FAILED' : 'OUTCOME_UNKNOWN';
+    const outcome = correlated ? 'FAILURE' : 'UNKNOWN';
+    await expectDirectAndChatOutcome(serverName, config.dbId, status, outcome);
+    expect(calls).toHaveLength(0);
+  },
+);
+
+it.each(['MAX_LINE_BYTES', 'MAX_RESPONSE_BYTES'])(
+  'reports an uncertain result when the local Streamable HTTP guard discards it at %s',
+  async (limit) => {
+    const variable = `MCP_STREAMABLE_HTTP_${limit}`;
+    const previous = process.env[variable];
+    process.env[variable] = '8192';
+    try {
+      onToolCall = () => ({ content: [{ type: 'text', text: 'synthetic-result'.repeat(3000) }] });
+      await expectDirectAndChatOutcome('records', connectionId, 'OUTCOME_UNKNOWN', 'UNKNOWN');
+      expect(calls).toHaveLength(2);
+    } finally {
+      if (previous == null) delete process.env[variable];
+      else process.env[variable] = previous;
+    }
+  },
+);
+
+async function expectDirectAndChatOutcome(serverName, id, status, outcome) {
+  const response = await direct(caller, 'lookup', {}, id).expect(502);
+  expect(response.body.status).toBe(status);
+  const warning = 'Retrying may repeat the operation.';
+  if (status === 'OUTCOME_UNKNOWN') expect(response.text).toContain(warning);
+  else expect(response.text).not.toContain(warning);
+  expect(response.text).not.toContain('synthetic-private-error');
+  await runGovernedChat(serverName);
+  const tool = lastModelRequest.messages.find(({ role }) => role === 'tool');
+  expect(tool.content).toContain(`"status":"${status}"`);
+  if (status === 'OUTCOME_UNKNOWN') expect(tool.content).toContain(warning);
+  else expect(tool.content).not.toContain(warning);
+  expect(tool.content).not.toContain('synthetic-private-error');
+  await flushGovernanceGroupAudit();
+  const completions = deliveries.filter(({ action }) => action === 'mcp.execution.completed');
+  expect(completions.map((entry) => entry.outcome)).toEqual([outcome, outcome]);
+}
 
 it.each(['direct', 'chat'])(
   'blocks %s dispatch when its audit attempt cannot be persisted',
