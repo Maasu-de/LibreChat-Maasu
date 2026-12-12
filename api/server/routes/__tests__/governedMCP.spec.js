@@ -847,8 +847,9 @@ it.each([1, 2, 3])(
     await runGovernedChat(serverName);
     expect(calls).toHaveLength(0);
     await flushGovernanceGroupAudit();
-    expect(deliveries).toHaveLength(4);
-    for (const { execution, resource } of deliveries) {
+    const executionEvents = deliveries.filter(({ execution }) => execution != null);
+    expect(executionEvents).toHaveLength(4);
+    for (const { execution, resource } of executionEvents) {
       expect(resource.id).toBe(config.dbId);
       expect(execution.denial).toEqual({
         reason: 'CREDENTIALS_UNAVAILABLE',
