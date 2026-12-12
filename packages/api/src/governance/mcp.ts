@@ -586,10 +586,7 @@ export function createGovernanceMCPOAuthFailureHandler(
         return;
       }
       const request = req as ServerRequest;
-      if (
-        request.user?.id !== parsed.userId ||
-        !validateGovernanceMCPOAuthBrowser(req, res, flowId)
-      ) {
+      if (request.user?.id !== parsed.userId || !validateGovernanceMCPOAuthBrowser(req, flowId)) {
         res.redirect(`${redirect}authorization_failed`);
         return;
       }

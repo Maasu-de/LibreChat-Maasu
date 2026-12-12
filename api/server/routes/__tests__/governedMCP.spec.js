@@ -1192,7 +1192,7 @@ it.each(['membership withdrawn', 'policy unavailable'])(
   },
 );
 
-it.each(['provider decline', 'explicit cancellation'])(
+it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
   'preserves a newer attempt when %s publishes late',
   async (reason) => {
     const serverName = reason.replace(' ', '_');
@@ -1230,11 +1230,26 @@ it.each(['provider decline', 'explicit cancellation'])(
         await publish(...args);
       });
     try {
+      let response;
       if (reason === 'provider decline') {
-        await callback(initial, { error: 'access_denied' }).expect(302);
+        response = await callback(initial, { error: 'access_denied' }).expect(302);
+      } else if (reason === 'explicit cancellation') {
+        response = await cancel().expect(200);
       } else {
-        await cancel().expect(200);
+        if (reason === 'successful exchange') {
+          onTokenExchange = (res) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ access_token: 'initial-token', token_type: 'Bearer' }));
+          };
+        }
+        response = await callback(initial, { code: 'initial-code' }).expect(302);
+        expect(response.headers.location).toContain(
+          reason === 'successful exchange' ? '/oauth/success' : '/oauth/error',
+        );
       }
+      expect(response.headers['set-cookie'] ?? []).not.toEqual(
+        expect.arrayContaining([expect.stringMatching(/^governed_mcp_/)]),
+      );
       const next = replacement.body.oauthAttempt;
       expect(next).toMatchObject({ flowId });
       expect(next.id).not.toBe(id);
@@ -1245,7 +1260,8 @@ it.each(['provider decline', 'explicit cancellation'])(
         .expect(({ body }) =>
           expect(body).toMatchObject({ status: 'PENDING', attemptId: next.id }),
         );
-      expect(exchangedCodes).toBe(0);
+      const initialExchanges = reason.endsWith('exchange') ? 1 : 0;
+      expect(exchangedCodes).toBe(initialExchanges);
       onTokenExchange = (res) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ access_token: 'replacement-token', token_type: 'Bearer' }));
@@ -1253,12 +1269,79 @@ it.each(['provider decline', 'explicit cancellation'])(
       expect(
         (await callback(replacement, { code: 'replacement-code' })).headers.location,
       ).toContain('/oauth/success');
-      expect(exchangedCodes).toBe(1);
+      await callback(replacement, { code: 'replacement-code' }).expect(302);
+      expect(exchangedCodes).toBe(initialExchanges + 1);
     } finally {
       publication.mockRestore();
     }
   },
   40000,
+);
+
+it.each(['duplicate callback', 'explicit cancellation', 'provider decline'])(
+  'keeps an in-flight exchange consistent with a concurrent %s',
+  async (action) => {
+    const serverName = `exchange_with_${action.replace(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const start = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    const cookies = start.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+    const callback = (outcome = { code: 'fixture-code' }) =>
+      browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send({
+          state: new URL(start.body.oauthUrl).searchParams.get('state'),
+          ...outcome,
+        })
+        .expect(302);
+    let beginExchange;
+    const exchangeStarted = new Promise((resolve) => {
+      beginExchange = resolve;
+    });
+    let finishExchange;
+    const exchangeReleased = new Promise((resolve) => {
+      finishExchange = resolve;
+    });
+    onTokenExchange = async (res) => {
+      beginExchange();
+      await exchangeReleased;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'replacement-token', token_type: 'Bearer' }));
+    };
+    const first = callback().then((response) => response);
+    try {
+      await Promise.race([exchangeStarted, first]);
+      if (action === 'explicit cancellation') {
+        await browser
+          .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+          .send({
+            flowId: start.body.oauthAttempt.flowId,
+            attemptId: start.body.oauthAttempt.id,
+          })
+          .expect(200);
+      } else {
+        const outcome = action === 'provider decline' ? { error: 'access_denied' } : undefined;
+        expect((await callback(outcome).timeout(5000)).headers.location).toContain('/oauth/error');
+      }
+    } finally {
+      finishExchange();
+    }
+    const completed = action === 'duplicate callback';
+    expect((await first).headers.location).toContain(completed ? '/oauth/success' : '/oauth/error');
+    expect(exchangedCodes).toBe(1);
+    expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(completed ? 200 : 403);
+  },
+  30000,
 );
 
 it.each(['credential', 'slash'])(

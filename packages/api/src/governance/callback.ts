@@ -13,7 +13,7 @@ import {
   GovernanceMCPOAuthStaleError,
   cancelGovernanceMCPOAuthGeneration,
   getGovernanceMCPOAuthAttemptId,
-  isGovernanceMCPOAuthAttemptPending,
+  claimGovernanceMCPOAuthExchange,
   withGovernanceMCPOAuthGeneration,
 } from './oauth';
 import {
@@ -248,9 +248,15 @@ export function createGovernanceMCPOAuthCompletion(
           throw new Error('OIDC MCP authorization is unavailable');
         }
         const attempt = await resolveGovernanceMCPOAuthAttempt(flowState, async () => config);
+        const exchanging = await flowManager.getFlowState(flowId, 'mcp_oauth');
+        if (!isGovernanceRemoteMCP(config)) {
+          throw new Error('MCP routing is not allowed');
+        }
         if (
           attempt?.connectionId !== config.dbId ||
-          !(await isGovernanceMCPOAuthAttemptPending(
+          exchanging?.status !== 'PENDING' ||
+          exchanging.metadata.state !== state ||
+          !(await claimGovernanceMCPOAuthExchange(
             flowState.userId,
             attempt.connectionId,
             attempt.generation,
@@ -259,13 +265,6 @@ export function createGovernanceMCPOAuthCompletion(
           ))
         ) {
           throw new GovernanceMCPOAuthStaleError();
-        }
-        const exchanging = await flowManager.getFlowState(flowId, 'mcp_oauth');
-        if (exchanging?.status !== 'PENDING' || exchanging.metadata.state !== state) {
-          throw new GovernanceMCPOAuthStaleError();
-        }
-        if (!isGovernanceRemoteMCP(config)) {
-          throw new Error('MCP routing is not allowed');
         }
         const tokens = await deps.handler.completeOAuthFlow(
           flowId,

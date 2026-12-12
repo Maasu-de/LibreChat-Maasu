@@ -12,6 +12,7 @@ interface Authorization {
   committedAttempt?: string;
   cancelledAttempt?: string;
   pendingAttempt?: string;
+  exchangingAttempt?: string;
 }
 
 /** A flow ID is reused across retries. Identify each attempt without exposing its OAuth state. */
@@ -102,7 +103,7 @@ export async function beginGovernanceMCPOAuthAttempt(
       async () => {
         const result = await authorizations().updateOne(
           { _id: governanceMCPOAuthScope(userId, connectionId), generation },
-          { $set: { pendingAttempt: attemptId } },
+          { $set: { pendingAttempt: attemptId }, $unset: { exchangingAttempt: '' } },
           { session },
         );
         if (result.matchedCount !== 1) throw new GovernanceMCPOAuthStaleError();
@@ -125,20 +126,25 @@ function matchesPendingAttempt(attemptId: string, registered: boolean) {
   };
 }
 
-export async function isGovernanceMCPOAuthAttemptPending(
+/** Only one callback can claim a provider exchange for the pending attempt. */
+export async function claimGovernanceMCPOAuthExchange(
   userId: string,
   connectionId: string,
   generation: number,
   attemptId: string,
   registered: boolean,
 ): Promise<boolean> {
-  return (
-    (await authorizations().findOne({
+  const result = await authorizations().updateOne(
+    {
       _id: governanceMCPOAuthScope(userId, connectionId),
       generation,
       ...matchesPendingAttempt(attemptId, registered),
-    })) != null
+      exchangingAttempt: { $ne: attemptId },
+    },
+    { $set: { exchangingAttempt: attemptId } },
+    { writeConcern: { w: 'majority' } },
   );
+  return result.modifiedCount === 1;
 }
 
 export async function readGovernanceMCPOAuthAttemptStatus(
@@ -211,7 +217,7 @@ export async function claimGovernanceMCPOAuthGeneration(
         ...(binding && { binding }),
         ...(attemptId && { committedAttempt: attemptId }),
       },
-      $unset: { pendingAttempt: '', ...(!binding && { binding: '' }) },
+      $unset: { pendingAttempt: '', exchangingAttempt: '', ...(!binding && { binding: '' }) },
     },
     { session },
   );
@@ -236,7 +242,7 @@ export async function cancelGovernanceMCPOAuthGeneration(
     {
       $inc: { generation: 1 },
       $set: { cancelledAttempt: attemptId },
-      $unset: { pendingAttempt: '' },
+      $unset: { pendingAttempt: '', exchangingAttempt: '' },
     },
     session ? { session } : { writeConcern: { w: 'majority' } },
   );
@@ -250,7 +256,11 @@ export async function advanceGovernanceMCPOAuthGeneration(
 ): Promise<void> {
   const result = await authorizations().updateOne(
     { _id: governanceMCPOAuthScope(userId, connectionId) },
-    { $inc: { generation: 1 }, $set: { authorized: false }, $unset: { pendingAttempt: '' } },
+    {
+      $inc: { generation: 1 },
+      $set: { authorized: false },
+      $unset: { pendingAttempt: '', exchangingAttempt: '' },
+    },
     { session },
   );
   if (result.modifiedCount !== 1) throw new Error('MCP OAuth authorization storage unavailable');
