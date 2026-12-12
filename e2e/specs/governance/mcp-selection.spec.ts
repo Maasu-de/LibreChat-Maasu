@@ -220,6 +220,93 @@ test('the composer cancels only the OAuth attempt displayed after reload', async
   await expect(cancel).toHaveCount(0);
 });
 
+test('a known OAuth attempt remains cancellable during a runtime-list outage', async ({ page }) => {
+  await page.route('**/api/config', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: { ...(await response.json()), governanceMCPExecutionEnabled: true },
+    });
+  });
+  let unavailable = false;
+  await page.route('**/api/mcp/servers?view=runtime', (route) =>
+    unavailable
+      ? route.fulfill({ status: 503, json: { error: 'Synthetic outage' } })
+      : route.fulfill({ json: { personal: { title: 'Personal records', requiresOAuth: true } } }),
+  );
+  await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+    unavailable
+      ? route.fulfill({ status: 503, json: { error: 'Synthetic outage' } })
+      : route.fulfill({
+          json: {
+            connectionStatus: {
+              personal: { connectionState: 'disconnected', requiresOAuth: true },
+            },
+          },
+        }),
+  );
+  const attempt = { flowId: 'known-flow', id: 'known-attempt' };
+  await page.route('**/api/mcp/personal/reinitialize?view=runtime', (route) =>
+    route.fulfill({
+      json: {
+        success: true,
+        oauthRequired: true,
+        oauthUrl: 'https://authorization.example.test/authorize',
+        oauthAttempt: attempt,
+      },
+    }),
+  );
+  await page.route('**/api/mcp/oauth/status/known-flow', (route) =>
+    unavailable
+      ? route.fulfill({ status: 503, json: { error: 'Synthetic outage' } })
+      : route.fulfill({ json: { status: 'PENDING', attemptId: attempt.id } }),
+  );
+  await page.route('**/api/mcp/oauth/cancel/personal?view=runtime', (route) =>
+    route.fulfill({ json: { success: true } }),
+  );
+
+  await newGovernedChat(page);
+  await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+  await page
+    .getByRole('menuitemcheckbox', { name: /Personal records/ })
+    .getByRole('button')
+    .click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Authenticate', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+  unavailable = true;
+  await Promise.all([
+    page.waitForResponse(
+      (response) =>
+        response.url().includes('/api/mcp/servers?view=runtime') && response.status() === 503,
+    ),
+    page.waitForResponse(
+      (response) =>
+        response.url().includes('/api/mcp/oauth/status/known-flow') && response.status() === 503,
+    ),
+    page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+  ]);
+  await expect(dialog.getByRole('button', { name: 'Continue with OAuth' })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  const menu = page.getByRole('menu', { name: 'MCP Servers' });
+  if (!(await menu.isVisible())) {
+    await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+  }
+  await expect(menu.getByRole('menuitemcheckbox')).toHaveCount(0);
+  const [cancelled] = await Promise.all([
+    page.waitForResponse((response) => response.url().includes('/api/mcp/oauth/cancel/')),
+    menu.getByRole('menuitem', { name: /Cancel authorization.*personal/ }).click(),
+  ]);
+  expect(cancelled.status()).toBe(200);
+  expect(cancelled.request().postDataJSON()).toEqual({
+    flowId: attempt.flowId,
+    attemptId: attempt.id,
+  });
+  await expect(page.getByRole('button', { name: 'MCP Servers', exact: true })).toHaveCount(0);
+});
+
 for (const initiallySelected of [true, false]) {
   test(`the assigned conversation preserves ${initiallySelected ? 'clearing' : 'adding'} MCP while the first send is pending`, async ({
     page,

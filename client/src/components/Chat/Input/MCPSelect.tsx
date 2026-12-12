@@ -62,6 +62,8 @@ function MCPSelectContent() {
     connectionStatus,
     selectableServers,
     getConfigDialogProps,
+    hiddenPendingOAuthServers,
+    cancelOAuthFlow,
     toggleServerSelection,
     getServerStatusIconProps,
   } = manager;
@@ -130,6 +132,15 @@ function MCPSelectContent() {
                 onToggle={toggleServerSelection}
               />
             ))}
+            {hiddenPendingOAuthServers.map((serverName) => (
+              <Ariakit.MenuItem
+                key={serverName}
+                className="rounded-lg px-2 py-1.5 text-sm text-text-primary data-[active-item]:bg-surface-hover"
+                onClick={() => cancelOAuthFlow(serverName)}
+              >
+                {localize('com_ui_mcp_cancel_authorization')} · {serverName}
+              </Ariakit.MenuItem>
+            ))}
             {manager.governedRuntime && manager.hasUnavailableSelection && (
               <Ariakit.MenuItem
                 className="rounded-lg px-2 py-1.5 text-sm text-text-primary data-[active-item]:bg-surface-hover"
@@ -154,7 +165,7 @@ function MCPSelectContent() {
 
 function MCPSelect() {
   const context = useBadgeRowContext();
-  const { selectableServers, governedRuntime, hasUnavailableSelection } =
+  const { selectableServers, governedRuntime, hasUnavailableSelection, hiddenPendingOAuthServers } =
     context?.mcpServerManager ?? {};
   const canUseMcp = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,
@@ -162,7 +173,10 @@ function MCPSelect() {
   });
 
   const hasRetainedSelection = governedRuntime && hasUnavailableSelection;
-  if ((!canUseMcp && !governedRuntime) || (!selectableServers?.length && !hasRetainedSelection)) {
+  if (
+    (!canUseMcp && !governedRuntime) ||
+    (!selectableServers?.length && !hasRetainedSelection && !hiddenPendingOAuthServers?.length)
+  ) {
     return null;
   }
 

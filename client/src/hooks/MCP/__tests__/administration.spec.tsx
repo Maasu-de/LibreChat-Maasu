@@ -23,6 +23,7 @@ const mockGetOAuthStatus = jest.fn();
 const mockRevokeMCPOAuth = jest.fn();
 const mockCancelOAuth = jest.fn();
 let mockConnectionStatus: Record<string, MCPServerStatus>;
+let mockUserId: string;
 
 jest.mock('librechat-data-provider', () => {
   const original = jest.requireActual('librechat-data-provider');
@@ -39,6 +40,7 @@ jest.mock('librechat-data-provider', () => {
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
   useHasAccess: () => true,
+  useAuthContext: () => ({ user: { id: mockUserId } }),
   useMCPSelect: jest.fn(() => ({ mcpValues: [], setMCPValues: jest.fn() })),
   useMCPConnectionStatus: () => ({ connectionStatus: mockConnectionStatus }),
 }));
@@ -74,6 +76,7 @@ function wrapper(administration: boolean, queryClient = new QueryClient()) {
 }
 
 beforeEach(() => {
+  mockUserId = 'signed-in-user';
   mockConnectionStatus = {};
   mockServers = {
     remote: {
@@ -122,6 +125,30 @@ describe('governed MCP cancellation', () => {
     mockConnectionStatus = { remote: { requiresOAuth: true, connectionState: 'connecting' } };
     const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
     expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(false);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).not.toHaveBeenCalled();
+  });
+
+  it('keeps a hidden local attempt cancellable only for the user who started it', async () => {
+    const { result, rerender } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(false),
+    });
+    mockReinitialize.mockResolvedValueOnce({
+      success: true,
+      oauthRequired: true,
+      oauthUrl: originalUrl,
+      oauthAttempt: original,
+    });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+    });
+    mockServers = {};
+    rerender();
+    expect(result.current.hiddenPendingOAuthServers).toEqual(['remote']);
+    mockUserId = 'other-user';
+    rerender();
+    expect(result.current.hiddenPendingOAuthServers).toEqual([]);
+    expect(result.current.getOAuthUrl('remote')).toBeNull();
     act(() => result.current.cancelOAuthFlow('remote'));
     expect(mockCancelOAuth).not.toHaveBeenCalled();
   });

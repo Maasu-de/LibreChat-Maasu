@@ -11,6 +11,8 @@ const defaultMcpServerManager = {
   isPinned: true,
   governedRuntime: false,
   hasUnavailableSelection: false,
+  hiddenPendingOAuthServers: [] as string[],
+  cancelOAuthFlow: jest.fn(),
   mcpValues: [] as string[],
   placeholderText: 'MCP Servers',
   selectableServers: [

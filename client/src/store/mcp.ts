@@ -41,6 +41,7 @@ export interface MCPServerInitState {
   oauthUrl: string | null;
   oauthStartTime: number | null;
   oauthAttempt?: MCPOAuthAttempt;
+  oauthOwnerId?: string;
 }
 
 const defaultServerInitState: MCPServerInitState = {
