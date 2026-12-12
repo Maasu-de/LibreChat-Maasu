@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import mongoose from 'mongoose';
-import { escapeRegExp, getTenantId } from '@librechat/data-schemas';
+import { escapeRegExp, getTenantId, logger, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
+import type { IToken } from '@librechat/data-schemas';
 import type { ClientSession } from 'mongoose';
+import { getTokenIdentifier } from '~/mcp/oauth/tokens';
 
 interface Authorization {
   _id: string;
@@ -14,6 +16,57 @@ interface Authorization {
   cancelledAttempt?: string;
   pendingAttempt?: string;
   exchangingAttempt?: string;
+}
+
+type GrantIdentity = Pick<Authorization, '_id' | 'binding' | 'grantGeneration'>;
+interface PendingRejection {
+  grant: GrantIdentity;
+  write?: Promise<void>;
+  retry?: ReturnType<typeof setTimeout>;
+}
+
+const pendingRejections = new Map<string, PendingRejection>();
+
+function rejectionKey(grant: GrantIdentity): string {
+  return JSON.stringify([grant._id, grant.binding, grant.grantGeneration]);
+}
+
+function persistGrantRejection(key: string, pending: PendingRejection): Promise<void> {
+  if (pending.write) return pending.write;
+  const { _id, binding, grantGeneration } = pending.grant;
+  pending.write = Promise.resolve()
+    .then(() =>
+      authorizations().updateOne(
+        { _id, authorized: true, binding, grantGeneration: grantGeneration ?? { $exists: false } },
+        { $set: { authorized: false } },
+        { writeConcern: { w: 'majority' } },
+      ),
+    )
+    .then(() => {
+      clearTimeout(pending.retry);
+      pendingRejections.delete(key);
+    })
+    .catch(() => {
+      if (pending.retry) return;
+      logger.warn('[MCP] Rejected OAuth credential invalidation pending');
+      pending.retry = setTimeout(() => {
+        pending.retry = undefined;
+        void persistGrantRejection(key, pending);
+      }, 5000).unref();
+    })
+    .finally(() => {
+      pending.write = undefined;
+    });
+  return pending.write;
+}
+
+/** Fence this generation while a failed durable invalidation awaits retry. */
+async function isGrantRejectionPending(grant: GrantIdentity): Promise<boolean> {
+  const key = rejectionKey(grant);
+  const pending = pendingRejections.get(key);
+  if (!pending) return false;
+  await persistGrantRejection(key, pending);
+  return true;
 }
 
 /** A flow ID is reused across retries. Identify each attempt without exposing its OAuth state. */
@@ -55,20 +108,50 @@ export function governanceMCPOAuthScopeOwner(scope: string): string {
 
 export async function getGovernanceMCPOAuthGrantOwners(
   connectionId: string,
+  serverName: string,
   binding: string,
-  session: ClientSession,
+  { session, userId }: { session?: ClientSession; userId?: string },
 ): Promise<string[]> {
-  return authorizations()
+  const grants = await authorizations()
     .find(
       {
-        _id: { $regex: governanceMCPOAuthConnectionScope(connectionId) },
-        authorized: true,
+        _id: userId
+          ? governanceMCPOAuthScope(userId, connectionId)
+          : { $regex: governanceMCPOAuthConnectionScope(connectionId) },
         binding,
       },
-      { session, projection: { _id: 1 } },
+      { session, projection: { _id: 1, authorized: 1 } },
     )
-    .map(({ _id }) => governanceMCPOAuthScopeOwner(_id))
     .toArray();
+  const active: string[] = [];
+  const inactive: string[] = [];
+  for (const grant of grants) {
+    const owner = governanceMCPOAuthScopeOwner(grant._id);
+    (grant.authorized ? active : inactive).push(owner);
+  }
+  if (!inactive.length) return active;
+
+  // Older disconnected and rejected grants both retain their binding.
+  // An inactive row still owns credentials only if the bound records remain.
+  const tenant = getTenantId();
+  const identifier = getTokenIdentifier(serverName, binding);
+  const tokens = mongoose.model<IToken>('Token');
+  const stored = await tokens
+    .find(
+      {
+        tenantId: tenant === SYSTEM_TENANT_ID ? null : (tenant ?? null),
+        userId: { $in: inactive },
+        $or: [
+          { type: 'mcp_oauth', identifier },
+          { type: 'mcp_oauth_refresh', identifier: `${identifier}:refresh` },
+          { type: 'mcp_oauth_client', identifier: `${identifier}:client` },
+        ],
+      },
+      { userId: 1 },
+      { session },
+    )
+    .lean();
+  return [...active, ...new Set(stored.map(({ userId }) => userId.toString()))];
 }
 
 export async function getGovernanceMCPOAuthGeneration(
@@ -177,7 +260,8 @@ export async function isGovernanceMCPOAuthAuthorized(
   return (
     authorization?.authorized === true &&
     authorization.binding === binding &&
-    (generation === undefined || authorization.generation === generation)
+    (generation === undefined || authorization.generation === generation) &&
+    !(await isGrantRejectionPending(authorization))
   );
 }
 
@@ -191,7 +275,9 @@ export async function getGovernanceMCPOAuthAuthorizedGrant(
     authorized: true,
     binding,
   });
-  if (!authorization) throw new GovernanceMCPOAuthStaleError();
+  if (!authorization || (await isGrantRejectionPending(authorization))) {
+    throw new GovernanceMCPOAuthStaleError();
+  }
   return {
     generation: authorization.generation,
     grantGeneration: authorization.grantGeneration,
@@ -213,16 +299,11 @@ export async function rejectGovernanceMCPOAuthGrant(
   binding: string,
   grantGeneration: number | undefined,
 ): Promise<void> {
-  await authorizations().updateOne(
-    {
-      _id: governanceMCPOAuthScope(userId, connectionId),
-      authorized: true,
-      binding,
-      grantGeneration: grantGeneration ?? { $exists: false },
-    },
-    { $set: { authorized: false } },
-    { writeConcern: { w: 'majority' } },
-  );
+  const grant = { _id: governanceMCPOAuthScope(userId, connectionId), binding, grantGeneration };
+  const key = rejectionKey(grant);
+  const pending = pendingRejections.get(key) ?? { grant };
+  pendingRejections.set(key, pending);
+  await persistGrantRejection(key, pending);
 }
 
 /** Serialize authorization commits and revocation across backend processes. */
@@ -285,13 +366,14 @@ export async function advanceGovernanceMCPOAuthGeneration(
   userId: string,
   connectionId: string,
   session: ClientSession,
+  binding?: string,
 ): Promise<void> {
   const result = await authorizations().updateOne(
-    { _id: governanceMCPOAuthScope(userId, connectionId) },
+    { _id: governanceMCPOAuthScope(userId, connectionId), ...(binding && { binding }) },
     {
       $inc: { generation: 1 },
       $set: { authorized: false },
-      $unset: { pendingAttempt: '', exchangingAttempt: '' },
+      $unset: { binding: '', pendingAttempt: '', exchangingAttempt: '' },
     },
     { session },
   );

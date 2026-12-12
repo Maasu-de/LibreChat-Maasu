@@ -33,6 +33,7 @@ import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '
 import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
 import { observeMCPDefinitions } from '~/governance/definitions';
 import { isGovernancePilotEnabled } from '~/governance/mode';
+import { hasInvalidBearerChallenge } from './oauth/challenges';
 import { selectAuthorizationScopes } from './oauth/scopes';
 import { ReauthenticationRequiredError } from './oauth/tokens';
 import { MCPDispatchEvidenceError, MCPToolDiscoveryIncompleteError } from './errors';
@@ -1353,13 +1354,15 @@ export class MCPConnection extends EventEmitter {
     const token = this.oauthTokens?.access_token;
     if (!this.rejectOAuthGrant || !token) return;
     const challenge = response.headers.get('www-authenticate');
-    const invalidToken =
-      challenge &&
-      /^Bearer\s/i.test(challenge) &&
-      /\berror\s*=\s*(?:"invalid_token"|invalid_token)(?=\s*(?:,|$))/i.test(challenge);
-    if (response.status !== 401 && (response.status !== 403 || !invalidToken)) return;
+    if (
+      response.status !== 401 &&
+      (response.status !== 403 || !challenge || !hasInvalidBearerChallenge(challenge))
+    ) {
+      return;
+    }
     const authorization = new Headers(normalizeInitHeaders(requestInit)).get('authorization');
     if (authorization !== `Bearer ${token}`) return;
+    this.shouldStopReconnecting = true;
     try {
       await this.rejectOAuthGrant();
     } catch {

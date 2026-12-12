@@ -88,7 +88,7 @@ function getJwtAccessTokenExpiry(accessToken?: string): number | null {
   return null;
 }
 
-function getTokenIdentifier(serverName: string, binding?: string): string {
+export function getTokenIdentifier(serverName: string, binding?: string): string {
   return binding ? `mcp:${serverName}:${binding}` : `mcp:${serverName}`;
 }
 

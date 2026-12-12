@@ -359,7 +359,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     disconnectAllLocally = false,
   ): Promise<void> {
     const grants = binding
-      ? await getGovernanceMCPOAuthGrantOwners(connectionId, binding, session)
+      ? await getGovernanceMCPOAuthGrantOwners(connectionId, serverName, binding, { session })
       : [];
     const pending = await getPendingMCPRevocationOwners(connectionId, session);
     const owners = [...new Set([...grants, ...pending])];
@@ -375,7 +375,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     }
 
     for (const owner of grants) {
-      await advanceGovernanceMCPOAuthGeneration(owner, connectionId, session);
+      await advanceGovernanceMCPOAuthGeneration(owner, connectionId, session, binding);
       await MCPTokenStorage.deleteUserTokens({
         userId: owner,
         serverName,

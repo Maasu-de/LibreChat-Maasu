@@ -1322,6 +1322,57 @@ it.each(['API key', 'OAuth secret'])(
   },
 );
 
+it.each(['rebind', 'remove OAuth', 'delete'] as const)(
+  'clears a rejected caller grant when a managed connection changes by %s',
+  async (operation) => {
+    const connection = await createOAuthConnection();
+    const owner = await schemas.runAsSystem(() =>
+      models.User.create({
+        email: 'rejected-owner@example.test',
+        provider: 'openid',
+        role: 'USER',
+        openidIssuer: 'https://identity.example',
+        openidId: 'rejected-owner',
+      }),
+    );
+    await connection.grant(owner);
+    const { getGovernanceMCPOAuthAuthorizedGrant, rejectGovernanceMCPOAuthGrant } = await import(
+      '../oauth'
+    );
+    await schemas.runAsSystem(async () => {
+      const grant = await getGovernanceMCPOAuthAuthorizedGrant(
+        owner.id,
+        connection.dbId,
+        connection.binding,
+      );
+      await rejectGovernanceMCPOAuthGrant(
+        owner.id,
+        connection.dbId,
+        connection.binding,
+        grant.grantGeneration,
+      );
+      expect(await models.Token.countDocuments({ userId: owner.id })).toBe(2);
+    });
+
+    if (operation === 'rebind') {
+      await connection.edit({ url: 'https://mcp.example/replacement' }).expect(200);
+    } else if (operation === 'remove OAuth') {
+      await request(app)
+        .patch(`/servers/${connection.serverName}`)
+        .send({ config: { type: 'sse', url: oauthConfig.url, requiresOAuth: false } })
+        .expect(200);
+    } else {
+      await connection.remove().expect(200);
+    }
+
+    expect(await schemas.runAsSystem(() => models.Token.countDocuments({ userId: owner.id }))).toBe(
+      0,
+    );
+    expect(mockDisconnectUserConnection).toHaveBeenCalledWith(owner.id, connection.serverName);
+    expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['update', 'delete'] as const)(
   'lets an administrator explicitly clear shared OAuth grants locally during %s',
   async (operation) => {

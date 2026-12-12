@@ -25,7 +25,7 @@ import {
 } from './fingerprints';
 import {
   getGovernanceMCPOAuthGeneration,
-  isGovernanceMCPOAuthAuthorized,
+  getGovernanceMCPOAuthGrantOwners,
   claimGovernanceMCPOAuthGeneration,
   advanceGovernanceMCPOAuthGeneration,
 } from './oauth';
@@ -383,7 +383,11 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         if (
           !config?.dbId ||
           !binding ||
-          !(await isGovernanceMCPOAuthAuthorized(request.user.id, config.dbId, binding))
+          !(
+            await getGovernanceMCPOAuthGrantOwners(config.dbId, serverName, binding, {
+              userId: request.user.id,
+            })
+          ).length
         ) {
           res.status(404).json({ message: 'MCP authorization not found' });
           return;
@@ -478,7 +482,12 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
                 'mcp.oauth.disconnected_locally',
                 async (session) => {
                   if (!session) throw new Error('MCP OAuth revocation requires a transaction');
-                  await advanceGovernanceMCPOAuthGeneration(userId, connectionId, session);
+                  await advanceGovernanceMCPOAuthGeneration(
+                    userId,
+                    connectionId,
+                    session,
+                    runtime ? getGovernanceMCPOAuthBinding(config) : undefined,
+                  );
                   await deps.getManager().disconnectUserConnection(userId, serverName);
                   await operation(session);
                 },

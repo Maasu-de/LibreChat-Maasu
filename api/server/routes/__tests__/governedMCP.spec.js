@@ -1242,11 +1242,32 @@ it.each(['configured', 'discovered'])(
   },
 );
 
-it.each(['tools/list', 'tools/call'])(
-  'requires fresh sign-in after an invalid bearer response to %s',
-  async (method) => {
-    const serverName = `invalid_bearer_${method.split('/')[1]}`;
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    [
+      [
+        'tools/list',
+        'Basic realm="other, Bearer", Bearer realm="mcp", error="invalid_token"',
+        true,
+      ],
+      ['tools/call', 'Bearer error=invalid_token, Basic realm="other"', true],
+      ['tools/call', 'Bearer realm="mcp", Basic realm="other", error="invalid_token"', false],
+      ['tools/call', 'Basic realm="other, Bearer error=invalid_token", Bearer realm="mcp"', false],
+    ].map(([method, challenge, rejected], index) => [
+      transport,
+      method,
+      challenge,
+      rejected,
+      index,
+    ]),
+  ),
+)(
+  'isolates %s Bearer challenges for %s with %s',
+  async (transport, method, challenge, rejected, index) => {
+    const serverName = `bearer_${transport}_${index}`;
     const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
       requiresOAuth: true,
       oauth: {
         client_id: 'test-client',
@@ -1260,18 +1281,103 @@ it.each(['tools/list', 'tools/call'])(
     refusedRequest = {
       method,
       status: 403,
-      headers: { 'WWW-Authenticate': 'Bearer realm="mcp", error="invalid_token"' },
+      headers: { 'WWW-Authenticate': challenge },
     };
     const response = await direct(other, 'lookup', {}, config.dbId);
     expect(response.status).toBe(method === 'tools/call' ? 502 : 403);
     if (method === 'tools/call') expect(response.body.status).toBe('FAILED');
     refusedRequest = undefined;
-    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await direct(other, 'lookup', {}, config.dbId).expect(rejected ? 403 : 200);
     await direct(caller, 'lookup', {}, config.dbId).expect(200);
     expect(exchangedCodes).toBe(0);
-    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer review-access' }]);
+    expect(calls.map(({ authorization }) => authorization)).toEqual([
+      ...(!rejected ? ['Bearer rejected-access'] : []),
+      'Bearer review-access',
+    ]);
   },
 );
+
+it.each(['streamable-http', 'sse'])(
+  'withholds a rejected %s grant while invalidation storage is unavailable',
+  async (transport) => {
+    const serverName = `rejection_storage_${transport}`;
+    const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'test-client',
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+      },
+    });
+    await storeGrant(caller, serverName, config, 'review-access', '');
+    await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'rejected-access', '');
+    const updateOne = mongoose.mongo.Collection.prototype.updateOne;
+    const spy = jest
+      .spyOn(mongoose.mongo.Collection.prototype, 'updateOne')
+      .mockImplementation(function (filter, update, options) {
+        if (
+          this.collectionName === 'governance_mcp_oauth_authorizations' &&
+          update.$set?.authorized === false
+        ) {
+          return Promise.reject(new Error('Synthetic invalidation outage'));
+        }
+        return updateOne.call(this, filter, update, options);
+      });
+    try {
+      refusedRequest = {
+        method: 'tools/call',
+        status: 403,
+        headers: { 'WWW-Authenticate': 'Bearer error=invalid_token' },
+      };
+      await direct(other, 'lookup', {}, config.dbId).expect(502);
+      refusedRequest = undefined;
+      await direct(other, 'lookup', {}, config.dbId).expect(403);
+    } finally {
+      spy.mockRestore();
+    }
+    const browser = withRuntimeRoutes(other);
+    const { body } = await browser.get('/mcp/tools?view=runtime').expect(200);
+    expect(body.servers[serverName]).toMatchObject({ tools: [], requiresOAuth: true });
+    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await storeGrant(other, serverName, config, 'replacement-access', '');
+    await direct(other, 'lookup', {}, config.dbId).expect(200);
+    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer replacement-access' }]);
+  },
+);
+
+it('allows only the owner to disconnect stored credentials after a bearer rejection', async () => {
+  const serverName = 'disconnect_rejected_grant';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      client_id: 'test-client',
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+    },
+  });
+  await storeGrant(caller, serverName, config, 'rejected-access', '', {
+    clientInfo: { client_id: 'test-client' },
+  });
+  await reviewAsCaller(serverName, config);
+  rejectedBearer = 'rejected-access';
+  await direct(caller, 'lookup', {}, config.dbId).expect(403);
+  await direct(caller, 'lookup', {}, config.dbId).expect(403);
+  const revoke = `/mcp/${serverName}/oauth/revoke?view=runtime`;
+  const credentials = {
+    userId: caller.id,
+    identifier: { $regex: `^mcp:${serverName}:` },
+  };
+  expect(await models.Token.countDocuments(credentials)).toBe(2);
+  await withRuntimeRoutes(other).post(revoke).expect(404);
+  expect(await models.Token.countDocuments(credentials)).toBe(2);
+  outage = true;
+  const { body } = await withRuntimeRoutes(caller).post(revoke).expect(200);
+  expect(body.local_disconnection).toEqual({ outcome: 'success' });
+  expect(await models.Token.countDocuments(credentials)).toBe(0);
+});
 
 it('does not renew a grant rejected after publishing model definitions', async () => {
   const serverName = 'renewal_model_refresh';
