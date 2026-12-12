@@ -12,6 +12,7 @@ const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { Tokenizer: AiTokenizer } = require('ai-tokenizer');
 const encoding = require('ai-tokenizer/encoding/o200k_base');
 const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
+const { SSEServerTransport } = require('@modelcontextprotocol/sdk/server/sse.js');
 const {
   StreamableHTTPServerTransport,
 } = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
@@ -117,6 +118,7 @@ async function close(server) {
 }
 
 function serveMCP() {
+  const sseSessions = new Map();
   return http.createServer(async (req, res) => {
     if (advertisedTokenPath && req.url === '/.well-known/oauth-protected-resource') {
       res.setHeader('Content-Type', 'application/json');
@@ -169,7 +171,17 @@ function serveMCP() {
       res.writeHead(refusedRequest.status, refusedRequest.headers).end();
       return;
     }
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && url.pathname === '/sse/messages') {
+      const session = sseSessions.get(url.searchParams.get('sessionId'));
+      if (!session) return res.writeHead(404).end();
+      await session.handlePostMessage(req, res, message);
+      return;
+    }
+    const sse = req.method === 'GET' && url.pathname === '/sse';
+    const transport = sse
+      ? new SSEServerTransport('/sse/messages', res)
+      : new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     const server = new Server(
       { name: 'records', version: '1' },
       { capabilities: { tools: {} }, instructions },
@@ -192,9 +204,13 @@ function serveMCP() {
         ? onToolCall(res)
         : { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
     });
-    res.on('close', () => void server.close());
+    res.on('close', () => {
+      if (sse) sseSessions.delete(transport.sessionId);
+      void server.close();
+    });
+    if (sse) sseSessions.set(transport.sessionId, transport);
     await server.connect(transport);
-    await transport.handleRequest(req, res, message);
+    if (!sse) await transport.handleRequest(req, res, message);
   });
 }
 
@@ -1859,13 +1875,22 @@ it.each(
       'tool error',
       'HTTP 401',
       'HTTP 403',
+      'HTTP 405',
+      'HTTP 411',
+      'HTTP 413',
+      'HTTP 414',
+      'HTTP 415',
+      'HTTP 417',
+      'HTTP 428',
+      'HTTP 431',
+      'HTTP 409',
       'HTTP 503',
     ].map((variant) => [path, variant]),
   ),
 )('reports a %s dispatch with %s exactly once', async (path, variant) => {
   const httpRefusal = variant.startsWith('HTTP');
   if (httpRefusal) refusedRequest = { method: 'tools/call', status: Number(variant.slice(5)) };
-  const unknown = variant === 'lost response' || variant === 'HTTP 503';
+  const unknown = ['lost response', 'HTTP 409', 'HTTP 503'].includes(variant);
   const expected = unknown ? 'OUTCOME_UNKNOWN' : 'FAILED';
   onToolCall = (res) => {
     if (unknown) {
@@ -1903,6 +1928,35 @@ it.each(
     expect.objectContaining({ outcome: unknown ? 'UNKNOWN' : 'FAILURE' }),
   ]);
 });
+
+it.each([405, 413, 415, 503])(
+  'correlates SSE tool POST refusal %s through direct and chat dispatch',
+  async (status) => {
+    const serverName = `sse_http_${status}`;
+    const config = await managedConfig(serverName, { type: 'sse', url: `${remoteUrl}/sse` });
+    modelToolId = await reviewAsCaller(serverName, config);
+    refusedRequest = { method: 'tools/call', status };
+    const expected = status === 503 ? 'OUTCOME_UNKNOWN' : 'FAILED';
+    const response = await direct(caller, 'lookup', {}, config.dbId).expect(502);
+    expect(response.body).toMatchObject({ status: expected });
+    await runGovernedChat(serverName);
+    expect(lastModelRequest.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'tool',
+          content: expect.stringContaining(`"status":"${expected}"`),
+        }),
+      ]),
+    );
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    const completion = expect.objectContaining({ outcome: status === 503 ? 'UNKNOWN' : 'FAILURE' });
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      completion,
+      completion,
+    ]);
+  },
+);
 
 it.each(['direct', 'chat'])(
   'blocks %s dispatch when its audit attempt cannot be persisted',

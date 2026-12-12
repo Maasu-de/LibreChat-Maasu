@@ -138,6 +138,8 @@ function isStreamableHTTPOptions(options: t.MCPOptions): options is t.Streamable
 
 const FIVE_MINUTES = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT = 60000;
+/** HTTP responses that explicitly refuse the correlated request before processing it. */
+const MCP_HTTP_REFUSALS = new Set([401, 403, 405, 411, 413, 414, 415, 417, 428, 431]);
 /** SSE connections through proxies may need longer initial handshake time */
 const SSE_CONNECT_TIMEOUT = 120000;
 const DEFAULT_INIT_TIMEOUT = 30000;
@@ -1514,7 +1516,8 @@ export class MCPConnection extends EventEmitter {
           requestIds: getJSONRPCRequestIds(currentInit?.body),
         };
         if (
-          (response.status === 401 || response.status === 403) &&
+          MCP_HTTP_REFUSALS.has(response.status) &&
+          responseContext.method === 'POST' &&
           toolRequest?.id != null &&
           !toolRequest.signal?.aborted &&
           responseContext.requestIds.includes(toolRequest.id)
