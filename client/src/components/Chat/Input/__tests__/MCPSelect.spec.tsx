@@ -4,6 +4,7 @@ import { render, screen, within } from '@testing-library/react';
 import MCPSelect from '../MCPSelect';
 
 const mockToggleServerSelection = jest.fn();
+const mockSetMCPValues = jest.fn();
 
 const defaultMcpServerManager = {
   localize: (key: string) => key,
@@ -19,6 +20,7 @@ const defaultMcpServerManager = {
   isInitializing: () => false,
   getConfigDialogProps: () => null,
   toggleServerSelection: mockToggleServerSelection,
+  setMCPValues: mockSetMCPValues,
   getServerStatusIconProps: () => null,
 };
 
@@ -97,6 +99,27 @@ describe('MCPSelect', () => {
     expect(menu).toBeVisible();
     expect(within(menu).getByRole('menuitemcheckbox', { name: /Server A/i })).toBeInTheDocument();
     expect(within(menu).getByRole('menuitemcheckbox', { name: /Server B/i })).toBeInTheDocument();
+  });
+
+  it('clears a retained selection when the governed runtime listing becomes unavailable', async () => {
+    mockCanUseMcp = false;
+    mockMcpServerManager = {
+      ...defaultMcpServerManager,
+      governedRuntime: true,
+      mcpValues: ['server-a'],
+      selectableServers: [defaultMcpServerManager.selectableServers[0]],
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<MCPSelect />);
+    expect(screen.getByRole('button', { name: 'Server A' })).toBeInTheDocument();
+
+    mockMcpServerManager = { ...mockMcpServerManager, selectableServers: [] };
+    rerender(<MCPSelect key="unavailable" />);
+    await user.click(screen.getByRole('button', { name: 'MCP Servers' }));
+    expect(screen.queryByText('Server A')).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('menuitem', { name: 'com_ui_mcp_clear_selection' }));
+    expect(mockSetMCPValues).toHaveBeenCalledWith([]);
   });
 
   it('closes menu on Escape', async () => {
