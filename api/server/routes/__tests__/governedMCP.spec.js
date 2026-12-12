@@ -1489,7 +1489,7 @@ it('reports cancellation after provider receipt as an unknown outcome', async ()
   ]);
 });
 
-it.each(['dispatch', 'model discovery'])(
+it.each(['direct dispatch', 'chat dispatch', 'model discovery'])(
   'interrupts a pending tools/list during %s',
   async (path) => {
     const controller = new AbortController();
@@ -1501,12 +1501,19 @@ it.each(['dispatch', 'model discovery'])(
     const pageHeld = new Promise((resolve) => {
       releasePage = resolve;
     });
-    onToolsList = () => {
+    const holdToolsList = () => {
       startPage();
       return pageHeld;
     };
+    if (path === 'chat dispatch') {
+      onModelRequest = () => {
+        onToolsList = holdToolsList;
+      };
+    } else {
+      onToolsList = holdToolsList;
+    }
     const pending = (
-      path === 'dispatch'
+      path === 'direct dispatch'
         ? executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, controller.signal)
         : runGovernedChat('records', controller)
     ).then(
@@ -1526,8 +1533,8 @@ it.each(['dispatch', 'model discovery'])(
           );
         }),
       ]);
-      expect(result).toMatchObject({ completed: false });
-      if (path === 'dispatch') {
+      if (path !== 'chat dispatch') expect(result).toMatchObject({ completed: false });
+      if (path === 'direct dispatch') {
         expect(result.error.detail).toMatchObject({ reason: 'CANCELLED' });
         await flushGovernanceGroupAudit();
         expect(deliveries.map(({ action }) => action).sort()).toEqual([
@@ -1535,7 +1542,7 @@ it.each(['dispatch', 'model discovery'])(
           'mcp.policy.decided',
         ]);
       }
-      expect(modelRequests).toHaveLength(0);
+      expect(modelRequests).toHaveLength(path === 'chat dispatch' ? 1 : 0);
       expect(calls).toHaveLength(0);
     } finally {
       clearTimeout(timer);
