@@ -174,7 +174,7 @@ export async function callGovernedMCPTool(
         throw connectionDenial('FINGERPRINT_MISMATCH');
       }
     };
-    const observe = async (activeConnection: MCPConnection, access: GovernedMCPAccess) => {
+    const observe = async (activeConnection: MCPConnection, knownAccess?: GovernedMCPAccess) => {
       const observations = await activeConnection
         .observeToolsForDispatch(
           (name) => getMCPToolResourceId(connectionId, name) === toolId,
@@ -190,6 +190,7 @@ export async function callGovernedMCPTool(
         observations instanceof Map
           ? (observed?.[1] ?? { status: 'missing' as const })
           : observations;
+      const access = knownAccess ?? (await readPolicy());
       const denial = evaluateGovernedTool(access, connectionId, toolId, evidence);
       if (denial) throw new GovernedMCPDenial(denial);
       if (!observed || evidence.status !== 'verified') throw toolDenial('UNAVAILABLE');
@@ -205,14 +206,11 @@ export async function callGovernedMCPTool(
       ) {
         throw toolDenial('FINGERPRINT_MISMATCH');
       }
-      return { name: observed[0], evidence };
+      return { name: observed[0], evidence, access };
     };
 
     type ObservedTool = Awaited<ReturnType<typeof observe>>;
-    const verify = async (active: MCPConnection, { evidence }: ObservedTool) => {
-      const access = await readPolicy();
-      const denial = evaluateGovernedTool(access, connectionId, toolId, evidence);
-      if (denial) throw new GovernedMCPDenial(denial);
+    const verifyContext = async (active: MCPConnection, { evidence }: ObservedTool) => {
       await assertCurrentConfig();
       await evidence.assertSameCredentials(active).catch((error) => {
         throw connectionDenial(
@@ -220,7 +218,6 @@ export async function callGovernedMCPTool(
         );
       });
       signal?.throwIfAborted();
-      return access;
     };
     const enforceConfirmation = async (access: GovernedMCPAccess, { evidence }: ObservedTool) => {
       if (!access.policy || !access.connections[connectionId].tools[toolId].require_confirmation) {
@@ -264,7 +261,10 @@ export async function callGovernedMCPTool(
     if (candidate.evidence.tool.fingerprint !== reviewed.evidence.tool.fingerprint) {
       throw toolDenial('FINGERPRINT_MISMATCH');
     }
-    const latest = await verify(connection, reviewed);
+    const latest = await readPolicy();
+    const denial = evaluateGovernedTool(latest, connectionId, toolId, reviewed.evidence);
+    if (denial) throw new GovernedMCPDenial(denial);
+    await verifyContext(connection, reviewed);
     await enforceConfirmation(latest, reviewed);
 
     execution.decision = 'ALLOWED';
@@ -278,15 +278,15 @@ export async function callGovernedMCPTool(
     // Server instructions are initialization evidence. Reinitialize after the
     // audit write and dispatch on the same session that supplies the evidence.
     connection = await open();
-    const dispatch = await observe(connection, latest);
+    const dispatch = await observe(connection);
     await reviewed.evidence.assertCurrentGrant?.().catch(() => {
       throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
     });
-    const dispatchAccess = await verify(connection, dispatch);
-    await enforceConfirmation(dispatchAccess, dispatch);
+    await verifyContext(connection, dispatch);
+    await enforceConfirmation(dispatch.access, dispatch);
     if (
-      dispatchAccess.policy?.id !== latest.policy?.id ||
-      dispatchAccess.policy?.version !== latest.policy?.version
+      dispatch.access.policy?.id !== latest.policy?.id ||
+      dispatch.access.policy?.version !== latest.policy?.version
     ) {
       throw connectionDenial('STALE');
     }

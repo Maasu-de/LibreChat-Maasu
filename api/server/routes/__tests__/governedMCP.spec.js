@@ -1943,9 +1943,17 @@ it.each(['direct', 'chat'])(
 
 it.each(
   ['direct', 'chat'].flatMap((path) =>
-    ['instructions', 'definition', 'withdrawal', 'confirmation', 'outage', 'cancellation'].map(
-      (changed) => [path, changed],
-    ),
+    [
+      'instructions',
+      'instructions and policy',
+      'definition',
+      'withdrawal',
+      'connection editing',
+      'policy revocation',
+      'confirmation',
+      'outage',
+      'cancellation',
+    ].map((changed) => [path, changed]),
   ),
 )('rechecks %s dispatch after %s changes during the audit write', async (path, changed) => {
   const controller = new AbortController();
@@ -1953,11 +1961,24 @@ it.each(
     instructions: () => {
       instructions = 'Changed connection instructions during the audit write';
     },
+    'instructions and policy': () => {
+      instructions = 'Changed connection instructions during the audit write';
+      currentPolicy.policy.version++;
+    },
     definition: () => {
       description = 'Changed during the audit write';
     },
     withdrawal: () => {
       includeLookup = false;
+    },
+    'connection editing': () =>
+      models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { 'config.url': `${remoteUrl}/changed` } },
+      ),
+    'policy revocation': () => {
+      currentPolicy.policy.version++;
+      currentPolicy.connections = {};
     },
     confirmation: () => {
       currentPolicy.policy.version++;
@@ -1970,8 +1991,11 @@ it.each(
   };
   const denials = {
     instructions: { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_CONNECTION' },
+    'instructions and policy': { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_CONNECTION' },
     definition: { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_TOOL' },
     withdrawal: { reason: 'MISSING', resource: 'MCP_TOOL' },
+    'connection editing': { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_CONNECTION' },
+    'policy revocation': { reason: 'NOT_IN_POLICY', resource: 'MCP_CONNECTION' },
     outage: { reason: 'DECISION_UNAVAILABLE', resource: 'MCP_CONNECTION' },
     cancellation: { reason: 'CANCELLED', resource: 'MCP_CONNECTION' },
   };
@@ -1987,7 +2011,7 @@ it.each(
             updateOne?.update?.$setOnInsert?.payload?.action === 'mcp.execution.attempted',
         )
       ) {
-        changes[changed]();
+        await changes[changed]();
       }
       return writing;
     });
@@ -2004,6 +2028,12 @@ it.each(
     }
   } finally {
     spy.mockRestore();
+    if (changed === 'connection editing') {
+      await models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { 'config.url': remoteUrl } },
+      );
+    }
   }
   expect(calls).toHaveLength(0);
   await flushGovernanceGroupAudit();
