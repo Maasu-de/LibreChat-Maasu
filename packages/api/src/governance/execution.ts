@@ -302,7 +302,6 @@ export async function callGovernedMCPTool(
       throw new GovernedMCPExecutionFailure(delivery.status);
     }
     const { result } = delivery;
-    outcome = 'FAILURE';
     if (result.isError) throw new GovernedMCPExecutionFailure('FAILED');
     const formatted = formatToolContent(result as MCPToolCallResponse, call.provider);
     outcome = 'SUCCESS';
@@ -312,7 +311,7 @@ export async function callGovernedMCPTool(
       const failure =
         error instanceof GovernedMCPExecutionFailure
           ? error
-          : new GovernedMCPExecutionFailure(outcome === 'FAILURE' ? 'FAILED' : 'OUTCOME_UNKNOWN');
+          : new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
       outcome = failure.status === 'FAILED' ? 'FAILURE' : 'UNKNOWN';
       throw failure;
     }

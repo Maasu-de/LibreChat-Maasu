@@ -2367,37 +2367,16 @@ it.each([false, true])(
   },
 );
 
-it.each(['direct', 'chat'])(
-  'records one failure when a %s result cannot be formatted',
-  async (path) => {
-    process.env.MCP_IMAGE_DATA_MAX_BYTES = '1';
-    onToolCall = () => ({ content: [{ type: 'image', data: 'YWJj', mimeType: 'image/png' }] });
-    try {
-      if (path === 'direct') {
-        const response = await direct();
-        expect(response.status).toBe(502);
-        expect(response.body).toMatchObject({ status: 'FAILED' });
-      } else {
-        await runGovernedChat();
-        expect(lastModelRequest.messages).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              role: 'tool',
-              content: expect.stringContaining('"status":"FAILED"'),
-            }),
-          ]),
-        );
-      }
-      expect(calls).toHaveLength(1);
-      await flushGovernanceGroupAudit();
-      expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
-        expect.objectContaining({ outcome: 'FAILURE' }),
-      ]);
-    } finally {
-      delete process.env.MCP_IMAGE_DATA_MAX_BYTES;
-    }
-  },
-);
+it('keeps the retry warning when LibreChat discards a successful result during formatting', async () => {
+  process.env.MCP_IMAGE_DATA_MAX_BYTES = '1';
+  onToolCall = () => ({ content: [{ type: 'image', data: 'YWJj', mimeType: 'image/png' }] });
+  try {
+    await expectDirectAndChatOutcome('records', connectionId, 'OUTCOME_UNKNOWN', 'UNKNOWN');
+    expect(calls).toHaveLength(2);
+  } finally {
+    delete process.env.MCP_IMAGE_DATA_MAX_BYTES;
+  }
+});
 
 it('reports cancellation after provider receipt as an unknown outcome', async () => {
   const controller = new AbortController();
