@@ -10,6 +10,7 @@ import {
   QueryKeys,
   ContentTypes,
   EModelEndpoint,
+  GOVERNANCE_ENDPOINT,
   getEndpointField,
   isAgentsEndpoint,
   parseCompactConvo,
@@ -346,9 +347,12 @@ export default function useChatFunctions({
 
     const ephemeralAgent = getEphemeralAgent(conversationId ?? Constants.NEW_CONVO);
     const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
-    const selectedMCP = startupConfig?.governanceMCPExecutionEnabled
-      ? ephemeralAgent?.mcp
-      : undefined;
+    const selectedMCP =
+      startupConfig?.governanceMCPExecutionEnabled &&
+      endpoint === GOVERNANCE_ENDPOINT &&
+      dlpReviewId == null
+        ? ephemeralAgent?.mcp
+        : undefined;
     let currentMessages: TMessage[] = overrideMessages ?? getMessages() ?? [];
     parentMessageId ??= getAppendParentMessageId({ latestMessage, currentMessages });
     if (startupConfig?.governancePilotEnabled) {

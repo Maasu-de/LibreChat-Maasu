@@ -463,6 +463,43 @@ it('sends the approved text of a reviewed comparison to both models', () => {
   expect(lastSubmission().addedConvo).toEqual(addedConvo);
 });
 
+it('omits a retained MCP selection from a saved-agent send', () => {
+  const conversation = {
+    ...savedConversation,
+    endpoint: EModelEndpoint.agents,
+    agent_id: 'agent_a',
+  };
+  renderChat(conversation, maskReview(conversation.conversationId), true, {
+    selected: ['records'],
+  });
+
+  fireEvent.change(screen.getByRole('textbox', { name: 'Prompt' }), { target: { value: email } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+  expect(lastSubmission().endpointOption.agent_id).toBe('agent_a');
+  expect(lastSubmission().ephemeralAgent).toBeUndefined();
+});
+
+it.each([false, true])(
+  'omits a retained MCP selection from a confirmed text review (comparison: %s)',
+  (comparison) => {
+    const addedConvo = comparison ? { ...savedConversation, model: 'second-model' } : undefined;
+    renderChat(
+      savedConversation,
+      { ...maskReview(savedConversation.conversationId), addedConvo },
+      true,
+      { selected: ['records'] },
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stream review' }));
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_dlp_send_masked' }));
+
+    expect(lastSubmission().dlpReviewId).toBe('review-1');
+    expect(lastSubmission().ephemeralAgent).toBeUndefined();
+    expect(lastSubmission().addedConvo).toEqual(addedConvo);
+  },
+);
+
 it("sends the reviewed turn's $ skills with the approved text, and keeps newer ones queued", () => {
   renderChat(savedConversation, {
     ...maskReview(savedConversation.conversationId),
