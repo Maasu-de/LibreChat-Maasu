@@ -657,6 +657,29 @@ it('keeps eligible tools visible during display edits in listings and model refr
   expect(calls).toHaveLength(1);
 });
 
+it('keeps matching siblings in runtime lists and chat when a new policy activates during discovery', async () => {
+  const next = structuredClone(originalPolicy);
+  next.policy = { id: randomUUID(), version: 2 };
+  next.connections[connectionId].tools[resourceId(connectionId, 'search')].reviewed_fingerprint =
+    `sha256:${'b'.repeat(64)}`;
+  onToolsList = () => {
+    currentPolicy = next;
+  };
+  const browser = withRuntimeRoutes(caller);
+  for (const path of ['/mcp/servers', '/mcp/tools', '/mcp/connection/status']) {
+    currentPolicy = originalPolicy;
+    const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+    const row = (body.servers ?? body.connectionStatus ?? body).records;
+    expect(row).toBeDefined();
+    if (body.servers) expect(row.tools.map(({ name }) => name)).toEqual(['lookup']);
+  }
+  currentPolicy = originalPolicy;
+  await runGovernedChat();
+  expect(modelRequests[0].mcp_access.policy).toEqual(next.policy);
+  expect(modelRequests[0].tools.map(({ function: tool }) => tool.name)).toEqual([lookupId]);
+  expect(calls).toHaveLength(1);
+});
+
 it.each([1, 2])(
   'audits unavailable provider evidence from connection open %s in direct and chat execution',
   async (open) => {

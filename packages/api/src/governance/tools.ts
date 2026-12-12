@@ -1,8 +1,7 @@
-import { isDeepStrictEqual } from 'node:util';
 import type { MCPGovernanceToolDefinition } from 'librechat-data-provider';
 import type { IUser, TokenMethods } from '@librechat/data-schemas';
 import type { FlowStateManager } from '~/flow/manager';
-import type { MCPConnection } from '~/mcp/connection';
+import type { MCPConnection, MCPToolDispatchObservation } from '~/mcp/connection';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
 import type { GovernedMCPAccess } from './access';
@@ -58,6 +57,10 @@ export async function loadGovernedMCPConnections({
   const candidates = await loadGovernedMCPConfigs(access);
   const manager = MCPManager.getInstance();
   const selected = serverNames ? new Set(serverNames) : undefined;
+  const observed = new Map<
+    string,
+    { serverName: string; evidence: Extract<MCPToolDispatchObservation, { status: 'verified' }> }
+  >();
 
   for (const [serverName, serverConfig] of Object.entries(candidates)) {
     const connectionId = serverConfig.dbId;
@@ -67,12 +70,8 @@ export async function loadGovernedMCPConnections({
     const oauth = !serverConfig.apiKey && isOAuthServer(serverConfig);
     try {
       const requireAuthorization = async () => {
-        if (
-          !oauth ||
-          !(await getReviewedOAuthRouting(user, access, serverConfig, { signal }))
-        )
+        if (!oauth || !(await getReviewedOAuthRouting(user, access, serverConfig, { signal })))
           return;
-        configs[serverName] = serverConfig;
         reauthorization.add(serverName);
       };
       if (!(await hasGovernedMCPCredentials(user.id, serverConfig))) {
@@ -106,21 +105,7 @@ export async function loadGovernedMCPConnections({
       }
       for (const [toolName, evidence] of observations) {
         const id = getMCPToolResourceId(connectionId, toolName);
-        if (
-          evidence.status !== 'verified' ||
-          !matchesGovernedTool(access, connectionId, id, evidence)
-        )
-          continue;
-        configs[serverName] = serverConfig;
-        tools.set(id, {
-          name: id,
-          policy: access.policy,
-          connectionId,
-          connectionFingerprint: evidence.connection.fingerprint,
-          toolFingerprint: evidence.tool.fingerprint,
-          serverName,
-          definition: evidence.tool.definition,
-        });
+        if (evidence.status === 'verified') observed.set(id, { serverName, evidence });
       }
     } catch {
       signal?.throwIfAborted();
@@ -129,21 +114,40 @@ export async function loadGovernedMCPConnections({
     }
   }
   const latest = await loadGovernedMCPAccess(user, signal);
-  if (!isDeepStrictEqual(access, latest)) {
-    return { configs: {}, tools: new Map(), reauthorization: new Set(), groupIds: latest.groupIds };
-  }
   const currentConfigs = await loadGovernedMCPConfigs(latest);
-  for (const [name, config] of Object.entries(configs)) {
+  for (const name of reauthorization) {
+    const config = candidates[name];
     const current = currentConfigs[name];
-    if (sameGovernedMCPRuntimeConfig(config, current)) {
+    const id = config.dbId!;
+    if (
+      sameGovernedMCPRuntimeConfig(config, current) &&
+      latest.connections[id]?.reviewed_fingerprint === access.connections[id].reviewed_fingerprint
+    ) {
       configs[name] = current;
       continue;
     }
-    delete configs[name];
     reauthorization.delete(name);
   }
-  for (const [name, tool] of tools) {
-    if (!Object.prototype.hasOwnProperty.call(configs, tool.serverName)) tools.delete(name);
+  for (const [id, { serverName, evidence }] of observed) {
+    const current = currentConfigs[serverName];
+    const connectionId = evidence.connection.id;
+    if (
+      !latest.policy ||
+      !sameGovernedMCPRuntimeConfig(candidates[serverName], current) ||
+      !matchesGovernedTool(latest, connectionId, id, evidence)
+    ) {
+      continue;
+    }
+    configs[serverName] = current;
+    tools.set(id, {
+      name: id,
+      policy: latest.policy,
+      connectionId,
+      connectionFingerprint: evidence.connection.fingerprint,
+      toolFingerprint: evidence.tool.fingerprint,
+      serverName,
+      definition: evidence.tool.definition,
+    });
   }
   return { configs, tools, reauthorization, groupIds: latest.groupIds };
 }
