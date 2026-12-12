@@ -279,6 +279,74 @@ it.each(callbackOutcomes)(
   },
 );
 
+it.each(['legacy', 'versioned'])(
+  'invalidates only the rejected %s grant across cancellation and fresh sign-in',
+  async (kind) => {
+    await fixture.runAsSystem(async () => {
+      const binding = 'grant-binding';
+      const commit = (generation: number, attemptId?: string) =>
+        administration.storeGovernanceMCPOAuth(
+          { user: actor } as ServerRequest,
+          connectionId,
+          { ...tokenData(), binding },
+          generation,
+          attemptId,
+          attemptId != null,
+        );
+      await commit(await authorization.getGovernanceMCPOAuthGeneration(actor.id, connectionId));
+      if (kind === 'legacy') {
+        const collection = fixture.models.Token.db.db!.collection(
+          'governance_mcp_oauth_authorizations',
+        );
+        expect(
+          (await collection.updateOne({}, { $unset: { grantGeneration: '' } })).modifiedCount,
+        ).toBe(1);
+      }
+      const rejected = await authorization.getGovernanceMCPOAuthAuthorizedGrant(
+        actor.id,
+        connectionId,
+        binding,
+      );
+      const cancelled = await authorization.beginGovernanceMCPOAuthAttempt(
+        actor.id,
+        connectionId,
+        'cancelled-attempt',
+      );
+      await expect(
+        authorization.cancelGovernanceMCPOAuthGeneration(
+          actor.id,
+          connectionId,
+          cancelled,
+          'cancelled-attempt',
+          undefined,
+          true,
+        ),
+      ).resolves.toBe(true);
+      const replacement = await authorization.beginGovernanceMCPOAuthAttempt(
+        actor.id,
+        connectionId,
+        'replacement-attempt',
+      );
+      const rejectGrant = () =>
+        authorization.rejectGovernanceMCPOAuthGrant(
+          actor.id,
+          connectionId,
+          binding,
+          rejected.grantGeneration,
+        );
+      await rejectGrant();
+      await expect(
+        authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
+      ).resolves.toBe(false);
+      await commit(replacement, 'replacement-attempt');
+      await rejectGrant();
+      await expect(
+        authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
+      ).resolves.toBe(true);
+    });
+  },
+);
+
 it('cancels a new OAuth attempt without erasing an earlier grant', async () => {
   await fixture.runAsSystem(async () => {
     const binding = 'grant-binding';
