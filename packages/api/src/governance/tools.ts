@@ -71,7 +71,13 @@ export async function loadGovernedMCPConnections({
     const oauth = !serverConfig.apiKey && isOAuthServer(serverConfig);
     try {
       const requireAuthorization = async () => {
-        if (!oauth || !(await getReviewedOAuthRouting(user, access, serverConfig, { signal })))
+        if (
+          !oauth ||
+          !(await getReviewedOAuthRouting(user, access, serverName, serverConfig, {
+            flowManager,
+            signal,
+          }))
+        )
           return;
         reauthorization.add(serverName);
       };

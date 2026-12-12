@@ -127,6 +127,7 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
         MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, ['mcp.example', host]),
       ).resolves.toEqual({
         authorizationServer: issuer,
+        issuer,
         authorizationScope: ['read'],
         tokenEndpoint: `${issuer}/token`,
         authorizationEndpoint: authorizationMetadata.authorization_endpoint,
@@ -337,6 +338,7 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
         ]),
       ).resolves.toEqual({
         authorizationServer: `${alternativeIssuer}/`,
+        issuer: alternativeIssuer,
         authorizationScope: ['default:read'],
         tokenEndpoint: `${alternativeIssuer}/token`,
         authorizationEndpoint: `${alternativeIssuer}/authorize`,

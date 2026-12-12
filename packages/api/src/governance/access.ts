@@ -4,7 +4,8 @@ import mongoose from 'mongoose';
 import { createMethods } from '@librechat/data-schemas';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPToolDispatchObservation } from '~/mcp/connection';
-import type { MCPOAuthFlowMetadata, ReviewedOAuthDestination } from '~/mcp/oauth';
+import type { MCPOAuthFlowMetadata, MCPOAuthTokens, ReviewedOAuthDestination } from '~/mcp/oauth';
+import type { FlowStateManager } from '~/flow/manager';
 import type { ParsedServerConfig } from '~/mcp/types';
 import { getGovernanceMCPOAuthBinding, getGovernedMCPTenant } from './authorization';
 import { connectionDefinition, reconcileMCPDefinitions } from './definitions';
@@ -13,6 +14,7 @@ import { isGovernanceMCPOAuthAuthorized } from './oauth';
 import { getReviewedMCPConnection } from './snapshots';
 import { selectAuthorizationScopes } from '~/mcp/oauth/scopes';
 import { MCPOAuthHandler } from '~/mcp/oauth/handler';
+import { PENDING_STALE_MS } from '~/flow/manager';
 import { createGetUserGroupIds } from './groups';
 import { isOAuthServer } from '~/mcp/utils';
 
@@ -210,14 +212,16 @@ export async function getEligibleGovernedMCPOAuth(
   user: IUser,
   serverName: string,
   flow?: MCPOAuthFlowMetadata,
+  flowManager?: FlowStateManager<MCPOAuthTokens | null>,
 ): Promise<{ config: ParsedServerConfig; routing: ReviewedOAuthRouting } | undefined> {
   const access = await loadGovernedMCPAccess(user);
   const configs = await loadGovernedMCPConfigs(access);
   if (!Object.prototype.hasOwnProperty.call(configs, serverName)) return;
   const config = configs[serverName];
-  const routing = await getReviewedOAuthRouting(user, access, config, { flow }).catch(
-    () => undefined,
-  );
+  const routing = await getReviewedOAuthRouting(user, access, serverName, config, {
+    flow,
+    flowManager,
+  }).catch(() => undefined);
   if (routing) return { config, routing };
 }
 
@@ -225,8 +229,17 @@ export async function getEligibleGovernedMCPOAuth(
 export async function getReviewedOAuthRouting(
   user: IUser,
   access: GovernedMCPAccess,
+  serverName: string,
   config: ParsedServerConfig,
-  { flow, signal }: { flow?: MCPOAuthFlowMetadata; signal?: AbortSignal } = {},
+  {
+    flow,
+    flowManager,
+    signal,
+  }: {
+    flow?: MCPOAuthFlowMetadata;
+    flowManager?: FlowStateManager<MCPOAuthTokens | null>;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<ReviewedOAuthRouting | undefined> {
   if (!config.dbId || !config.url || config.apiKey || !isOAuthServer(config)) return;
   const fingerprint = access.connections[config.dbId]?.reviewed_fingerprint;
@@ -270,10 +283,15 @@ export async function getReviewedOAuthRouting(
     authorizationEndpoint,
     authorizationServer: discovery?.authorizationServer,
   };
-  const destinations = [tokenEndpoint, authorizationEndpoint];
-  if (discovery?.authorizationServer) destinations.push(discovery.authorizationServer);
-  if (config.oauth?.revocation_endpoint) destinations.push(config.oauth.revocation_endpoint);
-  if (!(await Promise.all([...new Set(destinations)].map(allowed))).every(Boolean)) return;
+  if (
+    !(await MCPOAuthHandler.isReviewedOAuthDestinationAllowed(
+      destination,
+      allowedDomains,
+      allowedAddresses,
+    ))
+  ) {
+    return;
+  }
   if (
     flow &&
     (new URL(flow.serverUrl).href !== new URL(config.url).href ||
@@ -293,5 +311,48 @@ export async function getReviewedOAuthRouting(
   });
   const { definitions } = reconcileMCPDefinitions(config.dbId, projected, null);
   if (`sha256:${definitions.connection.fingerprint}` !== fingerprint) return;
+
+  if (
+    !flow &&
+    !config.oauth?.client_id &&
+    discovery?.authorizationServer &&
+    !(discovery.registrationEndpoint && (await allowed(discovery.registrationEndpoint)))
+  ) {
+    const binding = getGovernanceMCPOAuthBinding(config);
+    const userId = user.id ?? user._id?.toString();
+    if (!binding || !userId) return;
+    const flowId = MCPOAuthHandler.generateFlowId(
+      userId,
+      serverName,
+      getGovernedMCPTenant(user) ?? undefined,
+      binding,
+    );
+    const pending = await flowManager?.getFlowState(flowId, 'mcp_oauth');
+    const metadata = pending?.metadata as MCPOAuthFlowMetadata | undefined;
+    const canResume =
+      pending?.status === 'PENDING' &&
+      Date.now() - pending.createdAt < PENDING_STALE_MS &&
+      metadata?.binding === binding &&
+      metadata.governedRuntime &&
+      metadata.authorizationUrl &&
+      MCPOAuthHandler.matchesReviewedDestination(
+        destination,
+        metadata.metadata,
+        metadata.authorizationServer,
+      );
+    if (
+      !canResume &&
+      !(await MCPOAuthHandler.getReusableOAuthClient(
+        userId,
+        serverName,
+        discovery.issuer ?? discovery.authorizationServer,
+        createMethods(mongoose).findToken,
+        binding,
+      ))
+    ) {
+      return;
+    }
+  }
+  signal?.throwIfAborted();
   return { allowedDomains, allowedAddresses, ...destination };
 }

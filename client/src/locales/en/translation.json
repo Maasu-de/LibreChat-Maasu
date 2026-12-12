@@ -1395,6 +1395,7 @@
   "com_ui_mcp_domain_not_allowed": "The MCP server domain is not in the allowed domains list. Please contact your administrator.",
   "com_ui_mcp_enter_var": "Enter value for {{0}}",
   "com_ui_mcp_init_failed": "Failed to initialize MCP server",
+  "com_ui_mcp_oauth_unavailable": "Sign in is no longer available for this MCP connection",
   "com_ui_mcp_comparison_deselect": "Deselect MCP connections before sending a comparison.",
   "com_ui_mcp_clear_selection": "Clear MCP selection",
   "com_ui_mcp_history_unavailable": "Saved tool results cannot be verified for the selected models. Start a new chat or comparison.",

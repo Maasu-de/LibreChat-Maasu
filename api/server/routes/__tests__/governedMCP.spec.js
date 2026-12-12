@@ -24,6 +24,7 @@ const { Constants, GOVERNANCE_ENDPOINT } = require('librechat-data-provider');
 const {
   OAuthReconnectionManager,
   MCPConnection,
+  MCPOAuthHandler,
   MCPManager,
   MCPServersRegistry,
   enforceGovernancePilot,
@@ -82,6 +83,8 @@ let reviewedName;
 let includeLookup;
 let modelToolId;
 let advertisedTokenPath;
+let advertisedRegistrationEndpoint;
+let registrations;
 let exchangedCodes;
 let onTokenExchange;
 let rejectedBearer;
@@ -123,11 +126,20 @@ function serveMCP() {
           issuer: new URL(remoteUrl).href,
           authorization_endpoint: `${remoteUrl}/authorize`,
           token_endpoint: remoteUrl + advertisedTokenPath,
+          registration_endpoint: advertisedRegistrationEndpoint,
           response_types_supported: ['code'],
           code_challenge_methods_supported: ['S256'],
+          token_endpoint_auth_methods_supported: ['none'],
           scopes_supported: ['records:read'],
         }),
       );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/register') {
+      registrations++;
+      const client = await read(req);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ...client, client_id: 'dynamically-registered-client' }));
       return;
     }
     if (req.url === '/token' || req.url === '/new-token') {
@@ -339,6 +351,8 @@ beforeEach(async () => {
   reviewedName = 'lookup';
   modelToolId = lookupId;
   advertisedTokenPath = undefined;
+  advertisedRegistrationEndpoint = undefined;
+  registrations = 0;
   exchangedCodes = 0;
   onTokenExchange = undefined;
   rejectedBearer = undefined;
@@ -745,7 +759,7 @@ function withRuntimeRoutes(user) {
   return request(app);
 }
 
-async function storeGrant(user, serverName, config, accessToken, scope) {
+async function storeGrant(user, serverName, config, accessToken, scope, client) {
   await storeGovernanceMCPOAuth(
     { user },
     config.dbId,
@@ -755,6 +769,7 @@ async function storeGrant(user, serverName, config, accessToken, scope) {
       binding: getGovernanceMCPOAuthBinding(config),
       ...createMethods(mongoose),
       tokens: { access_token: accessToken, token_type: 'Bearer', scope, expires_in: 3600 },
+      ...client,
     },
     await getGovernanceMCPOAuthGeneration(user.id, config.dbId),
   );
@@ -1117,6 +1132,86 @@ it('checks live OAuth destinations before offering, starting, or exchanging a gr
   expect(calls).toHaveLength(0);
 }, 50000);
 
+it.each(['configured client', 'stored client', 'new registration'])(
+  'validates registration only when required for a %s',
+  async (mode) => {
+    const serverName = `registration_${mode.replace(' ', '_')}`;
+    const configured = mode === 'configured client';
+    const dynamic = mode === 'new registration';
+    advertisedTokenPath = '/token';
+    advertisedRegistrationEndpoint = 'http://127.0.0.1:1/register';
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      ...(configured && { oauth: { client_id: 'configured-client' } }),
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const paths = ['/mcp/servers', '/mcp/tools', '/mcp/connection/status'];
+    const verifyOffers = async (available) => {
+      for (const path of paths) {
+        const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+        expect(Boolean((body.servers ?? body.connectionStatus ?? body)[serverName])).toBe(
+          available,
+        );
+      }
+    };
+    if (mode === 'stored client') {
+      const clientInfo = {
+        client_id: 'stored-client',
+        redirect_uris: [MCPOAuthHandler.getDefaultRedirectUri(serverName)],
+        token_endpoint_auth_method: 'none',
+      };
+      await storeGrant(other, serverName, config, 'old-access', 'records:read', {
+        clientInfo,
+        metadata: { issuer: remoteUrl },
+      });
+      // Force the reauthorization offer while preserving the saved client registration.
+      await models.Token.deleteMany({ userId: other.id, type: 'mcp_oauth' });
+    }
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+    if (dynamic) {
+      await verifyOffers(false);
+      await start().expect(403);
+      expect(registrations).toBe(0);
+      advertisedRegistrationEndpoint = `${remoteUrl}/register`;
+    }
+    await verifyOffers(true);
+    const attempt = await start().expect(200);
+    expect(registrations).toBe(dynamic ? 1 : 0);
+    expect(new URL(attempt.body.oauthUrl).searchParams.get('client_id')).toBe(
+      dynamic
+        ? 'dynamically-registered-client'
+        : configured
+          ? 'configured-client'
+          : 'stored-client',
+    );
+    advertisedRegistrationEndpoint = 'http://127.0.0.1:1/register';
+    if (dynamic) {
+      await verifyOffers(true);
+      const replay = await start().expect(200);
+      expect(replay.body.oauthAttempt).toEqual(attempt.body.oauthAttempt);
+      expect(registrations).toBe(1);
+    }
+    onTokenExchange = (res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'new-grant', token_type: 'Bearer' }));
+    };
+    const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+    const result = await browser
+      .post(`/mcp/${serverName}/oauth/callback`)
+      .set('Cookie', cookies)
+      .send({
+        state: new URL(attempt.body.oauthUrl).searchParams.get('state'),
+        code: 'fixture-code',
+      })
+      .expect(302);
+    expect(result.headers.location).toContain('/oauth/success');
+    expect(exchangedCodes).toBe(1);
+  },
+  50000,
+);
+
 it.each(['configured', 'discovered'])(
   'withdraws OAuth offers and stops pending %s exchanges when current routing changes',
   async (mode) => {
@@ -1156,13 +1251,20 @@ it.each(['configured', 'discovered'])(
         });
     await verifyOffers(true);
     const pending = await start().expect(200);
-    const routesOverride = jest
-      .spyOn(MCPServersRegistry.getInstance(), 'resolveAllowlists')
-      .mockResolvedValue({
-        allowedDomains: ['https://unrelated.example'],
-        useSSRFProtection: false,
-      });
+    const routesOverride = jest.spyOn(MCPServersRegistry.getInstance(), 'resolveAllowlists');
     try {
+      let lookups = 0;
+      onAccessLookup = () => {
+        if (++lookups === 2) {
+          routesOverride.mockResolvedValue({
+            allowedDomains: ['https://unrelated.example'],
+            useSSRFProtection: false,
+          });
+        }
+      };
+      const { body } = await browser.get('/mcp/servers?view=runtime').expect(200);
+      expect(body[serverName]).toMatchObject({ requiresOAuth: true });
+      onAccessLookup = undefined;
       await verifyOffers(false);
       await start().expect(403);
       expect((await callback(pending).expect(302)).headers.location).toContain('callback_failed');

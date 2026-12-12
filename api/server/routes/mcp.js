@@ -83,7 +83,12 @@ function governedRuntimeRequest(req) {
 
 function regularOAuthConfig(user, serverName, flow) {
   if (!isGovernanceMCPExecutionEnabled() || user?.provider !== 'openid') return;
-  return getEligibleGovernedMCPOAuth(user, serverName, flow);
+  return getEligibleGovernedMCPOAuth(
+    user,
+    serverName,
+    flow,
+    getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+  );
 }
 
 router.use((req, res, next) => {

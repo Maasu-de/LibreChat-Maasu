@@ -36,6 +36,7 @@ import { useMCPAdministration } from '~/components/SidePanel/MCPBuilder/administ
 import { useGetStartupConfig, useMCPServersQuery } from '~/data-provider';
 import { mcpServerInitStatesAtom, getServerInitState } from '~/store/mcp';
 import { mcpConnectionStatusKey } from '~/data-provider/Tools/queries';
+import { getResponseStatus } from '~/utils/errors';
 
 export interface MCPServerDefinition {
   serverName: string;
@@ -481,10 +482,21 @@ export function useMCPServerManager({
         return response;
       } catch (error) {
         console.error(`[MCP Manager] Failed to initialize ${serverName}:`, error);
+        const unavailable = runtime && getResponseStatus(error) === 403;
         showToast({
-          message: localize('com_ui_mcp_init_failed', { 0: serverName }),
+          message: localize(
+            unavailable ? 'com_ui_mcp_oauth_unavailable' : 'com_ui_mcp_init_failed',
+            {
+              0: serverName,
+            },
+          ),
           status: 'error',
         });
+        if (unavailable) {
+          void queryClient.invalidateQueries([QueryKeys.mcpServers]);
+          void queryClient.invalidateQueries([QueryKeys.mcpTools]);
+          void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+        }
         cleanupServerState(serverName);
       }
     },
