@@ -10,6 +10,7 @@ const defaultMcpServerManager = {
   localize: (key: string) => key,
   isPinned: true,
   governedRuntime: false,
+  hasUnavailableSelection: false,
   mcpValues: [] as string[],
   placeholderText: 'MCP Servers',
   selectableServers: [
@@ -113,10 +114,30 @@ describe('MCPSelect', () => {
     const { rerender } = render(<MCPSelect />);
     expect(screen.getByRole('button', { name: 'Server A' })).toBeInTheDocument();
 
-    mockMcpServerManager = { ...mockMcpServerManager, selectableServers: [] };
+    mockMcpServerManager = {
+      ...mockMcpServerManager,
+      selectableServers: [],
+      hasUnavailableSelection: true,
+    };
     rerender(<MCPSelect key="unavailable" />);
     await user.click(screen.getByRole('button', { name: 'MCP Servers' }));
     expect(screen.queryByText('Server A')).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('menuitem', { name: 'com_ui_mcp_clear_selection' }));
+    expect(mockSetMCPValues).toHaveBeenCalledWith([]);
+  });
+
+  it('offers to clear the submitted selection even when the selector has no values', async () => {
+    mockCanUseMcp = false;
+    mockMcpServerManager = {
+      ...defaultMcpServerManager,
+      governedRuntime: true,
+      hasUnavailableSelection: true,
+      selectableServers: [],
+    };
+    const user = userEvent.setup();
+    render(<MCPSelect />);
+    await user.click(screen.getByRole('button', { name: 'MCP Servers' }));
     expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
     await user.click(screen.getByRole('menuitem', { name: 'com_ui_mcp_clear_selection' }));
     expect(mockSetMCPValues).toHaveBeenCalledWith([]);

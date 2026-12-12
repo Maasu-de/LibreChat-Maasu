@@ -130,15 +130,14 @@ function MCPSelectContent() {
                 onToggle={toggleServerSelection}
               />
             ))}
-            {manager.governedRuntime &&
-              (mcpValues?.length ?? 0) > (selectedServers?.length ?? 0) && (
-                <Ariakit.MenuItem
-                  className="rounded-lg px-2 py-1.5 text-sm text-text-primary data-[active-item]:bg-surface-hover"
-                  onClick={() => manager.setMCPValues([])}
-                >
-                  {localize('com_ui_mcp_clear_selection')}
-                </Ariakit.MenuItem>
-              )}
+            {manager.governedRuntime && manager.hasUnavailableSelection && (
+              <Ariakit.MenuItem
+                className="rounded-lg px-2 py-1.5 text-sm text-text-primary data-[active-item]:bg-surface-hover"
+                onClick={() => manager.setMCPValues([])}
+              >
+                {localize('com_ui_mcp_clear_selection')}
+              </Ariakit.MenuItem>
+            )}
           </div>
         </Ariakit.Menu>
       </Ariakit.MenuProvider>
@@ -155,13 +154,14 @@ function MCPSelectContent() {
 
 function MCPSelect() {
   const context = useBadgeRowContext();
-  const { selectableServers, governedRuntime, mcpValues } = context?.mcpServerManager ?? {};
+  const { selectableServers, governedRuntime, hasUnavailableSelection } =
+    context?.mcpServerManager ?? {};
   const canUseMcp = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,
     permission: Permissions.USE,
   });
 
-  const hasRetainedSelection = governedRuntime && (mcpValues?.length ?? 0) > 0;
+  const hasRetainedSelection = governedRuntime && hasUnavailableSelection;
   if ((!canUseMcp && !governedRuntime) || (!selectableServers?.length && !hasRetainedSelection)) {
     return null;
   }

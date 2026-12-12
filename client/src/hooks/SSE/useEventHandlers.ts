@@ -12,6 +12,7 @@ import {
   tMessageSchema,
   tConvoUpdateSchema,
   isAssistantsEndpoint,
+  GOVERNANCE_ENDPOINT,
 } from 'librechat-data-provider';
 import type {
   TMessage,
@@ -581,12 +582,16 @@ export default function useEventHandlers({
       }
 
       if (conversationId) {
+        const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
         applyAgentTemplate({
           targetId: conversationId,
           sourceId: submission.conversation?.conversationId,
           ephemeralAgent: submission.ephemeralAgent,
           specName: submission.conversation?.spec,
-          startupConfig: queryClient.getQueryData<TStartupConfig>(startupConfigKey(true)),
+          startupConfig,
+          preserveMCPSelection:
+            startupConfig?.governanceMCPExecutionEnabled &&
+            submission.conversation?.endpoint === GOVERNANCE_ENDPOINT,
         });
       }
 
@@ -845,12 +850,16 @@ export default function useEventHandlers({
           });
 
           if (conversation.conversationId && submission.ephemeralAgent) {
+            const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
             applyAgentTemplate({
               targetId: conversation.conversationId,
               sourceId: submissionConvo.conversationId,
               ephemeralAgent: submission.ephemeralAgent,
               specName: submission.conversation?.spec,
-              startupConfig: queryClient.getQueryData<TStartupConfig>(startupConfigKey(true)),
+              startupConfig,
+              preserveMCPSelection:
+                startupConfig?.governanceMCPExecutionEnabled &&
+                submissionConvo.endpoint === GOVERNANCE_ENDPOINT,
             });
           }
 

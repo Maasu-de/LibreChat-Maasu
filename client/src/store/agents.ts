@@ -39,6 +39,7 @@ export function useApplyNewAgentTemplate() {
         targetId: string,
         _sourceId: string | null = Constants.NEW_CONVO,
         ephemeralAgentState?: TEphemeralAgent | null,
+        preserveMCPSelection = false,
       ) => {
         const sourceId = _sourceId || Constants.NEW_CONVO;
         logger.log('agents', `Attempting to apply template from "${sourceId}" to "${targetId}"`);
@@ -53,6 +54,14 @@ export function useApplyNewAgentTemplate() {
           // getPromise reads the value without subscribing
           const agentTemplate =
             ephemeralAgentState ?? (await snapshot.getPromise(ephemeralAgentByConvoId(sourceId)));
+          const target = ephemeralAgentByConvoId(targetId);
+          const mcp = preserveMCPSelection
+            ? snapshot.getLoadable(target).valueMaybe()?.mcp
+            : undefined;
+          if (mcp != null) {
+            set(target, { ...agentTemplate, mcp });
+            return;
+          }
 
           // 2. Check if a template state actually exists
           if (agentTemplate) {

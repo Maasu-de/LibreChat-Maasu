@@ -4,6 +4,7 @@ import { renderHook, act, waitFor } from '@testing-library/react';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
 import { RecoilRoot, useRecoilState, useRecoilValue, useSetRecoilState } from 'recoil';
 import { MCPServerDefinition } from '../useMCPServerManager';
+import { useApplyAgentTemplate } from '~/hooks/Agents/useApplyModelSpecAgents';
 import { ephemeralAgentByConvoId } from '~/store';
 import { setTimestamp } from '~/utils/timestamps';
 import { useMCPSelect } from '../useMCPSelect';
@@ -53,6 +54,33 @@ describe('useMCPSelect', () => {
     jest.clearAllMocks();
     localStorage.clear();
     mockStartupConfig = undefined;
+  });
+
+  it('clears an unavailable selection copied into a newly assigned conversation', () => {
+    const { Wrapper, servers } = createWrapper();
+    const conversationId = 'assigned-conversation';
+    const { result } = renderHook(
+      () => ({
+        selection: useMCPSelect({ conversationId, servers }),
+        applyTemplate: useApplyAgentTemplate(),
+        agent: useRecoilValue(ephemeralAgentByConvoId(conversationId)),
+      }),
+      { wrapper: Wrapper },
+    );
+    const submittedAgent = {
+      targetId: conversationId,
+      sourceId: String(Constants.NEW_CONVO),
+      ephemeralAgent: { mcp: ['hidden-records'], web_search: true },
+      preserveMCPSelection: true,
+    };
+    act(() => result.current.applyTemplate(submittedAgent));
+    expect(result.current.selection.mcpValues).toEqual([]);
+    expect(result.current.selection.hasUnavailableSelection).toBe(true);
+    expect(result.current.agent?.mcp).toEqual(['hidden-records']);
+    act(() => result.current.selection.setMCPValues([]));
+    act(() => result.current.applyTemplate(submittedAgent));
+    expect(result.current.selection.hasUnavailableSelection).toBe(false);
+    expect(result.current.agent).toMatchObject({ mcp: [], web_search: true });
   });
 
   it('keeps administrative inspection separate from chat and agent selections', () => {

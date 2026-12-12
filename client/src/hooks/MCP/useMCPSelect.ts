@@ -141,6 +141,8 @@ export function useMCPSelect({
   return {
     isPinned,
     mcpValues,
+    hasUnavailableSelection:
+      enabled && (ephemeralAgent?.mcp?.some((name) => !configuredServers.has(name)) ?? false),
     setIsPinned,
     setMCPValues,
   };

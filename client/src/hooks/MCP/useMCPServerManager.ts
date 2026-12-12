@@ -132,7 +132,7 @@ export function useMCPServerManager({
     [availableMCPServers],
   );
 
-  const { mcpValues, setMCPValues, isPinned, setIsPinned } = useMCPSelect({
+  const { mcpValues, setMCPValues, hasUnavailableSelection, isPinned, setIsPinned } = useMCPSelect({
     conversationId,
     storageContextKey,
     servers: selectableServers,
@@ -831,6 +831,7 @@ export function useMCPServerManager({
     isCancellable,
     getOAuthUrl,
     mcpValues,
+    hasUnavailableSelection,
     setMCPValues,
 
     isPinned,
