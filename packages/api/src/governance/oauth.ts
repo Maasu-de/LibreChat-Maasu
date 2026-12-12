@@ -198,6 +198,14 @@ export async function getGovernanceMCPOAuthAuthorizedGrant(
   };
 }
 
+export async function getGovernanceMCPOAuthAuthorizedGeneration(
+  userId: string,
+  connectionId: string,
+  binding: string,
+): Promise<number> {
+  return (await getGovernanceMCPOAuthAuthorizedGrant(userId, connectionId, binding)).generation;
+}
+
 /** Invalidate only the credential used by the refused request, keeping registration and attempts. */
 export async function rejectGovernanceMCPOAuthGrant(
   userId: string,

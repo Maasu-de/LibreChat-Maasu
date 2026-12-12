@@ -307,6 +307,9 @@ it.each(['legacy', 'versioned'])(
         connectionId,
         binding,
       );
+      await expect(
+        authorization.getGovernanceMCPOAuthAuthorizedGeneration(actor.id, connectionId, binding),
+      ).resolves.toBe(rejected.generation);
       const cancelled = await authorization.beginGovernanceMCPOAuthAttempt(
         actor.id,
         connectionId,
@@ -338,6 +341,9 @@ it.each(['legacy', 'versioned'])(
       await expect(
         authorization.isGovernanceMCPOAuthAuthorized(actor.id, connectionId, binding),
       ).resolves.toBe(false);
+      await expect(
+        authorization.getGovernanceMCPOAuthAuthorizedGeneration(actor.id, connectionId, binding),
+      ).rejects.toBeInstanceOf(authorization.GovernanceMCPOAuthStaleError);
       await commit(replacement, 'replacement-attempt');
       await rejectGrant();
       await expect(
