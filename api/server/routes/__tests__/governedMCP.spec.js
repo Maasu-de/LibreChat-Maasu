@@ -399,6 +399,15 @@ function direct(user = caller, name = 'lookup', args = {}, target = connectionId
 }
 
 it('dispatches one direct call and delivers only metadata', async () => {
+  let durableAttempt;
+  onToolCall = async () => {
+    durableAttempt = await mongoose.connection.db
+      .collection('governance_group_audit_outbox')
+      .findOne({
+        'payload.action': 'mcp.execution.attempted',
+      });
+    return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+  };
   const response = await direct(caller, 'lookup', {
     query: 'synthetic-private-input',
     text: 'normal tool argument',
@@ -407,6 +416,10 @@ it('dispatches one direct call and delivers only metadata', async () => {
   });
   expect(response.status).toBe(200);
   expect(calls).toEqual([{ name: 'lookup', authorization: undefined }]);
+  expect(durableAttempt?.payload.execution).toMatchObject({
+    decision: 'ALLOWED',
+    tool_id: lookupId,
+  });
   await flushGovernanceGroupAudit();
   expect(deliveries.map(({ action }) => action).sort()).toEqual([
     'mcp.execution.attempted',
@@ -1890,6 +1903,80 @@ it.each(
     expect.objectContaining({ outcome: unknown ? 'UNKNOWN' : 'FAILURE' }),
   ]);
 });
+
+it.each(['direct', 'chat'])(
+  'blocks %s dispatch when its audit attempt cannot be persisted',
+  async (path) => {
+    const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
+    const spy = jest
+      .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
+      .mockImplementation(function (operations, options) {
+        if (this.collectionName === 'governance_group_audit_outbox') {
+          return Promise.reject(new Error('Synthetic unavailable outbox'));
+        }
+        return bulkWrite.call(this, operations, options);
+      });
+    try {
+      if (path === 'direct') {
+        await direct().expect(503);
+      } else {
+        await runGovernedChat();
+        expect(lastModelRequest.messages).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              role: 'tool',
+              content: expect.stringContaining('"status":"UNAVAILABLE"'),
+            }),
+          ]),
+        );
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: 'NOT_EXECUTED' }),
+    ]);
+  },
+);
+
+it.each(['definition', 'active policy'])(
+  'rechecks the %s after the audit outbox acknowledges the attempt',
+  async (changed) => {
+    const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
+    const spy = jest
+      .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
+      .mockImplementation(async function (operations, options) {
+        const result = await bulkWrite.call(this, operations, options);
+        if (
+          this.collectionName === 'governance_group_audit_outbox' &&
+          operations.some(
+            ({ updateOne }) =>
+              updateOne?.update?.$setOnInsert?.payload?.action === 'mcp.execution.attempted',
+          )
+        ) {
+          if (changed === 'definition') {
+            description = 'Changed during the audit write';
+          } else {
+            currentPolicy.policy.version++;
+            currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+          }
+        }
+        return result;
+      });
+    try {
+      await direct().expect(changed === 'definition' ? 403 : 409);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: 'NOT_EXECUTED' }),
+    ]);
+  },
+);
 
 it.each([false, true])(
   'recovers a terminal enqueue failure without repeating dispatch (failed call: %s)',

@@ -116,6 +116,7 @@ export async function callGovernedMCPTool(
 
   let connection: MCPConnection | undefined;
   let dispatched = false;
+  let decisionRecorded = false;
   let outcome: 'SUCCESS' | 'FAILURE' | 'UNKNOWN' | 'NOT_EXECUTED' = 'NOT_EXECUTED';
   const readPolicy = async () => {
     execution.policy = null;
@@ -213,9 +214,19 @@ export async function callGovernedMCPTool(
     await connection.dispose();
     connection = undefined;
     const current = await readPolicy();
+    const currentDenial = evaluateGovernedTool(current, connectionId, toolId, candidate.evidence);
+    if (currentDenial) throw new GovernedMCPDenial(currentDenial);
+    if (!current.connections[connectionId].tools[toolId].require_confirmation) {
+      execution.decision = 'ALLOWED';
+      audit.record('mcp.policy.decided', execution);
+      decisionRecorded = true;
+      audit.record('mcp.execution.attempted', execution);
+      await audit.persistAttempt();
+      signal?.throwIfAborted();
+    }
     await assertCurrentConfig();
     // MCP server instructions arrive during initialization. A new session
-    // refreshes that evidence as well as the final tools/list response.
+    // refreshes that evidence and tools/list after the durable attempt write.
     connection = await open();
     const { name, evidence } = await observe(connection, current);
     if (candidate.evidence.connection.fingerprint !== evidence.connection.fingerprint) {
@@ -258,13 +269,15 @@ export async function callGovernedMCPTool(
       });
     }
 
-    execution.decision = 'ALLOWED';
-    audit.record('mcp.policy.decided', execution);
-    audit.record('mcp.execution.attempted', execution);
+    if (
+      !decisionRecorded ||
+      current.policy?.id !== latest.policy?.id ||
+      current.policy?.version !== latest.policy?.version
+    ) {
+      throw connectionDenial('STALE');
+    }
     dispatched = true;
-    const response = connection.requestGovernedTool(name, call.toolArguments, options);
-    void audit.flush();
-    const delivery = await response;
+    const delivery = await connection.requestGovernedTool(name, call.toolArguments, options);
     if ('status' in delivery) {
       throw new GovernedMCPExecutionFailure(delivery.status);
     }
@@ -288,9 +301,10 @@ export async function callGovernedMCPTool(
     if (signal?.aborted) failure = connectionDenial('CANCELLED');
     if (failure.detail) {
       const { reason, resource } = failure.detail;
+      execution.decision = 'DENIED';
       execution.denial = { reason, resource };
     }
-    audit.record('mcp.policy.decided', execution);
+    if (!decisionRecorded) audit.record('mcp.policy.decided', execution);
     throw failure;
   } finally {
     audit.record('mcp.execution.completed', execution, outcome);

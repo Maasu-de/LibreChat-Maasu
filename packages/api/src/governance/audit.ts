@@ -172,7 +172,12 @@ export interface MCPExecutionDetails {
   approval_status?: 'INVALID' | 'REJECTED' | 'EXPIRED' | 'CANCELLED';
 }
 
-const pendingExecutions = new Map<string, GroupAuditDelivery[]>();
+interface PendingExecution {
+  events: GroupAuditDelivery[];
+  write?: Promise<void>;
+}
+
+const pendingExecutions = new Map<string, PendingExecution>();
 const maxPendingExecutions = 1000;
 
 interface MCPExecutionAudit {
@@ -181,6 +186,7 @@ interface MCPExecutionAudit {
     execution: MCPExecutionDetails,
     outcome?: MCPExecutionOutcome,
   ): void;
+  persistAttempt(): Promise<void>;
   flush(): Promise<void>;
 }
 
@@ -204,8 +210,8 @@ export function createGovernanceMCPExecutionAudit(
     throw new Error('Governance MCP audit is unavailable');
   }
   outbox();
-  const events: GroupAuditDelivery[] = [];
-  pendingExecutions.set(callId, events);
+  const pending: PendingExecution = { events: [] };
+  pendingExecutions.set(callId, pending);
   return {
     record(
       action: MCPExecutionAction,
@@ -214,7 +220,7 @@ export function createGovernanceMCPExecutionAudit(
     ) {
       const occurredAt = new Date();
       const id = randomUUID();
-      events.push({
+      pending.events.push({
         _id: id,
         destinationTenant,
         createdAt: occurredAt,
@@ -232,38 +238,41 @@ export function createGovernanceMCPExecutionAudit(
         },
       });
     },
-    async flush() {
-      if (executionFlush) await executionFlush;
-      await flushMCPExecutionAudit();
-    },
+    persistAttempt: () => persistMCPExecutionAudit(callId, pending),
+    flush: () => flushMCPExecutionAudit(callId, pending),
   };
 }
 
-let executionFlush: Promise<void> | undefined;
-
-function flushMCPExecutionAudit(): Promise<void> {
-  executionFlush ??= persistPendingMCPExecutionAudit()
-    .catch(() => {
-      logger.warn('[Governance MCP] Execution audit enqueue pending');
-    })
-    .finally(() => {
-      executionFlush = undefined;
+async function persistMCPExecutionAudit(callId: string, pending: PendingExecution): Promise<void> {
+  // Wait for any earlier batch and then include every event present at entry.
+  const last = pending.events[pending.events.length - 1];
+  while (last && pending.events.includes(last)) {
+    pending.write ??= writeMCPExecutionAudit(callId, pending).finally(() => {
+      pending.write = undefined;
     });
-  return executionFlush;
+    await pending.write;
+  }
 }
 
-async function persistPendingMCPExecutionAudit() {
-  for (const [callId, events] of pendingExecutions) {
-    if (!events.length) continue;
-    const queued = [...events];
-    await outbox().bulkWrite(
-      queued.map((event) => ({
-        updateOne: { filter: { _id: event._id }, update: { $setOnInsert: event }, upsert: true },
-      })),
-    );
-    events.splice(0, queued.length);
-    if (queued[queued.length - 1]?.payload.action === 'mcp.execution.completed')
-      pendingExecutions.delete(callId);
+async function flushMCPExecutionAudit(callId: string, pending: PendingExecution): Promise<void> {
+  try {
+    await persistMCPExecutionAudit(callId, pending);
+  } catch {
+    logger.warn('[Governance MCP] Execution audit enqueue pending');
+  }
+}
+
+async function writeMCPExecutionAudit(callId: string, pending: PendingExecution): Promise<void> {
+  const queued = [...pending.events];
+  await outbox().bulkWrite(
+    queued.map((event) => ({
+      updateOne: { filter: { _id: event._id }, update: { $setOnInsert: event }, upsert: true },
+    })),
+    { writeConcern: { w: 'majority' } },
+  );
+  pending.events.splice(0, queued.length);
+  if (queued[queued.length - 1]?.payload.action === 'mcp.execution.completed') {
+    pendingExecutions.delete(callId);
   }
 }
 
@@ -467,7 +476,9 @@ async function deliverPendingAudit(): Promise<void> {
     mongoose.connection.readyState !== 1
   )
     return;
-  await flushMCPExecutionAudit();
+  for (const [callId, pending] of pendingExecutions) {
+    await flushMCPExecutionAudit(callId, pending);
+  }
   for (let i = 0; i < 100; i++) {
     const now = new Date();
     const leaseId = randomUUID();
