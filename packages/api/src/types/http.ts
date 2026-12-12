@@ -6,8 +6,9 @@ import type {
 } from 'librechat-data-provider';
 import type { IUser, AppConfig } from '@librechat/data-schemas';
 import type { Request } from 'express';
-import type { DlpFileContext } from '~/governance/review';
 import type { GovernanceAgentRun, GovernanceAgentRequest } from '~/governance/agents';
+import type { GovernedMCPConnections, GovernedTool } from '~/governance/tools';
+import type { DlpFileContext } from '~/governance/review';
 
 /**
  * LibreChat-specific request body type that extends Express Request body
@@ -49,6 +50,8 @@ export type ServerRequest = Request<unknown, unknown, RequestBody> & {
   governanceDlpReviewedInstructions?: Set<string>;
   /** Server-resolved LibreChat group IDs used by the governed completion. */
   governanceGroupIds?: string[];
+  governanceMCPTools?: Map<string, GovernedTool>;
+  refreshGovernanceMCPTools?: (signal?: AbortSignal) => Promise<GovernedMCPConnections>;
   /** The user message this turn's gateway calls are correlated with. */
   governanceMessageId?: string;
   /** The attached-document blocks this turn added to messages, for naming files in DLP findings. */

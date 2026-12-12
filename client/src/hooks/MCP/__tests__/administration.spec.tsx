@@ -1,16 +1,21 @@
 import React from 'react';
 import { Provider } from 'jotai';
 import { act, renderHook } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { PermissionBits, QueryKeys } from 'librechat-data-provider';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { MCPServersListResponse } from 'librechat-data-provider';
-import { useMCPSelect } from '~/hooks';
-import { useMCPServersQuery } from '~/data-provider';
-import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
 import { MCPAdministrationContext } from '~/components/SidePanel/MCPBuilder/administration';
+import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
 import { useMCPServerManager } from '../useMCPServerManager';
+import { useMCPServersQuery } from '~/data-provider';
+import { useMCPSelect } from '~/hooks';
 
-let mockStartupConfig: { governancePilotEnabled: boolean } | undefined;
+let mockStartupConfig:
+  | {
+      governancePilotEnabled: boolean;
+      governanceMCPExecutionEnabled?: boolean;
+    }
+  | undefined;
 let mockServers: MCPServersListResponse;
 const mockShowToast = jest.fn();
 const mockReinitialize = jest.fn();
@@ -349,5 +354,32 @@ describe('OAuth authorization completion polling', () => {
       status: 'success',
     });
     queryClient.clear();
+  });
+
+  it('stops a finished governed attempt whose grant still cannot be used', async () => {
+    mockStartupConfig = { governancePilotEnabled: true, governanceMCPExecutionEnabled: true };
+    const queryClient = new QueryClient();
+    queryClient.setQueryData([QueryKeys.mcpConnectionStatus, 'runtime'], {
+      connectionStatus: { remote: { connectionState: 'disconnected', requiresOAuth: true } },
+    });
+    jest.spyOn(queryClient, 'refetchQueries').mockResolvedValue(undefined);
+    mockGetOAuthStatus.mockResolvedValueOnce({
+      attemptId: oauthAttempt.id,
+      completed: true,
+      failed: false,
+    });
+    const { result } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(false, queryClient),
+    });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(mockGetOAuthStatus).toHaveBeenCalledWith(oauthAttempt.flowId);
+    expect(result.current.isInitializing('remote')).toBe(false);
+    expect(mockShowToast).toHaveBeenCalledWith({
+      message: 'com_ui_mcp_init_failed',
+      status: 'error',
+    });
   });
 });

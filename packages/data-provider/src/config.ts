@@ -1361,6 +1361,7 @@ export type StartupConfigContext = 'share';
 export type TStartupConfig = {
   appTitle: string;
   governancePilotEnabled?: boolean;
+  governanceMCPExecutionEnabled?: boolean;
   gatewayUrl?: string;
   governanceAdminUrl?: string;
   libreChatAdminUrl?: string;

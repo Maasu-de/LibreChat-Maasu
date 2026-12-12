@@ -24,6 +24,7 @@ import type {
   GovernanceChatCompletionRequest,
 } from '../dlp';
 import type { ServerRequest } from '~/types/http';
+import type { GovernedTool } from '../tools';
 import {
   onDlpSent,
   isDlpUnsent,
@@ -411,6 +412,61 @@ describe('Governance DLP', () => {
     expect(groupHeaders).toEqual(['["group-1","group-2"]', '["group-1","group-2"]', '[]']);
   });
 
+  it.each(['verified tool', 'removed tool', 'already text-only', 'title'])(
+    'attributes model delivery to refreshed membership for a %s',
+    async (path) => {
+      process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+      const name = 'a'.repeat(64);
+      const tool: GovernedTool = {
+        name,
+        policy: { id: randomUUID(), version: 1 },
+        connectionId: 'b'.repeat(24),
+        connectionFingerprint: 'c'.repeat(64),
+        toolFingerprint: 'd'.repeat(64),
+        serverName: 'records',
+        definition: { name: 'lookup', inputSchema: { type: 'object' } },
+      };
+      const withTools = path === 'verified tool' || path === 'removed tool';
+      const transport = jest.fn<ReturnType<GovernanceFetch>, Parameters<GovernanceFetch>>(
+        async () => new Response(null),
+      );
+      const req = {
+        body: { text: 'normal text' },
+        user: { id: 'user-123' },
+        governanceGroupIds: ['revoked-group'],
+        governanceMCPTools: withTools ? new Map([[name, tool]]) : undefined,
+        refreshGovernanceMCPTools: async () => ({
+          configs: {},
+          tools: path === 'verified tool' ? new Map([[name, tool]]) : new Map(),
+          reauthorization: new Set<string>(),
+          groupIds: [],
+        }),
+      } as unknown as ServerRequest;
+      const attributed = createGovernanceAttributionFetch(req, transport);
+      const completion = createRequestDlpFetch(req, attributed);
+      const send = path === 'title' ? getDlpSideCallFetch(completion)! : completion;
+      const response = await send('http://governance.test/v1/chat/completions', {
+        headers: { 'X-LibreChat-Group-IDs': '["untrusted-group"]' },
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'governed-model',
+          messages: [{ role: 'user', content: req.body.text }],
+          stream: path !== 'title',
+          ...(withTools && { tools: [{ type: 'function', function: { name } }] }),
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(transport).toHaveBeenCalledTimes(1);
+      const sent = transport.mock.calls[0][1];
+      expect(new Headers(sent?.headers).get('X-LibreChat-Group-IDs')).toBe('[]');
+      const payload = JSON.parse(String(sent?.body));
+      expect(Boolean(payload.tools)).toBe(path === 'verified tool');
+      expect(Boolean(payload.require_user_approval)).toBe(
+        path === 'removed tool' || path === 'already text-only',
+      );
+    },
+  );
+
   it('adds group attribution without applying the DLP request-shape restrictions', async () => {
     const upstreamFetch = jest.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
@@ -425,7 +481,7 @@ describe('Governance DLP', () => {
       'http://governance.test/v1/chat/completions',
       {
         method: 'POST',
-        headers: { 'X-Existing-Header': 'kept' },
+        headers: { 'X-Existing-Header': 'kept', 'X-LibreChat-Group-IDs': '["untrusted-group"]' },
         body: JSON.stringify({ model: 'governed-model', tools: [{ type: 'function' }] }),
       },
     );

@@ -11,15 +11,15 @@ import {
   requiresOAuthMachinery,
   sanitizeMCPErrorForLogging,
 } from './utils';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { detectOAuthRequirement, MCPOAuthHandler } from '~/mcp/oauth';
 import { ConnectionsRepository } from '~/mcp/ConnectionsRepository';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
+import { GovernanceMCPOAuthStaleError } from '~/governance/oauth';
 import { preProcessGraphTokens } from '~/utils/graph';
 import { isMCPDomainAllowed } from '~/auth/domain';
 import { PENDING_STALE_MS } from '~/flow/manager';
-import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import { GovernanceMCPOAuthStaleError } from '~/governance/oauth';
 import { MCPConnection } from './connection';
 import { processMCPEnv } from '~/utils/env';
 import { mcpConfig } from './mcpConfig';
@@ -96,7 +96,9 @@ export abstract class UserConnectionManager {
         `[MCP][User: ${userId}][${serverName}] Request body field(s) required to resolve runtime MCP placeholders: ${missingBodyFields.join(', ')}.`,
       );
     }
-    const ephemeralConnection = config ? requiresEphemeralUserConnection(config) : false;
+    const ephemeralConnection =
+      opts.ephemeralConnection === true ||
+      (config != null && requiresEphemeralUserConnection(config));
     const requestScopedConnections = ephemeralConnection
       ? opts.requestScopedConnections
       : undefined;
@@ -408,6 +410,8 @@ export abstract class UserConnectionManager {
       oboTrustChecker,
       signal,
       returnOnOAuth = false,
+      allowInteractiveOAuth,
+      forceOAuthAuthorization,
       connectionTimeout,
       graphTokenResolver,
       ephemeralConnection = false,
@@ -543,6 +547,8 @@ export abstract class UserConnectionManager {
           oboTrustChecker: oboTrustChecker,
           graphTokenResolver,
           returnOnOAuth: returnOnOAuth,
+          allowInteractiveOAuth,
+          forceOAuthAuthorization,
           requestBody: requestBody,
           connectionTimeout: connectionTimeout,
         };
@@ -600,7 +606,10 @@ export abstract class UserConnectionManager {
         );
       });
       // Ensure cleanup even if connection attempt fails
-      if (!attempt || this.userConnections.get(userId)?.get(serverName) === connection) {
+      if (
+        !ephemeralConnection &&
+        (!attempt || this.userConnections.get(userId)?.get(serverName) === connection)
+      ) {
         this.removeUserConnection(userId, serverName);
       }
       throw error; // Re-throw the error to the caller

@@ -1,10 +1,10 @@
 import { Keyv } from 'keyv';
 import { createHash } from 'crypto';
 import { logger } from '@librechat/data-schemas';
-import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { ClientSession } from 'mongoose';
-import type { GovernanceMCPMutation, RecordLocalMCPDisconnect } from '~/governance/audit';
 import type { IServerConfigsRepositoryInterface } from './ServerConfigsRepositoryInterface';
+import type { GovernanceMCPMutation, RecordLocalMCPDisconnect } from '~/governance/audit';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type * as t from '~/mcp/types';
 import {
   ServerConfigsCacheFactory,
@@ -18,8 +18,8 @@ import {
 } from '~/mcp/errors';
 import { isGovernanceRemoteMCP, preserveGovernanceMCPSecrets } from '~/governance/mcp';
 import { isGovernancePilotEnabled } from '~/governance/mode';
-import { sanitizeMCPErrorForLogging } from '~/mcp/utils';
 import { MCPServerInspector } from './MCPServerInspector';
+import { sanitizeMCPErrorForLogging } from '~/mcp/utils';
 import { ServerConfigsDB } from './db/ServerConfigsDB';
 import { cacheConfig } from '~/cache/cacheConfig';
 import { withTimeout } from '~/utils';
@@ -307,6 +307,18 @@ export class MCPServersRegistry {
     if (base?.source === 'user') return base;
     if (candidate.inspectionFailed) return base ?? candidate;
     return base ? { ...candidate, source: base.source } : candidate;
+  }
+
+  public getGovernedRuntimeConfigs(
+    connectionIds: string[],
+  ): Promise<Record<string, t.ParsedServerConfig>> {
+    return this.dbConfigsRepo.getGovernedRuntimeConfigs(connectionIds);
+  }
+
+  public getGovernedOAuthTerminationConfig(
+    serverName: string,
+  ): Promise<t.ParsedServerConfig | undefined> {
+    return this.dbConfigsRepo.getGovernedOAuthTerminationConfig(serverName);
   }
 
   public lockGovernanceMCPOAuthConnection(

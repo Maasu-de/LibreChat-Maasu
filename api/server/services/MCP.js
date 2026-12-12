@@ -4,6 +4,9 @@ const { Providers, Constants: AgentConstants } = require('@librechat/agents');
 const {
   sendEvent,
   isGovernancePilotEnabled,
+  loadGovernedMCPConnections,
+  GovernedMCPDenial,
+  GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
   hasPendingMCPProviderRevocation,
@@ -1076,7 +1079,79 @@ async function getServerConnectionStatus(
   };
 }
 
+const governedMCPRuntime = (req) => ({
+  user: req.user,
+  flowManager: getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+  tokenMethods: { findToken, createToken, updateToken, deleteTokens },
+});
+
+function listGovernedMCP(req, serverNames, signal) {
+  return loadGovernedMCPConnections({ ...governedMCPRuntime(req), serverNames, signal });
+}
+
+function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, chat) {
+  return getMCPManager().callTool({
+    ...governedMCPRuntime(req),
+    serverName: '',
+    governedConnectionId: connectionId,
+    toolName: toolId,
+    toolArguments,
+    provider: Providers.OPENAI,
+    options: { signal },
+    ...(chat && {
+      expectedGovernedTool: chat.tool,
+      governanceCorrelation: chat.correlation,
+    }),
+  });
+}
+
+function createGovernedMCPTool(req, entry, signal) {
+  const { definition, name, connectionId } = entry;
+  const schema = normalizeJsonSchema(resolveJsonSchemaRefs(definition.inputSchema));
+  return tool(
+    async (args, config) => {
+      try {
+        const callSignal =
+          signal && config?.signal
+            ? AbortSignal.any([signal, config.signal])
+            : (signal ?? config?.signal);
+        return await executeGovernedMCP(req, connectionId, name, args, callSignal, {
+          tool: entry,
+          correlation: {
+            conversationId: config?.configurable?.thread_id,
+            runId: req.governanceMCPRunId,
+          },
+        });
+      } catch (error) {
+        if (error instanceof GovernedMCPDenial) {
+          return [
+            JSON.stringify(
+              error.approval ?? {
+                status: error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED',
+              },
+            ),
+            undefined,
+          ];
+        }
+        if (error instanceof GovernedMCPExecutionFailure) {
+          return [JSON.stringify({ status: error.status, message: error.message }), undefined];
+        }
+        throw error;
+      }
+    },
+    {
+      name,
+      description: definition.description ?? '',
+      schema,
+      responseFormat: AgentConstants.CONTENT_AND_ARTIFACT,
+    },
+  );
+}
+
 module.exports = {
+  listGovernedMCP,
+  executeGovernedMCP,
+  createGovernedMCPTool,
   createMCPTool,
   createMCPTools,
   createMCPPermissionContext,

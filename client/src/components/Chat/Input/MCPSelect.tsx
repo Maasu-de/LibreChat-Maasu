@@ -1,8 +1,8 @@
 import React, { memo, useMemo } from 'react';
 import * as Ariakit from '@ariakit/react';
 import { ChevronDown } from 'lucide-react';
-import { PermissionTypes, Permissions } from 'librechat-data-provider';
 import { TooltipAnchor } from '@librechat/client';
+import { PermissionTypes, Permissions } from 'librechat-data-provider';
 import MCPServerMenuItem from '~/components/MCP/MCPServerMenuItem';
 import MCPConfigDialog from '~/components/MCP/MCPConfigDialog';
 import StackedMCPIcons from '~/components/MCP/StackedMCPIcons';
@@ -27,18 +27,28 @@ function MCPSelectContent() {
   }, [manager?.selectableServers, manager?.mcpValues]);
 
   const displayText = useMemo(() => {
-    const selectedCount = manager?.mcpValues?.length ?? 0;
+    const count = manager?.governedRuntime ? selectedServers?.length : manager?.mcpValues?.length;
+    const selectedCount = count ?? 0;
     if (selectedCount === 0) {
       return null;
     }
     if (selectedCount === 1) {
+      if (manager?.governedRuntime) {
+        return selectedServers?.[0]?.config?.title ?? selectedServers?.[0]?.serverName;
+      }
       const server = manager?.selectableServers?.find(
         (s) => s.serverName === manager?.mcpValues?.[0],
       );
       return server?.config?.title || manager?.mcpValues?.[0];
     }
     return localize('com_ui_x_selected', { 0: selectedCount });
-  }, [manager?.selectableServers, manager?.mcpValues, localize]);
+  }, [
+    manager?.selectableServers,
+    manager?.mcpValues,
+    manager?.governedRuntime,
+    selectedServers,
+    localize,
+  ]);
 
   if (!manager) {
     return null;
@@ -56,7 +66,7 @@ function MCPSelectContent() {
     getServerStatusIconProps,
   } = manager;
 
-  if (!isPinned && mcpValues?.length === 0) {
+  if (!manager.governedRuntime && !isPinned && mcpValues?.length === 0) {
     return null;
   }
 
@@ -70,6 +80,7 @@ function MCPSelectContent() {
           disabled={isOpen}
           render={
             <Ariakit.MenuButton
+              aria-label={displayText || placeholderText}
               className={cn(
                 'group relative inline-flex items-center justify-center gap-1.5',
                 'border border-border-medium text-sm font-medium transition-all',
@@ -135,13 +146,13 @@ function MCPSelectContent() {
 
 function MCPSelect() {
   const context = useBadgeRowContext();
-  const { selectableServers } = context?.mcpServerManager ?? {};
+  const { selectableServers, governedRuntime } = context?.mcpServerManager ?? {};
   const canUseMcp = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,
     permission: Permissions.USE,
   });
 
-  if (!canUseMcp || !selectableServers || selectableServers.length === 0) {
+  if ((!canUseMcp && !governedRuntime) || !selectableServers || selectableServers.length === 0) {
     return null;
   }
 

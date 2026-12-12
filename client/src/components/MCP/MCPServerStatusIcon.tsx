@@ -25,6 +25,7 @@ export interface MCPServerStatusIconProps {
   canCancel: boolean;
   onCancel: (e: React.MouseEvent) => void;
   hasCustomUserVars?: boolean;
+  manageOAuth?: boolean;
   /** When true, renders as a small status dot for compact layouts */
   compact?: boolean;
 }
@@ -46,6 +47,7 @@ export default function MCPServerStatusIcon({
   canCancel,
   onCancel,
   hasCustomUserVars = false,
+  manageOAuth = false,
   compact = false,
 }: MCPServerStatusIconProps) {
   localize = useLocalize();
@@ -95,7 +97,10 @@ export default function MCPServerStatusIcon({
   }
 
   // Connected: only show config button if there are custom vars to configure
-  if (connectionState === 'connected' && hasCustomUserVars) {
+  if (
+    connectionState === 'connected' &&
+    (hasCustomUserVars || (manageOAuth && serverStatus.requiresOAuth))
+  ) {
     return <ConfigureButton serverName={serverName} onConfigClick={onConfigClick} />;
   }
 

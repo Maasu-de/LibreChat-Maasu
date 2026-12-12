@@ -373,28 +373,25 @@ export const useUpdateUserPluginsMutation = (
   });
 };
 
-export const useReinitializeMCPServerMutation = (): UseMutationResult<
-  q.MCPReinitializeResponse,
-  unknown,
-  string,
-  unknown
-> => {
+export const useReinitializeMCPServerMutation = (
+  runtime = false,
+): UseMutationResult<q.MCPReinitializeResponse, unknown, string, unknown> => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.reinitializeMCPServer(serverName), {
-    onSuccess: () => {
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
+  return useMutation(
+    (serverName: string) => dataService.reinitializeMCPServer(serverName, runtime),
+    {
+      onSuccess: () => {
+        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+      },
     },
-  });
+  );
 };
 
-export const useCancelMCPOAuthMutation = (): UseMutationResult<
-  m.CancelMCPOAuthResponse,
-  unknown,
-  string,
-  unknown
-> => {
+export const useCancelMCPOAuthMutation = (
+  runtime = false,
+): UseMutationResult<m.CancelMCPOAuthResponse, unknown, string, unknown> => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.cancelMCPOAuth(serverName), {
+  return useMutation((serverName: string) => dataService.cancelMCPOAuth(serverName, runtime), {
     onSuccess: () => {
       queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
     },

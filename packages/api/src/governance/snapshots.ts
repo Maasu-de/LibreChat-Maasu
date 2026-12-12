@@ -83,6 +83,17 @@ export async function retainMCPDefinitionSnapshots(
   );
 }
 
+export async function getReviewedMCPConnection(
+  connectionId: string,
+  fingerprint: string,
+): Promise<MCPGovernanceDefinitions['connection']['definition'] | undefined> {
+  const stored = await snapshots().findOne({
+    _id: snapshotKey(getTenantId() ?? null, 'MCP_CONNECTION', connectionId, fingerprint),
+  });
+  const snapshot = stored?.snapshot;
+  return snapshot?.kind === 'MCP_CONNECTION' ? snapshot.definition : undefined;
+}
+
 export const readMCPGovernanceSnapshot: RequestHandler<{
   kind: string;
   resourceId: string;

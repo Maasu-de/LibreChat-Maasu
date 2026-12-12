@@ -8,7 +8,6 @@ import {
   WebSocketOptionsSchema,
   StreamableHTTPOptionsSchema,
 } from 'librechat-data-provider';
-import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type {
   EmbeddedResource,
   ListToolsResult,
@@ -20,6 +19,7 @@ import type {
 import type { SearchResultData, UIResource, TPlugin } from 'librechat-data-provider';
 import type { TokenMethods, IUser } from '@librechat/data-schemas';
 import type { LCTool } from '@librechat/agents';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { OboTokenResolver, OboTrustChecker } from '~/mcp/oauth/obo';
 import type { GraphTokenResolver } from '~/utils/graph';
 import type { FlowStateManager } from '~/flow/manager';
@@ -228,6 +228,9 @@ export interface OAuthConnectionOptions extends UserConnectionContext {
   oauthStart?: OAuthStartHandler;
   oauthEnd?: () => Promise<void>;
   returnOnOAuth?: boolean;
+  /** Permit a new interactive OAuth flow when no usable grant exists. */
+  allowInteractiveOAuth?: boolean;
+  forceOAuthAuthorization?: boolean;
   oboTokenResolver?: OboTokenResolver;
   oboTrustChecker?: OboTrustChecker;
 }
@@ -244,6 +247,9 @@ export interface UserMCPConnectionOptions extends UserConnectionContext {
   oauthStart?: OAuthStartHandler;
   oauthEnd?: () => Promise<void>;
   returnOnOAuth?: boolean;
+  /** Permit a new interactive OAuth flow when no usable grant exists. */
+  allowInteractiveOAuth?: boolean;
+  forceOAuthAuthorization?: boolean;
   oboTokenResolver?: OboTokenResolver;
   oboTrustChecker?: OboTrustChecker;
 }

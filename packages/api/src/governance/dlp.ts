@@ -16,10 +16,10 @@ import type {
   ReviewStore,
   StoredReview,
 } from './review';
+import type { GovernedMCPConnections, GovernedTool } from './tools';
+import type { GovernanceAgentRequest } from './agents';
 import type { FileContext } from '~/files/context';
 import type { ServerRequest } from '~/types/http';
-import type { GovernanceAgentRequest } from './agents';
-import { createGovernanceAgentFetch, agentRequestHeaders } from './agents';
 import {
   readReview,
   reviewTtl,
@@ -34,6 +34,7 @@ import {
   findingsInSubmittedText,
 } from './review';
 import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled, hasGovernanceFileReferences } from './mode';
+import { createGovernanceAgentFetch, agentRequestHeaders } from './agents';
 import { getGovernanceMasking } from './mask';
 import { isEnabled } from '~/utils/common';
 
@@ -87,6 +88,22 @@ export interface GovernanceChatCompletionRequest {
   frequency_penalty?: number;
   presence_penalty?: number;
   max_tokens?: number;
+  tools?: {
+    type: 'function';
+    function: {
+      name: string;
+      description?: string;
+      parameters: GovernedTool['definition']['inputSchema'];
+    };
+  }[];
+  tool_choice?: 'auto' | 'none' | 'required';
+  mcp_access?: {
+    policy: GovernedTool['policy'];
+    tools: Record<
+      string,
+      { connection_id: string; connection_fingerprint: string; tool_fingerprint: string }
+    >;
+  };
   /** Return a review instead of calling the model when DLP finds anything. */
   require_user_approval?: boolean;
   /** Approval token of the stage 1 review being completed. */
@@ -101,6 +118,8 @@ export interface GovernanceFetchParams {
   userId: string;
   /** The user's LibreChat group IDs, so the gateway can apply group-scoped policy overrides. */
   groupIds?: string[];
+  mcpTools?: Map<string, GovernedTool>;
+  refreshMCPTools?: (signal?: AbortSignal) => Promise<GovernedMCPConnections>;
   fetch?: GovernanceFetch;
   /** The user's submitted text, which reviews and approvals are bound to. */
   text?: string;
@@ -286,9 +305,66 @@ function isTextMessage(value: unknown): value is GovernanceChatMessage {
   );
 }
 
+function toGovernedMCPMessage(
+  value: unknown,
+  tools: Map<string, GovernedTool>,
+): GovernanceChatMessage | undefined {
+  if (isTextMessage(value)) return value;
+  if (!value || typeof value !== 'object') return;
+  const message = value as {
+    role?: string;
+    content?: string | null;
+    tool_calls?: { id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
+    tool_call_id?: string;
+  };
+  if (
+    message.role === 'tool' &&
+    typeof message.content === 'string' &&
+    typeof message.tool_call_id === 'string'
+  ) {
+    return {
+      role: 'tool',
+      content: message.content,
+      tool_call_id: message.tool_call_id,
+    } as GovernanceChatMessage & { tool_call_id: string };
+  }
+  if (
+    message.role !== 'assistant' ||
+    !Array.isArray(message.tool_calls) ||
+    message.tool_calls.length === 0 ||
+    (message.content != null && typeof message.content !== 'string')
+  )
+    return;
+  const calls = message.tool_calls.map((call) => {
+    if (
+      call?.type !== 'function' ||
+      typeof call.id !== 'string' ||
+      typeof call.function?.name !== 'string' ||
+      !tools.has(call.function.name) ||
+      typeof call.function.arguments !== 'string'
+    )
+      return;
+    return {
+      id: call.id,
+      type: 'function',
+      function: {
+        name: call.function.name,
+        arguments: call.function.arguments,
+      },
+    };
+  });
+  if (calls.some((call) => !call)) return;
+  return {
+    role: 'assistant',
+    content: message.content ?? '',
+    tool_calls: calls,
+  } as GovernanceChatMessage & { tool_calls: typeof calls };
+}
+
 function parseChatCompletionRequest(
   body: string,
   agentParameters: boolean,
+  mcpTools?: Map<string, GovernedTool>,
 ): GovernanceChatCompletionRequest | undefined {
   let value: unknown;
   try {
@@ -311,8 +387,10 @@ function parseChatCompletionRequest(
     presence_penalty?: unknown;
     max_tokens?: unknown;
     max_completion_tokens?: unknown;
+    tools?: { type?: string; function?: { name?: string } }[];
+    tool_choice?: unknown;
   };
-  const messages =
+  const originalMessages =
     agentParameters && Array.isArray(request.messages)
       ? request.messages.map((message: unknown) => {
           if (
@@ -327,17 +405,33 @@ function parseChatCompletionRequest(
           return message;
         })
       : request.messages;
+  const selected =
+    mcpTools && Array.isArray(request.tools) && request.tools.length > 0
+      ? request.tools.map((tool) =>
+          tool?.type === 'function' && typeof tool.function?.name === 'string'
+            ? mcpTools.get(tool.function.name)
+            : undefined,
+        )
+      : undefined;
+  const messages =
+    selected && Array.isArray(originalMessages)
+      ? originalMessages.map((message) => toGovernedMCPMessage(message, mcpTools!))
+      : originalMessages;
   if (
     (isGovernancePilotEnabled() &&
       Object.entries(value).some(
         ([key, field]) =>
           ['tools', 'tool_choice', 'functions', 'function_call', 'modalities', 'audio'].includes(
             key,
-          ) && field != null,
+          ) &&
+          field != null &&
+          !(selected && (key === 'tools' || key === 'tool_choice')),
       )) ||
     typeof request.model !== 'string' ||
     !Array.isArray(messages) ||
-    !messages.every(isTextMessage) ||
+    (selected
+      ? selected.some((tool) => !tool) || messages.some((message) => !message)
+      : !messages.every(isTextMessage)) ||
     (request.stream !== undefined && typeof request.stream !== 'boolean') ||
     (request.temperature !== undefined &&
       (typeof request.temperature !== 'number' || !Number.isFinite(request.temperature)))
@@ -347,7 +441,21 @@ function parseChatCompletionRequest(
 
   const normalizedRequest: GovernanceChatCompletionRequest = {
     model: request.model,
-    messages,
+    messages: messages as GovernanceChatMessage[],
+    ...(selected && {
+      tools: selected.map((tool) => ({
+        type: 'function',
+        function: {
+          name: tool!.name,
+          description: tool!.definition.description,
+          parameters: tool!.definition.inputSchema,
+        },
+      })),
+    }),
+    ...(selected &&
+      (request.tool_choice === 'auto' ||
+        request.tool_choice === 'none' ||
+        request.tool_choice === 'required') && { tool_choice: request.tool_choice }),
     ...(typeof request.stream === 'boolean' ? { stream: request.stream } : {}),
     ...(typeof request.temperature === 'number' ? { temperature: request.temperature } : {}),
   };
@@ -399,11 +507,16 @@ function withGovernanceRequest(
   userId: string,
   groupIds: string[],
 ): RequestInit {
-  return {
+  const governed = {
     ...withGovernanceHeaders(input, init, userId, groupIds),
     body: JSON.stringify(request),
   };
+  attributedGroups.set(governed, groupIds);
+  return governed;
 }
+
+/** Share server-resolved groups with the transport for this outgoing request. */
+const attributedGroups = new WeakMap<RequestInit, string[]>();
 
 function withGovernanceHeaders(
   input: RequestInfo | URL,
@@ -670,6 +783,8 @@ async function sendForApproval(params: ApprovalParams): Promise<Response> {
 export function createGovernanceDlpFetch({
   userId,
   groupIds = [],
+  mcpTools,
+  refreshMCPTools,
   fetch = globalThis.fetch,
   text = '',
   reviewId,
@@ -705,13 +820,65 @@ export function createGovernanceDlpFetch({
 
     const body = await getRequestBody(input, init);
     const request = body
-      ? parseChatCompletionRequest(body, agentRequest?.(init) !== undefined)
+      ? parseChatCompletionRequest(body, agentRequest?.(init) !== undefined || !!mcpTools, mcpTools)
       : undefined;
     // Non-streaming requests (LibreChat's conversation title) are allowed: the
     // Governance Backend serves both forms through the same governed path.
     if (!request) {
       return rejectCompletion('dlp_unsupported_request');
     }
+    let currentGroupIds = groupIds;
+    let current: GovernedMCPConnections | undefined;
+    if (refreshMCPTools) {
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      current = await refreshMCPTools(signal ?? undefined).catch(() => undefined);
+      signal?.throwIfAborted();
+      if (!current) return rejectCompletion('dlp_unsupported_request');
+      currentGroupIds = current.groupIds;
+    }
+    if (request.tools) {
+      if (!current) return rejectCompletion('dlp_unsupported_request');
+      const references: NonNullable<GovernanceChatCompletionRequest['mcp_access']>['tools'] = {};
+      const verified = new Map<string, GovernedTool>();
+      const tools = [];
+      let policy: GovernedTool['policy'] | undefined;
+      for (const definition of request.tools) {
+        const { name } = definition.function;
+        const before = mcpTools?.get(name);
+        const after = current.tools.get(name);
+        if (
+          !before ||
+          !after ||
+          before.connectionId !== after.connectionId ||
+          before.connectionFingerprint !== after.connectionFingerprint ||
+          before.toolFingerprint !== after.toolFingerprint ||
+          (policy && (policy.id !== after.policy.id || policy.version !== after.policy.version))
+        ) {
+          continue;
+        }
+        verified.set(name, after);
+        tools.push(definition);
+        policy = after.policy;
+        references[name] = {
+          connection_id: after.connectionId,
+          connection_fingerprint: `sha256:${after.connectionFingerprint}`,
+          tool_fingerprint: `sha256:${after.toolFingerprint}`,
+        };
+      }
+      if (!policy) {
+        if (!request.messages.every(isTextMessage))
+          return rejectCompletion('dlp_unsupported_request');
+        delete request.tools;
+        delete request.tool_choice;
+      } else {
+        if (!request.messages.every((message) => toGovernedMCPMessage(message, verified))) {
+          return rejectCompletion('dlp_unsupported_request');
+        }
+        request.tools = tools;
+        request.mcp_access = { policy, tools: references };
+      }
+    }
+
     if (onReview && agentRequest?.(init)) {
       const indices = request.messages.flatMap((message, index) =>
         message.role === 'system' && !reviewedInstructions.has(message.content) ? [index] : [],
@@ -721,28 +888,29 @@ export function createGovernanceDlpFetch({
       }
     }
 
-    const response = onReview
-      ? await sendForApproval({
-          input,
-          init,
-          request,
-          userId,
-          groupIds,
-          text,
-          reviewId: pendingReviewId,
-          fileContexts,
-          onReview,
-          showReviewedModel,
-          comparisonSlot,
-          onApprovalKept,
-          onApproved,
-          fetch,
-          reviews: reviews ?? getReviewStore(),
-          agentRequest,
-          onAgentApproval,
-          conversationCreatedAt,
-        })
-      : await fetch(input, withGovernanceRequest(input, init, request, userId, groupIds));
+    const response =
+      onReview && !request.tools
+        ? await sendForApproval({
+            input,
+            init,
+            request,
+            userId,
+            groupIds: currentGroupIds,
+            text,
+            reviewId: pendingReviewId,
+            fileContexts,
+            onReview,
+            showReviewedModel,
+            comparisonSlot,
+            onApprovalKept,
+            onApproved,
+            fetch,
+            reviews: reviews ?? getReviewStore(),
+            agentRequest,
+            onAgentApproval,
+            conversationCreatedAt,
+          })
+        : await fetch(input, withGovernanceRequest(input, init, request, userId, currentGroupIds));
     if (response.ok) {
       if (agentRequest?.(init)) {
         pendingReviewId = undefined;
@@ -806,7 +974,7 @@ export function createGovernanceAttributionFetch(
       input,
       init,
       req.user?.id ?? '',
-      req.governanceGroupIds ?? [],
+      (init && attributedGroups.get(init)) ?? req.governanceGroupIds ?? [],
     );
     const headers = new Headers(attributed.headers);
     const conversationId = req.body?.conversationId;
@@ -1250,6 +1418,7 @@ export function createRequestDlpFetch(
         groupIds: req.governanceGroupIds,
         fetch,
         agentRequest,
+        refreshMCPTools: req.refreshGovernanceMCPTools,
       }),
     );
   }
@@ -1269,6 +1438,8 @@ export function createRequestDlpFetch(
       text: typeof text === 'string' ? text : '',
       reviewId: typeof dlpReviewId === 'string' && dlpReviewId !== '' ? dlpReviewId : undefined,
       agentRequest,
+      mcpTools: req.governanceMCPTools,
+      refreshMCPTools: req.refreshGovernanceMCPTools,
       reviewedInstructions: (req.governanceDlpReviewedInstructions ??= new Set<string>()),
       conversationCreatedAt: () => req.conversationCreatedAt,
       onAgentApproval: (context) => {

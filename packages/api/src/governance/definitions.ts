@@ -1889,6 +1889,10 @@ export function restoreMCPRedactionHistory(
   };
 }
 
+export function getMCPToolResourceId(connectionId: string, toolName: string): string {
+  return hash([connectionId, toolName]);
+}
+
 export function fingerprintMCPGrant(generation: number, scope?: string): string {
   return hash([
     generation,
@@ -1948,7 +1952,7 @@ export function observeMCPDefinitions(
         unverifiedReferenceDigests(normalized, projection),
       );
       return {
-        idForConnection: (connectionId) => hash([connectionId, tool.name]),
+        idForConnection: (connectionId) => getMCPToolResourceId(connectionId, tool.name),
         ...observed,
         unverifiedReferences: unverifiedReferenceDigests(observed.definition, projection),
         unverifiedConstraints: unverifiedConstraintFields(observed.definition, projection),

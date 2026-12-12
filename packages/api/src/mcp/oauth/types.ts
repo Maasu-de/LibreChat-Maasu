@@ -85,6 +85,7 @@ export interface MCPOAuthState {
 }
 
 export interface MCPOAuthFlowMetadata extends FlowMetadata {
+  governedRuntime?: true;
   /** Managed connection identity and authorization target captured at initiation. */
   binding?: string;
   serverName: string;
@@ -94,6 +95,8 @@ export interface MCPOAuthFlowMetadata extends FlowMetadata {
   codeVerifier?: string;
   /** Scope actually included in the initial authorization request. */
   requestedScope?: string;
+  /** Authorization server selected from protected-resource discovery. */
+  authorizationServer?: string;
   clientInfo?: OAuthClientInformation;
   metadata?: OAuthMetadata;
   resourceMetadata?: OAuthProtectedResourceMetadata;

@@ -24,8 +24,8 @@ import type {
   EventSubmission,
 } from 'librechat-data-provider';
 import type { EventHandlerParams } from './useEventHandlers';
-import type { ActiveJobsResponse } from '~/data-provider';
 import type { TResData, TPendingDlpReview } from '~/common';
+import type { ActiveJobsResponse } from '~/data-provider';
 import {
   clearAllDrafts,
   removeConvoFromAllQueries,
@@ -33,16 +33,16 @@ import {
   countTrailingOutputChars,
   markStreamStartFailedMetadata,
 } from '~/utils';
+import useEventHandlers, {
+  buildCreatedInitialResponse,
+  isInitialNewConversationSubmission,
+} from './useEventHandlers';
 import {
   useGetUserBalance,
   useGetStartupConfig,
   queueTitleGeneration,
   streamStatusQueryKey,
 } from '~/data-provider';
-import useEventHandlers, {
-  buildCreatedInitialResponse,
-  isInitialNewConversationSubmission,
-} from './useEventHandlers';
 import { useAuthContext } from '~/hooks/AuthContext';
 import useUsageHandler from './useUsageHandler';
 import store from '~/store';
@@ -391,6 +391,7 @@ export default function useResumableSSE(
   chatHelpers: ChatHelpers,
   isAddedRequest = false,
   runIndex = 0,
+  onGovernedMCPRejected?: (reason: 'history' | 'comparison', text: string) => void,
 ) {
   const queryClient = useQueryClient();
   const setActiveRunId = useSetRecoilState(store.activeRunFamily(runIndex));
@@ -1251,16 +1252,34 @@ export default function useResumableSSE(
 
       const axiosError = lastError as { response?: { data?: Record<string, unknown> } };
       const errorData = axiosError?.response?.data;
-      errorHandler({
-        data: getStreamStartFailureData(errorData),
-        submission: currentSubmission as EventSubmission,
-      });
+      const historyRejected = errorData?.type === 'governance_mcp_history_unavailable';
+      const selectionRejected = errorData?.type === 'governance_mcp_comparison_tools_selected';
+      if (onGovernedMCPRejected && (historyRejected || selectionRejected)) {
+        setMessages(currentSubmission.messages);
+        onGovernedMCPRejected(
+          historyRejected ? 'history' : 'comparison',
+          currentSubmission.userMessage.text,
+        );
+      } else {
+        errorHandler({
+          data: getStreamStartFailureData(errorData),
+          submission: currentSubmission as EventSubmission,
+        });
+      }
       setShowStopButton(false);
       setIsSubmitting(false);
       setSubmission(null);
       return null;
     },
-    [clearStepMaps, errorHandler, setIsSubmitting, setShowStopButton, setSubmission],
+    [
+      clearStepMaps,
+      errorHandler,
+      onGovernedMCPRejected,
+      setMessages,
+      setIsSubmitting,
+      setShowStopButton,
+      setSubmission,
+    ],
   );
 
   useEffect(() => {

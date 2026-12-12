@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
-import { RecoilRoot, useRecoilState, useSetRecoilState } from 'recoil';
 import { MemoryRouter } from 'react-router-dom';
 import { fireEvent, render, screen } from '@testing-library/react';
+import { RecoilRoot, useRecoilState, useSetRecoilState } from 'recoil';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   Constants,
+  ContentTypes,
+  ToolCallTypes,
   QueryKeys,
   FileSources,
   EModelEndpoint,
@@ -14,8 +16,8 @@ import type { TMessage, TSubmission, TConversation } from 'librechat-data-provid
 import type { SetterOrUpdater } from 'recoil';
 import type { ExtendedFile, TPendingDlpReview } from '~/common';
 import DlpInterventionDialog from '~/components/Chat/Input/DlpInterventionDialog';
-import useChatFunctions from '../useChatFunctions';
 import { ephemeralAgentByConvoId } from '~/store/agents';
+import useChatFunctions from '../useChatFunctions';
 import store from '~/store';
 
 const mockShowToast = jest.fn();
@@ -204,22 +206,26 @@ function QueueSkill({ conversationId, skill }: { conversationId: string; skill: 
 function Chat({
   conversation,
   review,
+  history = [],
+  addedConvo,
 }: {
   conversation: TConversation;
   review: TPendingDlpReview;
+  history?: TMessage[];
+  addedConvo?: TConversation;
 }) {
   const [text, setText] = useState('');
   const [files, setFiles] = useRecoilState(store.filesByIndex(0));
   const { ask, pendingDlpReview, cancelDlpIntervention, confirmDlpIntervention } = useChatFunctions(
     {
       conversation,
-      getMessages: () => [],
+      getMessages: () => history,
       setMessages,
       files,
       setFiles,
       setSubmission,
       isSubmitting: false,
-      latestMessage: null,
+      latestMessage: history.at(-1) ?? null,
     },
   );
 
@@ -237,7 +243,12 @@ function Chat({
           <li key={file.file_id}>{file.file_id}</li>
         ))}
       </ul>
-      <button aria-label="Send" onClick={() => ask({ text })} />
+      <button
+        aria-label="Send"
+        onClick={() => {
+          if (ask({ text }, { addedConvo }) !== false) setText('');
+        }}
+      />
       <button aria-label="Close review" onClick={cancelDlpIntervention} />
       <ReviewFromStream review={review} />
       <FailedSendFromStream />
@@ -262,10 +273,22 @@ function renderChat(
   conversation: TConversation,
   review: TPendingDlpReview,
   governancePilotEnabled = false,
+  {
+    history,
+    addedConvo,
+    selected = [],
+  }: {
+    history?: TMessage[];
+    addedConvo?: TConversation;
+    selected?: string[];
+  } = {},
 ) {
   const queryClient = new QueryClient();
   queryClient.setQueryData([QueryKeys.endpoints], { [endpoint]: { type: EModelEndpoint.custom } });
-  queryClient.setQueryData(['startupConfig', true], { governancePilotEnabled });
+  queryClient.setQueryData(['startupConfig', true], {
+    governancePilotEnabled,
+    governanceMCPExecutionEnabled: governancePilotEnabled,
+  });
   const wrapper = ({ children }: { children: React.ReactNode }) => (
     <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
       <QueryClientProvider client={queryClient}>
@@ -274,6 +297,7 @@ function renderChat(
             set(ephemeralAgentByConvoId(conversation.conversationId ?? Constants.NEW_CONVO), {
               web_search: true,
               execute_code: true,
+              ...(selected.length && { mcp: selected }),
             })
           }
         >
@@ -282,7 +306,10 @@ function renderChat(
       </QueryClientProvider>
     </MemoryRouter>
   );
-  return render(<Chat conversation={conversation} review={review} />, { wrapper });
+  return render(
+    <Chat conversation={conversation} review={review} history={history} addedConvo={addedConvo} />,
+    { wrapper },
+  );
 }
 
 function lastSubmission(): TSubmission {
@@ -435,6 +462,43 @@ it('sends the approved text of a reviewed comparison to both models', () => {
   expect(lastSubmission().dlpReviewId).toBe('review-1');
   expect(lastSubmission().addedConvo).toEqual(addedConvo);
 });
+
+it('omits a retained MCP selection from a saved-agent send', () => {
+  const conversation = {
+    ...savedConversation,
+    endpoint: EModelEndpoint.agents,
+    agent_id: 'agent_a',
+  };
+  renderChat(conversation, maskReview(conversation.conversationId), true, {
+    selected: ['records'],
+  });
+
+  fireEvent.change(screen.getByRole('textbox', { name: 'Prompt' }), { target: { value: email } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+  expect(lastSubmission().endpointOption.agent_id).toBe('agent_a');
+  expect(lastSubmission().ephemeralAgent).toBeUndefined();
+});
+
+it.each([false, true])(
+  'omits a retained MCP selection from a confirmed text review (comparison: %s)',
+  (comparison) => {
+    const addedConvo = comparison ? { ...savedConversation, model: 'second-model' } : undefined;
+    renderChat(
+      savedConversation,
+      { ...maskReview(savedConversation.conversationId), addedConvo },
+      true,
+      { selected: ['records'] },
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stream review' }));
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_dlp_send_masked' }));
+
+    expect(lastSubmission().dlpReviewId).toBe('review-1');
+    expect(lastSubmission().ephemeralAgent).toBeUndefined();
+    expect(lastSubmission().addedConvo).toEqual(addedConvo);
+  },
+);
 
 it("sends the reviewed turn's $ skills with the approved text, and keeps newer ones queued", () => {
   renderChat(savedConversation, {
@@ -670,3 +734,55 @@ it('hides a review whose approved send failed for good, which is then closed lik
   expect(mockDeleteFiles).not.toHaveBeenCalled();
   expect(composerFileIds()).toEqual(['flagged', 'clean', 'library']);
 });
+
+it('keeps a comparison draft when it would start new calls to a selected MCP connection', () => {
+  renderChat(savedConversation, maskReview(savedConversation.conversationId), true, {
+    addedConvo: { ...newConversation, model: 'second-model' },
+    selected: ['records'],
+  });
+  const prompt = screen.getByRole('textbox', { name: 'Prompt' });
+  fireEvent.change(prompt, { target: { value: 'Compare these answers' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+  expect(prompt).toHaveValue('Compare these answers');
+  expect(setSubmission).not.toHaveBeenCalled();
+  expect(mockShowToast).toHaveBeenCalledWith(
+    expect.objectContaining({
+      message: 'com_ui_mcp_comparison_deselect',
+    }),
+  );
+});
+
+it.each([false, true])(
+  'keeps a draft that would forward saved tool results (comparison: %s)',
+  (comparison) => {
+    const result = {
+      messageId: 'result',
+      parentMessageId: String(Constants.NO_PARENT),
+      conversationId: savedConversation.conversationId,
+      isCreatedByUser: false,
+      text: '',
+      content: [
+        {
+          type: ContentTypes.TOOL_CALL,
+          tool_call: { type: ToolCallTypes.TOOL_CALL, name: 'records', output: 'Saved result' },
+        },
+      ],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    } satisfies TMessage;
+    renderChat(savedConversation, maskReview(savedConversation.conversationId), true, {
+      history: [result],
+      ...(comparison && { addedConvo: { ...newConversation, model: 'second-model' } }),
+    });
+    const prompt = screen.getByRole('textbox', { name: 'Prompt' });
+    fireEvent.change(prompt, { target: { value: 'Discuss the result' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(prompt).toHaveValue('Discuss the result');
+    expect(setSubmission).not.toHaveBeenCalled();
+    expect(mockShowToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: 'com_ui_mcp_history_unavailable',
+      }),
+    );
+  },
+);

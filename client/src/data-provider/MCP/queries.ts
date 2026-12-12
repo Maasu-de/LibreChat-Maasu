@@ -28,18 +28,19 @@ export const useMCPServerDefinitionsQuery = (serverName: string, enabled: boolea
  * Hook for fetching all accessible MCP servers with permission metadata
  */
 export const useMCPServersQuery = <TData = t.MCPServersListResponse>(
-  config?: UseQueryOptions<t.MCPServersListResponse, unknown, TData>,
+  config?: UseQueryOptions<t.MCPServersListResponse, unknown, TData> & { runtime?: boolean },
 ): QueryObserverResult<TData> => {
+  const { runtime = false, ...options } = config ?? {};
   return useQuery<t.MCPServersListResponse, unknown, TData>(
-    [QueryKeys.mcpServers],
-    () => dataService.getMCPServers(),
+    runtime ? [QueryKeys.mcpServers, 'runtime'] : [QueryKeys.mcpServers],
+    () => dataService.getMCPServers(runtime),
     {
-      staleTime: 30 * 1000, // 30 seconds — short enough to pick up servers that finish initializing after first load
+      staleTime: runtime ? 0 : 30 * 1000,
       refetchOnWindowFocus: true,
       refetchOnReconnect: false,
       refetchOnMount: true,
       retry: false,
-      ...config,
+      ...options,
     },
   );
 };

@@ -27,6 +27,10 @@ jest.mock('~/server/services/Tools/credentials', () => ({
   loadAuthValues: jest.fn(),
 }));
 
+jest.mock('~/server/services/MCP', () => ({
+  executeGovernedMCP: jest.fn(),
+}));
+
 jest.mock('~/app/clients/tools/util', () => ({
   loadTools: jest.fn(),
 }));
