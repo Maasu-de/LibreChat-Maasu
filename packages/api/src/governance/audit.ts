@@ -212,13 +212,16 @@ export function createGovernanceMCPExecutionAudit(
   outbox();
   const pending: PendingExecution = { events: [] };
   pendingExecutions.set(callId, pending);
+  let lastRecordedAt = 0;
   return {
     record(
       action: MCPExecutionAction,
       execution: MCPExecutionDetails,
       outcome?: MCPExecutionOutcome,
     ) {
-      const occurredAt = new Date();
+      // Keep a superseding decision ordered after admission even in the same millisecond.
+      lastRecordedAt = Math.max(Date.now(), lastRecordedAt + 1);
+      const occurredAt = new Date(lastRecordedAt);
       const id = randomUUID();
       pending.events.push({
         _id: id,

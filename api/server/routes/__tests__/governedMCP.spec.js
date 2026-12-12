@@ -1941,42 +1941,91 @@ it.each(['direct', 'chat'])(
   },
 );
 
-it.each(['definition', 'active policy'])(
-  'rechecks the %s after the audit outbox acknowledges the attempt',
-  async (changed) => {
-    const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
-    const spy = jest
-      .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
-      .mockImplementation(async function (operations, options) {
-        const result = await bulkWrite.call(this, operations, options);
-        if (
-          this.collectionName === 'governance_group_audit_outbox' &&
-          operations.some(
-            ({ updateOne }) =>
-              updateOne?.update?.$setOnInsert?.payload?.action === 'mcp.execution.attempted',
-          )
-        ) {
-          if (changed === 'definition') {
-            description = 'Changed during the audit write';
-          } else {
-            currentPolicy.policy.version++;
-            currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
-          }
-        }
-        return result;
-      });
-    try {
-      await direct().expect(changed === 'definition' ? 403 : 409);
-    } finally {
-      spy.mockRestore();
+it.each(
+  ['direct', 'chat'].flatMap((path) =>
+    ['instructions', 'definition', 'withdrawal', 'confirmation', 'outage', 'cancellation'].map(
+      (changed) => [path, changed],
+    ),
+  ),
+)('rechecks %s dispatch after %s changes during the audit write', async (path, changed) => {
+  const controller = new AbortController();
+  const changes = {
+    instructions: () => {
+      instructions = 'Changed connection instructions during the audit write';
+    },
+    definition: () => {
+      description = 'Changed during the audit write';
+    },
+    withdrawal: () => {
+      includeLookup = false;
+    },
+    confirmation: () => {
+      currentPolicy.policy.version++;
+      currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    },
+    outage: () => {
+      outage = true;
+    },
+    cancellation: () => controller.abort(),
+  };
+  const denials = {
+    instructions: { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_CONNECTION' },
+    definition: { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_TOOL' },
+    withdrawal: { reason: 'MISSING', resource: 'MCP_TOOL' },
+    outage: { reason: 'DECISION_UNAVAILABLE', resource: 'MCP_CONNECTION' },
+    cancellation: { reason: 'CANCELLED', resource: 'MCP_CONNECTION' },
+  };
+  const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
+  const spy = jest
+    .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
+    .mockImplementation(async function (operations, options) {
+      const writing = bulkWrite.call(this, operations, options);
+      if (
+        this.collectionName === 'governance_group_audit_outbox' &&
+        operations.some(
+          ({ updateOne }) =>
+            updateOne?.update?.$setOnInsert?.payload?.action === 'mcp.execution.attempted',
+        )
+      ) {
+        changes[changed]();
+      }
+      return writing;
+    });
+  try {
+    if (path === 'chat') {
+      await runGovernedChat('records', controller);
+    } else if (changed === 'cancellation') {
+      await expect(
+        executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, controller.signal),
+      ).rejects.toMatchObject({ detail: denials.cancellation });
+    } else {
+      const status = { confirmation: 409, outage: 503 }[changed] ?? 403;
+      await direct().expect(status);
     }
-    expect(calls).toHaveLength(0);
-    await flushGovernanceGroupAudit();
-    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
-      expect.objectContaining({ outcome: 'NOT_EXECUTED' }),
-    ]);
-  },
-);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(calls).toHaveLength(0);
+  await flushGovernanceGroupAudit();
+  const finalDecision = {
+    policy: outage ? null : currentPolicy.policy,
+    decision: changed === 'confirmation' ? 'CONFIRMATION_REQUIRED' : 'DENIED',
+    ...(denials[changed] && { denial: denials[changed] }),
+  };
+  expect(deliveries.filter(({ action }) => action === 'mcp.policy.decided').at(-1)).toMatchObject({
+    execution: finalDecision,
+  });
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toEqual([
+    expect.objectContaining({ execution: expect.objectContaining({ decision: 'ALLOWED' }) }),
+  ]);
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+    expect.objectContaining({
+      execution: expect.objectContaining(finalDecision),
+      outcome: 'NOT_EXECUTED',
+    }),
+  ]);
+  expect(new Set(deliveries.map(({ execution }) => execution.call_id)).size).toBe(1);
+});
 
 it.each([false, true])(
   'recovers a terminal enqueue failure without repeating dispatch (failed call: %s)',

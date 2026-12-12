@@ -116,7 +116,6 @@ export async function callGovernedMCPTool(
 
   let connection: MCPConnection | undefined;
   let dispatched = false;
-  let decisionRecorded = false;
   let outcome: 'SUCCESS' | 'FAILURE' | 'UNKNOWN' | 'NOT_EXECUTED' = 'NOT_EXECUTED';
   const readPolicy = async () => {
     execution.policy = null;
@@ -270,12 +269,19 @@ export async function callGovernedMCPTool(
 
     execution.decision = 'ALLOWED';
     audit.record('mcp.policy.decided', execution);
-    decisionRecorded = true;
     audit.record('mcp.execution.attempted', execution);
     await audit.persistAttempt();
     signal?.throwIfAborted();
+    await connection.dispose();
+    connection = undefined;
     await assertCurrentConfig();
+    // Server instructions are initialization evidence. Reinitialize after the
+    // audit write and dispatch on the same session that supplies the evidence.
+    connection = await open();
     const dispatch = await observe(connection, latest);
+    await reviewed.evidence.assertCurrentGrant?.().catch(() => {
+      throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
+    });
     const dispatchAccess = await verify(connection, dispatch);
     await enforceConfirmation(dispatchAccess, dispatch);
     if (
@@ -316,8 +322,9 @@ export async function callGovernedMCPTool(
       const { reason, resource } = failure.detail;
       execution.decision = 'DENIED';
       execution.denial = { reason, resource };
+      delete execution.approval_status;
     }
-    if (!decisionRecorded) audit.record('mcp.policy.decided', execution);
+    audit.record('mcp.policy.decided', execution);
     throw failure;
   } finally {
     audit.record('mcp.execution.completed', execution, outcome);
