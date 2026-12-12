@@ -209,50 +209,31 @@ export async function callGovernedMCPTool(
       return { name: observed[0], evidence };
     };
 
-    connection = await open();
-    const candidate = await observe(connection, initial);
-    await connection.dispose();
-    connection = undefined;
-    const current = await readPolicy();
-    const currentDenial = evaluateGovernedTool(current, connectionId, toolId, candidate.evidence);
-    if (currentDenial) throw new GovernedMCPDenial(currentDenial);
-    if (!current.connections[connectionId].tools[toolId].require_confirmation) {
-      execution.decision = 'ALLOWED';
-      audit.record('mcp.policy.decided', execution);
-      decisionRecorded = true;
-      audit.record('mcp.execution.attempted', execution);
-      await audit.persistAttempt();
+    type ObservedTool = Awaited<ReturnType<typeof observe>>;
+    const verify = async (active: MCPConnection, { evidence }: ObservedTool) => {
+      const access = await readPolicy();
+      const denial = evaluateGovernedTool(access, connectionId, toolId, evidence);
+      if (denial) throw new GovernedMCPDenial(denial);
+      await assertCurrentConfig();
+      await evidence.assertSameCredentials(active).catch((error) => {
+        throw connectionDenial(
+          error instanceof MCPDispatchEvidenceError ? error.reason : 'UNAVAILABLE',
+        );
+      });
       signal?.throwIfAborted();
-    }
-    await assertCurrentConfig();
-    // MCP server instructions arrive during initialization. A new session
-    // refreshes that evidence and tools/list after the durable attempt write.
-    connection = await open();
-    const { name, evidence } = await observe(connection, current);
-    if (candidate.evidence.connection.fingerprint !== evidence.connection.fingerprint) {
-      throw connectionDenial('FINGERPRINT_MISMATCH');
-    }
-    if (candidate.evidence.tool.fingerprint !== evidence.tool.fingerprint) {
-      throw toolDenial('FINGERPRINT_MISMATCH');
-    }
-    const latest = await readPolicy();
-    const denial = evaluateGovernedTool(latest, connectionId, toolId, evidence);
-    if (denial) throw new GovernedMCPDenial(denial);
-    await assertCurrentConfig();
-    await evidence.assertSameCredentials(connection).catch((error) => {
-      throw connectionDenial(
-        error instanceof MCPDispatchEvidenceError ? error.reason : 'UNAVAILABLE',
-      );
-    });
-    signal?.throwIfAborted();
-    if (latest.policy && latest.connections[connectionId].tools[toolId].require_confirmation) {
+      return access;
+    };
+    const enforceConfirmation = async (access: GovernedMCPAccess, { evidence }: ObservedTool) => {
+      if (!access.policy || !access.connections[connectionId].tools[toolId].require_confirmation) {
+        return;
+      }
       const resolution = await checkApproval?.({
         tenantId,
         userId: user.id,
         callId: execution.call_id,
         conversationId: call.conversationId,
         runId: call.runId,
-        policy: latest.policy,
+        policy: access.policy,
         connectionId,
         connectionFingerprint: evidence.connection.fingerprint,
         toolId,
@@ -267,17 +248,44 @@ export async function callGovernedMCPTool(
         stage: 'MCP_ARGUMENTS',
         confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
       });
-    }
+    };
 
+    connection = await open();
+    const candidate = await observe(connection, initial);
+    await connection.dispose();
+    connection = undefined;
+    const current = await readPolicy();
+    await assertCurrentConfig();
+    // MCP server instructions arrive during initialization. Use a fresh session for dispatch.
+    connection = await open();
+    const reviewed = await observe(connection, current);
+    if (candidate.evidence.connection.fingerprint !== reviewed.evidence.connection.fingerprint) {
+      throw connectionDenial('FINGERPRINT_MISMATCH');
+    }
+    if (candidate.evidence.tool.fingerprint !== reviewed.evidence.tool.fingerprint) {
+      throw toolDenial('FINGERPRINT_MISMATCH');
+    }
+    const latest = await verify(connection, reviewed);
+    await enforceConfirmation(latest, reviewed);
+
+    execution.decision = 'ALLOWED';
+    audit.record('mcp.policy.decided', execution);
+    decisionRecorded = true;
+    audit.record('mcp.execution.attempted', execution);
+    await audit.persistAttempt();
+    signal?.throwIfAborted();
+    await assertCurrentConfig();
+    const dispatch = await observe(connection, latest);
+    const dispatchAccess = await verify(connection, dispatch);
+    await enforceConfirmation(dispatchAccess, dispatch);
     if (
-      !decisionRecorded ||
-      current.policy?.id !== latest.policy?.id ||
-      current.policy?.version !== latest.policy?.version
+      dispatchAccess.policy?.id !== latest.policy?.id ||
+      dispatchAccess.policy?.version !== latest.policy?.version
     ) {
       throw connectionDenial('STALE');
     }
     dispatched = true;
-    const delivery = await connection.requestGovernedTool(name, call.toolArguments, options);
+    const delivery = await connection.requestGovernedTool(dispatch.name, call.toolArguments, options);
     if ('status' in delivery) {
       throw new GovernedMCPExecutionFailure(delivery.status);
     }
