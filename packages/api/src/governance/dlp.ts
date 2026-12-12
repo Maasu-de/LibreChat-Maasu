@@ -507,11 +507,16 @@ function withGovernanceRequest(
   userId: string,
   groupIds: string[],
 ): RequestInit {
-  return {
+  const governed = {
     ...withGovernanceHeaders(input, init, userId, groupIds),
     body: JSON.stringify(request),
   };
+  attributedGroups.set(governed, groupIds);
+  return governed;
 }
+
+/** Share server-resolved groups with the transport for this outgoing request. */
+const attributedGroups = new WeakMap<RequestInit, string[]>();
 
 function withGovernanceHeaders(
   input: RequestInfo | URL,
@@ -823,13 +828,16 @@ export function createGovernanceDlpFetch({
       return rejectCompletion('dlp_unsupported_request');
     }
     let currentGroupIds = groupIds;
-    if (request.tools) {
-      if (!refreshMCPTools) return rejectCompletion('dlp_unsupported_request');
+    let current: GovernedMCPConnections | undefined;
+    if (refreshMCPTools) {
       const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-      const current = await refreshMCPTools(signal ?? undefined).catch(() => undefined);
+      current = await refreshMCPTools(signal ?? undefined).catch(() => undefined);
       signal?.throwIfAborted();
       if (!current) return rejectCompletion('dlp_unsupported_request');
       currentGroupIds = current.groupIds;
+    }
+    if (request.tools) {
+      if (!current) return rejectCompletion('dlp_unsupported_request');
       const references: NonNullable<GovernanceChatCompletionRequest['mcp_access']>['tools'] = {};
       const verified = new Map<string, GovernedTool>();
       const tools = [];
@@ -887,7 +895,7 @@ export function createGovernanceDlpFetch({
             init,
             request,
             userId,
-            groupIds,
+            groupIds: currentGroupIds,
             text,
             reviewId: pendingReviewId,
             fileContexts,
@@ -966,7 +974,7 @@ export function createGovernanceAttributionFetch(
       input,
       init,
       req.user?.id ?? '',
-      req.governanceGroupIds ?? [],
+      (init && attributedGroups.get(init)) ?? req.governanceGroupIds ?? [],
     );
     const headers = new Headers(attributed.headers);
     const conversationId = req.body?.conversationId;
@@ -1410,6 +1418,7 @@ export function createRequestDlpFetch(
         groupIds: req.governanceGroupIds,
         fetch,
         agentRequest,
+        refreshMCPTools: req.refreshGovernanceMCPTools,
       }),
     );
   }

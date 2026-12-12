@@ -355,11 +355,11 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     selectedMCP.length > 0
   ) {
     const { tools } = await listGovernedMCP(req, selectedMCP, signal);
+    req.refreshGovernanceMCPTools = (fetchSignal) =>
+      listGovernedMCP(req, selectedMCP, fetchSignal ?? signal);
     if (tools.size > 0) {
       req.governanceMCPRunId = randomUUID();
       req.governanceMCPTools = tools;
-      req.refreshGovernanceMCPTools = (fetchSignal) =>
-        listGovernedMCP(req, selectedMCP, fetchSignal ?? signal);
       primaryAgent = { ...primaryAgent, tools: [...tools.keys()] };
     }
   }
