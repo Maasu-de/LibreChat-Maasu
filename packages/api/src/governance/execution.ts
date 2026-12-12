@@ -284,8 +284,13 @@ export async function callGovernedMCPTool(
     ) {
       throw connectionDenial('STALE');
     }
+    signal?.throwIfAborted();
     dispatched = true;
-    const delivery = await connection.requestGovernedTool(dispatch.name, call.toolArguments, options);
+    const delivery = await connection.requestGovernedTool(
+      dispatch.name,
+      call.toolArguments,
+      options,
+    );
     if ('status' in delivery) {
       throw new GovernedMCPExecutionFailure(delivery.status);
     }
