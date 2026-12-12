@@ -186,7 +186,8 @@ import useResumableSSE from '~/hooks/SSE/useResumableSSE';
 const CONV_ID = 'conv-abc-123';
 
 type PartialSubmission = {
-  conversation: { conversationId?: string };
+  conversation: TSubmission['conversation'];
+  ephemeralAgent: TSubmission['ephemeralAgent'];
   userMessage: Record<string, unknown>;
   messages: TMessage[];
   isTemporary: boolean;
@@ -294,7 +295,7 @@ describe('useResumableSSE - 404 error path', () => {
   it('uses the original governed composer when assigning its optimistic conversation', async () => {
     mockGetQueryData.mockImplementationOnce(() => ({ governanceMCPExecutionEnabled: true }));
     const submission = buildSubmission({
-      conversation: { conversationId: Constants.NEW_CONVO, endpoint: GOVERNANCE_ENDPOINT },
+      conversation: { conversationId: String(Constants.NEW_CONVO), endpoint: GOVERNANCE_ENDPOINT },
       ephemeralAgent: { mcp: ['records'] },
     });
     renderHook(() => useResumableSSE(submission, buildChatHelpers()));
