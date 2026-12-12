@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
-import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { IUser } from '@librechat/data-schemas';
 import type { FormattedToolResponse, MCPToolCallResponse, Provider } from '~/mcp/types';
@@ -69,7 +68,7 @@ export class GovernedMCPExecutionFailure extends Error {
   constructor(readonly status: 'FAILED' | 'OUTCOME_UNKNOWN') {
     super(
       status === 'FAILED'
-        ? 'The MCP call was sent, but its result could not be processed.'
+        ? 'The MCP call failed.'
         : 'The MCP call was sent, but its outcome could not be confirmed. Retrying may repeat the operation.',
     );
   }
@@ -117,7 +116,6 @@ export async function callGovernedMCPTool(
 
   let connection: MCPConnection | undefined;
   let dispatched = false;
-  let received = false;
   let outcome: 'SUCCESS' | 'FAILURE' | 'UNKNOWN' | 'NOT_EXECUTED' = 'NOT_EXECUTED';
   const readPolicy = async () => {
     execution.policy = null;
@@ -264,21 +262,26 @@ export async function callGovernedMCPTool(
     audit.record('mcp.policy.decided', execution);
     audit.record('mcp.execution.attempted', execution);
     dispatched = true;
-    const response = connection.client.request(
-      { method: 'tools/call', params: { name, arguments: call.toolArguments } },
-      CallToolResultSchema,
-      { timeout: connection.timeout, resetTimeoutOnProgress: true, ...options },
-    );
+    const response = connection.requestGovernedTool(name, call.toolArguments, options);
     void audit.flush();
-    const result = await response;
-    received = true;
+    const delivery = await response;
+    if ('status' in delivery) {
+      throw new GovernedMCPExecutionFailure(delivery.status);
+    }
+    const { result } = delivery;
+    outcome = 'FAILURE';
+    if (result.isError) throw new GovernedMCPExecutionFailure('FAILED');
     const formatted = formatToolContent(result as MCPToolCallResponse, call.provider);
-    outcome = result.isError ? 'FAILURE' : 'SUCCESS';
+    outcome = 'SUCCESS';
     return formatted;
   } catch (error) {
     if (dispatched) {
-      outcome = received ? 'FAILURE' : 'UNKNOWN';
-      throw new GovernedMCPExecutionFailure(received ? 'FAILED' : 'OUTCOME_UNKNOWN');
+      const failure =
+        error instanceof GovernedMCPExecutionFailure
+          ? error
+          : new GovernedMCPExecutionFailure(outcome === 'FAILURE' ? 'FAILED' : 'OUTCOME_UNKNOWN');
+      outcome = failure.status === 'FAILED' ? 'FAILURE' : 'UNKNOWN';
+      throw failure;
     }
     let failure =
       error instanceof GovernedMCPDenial ? error : connectionDenial('DECISION_UNAVAILABLE');

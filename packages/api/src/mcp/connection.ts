@@ -6,7 +6,10 @@ import { fetch as undiciFetch, Agent, ProxyAgent } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
-import { ResourceListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolResultSchema,
+  ResourceListChangedNotificationSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   StdioClientTransport,
@@ -19,6 +22,8 @@ import type {
   Dispatcher,
 } from 'undici';
 import type { MCPGovernanceDefinitions, MCPGovernanceTool } from 'librechat-data-provider';
+import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type { CallToolResult, RequestId } from '@modelcontextprotocol/sdk/types.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { MCPOAuthTokens } from './oauth/types';
@@ -42,6 +47,12 @@ type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 type ManagedDispatcher = Agent | ProxyAgent;
 type ParsedIP = { version: 4 | 6; bits: 32 | 128; value: bigint };
 type MCPTool = MCPListToolsResult['tools'][number];
+
+interface GovernedToolRequest {
+  id?: RequestId;
+  signal?: AbortSignal;
+  providerRejected: boolean;
+}
 
 const BIGINT_ZERO = BigInt(0);
 const BIGINT_ONE = BigInt(1);
@@ -1158,6 +1169,7 @@ export class MCPConnection extends EventEmitter {
   public client: Client;
   private options: t.MCPOptions;
   private transport: Transport | null = null; // Make this nullable
+  private governedToolRequest?: GovernedToolRequest;
   private connectionState: t.ConnectionState = 'disconnected';
   private connectPromise: Promise<void> | null = null;
   private readonly MAX_RECONNECT_ATTEMPTS = 3;
@@ -2078,13 +2090,35 @@ export class MCPConnection extends EventEmitter {
     return this.connectPromise;
   }
 
+  /** The SDK also uses MCP errors for local timeouts and connection loss. Match a reply on the wire. */
+  public async requestGovernedTool(
+    name: string,
+    args: NonNullable<Parameters<Client['callTool']>[0]>['arguments'],
+    options?: RequestOptions,
+  ): Promise<{ result: CallToolResult } | { status: 'FAILED' | 'OUTCOME_UNKNOWN' }> {
+    const request: GovernedToolRequest = { signal: options?.signal, providerRejected: false };
+    this.governedToolRequest = request;
+    try {
+      const result = await this.client.request(
+        { method: 'tools/call', params: { name, arguments: args } },
+        CallToolResultSchema,
+        { timeout: this.timeout, resetTimeoutOnProgress: true, ...options },
+      );
+      return { result };
+    } catch {
+      return { status: request.providerRejected ? 'FAILED' : 'OUTCOME_UNKNOWN' };
+    } finally {
+      this.governedToolRequest = undefined;
+    }
+  }
+
   private patchTransportSend(): void {
     if (!this.transport) {
       return;
     }
 
     const originalSend = this.transport.send.bind(this.transport);
-    this.transport.send = async (msg) => {
+    this.transport.send = async (msg, options) => {
       if ('result' in msg && !('method' in msg) && Object.keys(msg.result ?? {}).length === 0) {
         if (Date.now() - this.lastPingTime < FIVE_MINUTES) {
           throw new Error('Empty result');
@@ -2093,10 +2127,13 @@ export class MCPConnection extends EventEmitter {
       }
       const method = 'method' in msg ? msg.method : undefined;
       const id = 'id' in msg ? (msg as { id: string | number | null }).id : undefined;
+      if (this.governedToolRequest && method === 'tools/call' && id != null) {
+        this.governedToolRequest.id = id;
+      }
       logger.debug(
         `${this.getLogPrefix()} Transport sending: method=${method ?? 'response'} id=${id ?? 'none'}`,
       );
-      return originalSend(msg);
+      return originalSend(msg, options);
     };
   }
 
@@ -2106,13 +2143,23 @@ export class MCPConnection extends EventEmitter {
     }
 
     const sdkHandler = this.transport.onmessage;
-    this.transport.onmessage = (msg) => {
+    this.transport.onmessage = (msg, extra) => {
       const method = 'method' in msg ? msg.method : undefined;
       const id = 'id' in msg ? (msg as { id: string | number | null }).id : undefined;
+      const request = this.governedToolRequest;
+      if (
+        request &&
+        id != null &&
+        id === request.id &&
+        'error' in msg &&
+        !request.signal?.aborted
+      ) {
+        request.providerRejected = true;
+      }
       logger.debug(
         `${this.getLogPrefix()} Transport received: method=${method ?? 'response'} id=${id ?? 'none'}`,
       );
-      sdkHandler(msg);
+      sdkHandler(msg, extra);
     };
   }
 

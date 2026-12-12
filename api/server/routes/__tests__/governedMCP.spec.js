@@ -16,6 +16,8 @@ const {
   StreamableHTTPServerTransport,
 } = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
 const {
+  McpError,
+  ErrorCode,
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } = require('@modelcontextprotocol/sdk/types.js');
@@ -1598,34 +1600,52 @@ it('keeps a tenant mismatch out of the configured audit stream', async () => {
   expect(calls).toEqual([]);
 });
 
-it.each(['direct', 'chat'])(
-  'reports a lost response after %s dispatch exactly once',
-  async (path) => {
-    onToolCall = (res) => {
+it.each(
+  ['direct', 'chat'].flatMap((path) =>
+    ['lost response', 'invalid params', 'provider timeout code', 'tool error'].map((variant) => [
+      path,
+      variant,
+    ]),
+  ),
+)('reports a %s dispatch with %s exactly once', async (path, variant) => {
+  const unknown = variant === 'lost response';
+  const expected = unknown ? 'OUTCOME_UNKNOWN' : 'FAILED';
+  onToolCall = (res) => {
+    if (unknown) {
       res.destroy();
-    };
-    if (path === 'direct') {
-      const response = await direct();
-      expect(response.status).toBe(502);
-      expect(response.body).toMatchObject({ status: 'OUTCOME_UNKNOWN' });
-    } else {
-      await runGovernedChat();
-      expect(lastModelRequest.messages).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            role: 'tool',
-            content: expect.stringContaining('OUTCOME_UNKNOWN'),
-          }),
-        ]),
-      );
+      return;
     }
-    expect(calls).toHaveLength(1);
-    await flushGovernanceGroupAudit();
-    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
-      expect.objectContaining({ outcome: 'UNKNOWN' }),
-    ]);
-  },
-);
+    if (variant === 'tool error') {
+      return { isError: true, content: [{ type: 'text', text: 'synthetic-private-error' }] };
+    }
+    throw new McpError(
+      variant === 'invalid params' ? ErrorCode.InvalidParams : ErrorCode.RequestTimeout,
+      'synthetic-private-error',
+    );
+  };
+  if (path === 'direct') {
+    const response = await direct();
+    expect(response.status).toBe(502);
+    expect(response.body).toMatchObject({ status: expected });
+    expect(response.text).not.toContain('synthetic-private-error');
+  } else {
+    await runGovernedChat();
+    expect(lastModelRequest.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'tool',
+          content: expect.stringContaining(`"status":"${expected}"`),
+        }),
+      ]),
+    );
+    expect(JSON.stringify(lastModelRequest.messages)).not.toContain('synthetic-private-error');
+  }
+  expect(calls).toHaveLength(1);
+  await flushGovernanceGroupAudit();
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+    expect.objectContaining({ outcome: unknown ? 'UNKNOWN' : 'FAILURE' }),
+  ]);
+});
 
 it.each([false, true])(
   'recovers a terminal enqueue failure without repeating dispatch (failed call: %s)',
