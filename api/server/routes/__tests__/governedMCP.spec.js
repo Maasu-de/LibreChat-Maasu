@@ -1132,9 +1132,13 @@ it('checks live OAuth destinations before offering, starting, or exchanging a gr
   expect(calls).toHaveLength(0);
 }, 50000);
 
-it.each(['configured client', 'stored client', 'new registration'])(
-  'validates registration only when required for a %s',
-  async (mode) => {
+it.each([
+  ['configured client', 'configured-client'],
+  ['stored client', 'stored-client'],
+  ['new registration', 'dynamically-registered-client'],
+])(
+  'validates registration only when required for a %s (%s)',
+  async (mode, clientId) => {
     const serverName = `registration_${mode.replace(' ', '_')}`;
     const configured = mode === 'configured client';
     const dynamic = mode === 'new registration';
@@ -1179,13 +1183,7 @@ it.each(['configured client', 'stored client', 'new registration'])(
     await verifyOffers(true);
     const attempt = await start().expect(200);
     expect(registrations).toBe(dynamic ? 1 : 0);
-    expect(new URL(attempt.body.oauthUrl).searchParams.get('client_id')).toBe(
-      dynamic
-        ? 'dynamically-registered-client'
-        : configured
-          ? 'configured-client'
-          : 'stored-client',
-    );
+    expect(new URL(attempt.body.oauthUrl).searchParams.get('client_id')).toBe(clientId);
     advertisedRegistrationEndpoint = 'http://127.0.0.1:1/register';
     if (dynamic) {
       await verifyOffers(true);
