@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import { logger } from '@librechat/data-schemas';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
@@ -15,10 +14,14 @@ import {
   hasGovernedMCPCredentials,
   loadGovernedMCPAccess,
   loadGovernedMCPConfigs,
+  sameGovernedMCPRuntimeConfig,
 } from './access';
 import { createGovernanceMCPExecutionAudit } from './audit';
 import { getGovernedMCPTenant } from './authorization';
 import { getMCPToolResourceId } from './definitions';
+import { GovernanceMCPOAuthStaleError } from './oauth';
+import { ReauthenticationRequiredError } from '~/mcp/oauth/tokens';
+import { MCPDispatchEvidenceError } from '~/mcp/errors';
 import { formatToolContent } from '~/mcp/parsers';
 
 interface UnsupportedToolApproval {
@@ -147,15 +150,38 @@ export async function callGovernedMCPTool(
         allowInteractiveOAuth: false,
         flowManager: call.flowManager,
         tokenMethods: call.tokenMethods,
-      }).catch(() => {
-        throw connectionDenial('CREDENTIALS_UNAVAILABLE');
+      }).catch((error) => {
+        if (error instanceof GovernanceMCPOAuthStaleError) {
+          throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
+        }
+        if (error instanceof ReauthenticationRequiredError) {
+          throw connectionDenial('CREDENTIALS_UNAVAILABLE');
+        }
+        throw connectionDenial('UNAVAILABLE');
       });
     };
+    const assertCurrentConfig = async (access: GovernedMCPAccess) => {
+      const config = (await loadGovernedMCPConfigs(access))[serverName];
+      if (!config) throw connectionDenial('MISSING');
+      if (
+        config.apiKey?.key !== serverConfig.apiKey?.key ||
+        config.oauth?.client_secret !== serverConfig.oauth?.client_secret
+      ) {
+        throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
+      }
+      if (!sameGovernedMCPRuntimeConfig(serverConfig, config)) {
+        throw connectionDenial('FINGERPRINT_MISMATCH');
+      }
+    };
     const observe = async (activeConnection: MCPConnection, access: GovernedMCPAccess) => {
-      const observations = await activeConnection.observeToolsForDispatch(
-        (name) => getMCPToolResourceId(connectionId, name) === toolId,
-        signal,
-      );
+      const observations = await activeConnection
+        .observeToolsForDispatch(
+          (name) => getMCPToolResourceId(connectionId, name) === toolId,
+          signal,
+        )
+        .catch(() => {
+          throw connectionDenial('UNAVAILABLE');
+        });
       signal?.throwIfAborted();
       const observed =
         observations instanceof Map ? observations.entries().next().value : undefined;
@@ -186,9 +212,7 @@ export async function callGovernedMCPTool(
     await connection.dispose();
     connection = undefined;
     const current = await readPolicy();
-    const latestConfig = (await loadGovernedMCPConfigs(current))[serverName];
-    if (!isDeepStrictEqual(latestConfig, serverConfig))
-      throw connectionDenial('FINGERPRINT_MISMATCH');
+    await assertCurrentConfig(current);
     // MCP server instructions arrive during initialization. A new session
     // refreshes that evidence as well as the final tools/list response.
     connection = await open();
@@ -202,11 +226,11 @@ export async function callGovernedMCPTool(
     const latest = await readPolicy();
     const denial = evaluateGovernedTool(latest, connectionId, toolId, evidence);
     if (denial) throw new GovernedMCPDenial(denial);
-    if (!isDeepStrictEqual((await loadGovernedMCPConfigs(latest))[serverName], serverConfig)) {
-      throw connectionDenial('FINGERPRINT_MISMATCH');
-    }
-    await evidence.assertSameCredentials(connection).catch(() => {
-      throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
+    await assertCurrentConfig(latest);
+    await evidence.assertSameCredentials(connection).catch((error) => {
+      throw connectionDenial(
+        error instanceof MCPDispatchEvidenceError ? error.reason : 'UNAVAILABLE',
+      );
     });
     signal?.throwIfAborted();
     if (latest.policy && latest.connections[connectionId].tools[toolId].require_confirmation) {

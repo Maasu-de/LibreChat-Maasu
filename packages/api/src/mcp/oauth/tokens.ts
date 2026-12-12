@@ -8,11 +8,10 @@ import { isInvalidClientMessage, sanitizeMCPErrorForLogging } from '~/mcp/utils'
 import { isSystemUserId } from '~/mcp/enum';
 
 export class ReauthenticationRequiredError extends Error {
-  constructor(serverName: string, reason: 'expired' | 'missing' | 'invalid_client') {
-    const detail =
-      reason === 'invalid_client'
-        ? 'stored client registration is no longer valid'
-        : `access token ${reason} and no refresh token available`;
+  constructor(serverName: string, reason: 'expired' | 'missing' | 'invalid_client' | 'rejected') {
+    let detail = `access token ${reason} and no refresh token available`;
+    if (reason === 'invalid_client') detail = 'stored client registration is no longer valid';
+    if (reason === 'rejected') detail = 'the server rejected the available grant';
     super(`Re-authentication required for "${serverName}": ${detail}`);
     this.name = 'ReauthenticationRequiredError';
   }

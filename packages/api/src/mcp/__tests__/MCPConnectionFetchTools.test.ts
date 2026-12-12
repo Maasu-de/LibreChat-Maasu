@@ -558,6 +558,40 @@ describe('observeToolForDispatch', () => {
     await expect(approved.assertSameCredentials(first)).rejects.toThrow('credentials changed');
   });
 
+  it('distinguishes an unavailable session from changed credentials after observation', async () => {
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+    );
+    const observation = await connection.observeToolForDispatch('lookup');
+    if (observation.status !== 'verified') throw new Error('Expected verified observation');
+
+    Object.assign(connection, { connectionState: 'disconnected' });
+
+    await expect(observation.assertSameCredentials(connection)).rejects.toMatchObject({
+      reason: 'UNAVAILABLE',
+    });
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toMatchObject({
+      status: 'unavailable',
+      reason: 'UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
+    });
+  });
+
+  it('withholds an observation marked unverified without field details', async () => {
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+    );
+    const project = jest.mocked(projectMCPDispatchDefinitions);
+    const implementation = project.getMockImplementation()!;
+    project.mockImplementationOnce(async (...args) => {
+      const evidence = await implementation(...args);
+      return { ...evidence, tool: { ...evidence.tool, hasUnverifiedSchemaReferences: true } };
+    });
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toMatchObject({
+      status: 'unverified',
+    });
+  });
+
   it.each([undefined, '', 'unrelated', 'read', 'read WRITE', 'read write-all'])(
     'withholds dispatch evidence for insufficient configured OAuth scope (%s)',
     async (granted) => {

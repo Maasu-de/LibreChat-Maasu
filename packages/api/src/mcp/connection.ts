@@ -29,7 +29,8 @@ import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
 import { observeMCPDefinitions } from '~/governance/definitions';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { selectAuthorizationScopes } from './oauth/scopes';
-import { MCPToolDiscoveryIncompleteError } from './errors';
+import { ReauthenticationRequiredError } from './oauth/tokens';
+import { MCPDispatchEvidenceError, MCPToolDiscoveryIncompleteError } from './errors';
 import { withAbort, withTimeout } from '~/utils/promise';
 import { runOutsideTracing } from '~/utils/tracing';
 import { normalizeExpiresAt } from '~/flow/manager';
@@ -2060,8 +2061,7 @@ export class MCPConnection extends EventEmitter {
               `${this.getLogPrefix()} OAuth handling failed:`,
               sanitizeMCPErrorForLogging(oauthError),
             );
-            // Re-throw the original authentication error
-            throw error;
+            throw oauthError instanceof ReauthenticationRequiredError ? oauthError : error;
           }
         }
 
@@ -2411,30 +2411,38 @@ export class MCPConnection extends EventEmitter {
       oauth && tokens?.expires_at != null && normalizeExpiresAt(tokens.expires_at) <= Date.now();
     if (grantExpired()) return unavailable('STALE');
     const headers = { ...this.requestHeaders };
-    const bindingUnchanged = () =>
-      this.connectionState === 'connected' &&
-      this.transport === transport &&
-      this.client === client &&
-      this.getOAuthGeneration?.() === generation &&
-      !grantExpired() &&
-      this.oauthTokens === tokens &&
-      this.oauthTokens?.access_token === accessToken &&
-      this.oauthTokens?.scope === scope &&
-      isDeepStrictEqual(this.requestHeaders ?? {}, headers);
-    let credentialsChanged = false;
+    const assertBinding = () => {
+      if (
+        this.connectionState !== 'connected' ||
+        this.transport !== transport ||
+        this.client !== client
+      ) {
+        throw new MCPDispatchEvidenceError('UNAVAILABLE');
+      }
+      if (
+        this.getOAuthGeneration?.() !== generation ||
+        grantExpired() ||
+        this.oauthTokens !== tokens ||
+        this.oauthTokens?.access_token !== accessToken ||
+        this.oauthTokens?.scope !== scope ||
+        !isDeepStrictEqual(this.requestHeaders ?? {}, headers)
+      ) {
+        throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+      }
+    };
     const assertSameCredentials = async (connection: MCPConnection) => {
       signal?.throwIfAborted();
-      try {
-        if (connection !== this || !bindingUnchanged()) {
-          throw new Error('MCP dispatch credentials changed');
+      if (connection !== this) throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+      assertBinding();
+      if (generation !== undefined) {
+        try {
+          await this.assertOAuthGeneration?.(generation);
+        } catch {
+          throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
         }
-        if (generation !== undefined) await this.assertOAuthGeneration?.(generation);
-        signal?.throwIfAborted();
-        if (!bindingUnchanged()) throw new Error('MCP dispatch credentials changed');
-      } catch (error) {
-        credentialsChanged = !signal?.aborted;
-        throw error;
       }
+      signal?.throwIfAborted();
+      assertBinding();
     };
 
     try {
@@ -2473,16 +2481,16 @@ export class MCPConnection extends EventEmitter {
         );
         observed.set(
           name,
-          tool.unverifiedSchemaFields?.length
+          tool.hasUnverifiedSchemaReferences || tool.unverifiedSchemaFields?.length
             ? { status: 'unverified', tool }
             : { status: 'verified', connection, tool, assertSameCredentials },
         );
       }
       await assertSameCredentials(this);
       return observed;
-    } catch {
+    } catch (error) {
       if (signal?.aborted) return unavailable('STALE');
-      return unavailable(credentialsChanged ? 'CREDENTIAL_CONTEXT_CHANGED' : 'UNAVAILABLE');
+      return unavailable(error instanceof MCPDispatchEvidenceError ? error.reason : 'UNAVAILABLE');
     }
   }
 

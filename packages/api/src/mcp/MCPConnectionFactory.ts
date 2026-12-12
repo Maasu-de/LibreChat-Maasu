@@ -554,7 +554,9 @@ export class MCPConnectionFactory {
 
     try {
       if (this.forceOAuthAuthorization || this.shouldInitiateOAuthBeforeConnect(oauthTokens)) {
-        if (!this.allowInteractiveOAuth) throw new Error('A usable OAuth grant is required');
+        if (!this.allowInteractiveOAuth) {
+          throw new ReauthenticationRequiredError(this.serverName, 'missing');
+        }
         await this.initiateOAuthBeforeConnect(connection);
       }
       await this.attemptToConnect(connection);
@@ -766,6 +768,9 @@ export class MCPConnectionFactory {
       if (tokens) logger.info(`${this.logPrefix} Loaded OAuth tokens`);
       return tokens;
     } catch (error) {
+      if (!this.allowInteractiveOAuth && error instanceof GovernanceMCPOAuthStaleError) {
+        throw error;
+      }
       if (error instanceof ReauthenticationRequiredError) {
         logger.info(
           `${this.logPrefix} ${sanitizeMCPErrorForLogging(error.message)}, will trigger OAuth flow`,
@@ -1131,7 +1136,10 @@ export class MCPConnectionFactory {
       }
 
       if (!this.allowInteractiveOAuth) {
-        connection.emit('oauthFailed', new Error('A usable OAuth grant is required'));
+        connection.emit(
+          'oauthFailed',
+          new ReauthenticationRequiredError(this.serverName, 'rejected'),
+        );
         return;
       }
 
@@ -1360,7 +1368,10 @@ export class MCPConnectionFactory {
       } catch (error) {
         attempts++;
 
-        if (this.useOAuth && this.isOAuthError(error)) {
+        if (
+          error instanceof ReauthenticationRequiredError ||
+          (this.useOAuth && this.isOAuthError(error))
+        ) {
           logger.info(`${this.logPrefix} OAuth required, stopping connection attempts`);
           throw error;
         }

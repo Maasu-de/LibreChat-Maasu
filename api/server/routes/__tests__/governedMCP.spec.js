@@ -7,6 +7,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const express = require('express');
 const mongoose = require('mongoose');
 const request = require('supertest');
+const cookieParser = require('cookie-parser');
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { Tokenizer: AiTokenizer } = require('ai-tokenizer');
 const encoding = require('ai-tokenizer/encoding/o200k_base');
@@ -21,6 +22,7 @@ const {
 const { createModels, createMethods, encryptV2 } = require('@librechat/data-schemas');
 const { Constants, GOVERNANCE_ENDPOINT } = require('librechat-data-provider');
 const {
+  MCPConnection,
   MCPManager,
   MCPServersRegistry,
   enforceGovernancePilot,
@@ -68,6 +70,7 @@ let outage;
 let groupsRequired;
 let lastModelRequest;
 let modelRequests;
+let modelGroupHeaders;
 let onModelRequest;
 let deliveries;
 let group;
@@ -77,6 +80,10 @@ let onToolCall;
 let reviewedName;
 let includeLookup;
 let modelToolId;
+let advertisedTokenPath;
+let exchangedCodes;
+let rejectedBearer;
+let providerUnavailable;
 const approvalCheck = jest.fn();
 const resourceId = (id, name) =>
   createHash('sha256')
@@ -102,6 +109,38 @@ async function close(server) {
 
 function serveMCP() {
   return http.createServer(async (req, res) => {
+    if (advertisedTokenPath && req.url === '/.well-known/oauth-protected-resource') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ resource: remoteUrl, authorization_servers: [remoteUrl] }));
+      return;
+    }
+    if (advertisedTokenPath && req.url === '/.well-known/oauth-authorization-server') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          issuer: new URL(remoteUrl).href,
+          authorization_endpoint: `${remoteUrl}/authorize`,
+          token_endpoint: remoteUrl + advertisedTokenPath,
+          response_types_supported: ['code'],
+          code_challenge_methods_supported: ['S256'],
+          scopes_supported: ['records:read'],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/token' || req.url === '/new-token') {
+      exchangedCodes++;
+      res.writeHead(400).end();
+      return;
+    }
+    if (providerUnavailable) {
+      res.writeHead(503).end();
+      return;
+    }
+    if (rejectedBearer && req.headers.authorization === `Bearer ${rejectedBearer}`) {
+      res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end();
+      return;
+    }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     const server = new Server(
       { name: 'records', version: '1' },
@@ -152,7 +191,7 @@ function serveGovernanceFixture() {
       const allowed = !groupsRequired || groups.includes(group.id);
       const decision = allowed ? currentPolicy : { ...currentPolicy, connections: {} };
       const snapshot = JSON.stringify(decision);
-      onAccessLookup?.();
+      await onAccessLookup?.();
       res.end(snapshot);
       return;
     }
@@ -171,6 +210,7 @@ function serveGovernanceFixture() {
     }
     lastModelRequest = await read(req);
     modelRequests.push(lastModelRequest);
+    modelGroupHeaders.push(JSON.parse(req.headers['x-librechat-group-ids']));
     const proposed = lastModelRequest.tools?.some(
       ({ function: tool }) => tool.name === modelToolId,
     );
@@ -280,6 +320,7 @@ beforeEach(async () => {
   groupsRequired = false;
   lastModelRequest = undefined;
   modelRequests = [];
+  modelGroupHeaders = [];
   onModelRequest = undefined;
   onAccessLookup = undefined;
   onToolsList = undefined;
@@ -287,6 +328,10 @@ beforeEach(async () => {
   includeLookup = true;
   reviewedName = 'lookup';
   modelToolId = lookupId;
+  advertisedTokenPath = undefined;
+  exchangedCodes = 0;
+  rejectedBearer = undefined;
+  providerUnavailable = false;
   approvalCheck.mockReset();
 });
 
@@ -533,6 +578,107 @@ it('uses the real governed chat initializer and agent graph to dispatch a stream
   }
 });
 
+it.each([true, false])(
+  'uses current groups in the model transport when selected tools remain eligible: %s',
+  async (keepTools) => {
+    groupsRequired = !keepTools;
+    let lookups = 0;
+    onAccessLookup = async () => {
+      if (++lookups === 2) {
+        await models.Group.updateOne({ _id: group.id }, { $pull: { memberIds: caller.id } });
+      }
+    };
+    try {
+      await runGovernedChat();
+      expect(modelGroupHeaders.length).toBeGreaterThan(0);
+      expect(modelGroupHeaders.every((groups) => groups.length === 0)).toBe(true);
+      expect(calls).toHaveLength(keepTools ? 1 : 0);
+      expect(Boolean(modelRequests[0].tools)).toBe(keepTools);
+      expect(Boolean(modelRequests[0].require_user_approval)).toBe(!keepTools);
+    } finally {
+      await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
+    }
+  },
+);
+
+it.each([2, 3])(
+  'keeps direct and chat dispatch eligible after a display edit at policy lookup %s',
+  async (lookup) => {
+    const edit = (title, owner) => async () =>
+      models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { author: owner._id, 'config.title': title, 'config.description': title } },
+      );
+    const arm = (editing) => {
+      let lookups = 0;
+      onAccessLookup = async () => {
+        if (++lookups === lookup) await editing();
+      };
+    };
+    arm(edit('Direct title', other));
+    expect((await direct()).status).toBe(200);
+    onAccessLookup = undefined;
+    onModelRequest = () => arm(edit('Chat title', caller));
+    await runGovernedChat();
+    expect(calls).toHaveLength(2);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ outcome }) => outcome === 'SUCCESS')).toHaveLength(2);
+  },
+);
+
+it('keeps eligible tools visible during display edits in listings and model refresh', async () => {
+  let lookups = 0;
+  onAccessLookup = async () => {
+    lookups++;
+    if (lookups % 2 === 0) {
+      await models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { 'config.title': `Records ${lookups}`, 'config.iconPath': '/records.png' } },
+      );
+    }
+  };
+  const listing = await withRuntimeRoutes(caller).get('/mcp/tools?view=runtime').expect(200);
+  expect(listing.body.servers.records.tools.map(({ name }) => name).sort()).toEqual([
+    'lookup',
+    'search',
+  ]);
+  await runGovernedChat();
+  expect(modelRequests[0].tools).toHaveLength(2);
+  expect(calls).toHaveLength(1);
+});
+
+it.each([1, 2])(
+  'audits unavailable provider evidence from connection open %s in direct and chat execution',
+  async (open) => {
+    const recoverProvider = () => {
+      providerUnavailable = false;
+      MCPConnection.clearCooldown('records');
+    };
+    const arm = () => {
+      let lookups = 0;
+      onAccessLookup = () => {
+        if (++lookups === open) providerUnavailable = true;
+        else if (providerUnavailable) recoverProvider();
+      };
+    };
+    arm();
+    expect((await direct()).status).toBe(403);
+    recoverProvider();
+    onAccessLookup = undefined;
+    onModelRequest = arm;
+    await runGovernedChat();
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries).toHaveLength(4);
+    for (const { execution } of deliveries) {
+      expect(execution).toMatchObject({
+        denial: { reason: 'UNAVAILABLE', resource: 'MCP_CONNECTION' },
+      });
+    }
+  },
+  45000,
+);
+
 it.each(['policy', 'fingerprint', 'confirmation'])(
   'uses the real agent graph to reject a %s change or restriction before execution',
   async (reason) => {
@@ -555,7 +701,7 @@ it.each(['policy', 'fingerprint', 'confirmation'])(
 
 function withRuntimeRoutes(user) {
   const app = express();
-  app.use(express.json(), (req, _res, next) => {
+  app.use(cookieParser(), express.json(), (req, _res, next) => {
     req.user = user;
     req.sessionID = `test-session-${user.id}`;
     req.session = {};
@@ -564,6 +710,21 @@ function withRuntimeRoutes(user) {
   app.use(enforceGovernancePilot);
   app.use('/mcp', mcpRouter);
   return request(app);
+}
+
+async function storeGrant(user, serverName, config, accessToken, scope) {
+  await storeGovernanceMCPOAuth(
+    { user },
+    config.dbId,
+    {
+      userId: user.id,
+      serverName,
+      binding: getGovernanceMCPOAuthBinding(config),
+      ...createMethods(mongoose),
+      tokens: { access_token: accessToken, token_type: 'Bearer', scope, expires_in: 3600 },
+    },
+    await getGovernanceMCPOAuthGeneration(user.id, config.dbId),
+  );
 }
 
 async function managedConfig(serverName, settings) {
@@ -618,6 +779,35 @@ it('uses configured service credentials for observation and dispatch and fails i
   expect(calls).toHaveLength(1);
 });
 
+it('stops an in-flight call when its service key rotates under the same reviewed definition', async () => {
+  const serverName = 'rotating_service_key';
+  const config = await managedConfig(serverName, {
+    apiKey: { source: 'admin', authorization_type: 'bearer', key: await encryptV2('old-key') },
+  });
+  await reviewAsCaller(serverName, config);
+  let lookups = 0;
+  onAccessLookup = async () => {
+    if (++lookups === 3) {
+      await models.MCPServer.updateOne(
+        { _id: config.dbId },
+        { $set: { 'config.apiKey.key': await encryptV2('new-key') } },
+      );
+    }
+  };
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(403);
+  expect(calls).toHaveLength(0);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toHaveLength(2);
+  for (const { execution } of deliveries) {
+    expect(execution.denial).toEqual({
+      reason: 'CREDENTIAL_CONTEXT_CHANGED',
+      resource: 'MCP_CONNECTION',
+    });
+  }
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(200);
+  expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer new-key' }]);
+});
+
 it('gates OAuth by policy and uses the executing user’s scoped grant', async () => {
   const serverName = 'oauth_records';
   const config = await managedConfig(serverName, {
@@ -632,20 +822,8 @@ it('gates OAuth by policy and uses the executing user’s scoped grant', async (
   });
   const browser = withRuntimeRoutes(caller);
   await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
-  const binding = getGovernanceMCPOAuthBinding(config);
-  const store = async (user, accessToken, scope) =>
-    storeGovernanceMCPOAuth(
-      { user },
-      config.dbId,
-      {
-        userId: user.id,
-        serverName,
-        binding,
-        ...createMethods(mongoose),
-        tokens: { access_token: accessToken, token_type: 'Bearer', scope, expires_in: 3600 },
-      },
-      await getGovernanceMCPOAuthGeneration(user.id, config.dbId),
-    );
+  const store = (user, accessToken, scope) =>
+    storeGrant(user, serverName, config, accessToken, scope);
 
   await store(caller, 'synthetic-caller-token', 'records:read');
   await reviewAsCaller(serverName, config);
@@ -737,6 +915,113 @@ it('gates OAuth by policy and uses the executing user’s scoped grant', async (
     await scopedBrowser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
   }
 }, 50000);
+
+it('checks live OAuth destinations before offering, starting, or exchanging a grant', async () => {
+  const serverName = 'discovered_oauth';
+  advertisedTokenPath = '/token';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: { client_id: 'public-test-client' },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+  await reviewAsCaller(serverName, config);
+  const browser = withRuntimeRoutes(other);
+  const tools = async () => (await browser.get('/mcp/tools?view=runtime').expect(200)).body.servers;
+  expect((await tools())[serverName]).toMatchObject({ authenticated: false, tools: [] });
+
+  const attempt = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+  const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
+  const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+  advertisedTokenPath = '/new-token';
+  for (const path of ['/mcp/servers', '/mcp/tools', '/mcp/connection/status']) {
+    const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+    expect((body.servers ?? body.connectionStatus ?? body)[serverName]).toBeUndefined();
+  }
+  await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
+  const callback = await browser
+    .post(`/mcp/${serverName}/oauth/callback`)
+    .set('Cookie', cookies)
+    .send({ state, code: 'synthetic-provider-code' })
+    .expect(302);
+  expect(callback.headers.location).toContain('/oauth/error?error=callback_failed');
+  expect(exchangedCodes).toBe(0);
+
+  for (const grant of ['missing token', 'rejected token', 'insufficient scope']) {
+    advertisedTokenPath = '/token';
+    rejectedBearer = grant === 'rejected token' ? 'other-access' : undefined;
+    await storeGrant(
+      other,
+      serverName,
+      config,
+      'other-access',
+      grant === 'insufficient scope' ? 'records:write' : 'records:read',
+    );
+    if (grant === 'missing token')
+      await models.Token.deleteMany({ userId: other.id, type: 'mcp_oauth' });
+    expect((await tools())[serverName]).toMatchObject({ authenticated: false, tools: [] });
+    expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(403);
+    await flushGovernanceGroupAudit();
+    expect(
+      deliveries.filter(({ action }) => action === 'mcp.policy.decided').at(-1).execution.denial,
+    ).toEqual({
+      reason: grant === 'insufficient scope' ? 'INSUFFICIENT_SCOPE' : 'CREDENTIALS_UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
+    });
+    advertisedTokenPath = '/new-token';
+    expect((await tools())[serverName]).toBeUndefined();
+  }
+  expect(calls).toHaveLength(0);
+}, 50000);
+
+it.each(['membership withdrawn', 'policy unavailable'])(
+  'terminates a caller-owned attempt declined at the provider when %s',
+  async (restriction) => {
+    const serverName = 'decline_' + restriction.replace(' ', '_');
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'test-client',
+        scope: 'records:read',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(caller);
+    const attempt = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
+    const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+    const status = `/mcp/oauth/status/${encodeURIComponent(attempt.body.oauthAttempt.flowId)}`;
+    if (restriction === 'membership withdrawn') {
+      groupsRequired = true;
+      await models.Group.updateOne({ _id: group.id }, { $pull: { memberIds: caller.id } });
+    } else {
+      outage = true;
+    }
+    try {
+      await withRuntimeRoutes(other)
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send({ state, error: 'access_denied' })
+        .expect(302);
+      expect((await browser.get(status).expect(200)).body.failed).toBeFalsy();
+      const callback = await browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send({ state, error: 'access_denied' })
+        .expect(302);
+      expect(callback.headers.location).toContain('/oauth/error?error=authorization_failed');
+      expect((await browser.get(status).expect(200)).body).toMatchObject({
+        failed: true,
+        attemptId: attempt.body.oauthAttempt.id,
+      });
+      expect(exchangedCodes).toBe(0);
+    } finally {
+      await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
+    }
+  },
+);
 
 it.each(['credential', 'slash'])(
   'uses opaque identities for %s provider names in listings, chat and direct calls',
