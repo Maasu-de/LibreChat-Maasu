@@ -274,6 +274,7 @@ export async function callGovernedMCPTool(
     signal?.throwIfAborted();
     await connection.dispose();
     connection = undefined;
+    await readPolicy();
     await assertCurrentConfig();
     // Server instructions are initialization evidence. Reinitialize after the
     // audit write and dispatch on the same session that supplies the evidence.
