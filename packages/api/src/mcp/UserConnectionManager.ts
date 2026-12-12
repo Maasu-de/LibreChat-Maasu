@@ -412,6 +412,7 @@ export abstract class UserConnectionManager {
       returnOnOAuth = false,
       allowInteractiveOAuth,
       forceOAuthAuthorization,
+      reviewedOAuthDestination,
       connectionTimeout,
       graphTokenResolver,
       ephemeralConnection = false,
@@ -503,7 +504,10 @@ export abstract class UserConnectionManager {
       });
       const registry = MCPServersRegistry.getInstance();
       const { allowedDomains, allowedAddresses, useSSRFProtection } =
-        await registry.resolveAllowlists({ userId: user?.id, role: user?.role });
+        await registry.resolveAllowlists(
+          { userId: user?.id, role: user?.role },
+          ...(reviewedOAuthDestination ? [true as const] : []),
+        );
       await this.assertResolvedRuntimeConfigAllowed({
         config: runtimeConfig,
         user,
@@ -549,6 +553,7 @@ export abstract class UserConnectionManager {
           returnOnOAuth: returnOnOAuth,
           allowInteractiveOAuth,
           forceOAuthAuthorization,
+          reviewedOAuthDestination,
           requestBody: requestBody,
           connectionTimeout: connectionTimeout,
         };

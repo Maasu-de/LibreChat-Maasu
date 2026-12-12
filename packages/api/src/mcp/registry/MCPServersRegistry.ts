@@ -236,11 +236,13 @@ export class MCPServersRegistry {
    * they must be read per-request from the merged config — not from a process-global value
    * that would leak across tenants. The injected resolver reads the ALS tenant context; pass
    * the acting user so user/role-scoped overrides resolve too (config-source inspection has no
-   * user and resolves at tenant scope). Falls back to the YAML base allowlists when no resolver
-   * is injected or the resolver fails, so a transient lookup error fails to the operator's
-   * baseline rather than disabling the allowlist.
+   * user and resolves at tenant scope). On resolver failure, governed OAuth can require a
+   * current result. Other callers fall back to the operator's YAML baseline.
    */
-  public async resolveAllowlists(ctx?: MCPAllowlistContext): Promise<{
+  public async resolveAllowlists(
+    ctx?: MCPAllowlistContext,
+    requireCurrent = false,
+  ): Promise<{
     allowedDomains?: string[] | null;
     allowedAddresses?: string[] | null;
     useSSRFProtection: boolean;
@@ -253,6 +255,7 @@ export class MCPServersRegistry {
         allowedDomains = resolved.allowedDomains;
         allowedAddresses = resolved.allowedAddresses;
       } catch (error) {
+        if (requireCurrent) throw error;
         logger.warn(
           '[MCPServersRegistry] Allowlist resolver failed; falling back to YAML base allowlists',
           error,

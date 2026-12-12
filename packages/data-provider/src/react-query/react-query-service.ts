@@ -389,13 +389,24 @@ export const useReinitializeMCPServerMutation = (
 
 export const useCancelMCPOAuthMutation = (
   runtime = false,
-): UseMutationResult<m.CancelMCPOAuthResponse, unknown, string, unknown> => {
+): UseMutationResult<
+  m.CancelMCPOAuthResponse,
+  unknown,
+  string | { serverName: string; attempt: q.MCPOAuthAttempt },
+  unknown
+> => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.cancelMCPOAuth(serverName, runtime), {
-    onSuccess: () => {
-      queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+  return useMutation(
+    (target) =>
+      typeof target === 'string'
+        ? dataService.cancelMCPOAuth(target, runtime)
+        : dataService.cancelMCPOAuth(target.serverName, runtime, target.attempt),
+    {
+      onSuccess: () => {
+        queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+      },
     },
-  });
+  );
 };
 
 export const useGetCustomConfigSpeechQuery = (

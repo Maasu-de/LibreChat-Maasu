@@ -1,6 +1,7 @@
 import { atom } from 'jotai';
 import { atomFamily, atomWithStorage } from 'jotai/utils';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
+import type { MCPOAuthAttempt } from 'librechat-data-provider';
 import { createTabIsolatedStorage } from './jotai-utils';
 
 /**
@@ -39,6 +40,7 @@ export interface MCPServerInitState {
   isCancellable: boolean;
   oauthUrl: string | null;
   oauthStartTime: number | null;
+  oauthAttempt?: MCPOAuthAttempt;
 }
 
 const defaultServerInitState: MCPServerInitState = {

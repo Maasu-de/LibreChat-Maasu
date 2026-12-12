@@ -129,6 +129,7 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
         authorizationServer: issuer,
         authorizationScope: ['read'],
         tokenEndpoint: `${issuer}/token`,
+        authorizationEndpoint: authorizationMetadata.authorization_endpoint,
       });
     }
   });
@@ -292,52 +293,56 @@ describe('MCPOAuthHandler.discoverAuthorizationDefinition', () => {
     },
   );
 
-  it.each([403, 503])('uses bound OAuth metadata after an HTTP %i challenge probe', async (status) => {
-    const alternativeIssuer = 'https://default.example';
-    const sdk = jest.requireActual<typeof import('@modelcontextprotocol/sdk/client/auth.js')>(
-      '@modelcontextprotocol/sdk/client/auth.js',
-    );
-    jest
-      .mocked(discoverOAuthProtectedResourceMetadata)
-      .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata);
-    jest
-      .mocked(discoverAuthorizationServerMetadata)
-      .mockImplementationOnce(sdk.discoverAuthorizationServerMetadata);
-    jest.mocked(probeResourceMetadataHint).mockImplementationOnce(async (url, fetchFn) => {
-      await fetchFn!(url);
-      return noHint;
-    });
-    jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(async (input) => {
-      const { pathname } = new URL(input.toString());
-      if (pathname.startsWith('/.well-known/oauth-protected-resource')) {
-        return Response.json({
-          resource: serverUrl,
-          authorization_servers: [alternativeIssuer],
-          scopes_supported: ['default:read'],
-        });
-      }
-      if (pathname === '/.well-known/oauth-authorization-server') {
-        return Response.json({
-          issuer: alternativeIssuer,
-          authorization_endpoint: `${alternativeIssuer}/authorize`,
-          token_endpoint: `${alternativeIssuer}/token`,
-          response_types_supported: ['code'],
-        });
-      }
-      return new Response(null, { status });
-    });
+  it.each([403, 503])(
+    'uses bound OAuth metadata after an HTTP %i challenge probe',
+    async (status) => {
+      const alternativeIssuer = 'https://default.example';
+      const sdk = jest.requireActual<typeof import('@modelcontextprotocol/sdk/client/auth.js')>(
+        '@modelcontextprotocol/sdk/client/auth.js',
+      );
+      jest
+        .mocked(discoverOAuthProtectedResourceMetadata)
+        .mockImplementationOnce(sdk.discoverOAuthProtectedResourceMetadata);
+      jest
+        .mocked(discoverAuthorizationServerMetadata)
+        .mockImplementationOnce(sdk.discoverAuthorizationServerMetadata);
+      jest.mocked(probeResourceMetadataHint).mockImplementationOnce(async (url, fetchFn) => {
+        await fetchFn!(url);
+        return noHint;
+      });
+      jest.spyOn(hardenedFetch, 'createHardenedOAuthFetch').mockReturnValue(async (input) => {
+        const { pathname } = new URL(input.toString());
+        if (pathname.startsWith('/.well-known/oauth-protected-resource')) {
+          return Response.json({
+            resource: serverUrl,
+            authorization_servers: [alternativeIssuer],
+            scopes_supported: ['default:read'],
+          });
+        }
+        if (pathname === '/.well-known/oauth-authorization-server') {
+          return Response.json({
+            issuer: alternativeIssuer,
+            authorization_endpoint: `${alternativeIssuer}/authorize`,
+            token_endpoint: `${alternativeIssuer}/token`,
+            response_types_supported: ['code'],
+          });
+        }
+        return new Response(null, { status });
+      });
 
-    await expect(
-      MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, [
-        'mcp.example',
-        'default.example',
-      ]),
-    ).resolves.toEqual({
-      authorizationServer: `${alternativeIssuer}/`,
-      authorizationScope: ['default:read'],
-      tokenEndpoint: `${alternativeIssuer}/token`,
-    });
-  });
+      await expect(
+        MCPOAuthHandler.discoverAuthorizationDefinition(serverUrl, [
+          'mcp.example',
+          'default.example',
+        ]),
+      ).resolves.toEqual({
+        authorizationServer: `${alternativeIssuer}/`,
+        authorizationScope: ['default:read'],
+        tokenEndpoint: `${alternativeIssuer}/token`,
+        authorizationEndpoint: `${alternativeIssuer}/authorize`,
+      });
+    },
+  );
 
   it.each([404, 503])(
     'only reports the fallback authorization server when resource metadata is known absent (HTTP %i)',

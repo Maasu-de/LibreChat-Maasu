@@ -22,6 +22,7 @@ const {
 const { createModels, createMethods, encryptV2 } = require('@librechat/data-schemas');
 const { Constants, GOVERNANCE_ENDPOINT } = require('librechat-data-provider');
 const {
+  OAuthReconnectionManager,
   MCPConnection,
   MCPManager,
   MCPServersRegistry,
@@ -82,6 +83,7 @@ let includeLookup;
 let modelToolId;
 let advertisedTokenPath;
 let exchangedCodes;
+let onTokenExchange;
 let rejectedBearer;
 let providerUnavailable;
 const approvalCheck = jest.fn();
@@ -130,6 +132,10 @@ function serveMCP() {
     }
     if (req.url === '/token' || req.url === '/new-token') {
       exchangedCodes++;
+      if (onTokenExchange) {
+        await onTokenExchange(res);
+        return;
+      }
       res.writeHead(400).end();
       return;
     }
@@ -274,6 +280,10 @@ beforeAll(async () => {
   remoteUrl = await listen(remote);
   MCPServersRegistry.createInstance(mongoose, [remoteUrl]);
   manager = await MCPManager.createInstance({}, approvalCheck);
+  await OAuthReconnectionManager.createInstance(
+    getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+    createMethods(mongoose),
+  );
   const config = await managedConfig('records', {});
   connectionId = config.dbId;
   const live = await manager.getUserConnection({
@@ -330,6 +340,7 @@ beforeEach(async () => {
   modelToolId = lookupId;
   advertisedTokenPath = undefined;
   exchangedCodes = 0;
+  onTokenExchange = undefined;
   rejectedBearer = undefined;
   providerUnavailable = false;
   approvalCheck.mockReset();
@@ -1041,6 +1052,73 @@ it('checks live OAuth destinations before offering, starting, or exchanging a gr
   expect(calls).toHaveLength(0);
 }, 50000);
 
+it.each(['configured', 'discovered'])(
+  'withdraws OAuth offers and stops pending %s exchanges when current routing changes',
+  async (mode) => {
+    const serverName = `withdrawn_${mode}`;
+    const pinned = mode === 'configured';
+    if (!pinned) advertisedTokenPath = '/token';
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'fixture-client',
+        ...(pinned && {
+          authorization_url: `${remoteUrl}/authorize`,
+          token_url: `${remoteUrl}/token`,
+        }),
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const routes = ['/mcp/servers', '/mcp/tools', '/mcp/connection/status'];
+    const verifyOffers = async (available) => {
+      for (const path of routes) {
+        const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+        expect(Boolean((body.servers ?? body.connectionStatus ?? body)[serverName])).toBe(
+          available,
+        );
+      }
+    };
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+    const callback = ({ body, headers }) =>
+      browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '))
+        .send({
+          state: new URL(body.oauthUrl).searchParams.get('state'),
+          code: 'fixture-code',
+        });
+    await verifyOffers(true);
+    const pending = await start().expect(200);
+    const routesOverride = jest
+      .spyOn(MCPServersRegistry.getInstance(), 'resolveAllowlists')
+      .mockResolvedValue({
+        allowedDomains: ['https://unrelated.example'],
+        useSSRFProtection: false,
+      });
+    try {
+      await verifyOffers(false);
+      await start().expect(403);
+      expect((await callback(pending).expect(302)).headers.location).toContain('callback_failed');
+      expect(exchangedCodes).toBe(0);
+    } finally {
+      routesOverride.mockRestore();
+    }
+
+    const retry = await start().expect(200);
+    onTokenExchange = (res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'new-caller-token', token_type: 'Bearer' }));
+    };
+    expect((await callback(retry).expect(302)).headers.location).toContain('/oauth/success');
+    expect(exchangedCodes).toBe(1);
+    expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(200);
+    expect(calls.at(-1).authorization).toBe('Bearer new-caller-token');
+  },
+  40000,
+);
+
 it.each(['membership withdrawn', 'policy unavailable'])(
   'terminates a caller-owned attempt declined at the provider when %s',
   async (restriction) => {
@@ -1089,6 +1167,75 @@ it.each(['membership withdrawn', 'policy unavailable'])(
       await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
     }
   },
+);
+
+it.each(['provider decline', 'explicit cancellation'])(
+  'preserves a newer attempt when %s publishes late',
+  async (reason) => {
+    const serverName = reason.replace(' ', '_');
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    const initial = await start();
+    const { flowId, id } = initial.body.oauthAttempt;
+    const cancel = () =>
+      browser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId: id });
+    const callback = (attempt, body) =>
+      browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set(
+          'Cookie',
+          attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '),
+        )
+        .send({ state: new URL(attempt.body.oauthUrl).searchParams.get('state'), ...body });
+    const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+    const publish = flowManager.publishOAuthAttempt.bind(flowManager);
+    let replacement;
+    const publication = jest
+      .spyOn(flowManager, 'publishOAuthAttempt')
+      .mockImplementationOnce(async (...args) => {
+        replacement = await start();
+        await publish(...args);
+      });
+    try {
+      if (reason === 'provider decline') {
+        await callback(initial, { error: 'access_denied' }).expect(302);
+      } else {
+        await cancel().expect(200);
+      }
+      const next = replacement.body.oauthAttempt;
+      expect(next).toMatchObject({ flowId });
+      expect(next.id).not.toBe(id);
+      await cancel().expect(409);
+      await browser
+        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ status: 'PENDING', attemptId: next.id }),
+        );
+      expect(exchangedCodes).toBe(0);
+      onTokenExchange = (res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ access_token: 'replacement-token', token_type: 'Bearer' }));
+      };
+      expect(
+        (await callback(replacement, { code: 'replacement-code' })).headers.location,
+      ).toContain('/oauth/success');
+      expect(exchangedCodes).toBe(1);
+    } finally {
+      publication.mockRestore();
+    }
+  },
+  40000,
 );
 
 it.each(['credential', 'slash'])(

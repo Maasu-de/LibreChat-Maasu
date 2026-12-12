@@ -23,6 +23,7 @@ let staleMs: number;
 let csrf: typeof import('~/oauth/csrf');
 let browserBinding: typeof import('../browser');
 let handlers: typeof import('../mcp');
+let getBinding: typeof import('../authorization').getGovernanceMCPOAuthBinding;
 const tenantId = 'oauth-tenant';
 const serverName = 'remote';
 const sessionId = 'initiating-session';
@@ -47,6 +48,7 @@ beforeAll(async () => {
   csrf = await import('~/oauth/csrf');
   browserBinding = await import('../browser');
   handlers = await import('../mcp');
+  getBinding = (await import('../authorization')).getGovernanceMCPOAuthBinding;
   mongo = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
   await mongoose.connect(mongo.getUri());
 });
@@ -68,6 +70,7 @@ beforeEach(async () => {
     await models.User.deleteMany({});
     await models.MCPServer.deleteMany({});
     await outbox().deleteMany({});
+    await mongoose.connection.db!.collection('governance_mcp_oauth_authorizations').deleteMany({});
   });
   await schemas.tenantStorage.run({ tenantId }, async () => {
     actor = await models.User.create({
@@ -86,8 +89,14 @@ beforeEach(async () => {
   });
   store = new Keyv();
   manager = new FlowManager<MCPOAuthTokens | null>(store, { ttl: 600000, ci: true });
-  flowId = OAuth.generateFlowId(actor.id, serverName, tenantId);
+  const binding = getBinding({
+    dbId: connectionId,
+    type: 'sse',
+    url: 'https://remote.example/mcp',
+  });
+  flowId = OAuth.generateFlowId(actor.id, serverName, tenantId, binding);
   await manager.initFlow(flowId, 'mcp_oauth', {
+    binding,
     state,
     serverName,
     userId: actor.id,
@@ -177,7 +186,7 @@ it('audits a denied authorization using browser cookies under the public chat ba
   expect(contexts).toEqual([tenantId, tenantId]);
   expect(await manager.getFlowState(flowId, 'mcp_oauth')).toMatchObject({
     status: 'FAILED',
-    error: 'authorization_failed',
+    error: 'OAuth authorization failed',
   });
   expect(await models.Token.countDocuments({})).toBe(0);
 });

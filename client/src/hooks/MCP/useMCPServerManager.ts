@@ -233,6 +233,7 @@ export function useMCPServerManager({
         isInitializing: false,
         oauthUrl: null,
         oauthStartTime: null,
+        oauthAttempt: undefined,
         isCancellable: false,
       });
     },
@@ -443,6 +444,7 @@ export function useMCPServerManager({
           updateServerInitState(serverName, {
             oauthUrl: response.oauthUrl,
             oauthStartTime: Date.now(),
+            oauthAttempt: response.oauthAttempt,
             isCancellable: true,
             isInitializing: true,
           });
@@ -503,7 +505,8 @@ export function useMCPServerManager({
 
   const cancelOAuthFlow = useCallback(
     (serverName: string) => {
-      cancelOAuthMutation.mutate(serverName, {
+      const attempt = getServerInitState(serverInitStates, serverName).oauthAttempt;
+      cancelOAuthMutation.mutate(attempt ? { serverName, attempt } : serverName, {
         onSuccess: () => {
           cleanupServerState(serverName);
           Promise.all([
@@ -527,7 +530,7 @@ export function useMCPServerManager({
         },
       });
     },
-    [queryClient, cleanupServerState, showToast, localize, cancelOAuthMutation],
+    [queryClient, cleanupServerState, showToast, localize, cancelOAuthMutation, serverInitStates],
   );
 
   const isInitializing = useCallback(

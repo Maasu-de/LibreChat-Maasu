@@ -306,7 +306,8 @@ describe('MCP Routes', () => {
       openidIssuer: 'https://issuer.example',
       openidId: 'administrator',
     };
-    beforeEach(() => {
+    beforeEach(async () => {
+      await mongoose.connection.db.collection('governance_mcp_oauth_authorizations').deleteMany({});
       environment = { ...process.env };
       process.env.GOVERNANCE_PILOT_ENABLED = 'true';
       process.env.GOVERNANCE_API_BASE_URL = 'http://governance.test/v1';
@@ -672,7 +673,7 @@ describe('MCP Routes', () => {
     describe('failed administrative actions', () => {
       const connectionId = '507f1f77bcf86cd799439011';
       const state = 'opaque-confidential-state';
-      const flowId = 'test-user-id:test-server';
+      let flowId;
       const outbox = () => mongoose.connection.db.collection('governance_group_audit_outbox');
       let manager;
       beforeEach(async () => {
@@ -684,6 +685,17 @@ describe('MCP Routes', () => {
           dbId: connectionId,
           requiresOAuth: true,
         });
+        const binding = getGovernanceMCPOAuthBinding({
+          dbId: connectionId,
+          type: 'sse',
+          url: 'https://mcp.test/server',
+        });
+        flowId = require('@librechat/api').MCPOAuthHandler.generateFlowId(
+          actor.id,
+          'test-server',
+          undefined,
+          binding,
+        );
         manager = {
           getFlowState: jest.fn(async (id, type) => {
             if (id === state && type === 'mcp_oauth_state') return { metadata: { flowId } };
@@ -692,11 +704,11 @@ describe('MCP Routes', () => {
                 type,
                 status: 'PENDING',
                 createdAt: Date.now(),
-                metadata: { state, serverName: 'test-server', userId: actor.id },
+                metadata: { state, binding, serverName: 'test-server', userId: actor.id },
               };
             return null;
           }),
-          failFlow: jest.fn().mockResolvedValue(true),
+          publishOAuthAttempt: jest.fn().mockResolvedValue(undefined),
         };
         require('~/config').getFlowStateManager.mockReturnValue(manager);
       });
@@ -753,11 +765,10 @@ describe('MCP Routes', () => {
           .set('Cookie', [browserCsrfCookie(flowId)])
           .send({ state, error: 'confidential-provider-error' });
         expect(response.headers.location).toContain('/oauth/error?error=authorization_failed');
-        expect(manager.failFlow).toHaveBeenCalledWith(
+        expect(manager.publishOAuthAttempt).toHaveBeenCalledWith(
           flowId,
-          'mcp_oauth',
-          'authorization_failed',
-          state,
+          crypto.createHash('sha256').update(state).digest('hex'),
+          expect.objectContaining({ status: 'FAILED' }),
         );
         expect((await outbox().findOne()).payload).toMatchObject({
           action: 'mcp.oauth.authorized',
@@ -789,7 +800,7 @@ describe('MCP Routes', () => {
             .send({ state: invalid === 'state' ? 'forged-state' : state, error: 'access_denied' });
           expect(response.headers.location).toContain('/oauth/error?error=authorization_failed');
           expect(await outbox().countDocuments()).toBe(0);
-          expect(manager.failFlow).not.toHaveBeenCalled();
+          expect(manager.publishOAuthAttempt).not.toHaveBeenCalled();
         },
       );
 
@@ -862,7 +873,7 @@ describe('MCP Routes', () => {
         const flowManager = {
           getFlowState: jest.fn().mockResolvedValue({ status: 'PENDING', createdAt: Date.now() }),
           deleteFlow: jest.fn().mockResolvedValue(true),
-          completeFlow: jest.fn().mockResolvedValue(true),
+          publishOAuthAttempt: jest.fn().mockResolvedValue(undefined),
         };
         require('~/config').getFlowStateManager.mockReturnValue(flowManager);
         require('~/models').findUser.mockResolvedValue({ ...actor, role });
@@ -885,6 +896,7 @@ describe('MCP Routes', () => {
           serverName: 'test-server',
           metadata: {},
           clientInfo: {},
+          state: flowId,
           binding,
         });
         MCPOAuthHandler.completeOAuthFlow.mockResolvedValue({
@@ -923,6 +935,7 @@ describe('MCP Routes', () => {
           }),
           0,
           crypto.createHash('sha256').update(flowId).digest('hex'),
+          false,
         );
         const transaction = { id: 'test-transaction' };
         await storeGovernanceMCPOAuth.mock.calls[0][2].lockConnection(transaction);
@@ -938,9 +951,10 @@ describe('MCP Routes', () => {
           flowManager,
           expect.any(Object),
           false,
+          { state: flowId },
         );
         expect(storeGovernanceMCPOAuth.mock.invocationCallOrder[0]).toBeLessThan(
-          flowManager.completeFlow.mock.invocationCallOrder[0],
+          flowManager.publishOAuthAttempt.mock.invocationCallOrder[0],
         );
         expect(MCPOAuthHandler.generateTokenFlowId).toHaveBeenCalledWith(
           actor.id,
@@ -948,7 +962,11 @@ describe('MCP Routes', () => {
           undefined,
           binding,
         );
-        expect(flowManager.completeFlow).toHaveBeenCalledWith(flowId, 'mcp_oauth', null);
+        expect(flowManager.publishOAuthAttempt).toHaveBeenCalledWith(
+          flowId,
+          crypto.createHash('sha256').update(flowId).digest('hex'),
+          expect.objectContaining({ status: 'COMPLETED', result: null }),
+        );
         expect(require('~/config').getMCPManager).not.toHaveBeenCalled();
         expect(response.text).not.toContain('administrator-secret');
       },
@@ -975,7 +993,7 @@ describe('MCP Routes', () => {
             metadata: { state: flowId, binding },
           }),
           deleteFlow: jest.fn().mockResolvedValue(true),
-          completeFlow: jest.fn().mockResolvedValue(true),
+          publishOAuthAttempt: jest.fn().mockResolvedValue(undefined),
           failFlow: jest.fn().mockResolvedValue(true),
         };
         require('~/config').getFlowStateManager.mockReturnValue(flowManager);
@@ -986,6 +1004,7 @@ describe('MCP Routes', () => {
           serverName: 'test-server',
           metadata: {},
           clientInfo: {},
+          state: flowId,
           binding,
         });
         MCPOAuthHandler.completeOAuthFlow.mockResolvedValue({
@@ -1028,7 +1047,7 @@ describe('MCP Routes', () => {
         expect(MCPTokenStorage.storeTokens).not.toHaveBeenCalled();
         expect(storeGovernanceMCPOAuth).not.toHaveBeenCalled();
         expect(queueGovernanceMCPAudit).not.toHaveBeenCalled();
-        expect(flowManager.completeFlow).not.toHaveBeenCalled();
+        expect(flowManager.publishOAuthAttempt).not.toHaveBeenCalled();
         expect(flowManager.failFlow).not.toHaveBeenCalled();
         expect(flowManager.deleteFlow).not.toHaveBeenCalled();
       });
@@ -1048,6 +1067,7 @@ describe('MCP Routes', () => {
           expect.objectContaining({ userId: actor.id, serverName: 'test-server' }),
           0,
           crypto.createHash('sha256').update(flowId).digest('hex'),
+          false,
         );
       });
     });
@@ -1118,7 +1138,8 @@ describe('MCP Routes', () => {
       openidId: 'administrator',
     };
     let environment;
-    beforeEach(() => {
+    beforeEach(async () => {
+      await mongoose.connection.db.collection('governance_mcp_oauth_authorizations').deleteMany({});
       environment = process.env;
       process.env = {
         ...environment,
@@ -1138,7 +1159,7 @@ describe('MCP Routes', () => {
         const { MCPOAuthHandler, storeGovernanceMCPOAuth } = require('@librechat/api');
         const manager = {
           getFlowState: jest.fn().mockResolvedValue({ status: 'PENDING', createdAt: Date.now() }),
-          completeFlow: jest.fn().mockResolvedValue(true),
+          publishOAuthAttempt: jest.fn().mockResolvedValue(undefined),
           deleteFlow: jest.fn().mockResolvedValue(true),
           failFlow: jest.fn().mockResolvedValue(true),
         };
@@ -1165,32 +1186,36 @@ describe('MCP Routes', () => {
           userId: actor.id,
           serverName: 'test-server',
           metadata: { toolFlowId: 'linked-flow' },
+          state: flowId,
           binding: getGovernanceMCPOAuthBinding(connection),
         });
         MCPOAuthHandler.completeOAuthFlow.mockResolvedValue({
           access_token: 'confidential-access',
         });
         storeGovernanceMCPOAuth.mockImplementationOnce(async () => {
-          expect(manager.completeFlow).not.toHaveBeenCalled();
+          expect(manager.publishOAuthAttempt).not.toHaveBeenCalled();
           if (failAudit) throw new Error('audit unavailable');
         });
-        if (!failAudit) manager.completeFlow.mockRejectedValue(new Error('flow cache unavailable'));
+        if (!failAudit)
+          manager.publishOAuthAttempt.mockRejectedValue(new Error('flow cache unavailable'));
         const response = await request(app)
           .post('/api/mcp/test-server/oauth/callback')
           .set('Cookie', [browserCsrfCookie(flowId)])
           .send({ code: 'authorization-code', state: flowId });
         expect(response.headers.location).toContain(failAudit ? '/oauth/error' : '/oauth/success');
         if (failAudit) {
-          expect(manager.completeFlow).not.toHaveBeenCalled();
-          expect(manager.failFlow).toHaveBeenCalledWith(
+          expect(manager.publishOAuthAttempt).toHaveBeenCalledWith(
             flowId,
-            'mcp_oauth',
-            'OAuth authorization failed',
-            flowId,
+            crypto.createHash('sha256').update(flowId).digest('hex'),
+            expect.objectContaining({ status: 'FAILED' }),
           );
         } else {
-          expect(manager.completeFlow).toHaveBeenCalledWith(flowId, 'mcp_oauth', null);
-          expect(manager.completeFlow).toHaveBeenCalledTimes(1);
+          expect(manager.publishOAuthAttempt).toHaveBeenCalledWith(
+            flowId,
+            crypto.createHash('sha256').update(flowId).digest('hex'),
+            expect.objectContaining({ status: 'COMPLETED', result: null }),
+          );
+          expect(manager.publishOAuthAttempt).toHaveBeenCalledTimes(1);
           expect(manager.failFlow).not.toHaveBeenCalled();
         }
         expect(response.text).not.toContain('confidential-access');
@@ -1203,8 +1228,6 @@ describe('MCP Routes', () => {
         const {
           MCPOAuthHandler,
           storeGovernanceMCPOAuth,
-          getGovernanceMCPOAuthGeneration,
-          withGovernanceMCPOAuthGeneration,
           GovernanceMCPOAuthStaleError,
         } = require('@librechat/api');
         const connection = {
@@ -1221,7 +1244,7 @@ describe('MCP Routes', () => {
             createdAt: Date.now(),
             metadata,
           }),
-          completeFlow: jest.fn(),
+          publishOAuthAttempt: jest.fn(),
           deleteFlow: jest.fn(),
           failFlow: jest.fn(),
         };
@@ -1233,20 +1256,18 @@ describe('MCP Routes', () => {
         MCPOAuthHandler.getFlowState.mockResolvedValue(metadata);
         MCPOAuthHandler.completeOAuthFlow.mockResolvedValue({ access_token: 'revoked-access' });
         if (phase === 'before exchange') {
-          getGovernanceMCPOAuthGeneration.mockImplementationOnce(async () => {
+          mockRegistryInstance.getServerConfig.mockImplementationOnce(async () => {
             manager.getFlowState.mockResolvedValue({
               status: 'PENDING',
               createdAt: Date.now(),
               metadata: { ...metadata, state: 'new-authorization-state' },
             });
-            return 1;
+            return connection;
           });
         } else if (phase === 'during exchange') {
           storeGovernanceMCPOAuth.mockRejectedValueOnce(new GovernanceMCPOAuthStaleError());
         } else {
-          withGovernanceMCPOAuthGeneration.mockRejectedValueOnce(
-            new GovernanceMCPOAuthStaleError(),
-          );
+          manager.publishOAuthAttempt.mockRejectedValueOnce(new Error('cache unavailable'));
         }
 
         const response = await request(app)
@@ -1257,7 +1278,9 @@ describe('MCP Routes', () => {
         expect(response.headers.location).toContain(
           phase === 'before publication' ? '/oauth/success' : '/oauth/error',
         );
-        expect(manager.completeFlow).not.toHaveBeenCalled();
+        expect(manager.publishOAuthAttempt).toHaveBeenCalledTimes(
+          phase === 'before publication' ? 1 : 0,
+        );
         expect(manager.deleteFlow).not.toHaveBeenCalled();
         expect(manager.failFlow).not.toHaveBeenCalled();
         expect(reconnect).not.toHaveBeenCalled();
@@ -1271,6 +1294,7 @@ describe('MCP Routes', () => {
             expect.objectContaining({ userId: actor.id, serverName: 'test-server', binding }),
             0,
             crypto.createHash('sha256').update(flowId).digest('hex'),
+            false,
           );
         }
       },

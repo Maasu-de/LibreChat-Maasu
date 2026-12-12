@@ -11,7 +11,7 @@ const {
   getBasePath,
   isGovernancePilotEnabled,
   isGovernanceMCPExecutionEnabled,
-  getEligibleGovernedMCPConfig,
+  getEligibleGovernedMCPOAuth,
   sameGovernedMCPRuntimeConfig,
   getGovernanceMCPOAuthBinding,
   bindGovernanceMCPOAuthBrowser,
@@ -22,7 +22,6 @@ const {
   requireGovernanceMCPAdministrator,
   queueGovernanceMCPAudit,
   storeGovernanceMCPOAuth,
-  getGovernanceMCPOAuthGeneration,
   withGovernanceMCPOAuthGeneration,
   createGovernanceMCPHandlers,
   createGovernanceMCPOAuthFailureHandler,
@@ -82,9 +81,9 @@ function governedRuntimeRequest(req) {
   );
 }
 
-function regularOAuthConfig(user, serverName, tokenEndpoint, authorizationServer) {
+function regularOAuthConfig(user, serverName, flow) {
   if (!isGovernanceMCPExecutionEnabled() || user?.provider !== 'openid') return;
-  return getEligibleGovernedMCPConfig(user, serverName, tokenEndpoint, authorizationServer);
+  return getEligibleGovernedMCPOAuth(user, serverName, flow);
 }
 
 router.use((req, res, next) => {
@@ -137,14 +136,15 @@ const completeGovernanceMCPOAuth = createGovernanceMCPOAuthCompletion({
   findUser: db.findUser,
   getEligibleConfig: regularOAuthConfig,
   getServerConfig: (...args) => getMCPServersRegistry().getServerConfig(...args),
+  getTerminationConfig: (serverName) =>
+    getMCPServersRegistry().getGovernedOAuthTerminationConfig(serverName),
   tokenMethods: {
     createToken: db.createToken,
     updateToken: db.updateToken,
     findToken: db.findToken,
   },
   handler: MCPOAuthHandler,
-  getGeneration: getGovernanceMCPOAuthGeneration,
-  storeAuthorization: (req, connectionId, params, generation, attemptId) =>
+  storeAuthorization: (req, connectionId, params, generation, attemptId, registered) =>
     storeGovernanceMCPOAuth(
       req,
       connectionId,
@@ -160,6 +160,7 @@ const completeGovernanceMCPOAuth = createGovernanceMCPOAuthCompletion({
       },
       generation,
       attemptId,
+      registered,
     ),
   withGeneration: withGovernanceMCPOAuthGeneration,
 });
@@ -896,10 +897,11 @@ router.post(
       const { serverName } = req.params;
       res.set('Cache-Control', 'no-store');
       try {
-        const config = await regularOAuthConfig(req.user, serverName);
-        if (!config || config.apiKey || !isOAuthServer(config)) {
+        const eligibility = await regularOAuthConfig(req.user, serverName);
+        if (!eligibility) {
           return res.status(403).json({ success: false, error: 'OAuth is unavailable' });
         }
+        const { config } = eligibility;
         const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
         let oauthUrl;
         const connection = await getMCPManager()
@@ -916,6 +918,7 @@ router.post(
             },
             ephemeralConnection: true,
             forceOAuthAuthorization: true,
+            reviewedOAuthDestination: eligibility.routing,
             returnOnOAuth: true,
             oauthStart: async (url) => {
               oauthUrl = url;
@@ -928,20 +931,15 @@ router.post(
         if (!oauthUrl) return res.sendStatus(503);
         const flowId = await getMCPAuthorizationFlowId(req.user.id, serverName, async () => config);
         const flow = await flowManager.getFlowState(flowId, 'mcp_oauth');
-        const tokenEndpoint = flow?.metadata?.metadata?.token_endpoint;
         const state = new URL(oauthUrl).searchParams.get('state');
-        const currentConfig =
-          tokenEndpoint &&
-          (await regularOAuthConfig(
-            req.user,
-            serverName,
-            tokenEndpoint,
-            flow.metadata.authorizationServer,
-          ));
         if (
-          !sameGovernedMCPRuntimeConfig(config, currentConfig || undefined) ||
           !flow?.metadata?.governedRuntime ||
-          flow.metadata.state !== state
+          flow.status !== 'PENDING' ||
+          flow.metadata.state !== state ||
+          !sameGovernedMCPRuntimeConfig(
+            config,
+            (await regularOAuthConfig(req.user, serverName, flow.metadata))?.config,
+          )
         ) {
           return res.status(403).json({ success: false, error: 'OAuth is unavailable' });
         }

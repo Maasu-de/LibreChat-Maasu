@@ -11,7 +11,7 @@ import {
   loadGovernedMCPAccess,
   loadGovernedMCPConfigs,
   matchesGovernedTool,
-  matchesReviewedOAuthConnection,
+  getReviewedOAuthRouting,
   sameGovernedMCPRuntimeConfig,
 } from './access';
 import { isGovernanceMCPExecutionEnabled } from './mode';
@@ -69,7 +69,7 @@ export async function loadGovernedMCPConnections({
       const requireAuthorization = async () => {
         if (
           !oauth ||
-          !(await matchesReviewedOAuthConnection(user, access, serverConfig, { signal }))
+          !(await getReviewedOAuthRouting(user, access, serverConfig, { signal }))
         )
           return;
         configs[serverName] = serverConfig;

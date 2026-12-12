@@ -255,8 +255,12 @@ export const getMCPAuthValues = (serverName: string): Promise<q.MCPAuthValuesRes
 export function cancelMCPOAuth(
   serverName: string,
   runtime = false,
+  attempt?: q.MCPOAuthAttempt,
 ): Promise<m.CancelMCPOAuthResponse> {
-  return request.post(mcpRuntimeView(endpoints.cancelMCPOAuth(serverName), runtime), {});
+  return request.post(
+    mcpRuntimeView(endpoints.cancelMCPOAuth(serverName), runtime),
+    attempt ? { flowId: attempt.flowId, attemptId: attempt.id } : {},
+  );
 }
 
 /* Config */

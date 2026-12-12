@@ -231,6 +231,7 @@ export interface OAuthConnectionOptions extends UserConnectionContext {
   /** Permit a new interactive OAuth flow when no usable grant exists. */
   allowInteractiveOAuth?: boolean;
   forceOAuthAuthorization?: boolean;
+  reviewedOAuthDestination?: o.ReviewedOAuthDestination;
   oboTokenResolver?: OboTokenResolver;
   oboTrustChecker?: OboTrustChecker;
 }
@@ -250,6 +251,7 @@ export interface UserMCPConnectionOptions extends UserConnectionContext {
   /** Permit a new interactive OAuth flow when no usable grant exists. */
   allowInteractiveOAuth?: boolean;
   forceOAuthAuthorization?: boolean;
+  reviewedOAuthDestination?: o.ReviewedOAuthDestination;
   oboTokenResolver?: OboTokenResolver;
   oboTrustChecker?: OboTrustChecker;
 }

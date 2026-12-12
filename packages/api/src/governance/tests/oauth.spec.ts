@@ -48,6 +48,9 @@ const callbackOutcomes = [
   'cancellation audit failure',
   'runtime destination changed before exchange',
   'runtime destination changed during exchange',
+  'replacement during exchange',
+  'failed exchange after replacement',
+  'replacement during publication',
 ] as const;
 
 it.each(callbackOutcomes)(
@@ -102,10 +105,25 @@ it.each(callbackOutcomes)(
     const getEligibleConfig = jest
       .fn()
       .mockResolvedValueOnce(
-        outcome === 'runtime destination changed during exchange' ? config : undefined,
+        outcome === 'runtime destination changed during exchange'
+          ? { config, routing: { tokenEndpoint, allowedDomains: ['mcp.example'] } }
+          : undefined,
       )
       .mockResolvedValue(undefined);
     const exchange = jest.fn();
+    const replaceAttempt = async () => {
+      const state = 'new-callback-state';
+      const generation = await authorization.beginGovernanceMCPOAuthAttempt(
+        actor.id,
+        connectionId,
+        authorization.getGovernanceMCPOAuthAttemptId(state)!,
+      );
+      await flowManager.initFlow(flowId, 'mcp_oauth', {
+        ...flowState,
+        state,
+        governedAttempt: { connectionId, generation },
+      });
+    };
     const complete = createGovernanceMCPOAuthCompletion({
       findUser: fixture.methods.findUser,
       getEligibleConfig,
@@ -123,12 +141,18 @@ it.each(callbackOutcomes)(
               auditFailure?.mockRestore();
             }
           }
+          if (
+            outcome === 'replacement during exchange' ||
+            outcome === 'failed exchange after replacement'
+          ) {
+            await replaceAttempt();
+            if (outcome === 'failed exchange after replacement') throw new Error('Exchange failed');
+          }
           return { ...tokenData().tokens, obtained_at: Date.now() };
         },
         buildStoredClientMetadata: MCPOAuthHandler.buildStoredClientMetadata,
         generateTokenFlowId: MCPOAuthHandler.generateTokenFlowId.bind(MCPOAuthHandler),
       },
-      getGeneration: authorization.getGovernanceMCPOAuthGeneration,
       storeAuthorization: administration.storeGovernanceMCPOAuth,
       withGeneration: authorization.withGovernanceMCPOAuthGeneration,
     });
@@ -143,6 +167,21 @@ it.each(callbackOutcomes)(
       }),
     );
     await fixture.runAsSystem(async () => {
+      const id = authorization.getGovernanceMCPOAuthAttemptId(flowState.state)!;
+      const generation = await authorization.beginGovernanceMCPOAuthAttempt(
+        actor.id,
+        connectionId,
+        id,
+      );
+      Object.assign(flowState, { governedAttempt: { connectionId, generation } });
+      await flowManager.initFlow(flowId, 'mcp_oauth', flowState);
+      if (outcome === 'replacement during publication') {
+        const publish = flowManager.publishOAuthAttempt.bind(flowManager);
+        jest.spyOn(flowManager, 'publishOAuthAttempt').mockImplementationOnce(async (...args) => {
+          await replaceAttempt();
+          await publish(...args);
+        });
+      }
       const failure = outcome === 'audit failure' ? failAuditWrites() : undefined;
       const response = await request(app).get(`/${serverName}`);
       failure?.mockRestore();
@@ -151,6 +190,16 @@ it.each(callbackOutcomes)(
           status: 200,
           body: { success: true, message: 'MCP OAuth flow cancelled' },
         });
+      }
+      if (outcome.includes('replacement')) {
+        const committed = outcome === 'replacement during publication';
+        expect(response.headers.location).toContain(committed ? '/oauth/success' : '/oauth/error');
+        expect(await fixture.models.Token.countDocuments()).toBe(committed ? 3 : 0);
+        expect(await flowManager.getFlowState(flowId, 'mcp_oauth')).toMatchObject({
+          status: 'PENDING',
+          metadata: { state: 'new-callback-state' },
+        });
+        return;
       }
       if (outcome === 'cancellation audit failure') {
         expect(cancelResponse).toMatchObject({
@@ -169,8 +218,10 @@ it.each(callbackOutcomes)(
         expect(getEligibleConfig).toHaveBeenCalledWith(
           expect.objectContaining({ _id: actor._id }),
           serverName,
-          tokenEndpoint,
-          authorizationServer,
+          expect.objectContaining({
+            authorizationServer,
+            metadata: expect.objectContaining({ token_endpoint: tokenEndpoint }),
+          }),
         );
         expect(exchange).toHaveBeenCalledTimes(
           outcome === 'runtime destination changed during exchange' ? 1 : 0,

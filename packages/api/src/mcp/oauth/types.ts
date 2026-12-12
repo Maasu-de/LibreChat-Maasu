@@ -84,8 +84,15 @@ export interface MCPOAuthState {
   timestamp: number;
 }
 
+export interface ReviewedOAuthDestination {
+  authorizationServer?: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+}
+
 export interface MCPOAuthFlowMetadata extends FlowMetadata {
   governedRuntime?: true;
+  governedAttempt?: { connectionId: string; generation: number };
   /** Managed connection identity and authorization target captured at initiation. */
   binding?: string;
   serverName: string;

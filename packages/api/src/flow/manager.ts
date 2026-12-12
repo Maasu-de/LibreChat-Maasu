@@ -2,8 +2,13 @@ import { Keyv } from 'keyv';
 import { logger } from '@librechat/data-schemas';
 import type { StoredDataNoRaw } from 'keyv';
 import type { FlowState, FlowMetadata, FlowManagerOptions } from './types';
+import type { MCPOAuthFlowMetadata } from '~/mcp/oauth/types';
 import { registerShutdownTask } from '../app/shutdown';
 import { FlowStateStorage } from './storage';
+import {
+  getGovernanceMCPOAuthAttemptId,
+  readGovernanceMCPOAuthAttemptStatus,
+} from '~/governance/oauth';
 import { math } from '~/utils/math';
 
 /**
@@ -17,6 +22,10 @@ export const PENDING_STALE_MS: number = math(
 );
 
 const SECONDS_THRESHOLD = 1e10;
+
+type OAuthAttemptOutcome<T> =
+  | { status: 'COMPLETED'; completedAt: number; result: T }
+  | { status: 'FAILED'; failedAt: number; error: string };
 
 /**
  * Normalizes an expiration timestamp to milliseconds.
@@ -71,6 +80,42 @@ export class FlowStateManager<T = unknown> {
    */
   private getFlowKey(flowId: string, type: string): string {
     return `${type}:${flowId}`;
+  }
+
+  private async readFlow(key: string): Promise<FlowState<T> | undefined> {
+    const flow = await this.storage.get(key);
+    if (flow?.status !== 'PENDING' || !key.startsWith('mcp_oauth:bound:')) return flow;
+    const attemptId = getGovernanceMCPOAuthAttemptId(flow.metadata.state);
+    if (!attemptId) return flow;
+    const terminal = await this.keyv.get<OAuthAttemptOutcome<T>>(`${key}:outcome:${attemptId}`);
+    if (terminal) return { ...flow, ...terminal };
+    const { governedAttempt, userId, tenantId } = flow.metadata as MCPOAuthFlowMetadata;
+    if (!governedAttempt) return flow;
+    const status = await readGovernanceMCPOAuthAttemptStatus(
+      userId,
+      governedAttempt.connectionId,
+      tenantId,
+      governedAttempt.generation,
+      attemptId,
+    );
+    if (status === 'PENDING') return flow;
+    if (status === 'COMPLETED') {
+      return { ...flow, status, result: null as T, completedAt: Date.now() };
+    }
+    return { ...flow, status, error: 'OAuth authorization failed', failedAt: Date.now() };
+  }
+
+  /** Publish a committed outcome under its own attempt key, independent of a retry's cache writes. */
+  async publishOAuthAttempt(
+    flowId: string,
+    attemptId: string,
+    outcome: OAuthAttemptOutcome<null>,
+  ): Promise<void> {
+    await this.keyv.set(`mcp_oauth:${flowId}:outcome:${attemptId}`, outcome, this.ttl);
+  }
+
+  waitForOAuthAttempt(flowId: string, state: string, signal?: AbortSignal): Promise<T> {
+    return this.monitorFlow(this.getFlowKey(flowId, 'mcp_oauth'), 'mcp_oauth', signal, state);
   }
 
   private isTokenExpired(flowState: FlowState<T> | undefined): boolean {
@@ -146,7 +191,16 @@ export class FlowStateManager<T = unknown> {
     return this.monitorFlow(flowKey, type, signal);
   }
 
-  private monitorFlow(flowKey: string, type: string, signal?: AbortSignal): Promise<T> {
+  private monitorFlow(
+    flowKey: string,
+    type: string,
+    signal?: AbortSignal,
+    state?: unknown,
+  ): Promise<T> {
+    const boundOAuth = flowKey.startsWith('mcp_oauth:bound:');
+    const deleteUnboundFlow = async () => {
+      if (!boundOAuth) await this.keyv.delete(flowKey);
+    };
     return new Promise<T>((resolve, reject) => {
       const checkInterval = 2000;
       let elapsedTime = 0;
@@ -174,7 +228,7 @@ export class FlowStateManager<T = unknown> {
         logger.warn(`[${flowKey}] Flow aborted (immediate)`);
         const message = `${type} flow aborted`;
         try {
-          await this.keyv.delete(flowKey);
+          await deleteUnboundFlow();
         } catch {
           // Ignore delete errors during abort
         }
@@ -196,7 +250,7 @@ export class FlowStateManager<T = unknown> {
         if (isCleanedUp || isRetrying) return;
 
         try {
-          let flowState = await this.storage.get(flowKey);
+          let flowState = await this.readFlow(flowKey);
 
           if (!flowState) {
             if (!missingStateRetried) {
@@ -206,7 +260,7 @@ export class FlowStateManager<T = unknown> {
                 `[${flowKey}] Flow state not found, retrying once after 500ms (race recovery)`,
               );
               await new Promise((r) => setTimeout(r, 500));
-              flowState = await this.storage.get(flowKey);
+              flowState = await this.readFlow(flowKey);
               isRetrying = false;
             }
 
@@ -218,11 +272,17 @@ export class FlowStateManager<T = unknown> {
             }
           }
 
+          if (boundOAuth && state !== undefined && flowState.metadata.state !== state) {
+            cleanup();
+            reject(new Error(`${type} flow replaced`));
+            return;
+          }
+
           if (signal?.aborted) {
             cleanup();
             logger.warn(`[${flowKey}] Flow aborted`);
             const message = `${type} flow aborted`;
-            await this.keyv.delete(flowKey);
+            await deleteUnboundFlow();
             reject(new Error(message));
             return;
           }
@@ -234,7 +294,7 @@ export class FlowStateManager<T = unknown> {
             if (flowState.status === 'COMPLETED' && flowState.result !== undefined) {
               resolve(flowState.result);
             } else if (flowState.status === 'FAILED') {
-              await this.keyv.delete(flowKey);
+              await deleteUnboundFlow();
               reject(new Error(flowState.error ?? `${type} flow failed`));
             }
             return;
@@ -246,7 +306,7 @@ export class FlowStateManager<T = unknown> {
             logger.error(
               `[${flowKey}] Flow timed out | Elapsed time: ${elapsedTime} | TTL: ${this.ttl}`,
             );
-            await this.keyv.delete(flowKey);
+            await deleteUnboundFlow();
             reject(new Error(`${type} flow timed out`));
           }
           logger.debug(`[${flowKey}] Flow state elapsed time: ${elapsedTime}, checking again...`);
@@ -350,20 +410,11 @@ export class FlowStateManager<T = unknown> {
   /**
    * Marks a flow as failed
    */
-  async failFlow(
-    flowId: string,
-    type: string,
-    error: Error | string,
-    expectedState?: string,
-  ): Promise<boolean> {
+  async failFlow(flowId: string, type: string, error: Error | string): Promise<boolean> {
     const flowKey = this.getFlowKey(flowId, type);
     const flowState = await this.storage.get(flowKey);
 
-    if (
-      !flowState ||
-      (expectedState !== undefined &&
-        (flowState.status !== 'PENDING' || flowState.metadata.state !== expectedState))
-    ) {
+    if (!flowState) {
       return false;
     }
 
@@ -394,7 +445,7 @@ export class FlowStateManager<T = unknown> {
    */
   async getFlowState(flowId: string, type: string): Promise<StoredDataNoRaw<FlowState<T>> | null> {
     const flowKey = this.getFlowKey(flowId, type);
-    return this.storage.get(flowKey);
+    return this.readFlow(flowKey);
   }
 
   /**
