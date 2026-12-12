@@ -14,6 +14,7 @@ import type { ServerRequest } from '~/types/http';
 import { liveOAuthToolDefinitions, observeMCPDefinitions } from '../definitions';
 
 let mockRegistry: MCPServersRegistry;
+let mockAdminDisconnect: ReturnType<typeof import('~/mcp/disconnect').createMCPOAuthDisconnect>;
 const mockDisconnectUserConnection = jest.fn().mockResolvedValue(undefined);
 const mockDiscover = jest
   .fn()
@@ -126,9 +127,7 @@ beforeAll(async () => {
     getRegistry: () => mockRegistry,
     getManager: () => ({ disconnectUserConnection: async () => {} }),
     discover: mockDiscover,
-    revoke: async () => {
-      throw new Error('Discard must not contact the provider');
-    },
+    revoke: (...args) => mockAdminDisconnect(...args),
   });
   app.get('/servers/:serverName/inspect', requireGovernanceMCPAdministrator, inspect);
   app.get('/servers/:serverName/definitions', requireGovernanceMCPAdministrator, definitions);
@@ -156,6 +155,9 @@ afterAll(async () => {
   await replica.stop();
 });
 beforeEach(async () => {
+  mockAdminDisconnect = async () => {
+    throw new Error('Unexpected provider revocation');
+  };
   mockDisconnectUserConnection.mockClear();
   mockDiscover.mockClear();
   mockReinitialize.mockClear();
@@ -268,6 +270,7 @@ async function createOAuthConnection(
     dbId,
     serverName,
     binding,
+    disconnect,
     revokeOAuthToken,
     edit: (update: Partial<TestOAuthConfig>, disconnectOAuthLocallyFor?: string) =>
       request(app)
@@ -1381,6 +1384,31 @@ it.each(
   );
   expect(mockDisconnectUserConnection).toHaveBeenCalledWith(owner.id, connection.serverName);
   expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+});
+
+it('lets the administrator disconnect their own grant with an unreadable client secret', async () => {
+  const connection = await createOAuthConnection({
+    ...oauthConfig,
+    oauth: { ...oauthConfig.oauth, client_secret: 'fixture-secret' },
+  });
+  mockAdminDisconnect = connection.disconnect;
+  await connection.grant(actor);
+  await schemas.runAsSystem(async () => {
+    expect(await models.Token.countDocuments({ userId: actor.id })).toBe(2);
+    await models.MCPServer.updateOne(
+      { _id: connection.dbId },
+      { $set: { 'config.oauth.client_secret': '00:00' } },
+    );
+  });
+  const { body } = await request(app).post(`/servers/${connection.serverName}/revoke`).expect(200);
+  expect(body).toMatchObject({
+    local_disconnection: { outcome: 'success' },
+    provider_revocation: { outcome: 'failure', reason: 'client_metadata_unavailable' },
+  });
+  expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments({ userId: actor.id }))).toBe(
+    0,
+  );
 });
 
 it.each(['update', 'delete'] as const)(
