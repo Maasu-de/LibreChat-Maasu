@@ -523,9 +523,13 @@ it.each(['test', 'CI', 'production'])(
   },
 );
 
-async function runGovernedChat(serverName = 'records', abortController = new AbortController()) {
+async function runGovernedChat(
+  serverName = 'records',
+  abortController = new AbortController(),
+  user = caller,
+) {
   const req = {
-    user: caller,
+    user,
     governanceGroupIds: [group.id],
     body: {
       endpoint: GOVERNANCE_ENDPOINT,
@@ -1076,6 +1080,115 @@ it('gates OAuth by policy and uses the executing user’s scoped grant', async (
     await scopedBrowser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
   }
 }, 50000);
+
+it.each(
+  ['configured', 'discovered'].flatMap((mode) =>
+    ['expired', 'rejected'].map((unusable) => [mode, unusable]),
+  ),
+)(
+  'requires fresh checked sign-in for %s OAuth after the access token is %s',
+  async (mode, unusable) => {
+    const serverName = `renewal_${mode}_${unusable}`;
+    const oauth = { client_id: 'test-client' };
+    if (mode === 'configured') {
+      oauth.authorization_url = `${remoteUrl}/authorize`;
+      oauth.token_url = `${remoteUrl}/token`;
+      oauth.scope = 'records:read';
+    } else {
+      advertisedTokenPath = '/token';
+    }
+    const config = await managedConfig(serverName, { requiresOAuth: true, oauth });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    modelToolId = await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'old-access', 'records:read', {
+      tokens: {
+        access_token: 'old-access',
+        refresh_token: 'unused-test-refresh',
+        token_type: 'Bearer',
+        scope: 'records:read',
+        expires_in: unusable === 'expired' ? -60 : 3600,
+      },
+    });
+    if (unusable === 'rejected') rejectedBearer = 'old-access';
+
+    const browser = withRuntimeRoutes(other);
+    if (mode === 'discovered') {
+      advertisedTokenPath = '/new-token';
+      const { body } = await browser.get('/mcp/servers?view=runtime').expect(200);
+      expect(body[serverName]).toBeUndefined();
+      await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
+      expect(exchangedCodes).toBe(0);
+      advertisedTokenPath = '/token';
+    }
+    const servers = await browser.get('/mcp/servers?view=runtime').expect(200);
+    expect(servers.body[serverName].requiresOAuth).toBe(true);
+    const tools = await browser.get('/mcp/tools?view=runtime').expect(200);
+    expect(tools.body.servers[serverName]).toMatchObject({ authenticated: false, tools: [] });
+    const status = await browser.get('/mcp/connection/status?view=runtime').expect(200);
+    expect(status.body.connectionStatus[serverName]).toMatchObject({
+      connectionState: 'disconnected',
+      requiresOAuth: true,
+    });
+    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await runGovernedChat(serverName, undefined, other);
+    expect(modelRequests[0].tools).toBeUndefined();
+    expect(calls).toHaveLength(0);
+
+    const start = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    expect(start.body.oauthRequired).toBe(true);
+    expect(exchangedCodes).toBe(0);
+    onTokenExchange = (res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: 'new-access',
+          token_type: 'Bearer',
+          scope: 'records:read',
+        }),
+      );
+    };
+    const callback = await browser
+      .post(`/mcp/${serverName}/oauth/callback`)
+      .set('Cookie', start.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '))
+      .send({ state: new URL(start.body.oauthUrl).searchParams.get('state'), code: 'new-code' })
+      .expect(302);
+    expect(callback.headers.location).toContain('/oauth/success');
+    await direct(other, 'lookup', {}, config.dbId).expect(200);
+    expect(exchangedCodes).toBe(1);
+    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer new-access' }]);
+  },
+  30000,
+);
+
+it('does not renew a grant rejected after publishing model definitions', async () => {
+  const serverName = 'renewal_model_refresh';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'test-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'old-access', '', {
+    tokens: {
+      access_token: 'old-access',
+      refresh_token: 'unused-test-refresh',
+      token_type: 'Bearer',
+      expires_in: 3600,
+    },
+  });
+  modelToolId = await reviewAsCaller(serverName, config);
+  onModelRequest = () => {
+    rejectedBearer = 'old-access';
+  };
+  await runGovernedChat(serverName);
+  expect(modelRequests).toHaveLength(2);
+  expect(modelRequests[0].tools[0].function.name).toBe(modelToolId);
+  expect(modelRequests[1].tools).toBeUndefined();
+  expect(calls).toHaveLength(0);
+  expect(exchangedCodes).toBe(0);
+});
 
 it('checks live OAuth destinations before offering, starting, or exchanging a grant', async () => {
   const serverName = 'discovered_oauth';

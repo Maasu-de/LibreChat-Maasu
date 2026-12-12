@@ -343,6 +343,8 @@ export class MCPTokenStorage {
     existingAccessToken?: IToken | null;
     existingRefreshToken?: IToken | null;
   }): Promise<MCPOAuthTokens | null> {
+    if (binding) return null;
+
     const logPrefix = this.getLogPrefix(userId, serverName);
     const identifier = getTokenIdentifier(serverName, binding);
 
@@ -622,6 +624,9 @@ export class MCPTokenStorage {
 
       if (isMissing || isExpired) {
         logger.info(`${logPrefix} Access token ${isMissing ? 'missing' : 'expired'}`);
+        if (binding) {
+          throw new ReauthenticationRequiredError(serverName, isMissing ? 'missing' : 'expired');
+        }
 
         /** Probe for a refresh token first so we can throw `ReauthenticationRequiredError`
          *  when none exists, matching the prior contract. */

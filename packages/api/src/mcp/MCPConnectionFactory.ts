@@ -83,7 +83,6 @@ export class MCPConnectionFactory {
   protected readonly oauthBinding?: string;
   protected readonly oauthConnectionId?: string;
   private oauthGeneration?: number;
-  private readonly tokenGenerations = new WeakMap<MCPOAuthTokens, number>();
   private static readonly governedConnections = new WeakMap<MCPConnection, MCPConnectionFactory>();
   protected signal?: AbortSignal;
   protected oauthStart?: t.OAuthStartHandler;
@@ -226,6 +225,9 @@ export class MCPConnectionFactory {
       oauthTokens = await this.getOAuthTokens();
     }
     signal?.throwIfAborted();
+    if (governed && !oauthTokens) {
+      return { tools: null, connection: null, oauthRequired: true, oauthUrl };
+    }
     const connection = new MCPConnection({
       serverName: this.serverName,
       serverConfig: this.serverConfig,
@@ -760,7 +762,7 @@ export class MCPConnectionFactory {
               createToken: this.tokenMethods!.createToken,
               updateToken: this.tokenMethods!.updateToken,
               deleteTokens: this.tokenMethods!.deleteTokens,
-              refreshTokens: this.createRefreshTokensFunction(),
+              refreshTokens: this.oauthBinding ? undefined : this.createRefreshTokensFunction(),
               commitTokens: this.tokenCommit(generation),
             }),
           );
@@ -839,7 +841,7 @@ export class MCPConnectionFactory {
    * fresh redemption.
    */
   protected async attemptSilentTokenRefresh(): Promise<MCPOAuthTokens | null> {
-    if (!this.tokenMethods?.findToken || !this.tokenMethods?.createToken) {
+    if (this.oauthBinding || !this.tokenMethods?.findToken || !this.tokenMethods?.createToken) {
       return null;
     }
 
@@ -847,31 +849,18 @@ export class MCPConnectionFactory {
     // and `serverName` (common with username-based IDs in multi-tenant setups)
     // can never join each other's refresh and have those tokens applied to the
     // wrong connection.
-    let generation: number | undefined;
-    try {
-      generation = await this.getOAuthGeneration();
-    } catch {
-      return null;
-    }
-    const lockKey = this.getTokenFlowId(generation);
+    const lockKey = this.getTokenFlowId();
     const inflight = MCPConnectionFactory.inflightSilentRefreshes.get(lockKey);
     if (inflight) {
       logger.debug(`${this.logPrefix} Joining in-flight silent refresh attempt`);
-      try {
-        const tokens = await inflight;
-        await this.assertOAuthGeneration(generation);
-        if (tokens && generation !== undefined) this.tokenGenerations.set(tokens, generation);
-        return tokens;
-      } catch {
-        return null;
-      }
+      return inflight;
     }
 
     const timeoutMs = this.getSilentRefreshTimeoutMs();
     const abortController = new AbortController();
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let abortGraceTimeoutId: ReturnType<typeof setTimeout> | null = null;
-    const refreshPromise = this.runSilentRefresh(abortController.signal, generation);
+    const refreshPromise = this.runSilentRefresh(abortController.signal);
     const promise = new Promise<MCPOAuthTokens | null>((resolve) => {
       timeoutId = setTimeout(() => {
         abortController.abort();
@@ -908,14 +897,7 @@ export class MCPConnectionFactory {
     }
     MCPConnectionFactory.inflightSilentRefreshes.set(lockKey, promise);
     void refreshPromise.then(releaseLock, releaseLock);
-    try {
-      const tokens = await promise;
-      await this.assertOAuthGeneration(generation);
-      if (tokens && generation !== undefined) this.tokenGenerations.set(tokens, generation);
-      return tokens;
-    } catch {
-      return null;
-    }
+    return promise;
   }
 
   /**
@@ -923,32 +905,26 @@ export class MCPConnectionFactory {
    * persists the new tokens. Called by `attemptSilentTokenRefresh` under the
    * `inflightSilentRefreshes` coalescing lock.
    */
-  private async runSilentRefresh(
-    signal: AbortSignal,
-    generation?: number,
-  ): Promise<MCPOAuthTokens | null> {
+  private async runSilentRefresh(signal: AbortSignal): Promise<MCPOAuthTokens | null> {
     try {
       const tokens = await this.runWithCapturedTenant(async () =>
         MCPTokenStorage.forceRefreshTokens({
           userId: this.userId!,
           serverName: this.serverName,
-          ...(this.oauthBinding && { binding: this.oauthBinding }),
           findToken: this.tokenMethods!.findToken!,
           createToken: this.tokenMethods!.createToken,
           updateToken: this.tokenMethods!.updateToken,
           deleteTokens: this.tokenMethods!.deleteTokens,
           refreshTokens: this.createRefreshTokensFunction(),
           signal,
-          commitTokens: this.tokenCommit(generation),
         }),
       );
 
-      await this.assertOAuthGeneration(generation);
       if (tokens) {
         // Drop any previously cached `mcp_get_tokens` result so the next call
         // to `getOAuthTokens` reads the freshly persisted tokens from the
         // token store rather than the now-stale flow-cached value.
-        await this.invalidateGetTokensFlow(tokens, generation);
+        await this.invalidateGetTokensFlow(tokens);
       }
 
       if (tokens) {
@@ -977,14 +953,11 @@ export class MCPConnectionFactory {
    * entries are deleted; PENDING entries are completed with fresh tokens so
    * concurrent waiters do not fail or later publish server-rejected tokens.
    */
-  protected async invalidateGetTokensFlow(
-    freshTokens?: MCPOAuthTokens,
-    generation?: number,
-  ): Promise<void> {
+  protected async invalidateGetTokensFlow(freshTokens?: MCPOAuthTokens): Promise<void> {
     if (!this.flowManager || !this.userId) {
       return;
     }
-    const flowId = this.getTokenFlowId(generation);
+    const flowId = this.getTokenFlowId();
     try {
       const state = await this.flowManager.getFlowState(flowId, 'mcp_get_tokens');
       if (!state) {
@@ -1156,7 +1129,6 @@ export class MCPConnectionFactory {
         const refreshedTokens = await this.attemptSilentTokenRefresh();
         if (refreshedTokens) {
           connection.setOAuthTokens(refreshedTokens);
-          if (this.oauthBinding) this.oauthGeneration = this.tokenGenerations.get(refreshedTokens);
           connection.emit('oauthHandled');
           return;
         }
