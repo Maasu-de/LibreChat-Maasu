@@ -535,10 +535,10 @@ async function handleOAuthCallback(req, res) {
 
     /** Check if this flow has already been completed (idempotency protection) */
     const currentFlowState = await flowManager.getFlowState(flowId, 'mcp_oauth');
-    if (governed && currentFlowState?.metadata?.state !== state) {
-      return res.redirect(`${basePath}/oauth/error?error=invalid_state`);
-    }
-    if (currentFlowState?.status === 'COMPLETED') {
+    if (
+      currentFlowState?.status === 'COMPLETED' &&
+      (!governed || currentFlowState.metadata?.state === state)
+    ) {
       logger.warn('[MCP OAuth] Flow already completed, preventing duplicate token exchange', {
         flowId,
         serverName,
