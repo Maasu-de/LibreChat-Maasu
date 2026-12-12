@@ -1340,7 +1340,12 @@ it.each(['streamable-http', 'sse'])(
     }
     const browser = withRuntimeRoutes(other);
     const { body } = await browser.get('/mcp/tools?view=runtime').expect(200);
-    expect(body.servers[serverName]).toMatchObject({ tools: [], requiresOAuth: true });
+    expect(body.servers[serverName].tools).toEqual([]);
+    const status = await browser.get('/mcp/connection/status?view=runtime').expect(200);
+    expect(status.body.connectionStatus[serverName]).toMatchObject({
+      connectionState: 'disconnected',
+      requiresOAuth: true,
+    });
     await direct(other, 'lookup', {}, config.dbId).expect(403);
     await storeGrant(other, serverName, config, 'replacement-access', '');
     await direct(other, 'lookup', {}, config.dbId).expect(200);
