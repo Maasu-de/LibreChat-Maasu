@@ -225,7 +225,7 @@ const oauthConfig = {
 };
 
 type TestOAuthConfig = typeof basicOAuthConfig & {
-  oauth: { revocation_endpoint?: string };
+  oauth: { client_secret?: string; revocation_endpoint?: string };
 };
 
 async function createOAuthConnection(
@@ -1322,56 +1322,66 @@ it.each(['API key', 'OAuth secret'])(
   },
 );
 
-it.each(['rebind', 'remove OAuth', 'delete'] as const)(
-  'clears a rejected caller grant when a managed connection changes by %s',
-  async (operation) => {
-    const connection = await createOAuthConnection();
-    const owner = await schemas.runAsSystem(() =>
-      models.User.create({
-        email: 'rejected-owner@example.test',
-        provider: 'openid',
-        role: 'USER',
-        openidIssuer: 'https://identity.example',
-        openidId: 'rejected-owner',
-      }),
+it.each(
+  (['rebind', 'remove OAuth', 'delete'] as const).flatMap((operation) =>
+    (['readable', 'unreadable'] as const).map((secret) => [operation, secret] as const),
+  ),
+)('clears a rejected caller grant on %s with a %s client secret', async (operation, secret) => {
+  const connection = await createOAuthConnection({
+    ...oauthConfig,
+    oauth: { ...oauthConfig.oauth, client_secret: 'fixture-secret' },
+  });
+  const owner = await schemas.runAsSystem(() =>
+    models.User.create({
+      email: 'rejected-owner@example.test',
+      provider: 'openid',
+      role: 'USER',
+      openidIssuer: 'https://identity.example',
+      openidId: 'rejected-owner',
+    }),
+  );
+  await connection.grant(owner);
+  const { getGovernanceMCPOAuthAuthorizedGrant, rejectGovernanceMCPOAuthGrant } = await import(
+    '../oauth'
+  );
+  await schemas.runAsSystem(async () => {
+    const grant = await getGovernanceMCPOAuthAuthorizedGrant(
+      owner.id,
+      connection.dbId,
+      connection.binding,
     );
-    await connection.grant(owner);
-    const { getGovernanceMCPOAuthAuthorizedGrant, rejectGovernanceMCPOAuthGrant } = await import(
-      '../oauth'
+    await rejectGovernanceMCPOAuthGrant(
+      owner.id,
+      connection.dbId,
+      connection.binding,
+      grant.grantGeneration,
     );
-    await schemas.runAsSystem(async () => {
-      const grant = await getGovernanceMCPOAuthAuthorizedGrant(
-        owner.id,
-        connection.dbId,
-        connection.binding,
+    expect(await models.Token.countDocuments({ userId: owner.id })).toBe(2);
+    if (secret === 'unreadable') {
+      await models.MCPServer.updateOne(
+        { _id: connection.dbId },
+        { $set: { 'config.oauth.client_secret': '00:00' } },
       );
-      await rejectGovernanceMCPOAuthGrant(
-        owner.id,
-        connection.dbId,
-        connection.binding,
-        grant.grantGeneration,
-      );
-      expect(await models.Token.countDocuments({ userId: owner.id })).toBe(2);
-    });
-
-    if (operation === 'rebind') {
-      await connection.edit({ url: 'https://mcp.example/replacement' }).expect(200);
-    } else if (operation === 'remove OAuth') {
-      await request(app)
-        .patch(`/servers/${connection.serverName}`)
-        .send({ config: { type: 'sse', url: oauthConfig.url, requiresOAuth: false } })
-        .expect(200);
-    } else {
-      await connection.remove().expect(200);
     }
+  });
 
-    expect(await schemas.runAsSystem(() => models.Token.countDocuments({ userId: owner.id }))).toBe(
-      0,
-    );
-    expect(mockDisconnectUserConnection).toHaveBeenCalledWith(owner.id, connection.serverName);
-    expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
-  },
-);
+  if (operation === 'rebind') {
+    await connection.edit({ url: 'https://mcp.example/replacement' }).expect(200);
+  } else if (operation === 'remove OAuth') {
+    await request(app)
+      .patch(`/servers/${connection.serverName}`)
+      .send({ config: { type: 'sse', url: oauthConfig.url, requiresOAuth: false } })
+      .expect(200);
+  } else {
+    await connection.remove().expect(200);
+  }
+
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments({ userId: owner.id }))).toBe(
+    0,
+  );
+  expect(mockDisconnectUserConnection).toHaveBeenCalledWith(owner.id, connection.serverName);
+  expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+});
 
 it.each(['update', 'delete'] as const)(
   'lets an administrator explicitly clear shared OAuth grants locally during %s',

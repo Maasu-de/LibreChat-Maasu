@@ -106,52 +106,58 @@ export function governanceMCPOAuthScopeOwner(scope: string): string {
   return owner;
 }
 
-export async function getGovernanceMCPOAuthGrantOwners(
+export async function getStoredGovernanceMCPOAuthGrants(
   connectionId: string,
   serverName: string,
-  binding: string,
   { session, userId }: { session?: ClientSession; userId?: string },
-): Promise<string[]> {
+): Promise<{ owner: string; binding: string }[]> {
   const grants = await authorizations()
     .find(
       {
         _id: userId
           ? governanceMCPOAuthScope(userId, connectionId)
           : { $regex: governanceMCPOAuthConnectionScope(connectionId) },
-        binding,
+        binding: { $type: 'string', $ne: '' },
       },
-      { session, projection: { _id: 1, authorized: 1 } },
+      { session, projection: { _id: 1, authorized: 1, binding: 1 } },
     )
     .toArray();
-  const active: string[] = [];
-  const inactive: string[] = [];
+  const active: { owner: string; binding: string }[] = [];
+  const inactive: typeof active = [];
   for (const grant of grants) {
-    const owner = governanceMCPOAuthScopeOwner(grant._id);
-    (grant.authorized ? active : inactive).push(owner);
+    if (!grant.binding) continue;
+    (grant.authorized ? active : inactive).push({
+      owner: governanceMCPOAuthScopeOwner(grant._id),
+      binding: grant.binding,
+    });
   }
   if (!inactive.length) return active;
 
-  // Older disconnected and rejected grants both retain their binding.
-  // An inactive row still owns credentials only if the bound records remain.
+  // Rejected grants and older disconnected grants both retain their binding.
   const tenant = getTenantId();
-  const identifier = getTokenIdentifier(serverName, binding);
-  const tokens = mongoose.model<IToken>('Token');
-  const stored = await tokens
+  const stored = await mongoose
+    .model<IToken>('Token')
     .find(
       {
         tenantId: tenant === SYSTEM_TENANT_ID ? null : (tenant ?? null),
-        userId: { $in: inactive },
-        $or: [
-          { type: 'mcp_oauth', identifier },
-          { type: 'mcp_oauth_refresh', identifier: `${identifier}:refresh` },
-          { type: 'mcp_oauth_client', identifier: `${identifier}:client` },
-        ],
+        $or: inactive.map(({ owner, binding }) => {
+          const identifier = getTokenIdentifier(serverName, binding);
+          return {
+            userId: owner,
+            $or: [
+              { type: 'mcp_oauth', identifier },
+              { type: 'mcp_oauth_refresh', identifier: `${identifier}:refresh` },
+              { type: 'mcp_oauth_client', identifier: `${identifier}:client` },
+            ],
+          };
+        }),
       },
       { userId: 1 },
       { session },
     )
     .lean();
-  return [...active, ...new Set(stored.map(({ userId }) => userId.toString()))];
+  const ownersWithTokens = new Set(stored.map(({ userId }) => userId.toString()));
+  return [...active, ...inactive.filter(({ owner }) => ownersWithTokens.has(owner))];
 }
 
 export async function getGovernanceMCPOAuthGeneration(

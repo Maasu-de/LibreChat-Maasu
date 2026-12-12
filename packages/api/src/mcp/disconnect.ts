@@ -65,7 +65,7 @@ export function createMCPOAuthDisconnect(
   commitTokenDeletion?: TokenCommit,
   recordProviderOutcome?: RecordProviderOutcome,
   retryPendingConnectionId?: string,
-  terminationConfig?: ParsedServerConfig,
+  termination?: { config: ParsedServerConfig; binding: string },
 ) => Promise<MCPProviderRevocation | void> {
   const clearStoredState = async (
     userId: string,
@@ -288,7 +288,7 @@ export function createMCPOAuthDisconnect(
     commitTokenDeletion,
     recordProviderOutcome,
     retryPendingConnectionId,
-    terminationConfig,
+    termination,
   ) => {
     if (!pluginKey.startsWith(Constants.mcp_prefix)) return;
     const finish = async (outcome: MCPProviderRevocation) => {
@@ -298,7 +298,7 @@ export function createMCPOAuthDisconnect(
     const serverName = pluginKey.replace(Constants.mcp_prefix, '');
     const registry = deps.getRegistry();
     const serverConfig =
-      terminationConfig ??
+      termination?.config ??
       (await registry.getServerConfig(serverName, userId)) ??
       appConfig?.mcpServers?.[serverName];
     if (retryPendingConnectionId != null) {
@@ -313,6 +313,10 @@ export function createMCPOAuthDisconnect(
       );
     }
     const binding = serverConfig ? deps.getBinding(serverConfig) : undefined;
+    if (commitTokenDeletion && termination && termination.binding !== binding) {
+      await clearStoredState(userId, serverName, commitTokenDeletion, termination.binding);
+      return finish({ outcome: 'failure', reason: 'client_metadata_unavailable' });
+    }
     if (isGovernancePilotEnabled() && commitTokenDeletion && serverConfig?.dbId && binding) {
       const allowlists = await registry.resolveAllowlists({ userId });
       const store = mcpRevocationStore(userId, serverConfig.dbId);

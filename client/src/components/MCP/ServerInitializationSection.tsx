@@ -37,10 +37,9 @@ export default function ServerInitializationSection({
   const isConnected = serverStatus?.connectionState === 'connected';
   const hasPendingOAuth =
     requiresOAuth &&
-    serverStatus?.requiresOAuth === true &&
     (governedRuntime
-      ? Boolean(serverStatus.oauthAttempt)
-      : serverStatus.connectionState === 'connecting');
+      ? isCancellable(serverName)
+      : serverStatus?.requiresOAuth === true && serverStatus.connectionState === 'connecting');
   const canCancel = isCancellable(serverName) || hasPendingOAuth;
   const isServerInitializing = isInitializing(serverName);
   const serverOAuthUrl = getOAuthUrl(serverName);

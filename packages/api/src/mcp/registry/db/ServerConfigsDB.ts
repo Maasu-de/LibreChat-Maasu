@@ -14,7 +14,7 @@ import type { ParsedServerConfig, AddServerResult } from '~/mcp/types';
 import type { RecordLocalMCPDisconnect } from '~/governance/audit';
 import {
   advanceGovernanceMCPOAuthGeneration,
-  getGovernanceMCPOAuthGrantOwners,
+  getStoredGovernanceMCPOAuthGrants,
   GovernanceMCPOAuthStaleError,
 } from '~/governance/oauth';
 import { discardPendingMCPRevocations, getPendingMCPRevocationOwners } from '~/mcp/revocationStore';
@@ -340,7 +340,6 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
         await this.clearOrRequireOAuthRevocation(
           serverName,
           previous.dbId!,
-          binding,
           session,
           recordLocalDisconnect,
           disconnectAllLocally,
@@ -353,16 +352,13 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
   private async clearOrRequireOAuthRevocation(
     serverName: string,
     connectionId: string,
-    binding: string | undefined,
     session: ClientSession,
     recordLocalDisconnect?: RecordLocalMCPDisconnect,
     disconnectAllLocally = false,
   ): Promise<void> {
-    const grants = binding
-      ? await getGovernanceMCPOAuthGrantOwners(connectionId, serverName, binding, { session })
-      : [];
+    const grants = await getStoredGovernanceMCPOAuthGrants(connectionId, serverName, { session });
     const pending = await getPendingMCPRevocationOwners(connectionId, session);
-    const owners = [...new Set([...grants, ...pending])];
+    const owners = [...new Set([...grants.map(({ owner }) => owner), ...pending])];
     if (!owners.length) return;
 
     if (!recordLocalDisconnect) throw new MCPOAuthRevocationRequiredError();
@@ -374,7 +370,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       if (activeOwner) throw new MCPOAuthRevocationRequiredError();
     }
 
-    for (const owner of grants) {
+    for (const { owner, binding } of grants) {
       await advanceGovernanceMCPOAuthGeneration(owner, connectionId, session, binding);
       await MCPTokenStorage.deleteUserTokens({
         userId: owner,
@@ -445,11 +441,9 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     if (governed && !deletedServer) throw new MCPConnectionNotFoundError();
     if (deletedServer && deletedServer._id) {
       if (governed && session) {
-        const config = await this.mapDBServerToParsedConfig(deletedServer);
         await this.clearOrRequireOAuthRevocation(
           serverName,
           deletedServer._id.toString(),
-          getGovernanceMCPOAuthBinding(config),
           session,
           recordLocalDisconnect,
           disconnectAllLocally,

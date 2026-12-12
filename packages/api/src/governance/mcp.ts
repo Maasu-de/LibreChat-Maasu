@@ -25,7 +25,7 @@ import {
 } from './fingerprints';
 import {
   getGovernanceMCPOAuthGeneration,
-  getGovernanceMCPOAuthGrantOwners,
+  getStoredGovernanceMCPOAuthGrants,
   claimGovernanceMCPOAuthGeneration,
   advanceGovernanceMCPOAuthGeneration,
 } from './oauth';
@@ -369,6 +369,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       return;
     }
     let config: ParsedServerConfig | undefined;
+    let terminationBinding: string | undefined;
     let revocationCommitted = false;
     let provider: MCPProviderRevocation = { outcome: 'failure', reason: 'not_attempted' };
     try {
@@ -379,19 +380,6 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         }
         getGovernedMCPTenant(request.user);
         config = await deps.getTerminationConfig?.(serverName);
-        const binding = getGovernanceMCPOAuthBinding(config);
-        if (
-          !config?.dbId ||
-          !binding ||
-          !(
-            await getGovernanceMCPOAuthGrantOwners(config.dbId, serverName, binding, {
-              userId: request.user.id,
-            })
-          ).length
-        ) {
-          res.status(404).json({ message: 'MCP authorization not found' });
-          return;
-        }
       } else {
         config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
       }
@@ -401,6 +389,16 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       }
       const userId = request.user.id;
       const connectionId = config.dbId;
+      if (isGovernancePilotEnabled() && !discardPending && !retryPending) {
+        const [grant] = await getStoredGovernanceMCPOAuthGrants(connectionId, serverName, {
+          userId,
+        });
+        terminationBinding = grant?.binding;
+      }
+      if (runtime && !terminationBinding) {
+        res.status(404).json({ message: 'MCP authorization not found' });
+        return;
+      }
       if (discardPending) {
         // Drop only this administrator's retry credentials. Do not read the
         // tokens, contact the provider, or change any active authorization.
@@ -486,7 +484,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
                     userId,
                     connectionId,
                     session,
-                    runtime ? getGovernanceMCPOAuthBinding(config) : undefined,
+                    terminationBinding,
                   );
                   await deps.getManager().disconnectUserConnection(userId, serverName);
                   await operation(session);
@@ -497,7 +495,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
             },
             recordProviderOutcome,
             undefined,
-            runtime ? config : undefined,
+            terminationBinding ? { config, binding: terminationBinding } : undefined,
           )) ?? provider;
       } else {
         await deps.revoke(userId, `${Constants.mcp_prefix}${serverName}`, request.config);

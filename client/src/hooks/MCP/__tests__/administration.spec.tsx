@@ -42,7 +42,10 @@ jest.mock('~/hooks', () => ({
   useHasAccess: () => true,
   useAuthContext: () => ({ user: { id: mockUserId } }),
   useMCPSelect: jest.fn(() => ({ mcpValues: [], setMCPValues: jest.fn() })),
-  useMCPConnectionStatus: () => ({ connectionStatus: mockConnectionStatus }),
+  useMCPConnectionStatus: () => ({
+    connectionStatus: mockConnectionStatus,
+    isConnectionStatusSuccess: true,
+  }),
 }));
 
 jest.mock('~/data-provider', () => ({
@@ -158,7 +161,7 @@ describe('governed MCP cancellation', () => {
     async (origin) => {
       const queryClient = new QueryClient();
       jest.spyOn(queryClient, 'refetchQueries').mockResolvedValue(undefined);
-      const { result, unmount } = renderHook(() => useMCPServerManager(), {
+      const { result, rerender, unmount } = renderHook(() => useMCPServerManager(), {
         wrapper: wrapper(false, queryClient),
       });
       try {
@@ -173,11 +176,14 @@ describe('governed MCP cancellation', () => {
             await result.current.initializeServer('remote', false);
           });
         } else {
-          mockConnectionStatus.remote = {
-            requiresOAuth: true,
-            connectionState: 'connecting',
-            oauthAttempt: original,
+          mockConnectionStatus = {
+            remote: {
+              requiresOAuth: true,
+              connectionState: 'connecting',
+              oauthAttempt: original,
+            },
           };
+          rerender();
         }
         act(() => result.current.cancelOAuthFlow('remote'));
         const [target, { onSuccess }] = mockCancelOAuth.mock.lastCall!;
@@ -488,7 +494,7 @@ describe('OAuth authorization completion polling', () => {
   it('stops a finished governed attempt whose grant still cannot be used', async () => {
     mockStartupConfig = { governancePilotEnabled: true, governanceMCPExecutionEnabled: true };
     const queryClient = new QueryClient();
-    queryClient.setQueryData([QueryKeys.mcpConnectionStatus, 'runtime'], {
+    queryClient.setQueryData([QueryKeys.mcpConnectionStatus, 'runtime', mockUserId], {
       connectionStatus: { remote: { connectionState: 'disconnected', requiresOAuth: true } },
     });
     jest.spyOn(queryClient, 'refetchQueries').mockResolvedValue(undefined);

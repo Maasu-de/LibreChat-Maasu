@@ -1353,36 +1353,57 @@ it.each(['streamable-http', 'sse'])(
   },
 );
 
-it('allows only the owner to disconnect stored credentials after a bearer rejection', async () => {
-  const serverName = 'disconnect_rejected_grant';
-  const config = await managedConfig(serverName, {
-    requiresOAuth: true,
-    oauth: {
-      client_id: 'test-client',
-      authorization_url: `${remoteUrl}/authorize`,
-      token_url: `${remoteUrl}/token`,
-    },
-  });
-  await storeGrant(caller, serverName, config, 'rejected-access', '', {
-    clientInfo: { client_id: 'test-client' },
-  });
-  await reviewAsCaller(serverName, config);
-  rejectedBearer = 'rejected-access';
-  await direct(caller, 'lookup', {}, config.dbId).expect(403);
-  await direct(caller, 'lookup', {}, config.dbId).expect(403);
-  const revoke = `/mcp/${serverName}/oauth/revoke?view=runtime`;
-  const credentials = {
-    userId: caller.id,
-    identifier: { $regex: `^mcp:${serverName}:` },
-  };
-  expect(await models.Token.countDocuments(credentials)).toBe(2);
-  await withRuntimeRoutes(other).post(revoke).expect(404);
-  expect(await models.Token.countDocuments(credentials)).toBe(2);
-  outage = true;
-  const { body } = await withRuntimeRoutes(caller).post(revoke).expect(200);
-  expect(body.local_disconnection).toEqual({ outcome: 'success' });
-  expect(await models.Token.countDocuments(credentials)).toBe(0);
-});
+it.each(['rejected', 'unreadable', 'rejected and unreadable'])(
+  'allows only the owner to disconnect a %s grant',
+  async (condition) => {
+    const serverName = `disconnect_${condition.replaceAll(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'test-client',
+        client_secret: await encryptV2('fixture-secret'),
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        revocation_endpoint: `${remoteUrl}/revoke`,
+      },
+    });
+    await storeGrant(caller, serverName, config, 'rejected-access', '', {
+      clientInfo: { client_id: 'test-client' },
+    });
+    await reviewAsCaller(serverName, config);
+    if (condition.includes('rejected')) {
+      rejectedBearer = 'rejected-access';
+      await direct(caller, 'lookup', {}, config.dbId).expect(403);
+      await direct(caller, 'lookup', {}, config.dbId).expect(403);
+      rejectedBearer = undefined;
+    }
+    if (condition.includes('unreadable')) {
+      await models.MCPServer.updateOne(
+        { _id: config.dbId },
+        { $set: { 'config.oauth.client_secret': '00:00' } },
+      );
+    }
+    const revoke = `/mcp/${serverName}/oauth/revoke?view=runtime`;
+    const credentials = {
+      userId: caller.id,
+      identifier: { $regex: `^mcp:${serverName}:` },
+    };
+    expect(await models.Token.countDocuments(credentials)).toBe(2);
+    await withRuntimeRoutes(other).post(revoke).expect(404);
+    expect(await models.Token.countDocuments(credentials)).toBe(2);
+    outage = true;
+    const { body } = await withRuntimeRoutes(caller).post(revoke).expect(200);
+    expect(body.local_disconnection).toEqual({ outcome: 'success' });
+    if (condition.includes('unreadable')) {
+      expect(body.provider_revocation).toEqual({
+        outcome: 'failure',
+        reason: 'client_metadata_unavailable',
+      });
+    }
+    expect(await models.Token.countDocuments(credentials)).toBe(0);
+    await withRuntimeRoutes(caller).post(revoke).expect(404);
+  },
+);
 
 it('does not renew a grant rejected after publishing model definitions', async () => {
   const serverName = 'renewal_model_refresh';
