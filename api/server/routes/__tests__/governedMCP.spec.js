@@ -1425,10 +1425,14 @@ it.each(['configured', 'discovered'])(
   40000,
 );
 
-it.each(['membership withdrawn', 'policy unavailable'])(
-  'terminates a caller-owned attempt declined at the provider when %s',
-  async (restriction) => {
-    const serverName = 'decline_' + restriction.replace(' ', '_');
+it.each(
+  ['membership withdrawn', 'policy unavailable'].flatMap((restriction) =>
+    ['decline', 'code'].map((outcome) => [restriction, outcome]),
+  ),
+)(
+  'terminates a caller-owned attempt on provider callback under %s (%s)',
+  async (restriction, outcome) => {
+    const serverName = outcome + '_' + restriction.replace(' ', '_');
     const config = await managedConfig(serverName, {
       requiresOAuth: true,
       oauth: {
@@ -1445,6 +1449,10 @@ it.each(['membership withdrawn', 'policy unavailable'])(
     const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
     const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
     const status = `/mcp/oauth/status/${encodeURIComponent(attempt.body.oauthAttempt.flowId)}`;
+    const payload = {
+      state,
+      ...(outcome === 'code' ? { code: 'test-code' } : { error: 'access_denied' }),
+    };
     if (restriction === 'membership withdrawn') {
       groupsRequired = true;
       await models.Group.updateOne({ _id: group.id }, { $pull: { memberIds: caller.id } });
@@ -1452,18 +1460,31 @@ it.each(['membership withdrawn', 'policy unavailable'])(
       outage = true;
     }
     try {
+      const reloaded = withRuntimeRoutes(caller);
+      const list = await reloaded.get('/mcp/connection/status?view=runtime');
+      if (outage) {
+        expect(list.status).toBe(503);
+      } else {
+        expect(list.status).toBe(200);
+        expect(list.body.connectionStatus[serverName]).toBeUndefined();
+      }
+      await reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(409);
       await withRuntimeRoutes(other)
         .post(`/mcp/${serverName}/oauth/callback`)
         .set('Cookie', cookies)
-        .send({ state, error: 'access_denied' })
+        .send(payload)
         .expect(302);
       expect((await browser.get(status).expect(200)).body.failed).toBeFalsy();
       const callback = await browser
         .post(`/mcp/${serverName}/oauth/callback`)
         .set('Cookie', cookies)
-        .send({ state, error: 'access_denied' })
+        .send(payload)
         .expect(302);
-      expect(callback.headers.location).toContain('/oauth/error?error=authorization_failed');
+      expect(callback.headers.location).toContain(
+        outcome === 'code'
+          ? '/oauth/error?error=callback_failed'
+          : '/oauth/error?error=authorization_failed',
+      );
       expect((await browser.get(status).expect(200)).body).toMatchObject({
         failed: true,
         attemptId: attempt.body.oauthAttempt.id,

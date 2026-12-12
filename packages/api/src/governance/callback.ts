@@ -204,12 +204,12 @@ export function createGovernanceMCPOAuthCompletion(
       let administrator: IUser | null = null;
       let config: ParsedServerConfig | undefined;
       let committed = false;
+      let verifiedAttempt = false;
       const terminationConfig = () =>
         flowState.governedRuntime && deps.getTerminationConfig
           ? deps.getTerminationConfig(serverName)
           : deps.getServerConfig(serverName, flowState.userId);
       try {
-        administrator = await deps.findUser({ _id: flowState.userId });
         const pendingFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
         const age = pendingFlow ? Date.now() - pendingFlow.createdAt : Infinity;
         if (
@@ -219,10 +219,19 @@ export function createGovernanceMCPOAuthCompletion(
           age >= PENDING_STALE_MS ||
           pendingFlow.metadata.state !== state ||
           pendingFlow.metadata.binding !== flowState.binding ||
+          !flowState.binding ||
+          parsedFlowId.binding !== flowState.binding ||
+          parsedFlowId.userId !== flowState.userId ||
+          parsedFlowId.serverName !== serverName ||
+          flowState.serverName !== serverName ||
+          parsedFlowId.tenantId !== flowState.tenantId ||
+          (flowState.governedRuntime && getTenantId() !== flowState.tenantId) ||
           flowState.state !== state
         ) {
           throw new GovernanceMCPOAuthStaleError();
         }
+        verifiedAttempt = true;
+        administrator = await deps.findUser({ _id: flowState.userId });
         const isAdministrator =
           administrator?.role === SystemRoles.GOVERNANCE_ADMIN && !flowState.governedRuntime;
         const eligibility =
@@ -237,11 +246,8 @@ export function createGovernanceMCPOAuthCompletion(
         if (
           administrator?.provider !== 'openid' ||
           flowState.userId === 'system' ||
-          flowState.serverName !== serverName ||
           (flowState.governedRuntime && !flowState.metadata?.token_endpoint) ||
           !config?.dbId ||
-          !flowState.binding ||
-          parsedFlowId.binding !== flowState.binding ||
           getGovernanceMCPOAuthBinding(config) !== flowState.binding ||
           !isGovernanceMCPAuditConfigured({ user: administrator } as ServerRequest)
         ) {
@@ -332,22 +338,27 @@ export function createGovernanceMCPOAuthCompletion(
           res.redirect(successUrl);
           return;
         }
-        if (administrator?.provider === 'openid') {
-          let failedConnection: string | undefined;
+        let failedConnection: string | undefined;
+        if (
+          verifiedAttempt &&
+          (flowState.governedRuntime || administrator?.provider === 'openid') &&
+          !(error instanceof GovernanceMCPOAuthStaleError)
+        ) {
           try {
-            if (!(error instanceof GovernanceMCPOAuthStaleError)) {
-              failedConnection = await failGovernanceMCPOAuthAttempt(
-                flowManager,
-                flowId,
-                flowState,
-                terminationConfig,
-              );
-            }
+            failedConnection = await failGovernanceMCPOAuthAttempt(
+              flowManager,
+              flowId,
+              flowState,
+              terminationConfig,
+            );
           } catch {
             logger.warn('[MCP OAuth] Failed authorization flow could not be cleared');
           }
+        }
+        const actor = administrator ?? (req as ServerRequest).user;
+        if (actor?.provider === 'openid') {
           await recordGovernanceMCPFailure(
-            { user: administrator } as ServerRequest,
+            { user: actor } as ServerRequest,
             'mcp.oauth.authorized',
             failedConnection ?? config?.dbId ?? flowState.governedAttempt?.connectionId,
           );
