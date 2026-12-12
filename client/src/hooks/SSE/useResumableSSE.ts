@@ -10,6 +10,7 @@ import {
   ErrorTypes,
   StepEvents,
   apiBaseUrl,
+  GOVERNANCE_ENDPOINT,
   UsageEvents,
   createPayload,
   ViolationTypes,
@@ -22,6 +23,7 @@ import type {
   TSubmission,
   TConversation,
   EventSubmission,
+  TStartupConfig,
 } from 'librechat-data-provider';
 import type { EventHandlerParams } from './useEventHandlers';
 import type { TResData, TPendingDlpReview } from '~/common';
@@ -40,9 +42,11 @@ import useEventHandlers, {
 import {
   useGetUserBalance,
   useGetStartupConfig,
+  startupConfigKey,
   queueTitleGeneration,
   streamStatusQueryKey,
 } from '~/data-provider';
+import { useApplyAgentTemplate } from '~/hooks/Agents/useApplyModelSpecAgents';
 import { useAuthContext } from '~/hooks/AuthContext';
 import useUsageHandler from './useUsageHandler';
 import store from '~/store';
@@ -394,6 +398,7 @@ export default function useResumableSSE(
   onGovernedMCPRejected?: (reason: 'history' | 'comparison', text: string) => void,
 ) {
   const queryClient = useQueryClient();
+  const applyAgentTemplate = useApplyAgentTemplate();
   const setActiveRunId = useSetRecoilState(store.activeRunFamily(runIndex));
 
   const { token, isAuthenticated } = useAuthContext();
@@ -432,6 +437,22 @@ export default function useResumableSSE(
         return currentSubmission;
       }
 
+      const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
+      if (
+        !isAddedRequest &&
+        startupConfig?.governanceMCPExecutionEnabled &&
+        currentSubmission.conversation.endpoint === GOVERNANCE_ENDPOINT
+      ) {
+        applyAgentTemplate({
+          targetId: conversationId,
+          sourceId: currentSubmission.conversation.conversationId,
+          ephemeralAgent: currentSubmission.ephemeralAgent,
+          specName: currentSubmission.conversation.spec,
+          startupConfig,
+          preserveMCPSelection: true,
+        });
+      }
+
       const optimisticConversation = buildOptimisticConversation(currentSubmission, conversationId);
       const optimisticMessages = getOptimisticMessages(
         currentSubmission,
@@ -455,7 +476,7 @@ export default function useResumableSSE(
 
       return hydrateSubmissionMessages(currentSubmission, conversationId);
     },
-    [getMessages, queryClient],
+    [applyAgentTemplate, getMessages, isAddedRequest, queryClient],
   );
   const [_completed, setCompleted] = useState(new Set());
   const [streamId, setStreamId] = useState<string | null>(null);
@@ -1349,11 +1370,11 @@ export default function useResumableSSE(
           if (isNewConvo && !submission.isTemporary) {
             queueTitleGeneration(newStreamId);
           }
-          if (isInitialNewConversation(submission)) {
+          const streamSubmission = addOptimisticConversation(newStreamId, submission);
+          if (isNewConvo) {
             optimisticStreamIdsRef.current.add(newStreamId);
             replaceNewConversationUrl(newStreamId);
           }
-          const streamSubmission = addOptimisticConversation(newStreamId, submission);
           submissionRef.current = streamSubmission;
           subscribeToStream(newStreamId, streamSubmission);
         } else {

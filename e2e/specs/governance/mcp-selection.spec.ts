@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import type { Request } from '@playwright/test';
 import { newGovernedChat } from './helpers';
 
 test('a governed composer submits an eligible MCP selection and offers personal OAuth', async ({
@@ -218,3 +219,81 @@ test('the composer cancels only the OAuth attempt displayed after reload', async
   });
   await expect(cancel).toHaveCount(0);
 });
+
+for (const initiallySelected of [true, false]) {
+  test(`the assigned conversation preserves ${initiallySelected ? 'clearing' : 'adding'} MCP while the first send is pending`, async ({
+    page,
+  }) => {
+    await page.route('**/api/config', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), governanceMCPExecutionEnabled: true },
+      });
+    });
+    await page.route('**/api/mcp/servers?view=runtime', (route) =>
+      route.fulfill({ json: { records: { title: 'Eligible records' } } }),
+    );
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
+    );
+
+    const firstSendPending = Promise.withResolvers<void>();
+    await page.route('**/api/agents/chat/**', async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const body = route.request().postDataJSON();
+      if (body.text !== 'Assign this conversation') {
+        return route.fulfill({ status: 403, json: { message: 'Synthetic browser test response' } });
+      }
+      await firstSendPending.promise;
+      // Exercise real conversation assignment with a text reply from the fixture.
+      return route.continue({ postData: { ...body, ephemeralAgent: undefined } });
+    });
+
+    await newGovernedChat(page);
+    const input = page.getByRole('textbox', { name: 'Message input' });
+    const trigger = page.getByRole('button', { name: 'MCP Servers', exact: true });
+    const records = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+    if (initiallySelected) {
+      await trigger.click();
+      await records.click();
+      await page.keyboard.press('Escape');
+    }
+    const isSend = (request: Request) =>
+      request.method() === 'POST' && request.url().includes('/api/agents/chat/');
+    await input.fill('Assign this conversation');
+    const [first] = await Promise.all([page.waitForRequest(isSend), input.press('Enter')]);
+    try {
+      expect(first.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(
+        initiallySelected ? ['records'] : [],
+      );
+      await page
+        .getByRole('button', {
+          name: initiallySelected ? 'Eligible records' : 'MCP Servers',
+          exact: true,
+        })
+        .click();
+      await records.click();
+      await expect(records).toHaveAttribute('aria-checked', initiallySelected ? 'false' : 'true');
+      await page.keyboard.press('Escape');
+    } finally {
+      firstSendPending.resolve();
+    }
+
+    await expect(page).toHaveURL(/\/c\/(?!new$)[^/]+$/);
+    await expect(
+      page.getByTestId('messages-view').getByText(/attachment=no iban=none email=no/),
+    ).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
+    await input.fill('Use the updated selection');
+    const [next] = await Promise.all([page.waitForRequest(isSend), input.press('Enter')]);
+    expect(next.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(
+      initiallySelected ? [] : ['records'],
+    );
+  });
+}
