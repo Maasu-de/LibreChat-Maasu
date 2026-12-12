@@ -2455,7 +2455,12 @@ export class MCPConnection extends EventEmitter {
           return unavailable('INSUFFICIENT_SCOPE');
         }
       }
-      const tools = await this.fetchTools(true, () => assertSameCredentials(this));
+      const tools = await this.fetchTools(
+        true,
+        () => assertSameCredentials(this),
+        undefined,
+        signal,
+      );
       await assertSameCredentials(this);
       const matches = new Map<string, MCPTool | null>();
       for (const tool of tools) {
@@ -2509,6 +2514,7 @@ export class MCPConnection extends EventEmitter {
     strict = false,
     beforePage?: () => Promise<void>,
     onIncomplete?: () => void,
+    signal?: AbortSignal,
   ): Promise<MCPListToolsResult['tools']> {
     const capabilities = strict ? this.client.getServerCapabilities() : undefined;
     if (capabilities != null && capabilities.tools == null) return [];
@@ -2545,7 +2551,7 @@ export class MCPConnection extends EventEmitter {
       }
 
       if (beforePage) await beforePage();
-      const result = await this.listToolsPage(cursor, remainingMs);
+      const result = await this.listToolsPage(cursor, remainingMs, signal);
       if (result == null) {
         if (strict) throw new Error('MCP tool discovery failed');
         /** Request failed mid-pagination: return the pages already fetched instead of discarding them. */
@@ -2608,13 +2614,16 @@ export class MCPConnection extends EventEmitter {
   private async listToolsPage(
     cursor: string | undefined,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<MCPListToolsResult | null> {
     try {
       return await this.client.listTools(cursor != null ? { cursor } : undefined, {
         timeout: timeoutMs,
         maxTotalTimeout: timeoutMs,
+        signal,
       });
     } catch (error) {
+      signal?.throwIfAborted();
       this.emitError(error, 'Failed to fetch tools');
       return null;
     }

@@ -147,7 +147,7 @@ function serveMCP() {
       { capabilities: { tools: {} }, instructions },
     );
     server.setRequestHandler(ListToolsRequestSchema, async () => {
-      onToolsList?.();
+      await onToolsList?.();
       return {
         tools: [
           ...(includeLookup
@@ -496,7 +496,7 @@ it.each(['test', 'CI', 'production'])(
   },
 );
 
-async function runGovernedChat(serverName = 'records') {
+async function runGovernedChat(serverName = 'records', abortController = new AbortController()) {
   const req = {
     user: caller,
     governanceGroupIds: [group.id],
@@ -523,7 +523,6 @@ async function runGovernedChat(serverName = 'records') {
     },
   };
   const res = { write: jest.fn(), end: jest.fn(), on: jest.fn() };
-  const abortController = new AbortController();
   const { client } = await initializeClient({
     req,
     res,
@@ -1318,6 +1317,63 @@ it('reports cancellation after provider receipt as an unknown outcome', async ()
     expect.objectContaining({ outcome: 'UNKNOWN' }),
   ]);
 });
+
+it.each(['dispatch', 'model discovery'])(
+  'interrupts a pending tools/list during %s',
+  async (path) => {
+    const controller = new AbortController();
+    let releasePage;
+    let startPage;
+    const pageStarted = new Promise((resolve) => {
+      startPage = resolve;
+    });
+    const pageHeld = new Promise((resolve) => {
+      releasePage = resolve;
+    });
+    onToolsList = () => {
+      startPage();
+      return pageHeld;
+    };
+    const pending = (
+      path === 'dispatch'
+        ? executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, controller.signal)
+        : runGovernedChat('records', controller)
+    ).then(
+      () => ({ completed: true }),
+      (error) => ({ completed: false, error }),
+    );
+    let timer;
+    try {
+      await pageStarted;
+      controller.abort();
+      const result = await Promise.race([
+        pending,
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Discovery remained pending after abort')),
+            2000,
+          );
+        }),
+      ]);
+      expect(result).toMatchObject({ completed: false });
+      if (path === 'dispatch') {
+        expect(result.error.detail).toMatchObject({ reason: 'CANCELLED' });
+        await flushGovernanceGroupAudit();
+        expect(deliveries.map(({ action }) => action).sort()).toEqual([
+          'mcp.execution.completed',
+          'mcp.policy.decided',
+        ]);
+      }
+      expect(modelRequests).toHaveLength(0);
+      expect(calls).toHaveLength(0);
+    } finally {
+      clearTimeout(timer);
+      releasePage();
+      await pending;
+    }
+  },
+  8000,
+);
 
 it.each(['direct', 'chat'])(
   'checks policy again after the final provider observation in %s',
