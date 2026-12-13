@@ -107,3 +107,23 @@ it('tracks a recovered runtime attempt even while its previous grant still works
   unmount();
   client.clear();
 });
+
+it('uses the runtime fetch handler for the request that populates the status query', async () => {
+  jest.mocked(dataService.getMCPConnectionStatus).mockClear();
+  const client = new QueryClient();
+  const fetchStatus = jest.fn().mockResolvedValue(pending);
+  const { result, unmount } = renderHook(
+    () => useMCPConnectionStatus({ enabled: true, runtime: true, fetchStatus }),
+    {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    },
+  );
+  await act(async () => jest.advanceTimersByTimeAsync(100));
+  expect(fetchStatus).toHaveBeenCalledWith(expect.any(AbortSignal));
+  expect(dataService.getMCPConnectionStatus).not.toHaveBeenCalled();
+  expect(result.current.connectionStatus).toEqual(pending.connectionStatus);
+  unmount();
+  client.clear();
+});

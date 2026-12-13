@@ -426,6 +426,125 @@ for (const transition of ['policy withdrawal', 'runtime-list outage'] as const) 
   });
 }
 
+for (const ordering of ['replacement from polling', 'stale connection status'] as const) {
+  test(`Cancel targets the current OAuth attempt after ${ordering}`, async ({ page }) => {
+    await page.route('**/api/config', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), governanceMCPExecutionEnabled: true },
+      });
+    });
+    const original = { flowId: 'same-flow', id: 'original-attempt' };
+    const replacement = { ...original, id: 'replacement-attempt' };
+    const polling = ordering === 'replacement from polling';
+    let available = true;
+    let deferStatus = false;
+    let replacementPolls = 0;
+    const statusStarted = Promise.withResolvers<void>();
+    const releaseStatus = Promise.withResolvers<void>();
+    await page.route('**/api/mcp/servers?view=runtime', (route) =>
+      route.fulfill({
+        json: available ? { personal: { title: 'Personal records', requiresOAuth: true } } : {},
+      }),
+    );
+    await page.route('**/api/mcp/connection/status?view=runtime', async (route) => {
+      const stale = deferStatus;
+      if (stale) {
+        statusStarted.resolve();
+        await releaseStatus.promise;
+      }
+      return route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: available
+            ? {
+                personal: {
+                  requiresOAuth: true,
+                  connectionState: stale ? 'connecting' : 'disconnected',
+                  ...(stale && { oauthAttempt: original }),
+                },
+              }
+            : {},
+        },
+      });
+    });
+    await page.route('**/api/mcp/personal/reinitialize?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          oauthRequired: true,
+          oauthUrl: 'https://authorization.example.test/authorize',
+          oauthAttempt: polling ? original : replacement,
+        },
+      }),
+    );
+    await page.route('**/api/mcp/oauth/status/same-flow', (route) => {
+      const attempt = polling && available ? original : replacement;
+      if (attempt === replacement) replacementPolls++;
+      return route.fulfill({
+        json: { status: 'PENDING', attemptId: attempt.id, completed: false, failed: false },
+      });
+    });
+    await page.route('**/api/mcp/oauth/cancel/personal?view=runtime', (route) => {
+      const { flowId, attemptId } = route.request().postDataJSON();
+      if (flowId !== replacement.flowId || attemptId !== replacement.id) {
+        return route.fulfill({ status: 409 });
+      }
+      return route.fulfill({ json: { success: true } });
+    });
+
+    try {
+      await newGovernedChat(page);
+      await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+      const configure = page
+        .getByRole('menuitemcheckbox', { name: /Personal records/ })
+        .getByRole('button');
+      await expect(configure).toBeVisible();
+      deferStatus = !polling;
+      await configure.click();
+      const dialog = page.getByRole('dialog');
+      if (!polling) await statusStarted.promise;
+      await dialog.getByRole('button', { name: 'Authenticate', exact: true }).click();
+      const continueButton = dialog.getByRole('button', { name: 'Continue with OAuth' });
+      await expect(continueButton).toBeVisible();
+      if (!polling) {
+        const staleResponse = page.waitForResponse((response) =>
+          response.url().includes('/api/mcp/connection/status?view=runtime'),
+        );
+        deferStatus = false;
+        releaseStatus.resolve();
+        const status = await (await staleResponse).json();
+        expect(status.connectionStatus.personal.oauthAttempt).toEqual(original);
+        await expect.poll(() => replacementPolls).toBeGreaterThan(0);
+        await expect(continueButton).toBeVisible();
+      }
+      available = false;
+      await Promise.all([
+        page.waitForResponse((response) =>
+          response.url().includes('/api/mcp/servers?view=runtime'),
+        ),
+        page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+      ]);
+      await expect(continueButton).toHaveCount(0);
+      if (polling) {
+        await expect.poll(() => replacementPolls, { timeout: 15_000 }).toBeGreaterThan(1);
+      }
+      const [cancelled] = await Promise.all([
+        page.waitForResponse((response) => response.url().includes('/api/mcp/oauth/cancel/')),
+        dialog.getByRole('button', { name: 'Cancel', exact: true }).click(),
+      ]);
+      expect(cancelled.status()).toBe(200);
+      expect(cancelled.request().postDataJSON()).toEqual({
+        flowId: replacement.flowId,
+        attemptId: replacement.id,
+      });
+    } finally {
+      releaseStatus.resolve();
+    }
+  });
+}
+
 test('a known OAuth attempt remains cancellable during a runtime-list outage', async ({ page }) => {
   await page.route('**/api/config', async (route) => {
     const response = await route.fetch();

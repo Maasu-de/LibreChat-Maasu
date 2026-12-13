@@ -52,17 +52,15 @@ export const useMCPConnectionStatusQuery = (
   runtime = false,
   userId?: string,
 ): QueryObserverResult<t.MCPConnectionStatusResponse> => {
-  return useQuery<t.MCPConnectionStatusResponse>(
-    mcpConnectionStatusKey(runtime, userId),
-    () => dataService.getMCPConnectionStatus(runtime),
-    {
-      refetchOnWindowFocus: false,
-      refetchOnReconnect: false,
-      refetchOnMount: false,
-      staleTime: 10000, // 10 seconds
-      ...config,
-    },
-  );
+  return useQuery<t.MCPConnectionStatusResponse>({
+    queryFn: () => dataService.getMCPConnectionStatus(runtime),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: false,
+    staleTime: 10000, // 10 seconds
+    ...config,
+    queryKey: mcpConnectionStatusKey(runtime, userId),
+  });
 };
 
 export const useMCPAuthValuesQuery = (
