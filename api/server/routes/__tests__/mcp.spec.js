@@ -64,6 +64,7 @@ jest.mock('@librechat/api', () => {
       async (_userId, _connectionId, _generation, publish) => publish(),
     ),
     MCPOAuthHandler: {
+      matchesGovernedView: actual.MCPOAuthHandler.matchesGovernedView,
       initiateOAuthFlow: jest.fn(),
       getFlowState: jest.fn(),
       completeOAuthFlow: jest.fn(),

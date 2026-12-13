@@ -398,6 +398,10 @@ export function useMCPServerManager({
             runtime ? undefined : refreshStatus,
             oauthAttempt ? dataService.getMCPOAuthStatus(oauthAttempt.flowId, runtime) : undefined,
           ]);
+          if (administration && oauthAttempt && attemptStatus?.superseded && isCurrentPoll()) {
+            cleanupServerState(serverName, oauthAttempt);
+            return;
+          }
           if (runtime && oauthAttempt && attemptStatus?.superseded) {
             const generation = attemptStatus.attemptGeneration;
             if (generation != null) {
@@ -592,6 +596,7 @@ export function useMCPServerManager({
       setMCPValues,
       cleanupServerState,
       stopServerPolling,
+      administration,
       runtime,
       userId,
       initStatesAtom,
@@ -757,8 +762,11 @@ export function useMCPServerManager({
   const cancelOAuthFlow = useCallback(
     (serverName: string) => {
       const state = getServerInitState(serverInitStore.get(initStatesAtom), serverName);
-      const attempt = state.oauthAttempt;
+      const attempt =
+        state.oauthAttempt ??
+        (administration ? connectionStatus?.[serverName]?.oauthAttempt : undefined);
       if (runtime && (!userId || state.oauthOwnerId !== userId || !attempt)) return;
+      if (administration && !attempt) return;
       cancelOAuthMutation.mutate(attempt ? { serverName, attempt } : serverName, {
         onSuccess: (response) => {
           if (!response.success) return;
@@ -798,6 +806,8 @@ export function useMCPServerManager({
       serverInitStore,
       runtime,
       userId,
+      administration,
+      connectionStatus,
     ],
   );
 
@@ -991,10 +1001,11 @@ export function useMCPServerManager({
 
       const hasCustomUserVars =
         serverConfig?.customUserVars && Object.keys(serverConfig.customUserVars).length > 0;
-      const hasPendingOAuth =
-        !runtime &&
-        serverStatus?.requiresOAuth === true &&
-        serverStatus.connectionState === 'connecting';
+      const hasPendingOAuth = administration
+        ? serverStatus?.oauthAttempt != null
+        : !runtime &&
+          serverStatus?.requiresOAuth === true &&
+          serverStatus.connectionState === 'connecting';
       const canCancelOAuth = isCancellable(serverName) || hasPendingOAuth;
 
       return {
@@ -1024,6 +1035,7 @@ export function useMCPServerManager({
       connectionStatus,
       loadedServers,
       runtime,
+      administration,
     ],
   );
 

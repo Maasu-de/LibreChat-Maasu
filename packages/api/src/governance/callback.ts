@@ -95,7 +95,7 @@ export function createGovernanceMCPOAuthCancellation(
         flow?.status !== 'PENDING' ||
         flow.metadata.binding !== binding ||
         flow.metadata.userId !== userId ||
-        runtime !== Boolean(flow.metadata.governedRuntime) ||
+        !MCPOAuthHandler.matchesGovernedView(flow.metadata, runtime) ||
         typeof state !== 'string' ||
         !attemptId ||
         (req.body?.attemptId != null && req.body.attemptId !== attemptId)

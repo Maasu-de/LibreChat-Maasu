@@ -830,7 +830,10 @@ router.get('/oauth/status/:flowId', requireJwtAuth, async (req, res) => {
 
     const governed = isGovernancePilotEnabled();
     if (governed) res.set('Cache-Control', 'no-store');
-    if (governed && req.query.view === 'runtime' && !flowState.metadata?.governedRuntime) {
+    if (
+      governed &&
+      !MCPOAuthHandler.matchesGovernedView(flowState.metadata, req.query.view === 'runtime')
+    ) {
       return res.json({
         status: 'FAILED',
         completed: false,
@@ -1082,16 +1085,12 @@ router.get('/connection/status', requireJwtAuth, async (req, res) => {
       const connected = new Set([...available.tools.values()].map(({ serverName }) => serverName));
       const entries = await Promise.all(
         Object.entries(available.configs).map(async ([name, config]) => {
-          const requiresOAuth = oauthServers.has(name);
-          const { oauthAttempt } = requiresOAuth
-            ? await checkOAuthFlowStatus(
-                req.user.id,
-                name,
-                getTenantId(),
-                getGovernanceMCPOAuthBinding(config),
-              )
-            : {};
           if (connected.has(name)) {
+            const requiresOAuth = oauthServers.has(name);
+            const binding = requiresOAuth && getGovernanceMCPOAuthBinding(config);
+            const { oauthAttempt } = binding
+              ? await checkOAuthFlowStatus(req.user.id, name, getTenantId(), binding, true)
+              : {};
             return [
               name,
               {
@@ -1109,14 +1108,14 @@ router.get('/connection/status', requireJwtAuth, async (req, res) => {
             new Map(),
             userConnections,
             oauthServers,
+            true,
           );
           if (available.reauthorization.has(name)) {
             return [
               name,
               {
                 ...status,
-                connectionState: oauthAttempt ? 'connecting' : 'disconnected',
-                ...(oauthAttempt && { oauthAttempt }),
+                connectionState: status.oauthAttempt ? 'connecting' : 'disconnected',
               },
             ];
           }
@@ -1129,6 +1128,7 @@ router.get('/connection/status', requireJwtAuth, async (req, res) => {
         oauthTimeout: mcpSettings.OAUTH_HANDLING_TIMEOUT,
       });
     }
+    if (isGovernancePilotEnabled()) res.set('Cache-Control', 'no-store');
     const user = req.user;
 
     if (!user?.id) {

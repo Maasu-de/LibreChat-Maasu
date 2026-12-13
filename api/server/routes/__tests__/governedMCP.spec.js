@@ -1090,7 +1090,7 @@ it('gates OAuth by policy and uses the executing user’s scoped grant', async (
     .send({ flowId: started.body.oauthAttempt.flowId, attemptId: started.body.oauthAttempt.id })
     .expect(200);
   const attempt = await otherBrowser
-    .get(`/mcp/oauth/status/${encodeURIComponent(started.body.oauthAttempt.flowId)}`)
+    .get(`/mcp/oauth/status/${encodeURIComponent(started.body.oauthAttempt.flowId)}?view=runtime`)
     .expect(200);
   expect(attempt.body).toMatchObject({ failed: true, attemptId: started.body.oauthAttempt.id });
   outage = false;
@@ -1616,7 +1616,7 @@ it.each([
         .send({ flowId, attemptId: id })
         .expect(200);
       await browser
-        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)
+        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`)
         .expect(200)
         .expect(({ body }) => expect(body).toMatchObject({ status: 'FAILED', attemptId: id }));
       return;
@@ -1737,7 +1737,7 @@ it.each(
     const attempt = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
     const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
     const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
-    const status = `/mcp/oauth/status/${encodeURIComponent(attempt.body.oauthAttempt.flowId)}`;
+    const status = `/mcp/oauth/status/${encodeURIComponent(attempt.body.oauthAttempt.flowId)}?view=runtime`;
     const payload = {
       state,
       ...(outcome === 'code' ? { code: 'test-code' } : { error: 'access_denied' }),
@@ -1804,7 +1804,8 @@ it.each(['commit', 'abort', 'superseded', 'superseded with cache eviction'])(
     const initialResponse = await start().expect(200);
     const initial = initialResponse.body.oauthAttempt;
     const { flowId } = initial;
-    const poll = () => browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`).expect(200);
+    const poll = () =>
+      browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`).expect(200);
     const getListedAttempt = async () =>
       (await browser.get('/mcp/connection/status?view=runtime').expect(200)).body.connectionStatus[
         serverName
@@ -1885,7 +1886,7 @@ it.each(['commit', 'abort', 'superseded', 'superseded with cache eviction'])(
       return;
     }
     if (outcome.endsWith('eviction')) {
-      await browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`).expect(404);
+      await browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`).expect(404);
       expect(await getListedAttempt()).toBeUndefined();
       return;
     }
@@ -2027,7 +2028,10 @@ describe.each(['runtime redirect', 'interactive wait'])(
           : cookieHeader(await browser.post('/bind-inspection-browser').expect(204));
         const cache = getLogStores(CacheKeys.FLOWS);
         const flowManager = getFlowStateManager(cache);
-        const poll = () => browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`);
+        const poll = () =>
+          browser.get(
+            `/mcp/oauth/status/${encodeURIComponent(flowId)}${runtime ? '?view=runtime' : ''}`,
+          );
         const abort = new AbortController();
         const connections = [];
         let established = 0;
@@ -2268,7 +2272,18 @@ it('keeps inspection attempts out of runtime polls and acknowledges only the mat
   expect(activeInspection.attemptGeneration).toBeGreaterThan(runtime.generation);
   expect(wrongInspectionCancel.status).toBe(409);
   const list = await browser.get('/mcp/connection/status?view=runtime').expect(200);
-  expect(list.body.connectionStatus[serverName].oauthAttempt).toBeUndefined();
+  expect(list.body.connectionStatus[serverName]).toMatchObject({
+    connectionState: 'disconnected',
+  });
+  expect(list.body.connectionStatus[serverName]).not.toHaveProperty('oauthAttempt');
+  const adminList = await browser
+    .get('/mcp/connection/status')
+    .expect(200)
+    .expect('Cache-Control', 'no-store');
+  expect(adminList.body.connectionStatus[serverName]).toMatchObject({
+    connectionState: 'connecting',
+    oauthAttempt: inspection,
+  });
   for (const attemptId of [runtime.id, inspection.id]) {
     await browser
       .post(`${cancel}?view=runtime`)
@@ -2289,6 +2304,97 @@ it('keeps inspection attempts out of runtime polls and acknowledges only the mat
     status: 'FAILED',
     attemptId: inspection.id,
   });
+});
+
+it('keeps pending and declined composer sign-ins out of both inspection status reads', async () => {
+  const serverName = 'oauth_composer_inspection_status';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const admin = await models.User.create({
+    email: 'composer-admin@example.test',
+    provider: 'openid',
+    role: 'GOVERNANCE_ADMIN',
+    openidIssuer: 'https://identity.example.test',
+    openidId: 'composer-admin',
+  });
+  const browser = withRuntimeRoutes(admin);
+  const start = `/mcp/${serverName}/reinitialize`;
+  const cancel = `/mcp/oauth/cancel/${serverName}`;
+  const list = '/mcp/connection/status';
+  const expectInspectionDisconnected = async () => {
+    const result = await browser.get(list).expect(200);
+    expect(result.body.connectionStatus[serverName]).toMatchObject({
+      requiresOAuth: true,
+      connectionState: 'disconnected',
+      authorizationComplete: false,
+    });
+    expect(result.body.connectionStatus[serverName]).not.toHaveProperty('oauthAttempt');
+    const individual = await browser.get(`${list}/${serverName}`).expect(200);
+    expect(individual.body).toMatchObject({
+      requiresOAuth: true,
+      connectionStatus: 'disconnected',
+      authorizationComplete: false,
+    });
+  };
+  await expectInspectionDisconnected();
+  const initial = (await browser.post(start).expect(200)).body.oauthAttempt;
+  const started = await browser.post(`${start}?view=runtime`).expect(200);
+  const runtime = started.body.oauthAttempt;
+  const status = `/mcp/oauth/status/${encodeURIComponent(runtime.flowId)}`;
+  expect(runtime.flowId).toBe(initial.flowId);
+  await expectInspectionDisconnected();
+  const inspectionPoll = await browser.get(status).expect(200);
+  expect(inspectionPoll.body).toEqual({
+    status: 'FAILED',
+    completed: false,
+    failed: true,
+    superseded: true,
+    attemptGeneration: runtime.generation,
+  });
+  const runtimeList = await browser.get(`${list}?view=runtime`).expect(200);
+  expect(runtimeList.body.connectionStatus[serverName]).toMatchObject({
+    connectionState: 'connecting',
+    oauthAttempt: runtime,
+  });
+  for (const attemptId of [initial.id, runtime.id]) {
+    await browser.post(cancel).send({ flowId: runtime.flowId, attemptId }).expect(409);
+  }
+  expect((await browser.get(`${status}?view=runtime`).expect(200)).body).toMatchObject({
+    status: 'PENDING',
+    attemptId: runtime.id,
+  });
+  await browser
+    .post(`/mcp/${serverName}/oauth/callback`)
+    .set('Cookie', started.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '))
+    .send({
+      state: new URL(started.body.oauthUrl).searchParams.get('state'),
+      error: 'access_denied',
+    })
+    .expect(302);
+  expect((await browser.get(`${status}?view=runtime`).expect(200)).body).toMatchObject({
+    status: 'FAILED',
+    attemptId: runtime.id,
+  });
+  await expectInspectionDisconnected();
+  const replacement = (await browser.post(start).expect(200)).body.oauthAttempt;
+  const inspectionList = await browser.get(list).expect(200);
+  const displayed = inspectionList.body.connectionStatus[serverName].oauthAttempt;
+  expect(displayed).toMatchObject(replacement);
+  expect((await browser.get(`${list}/${serverName}`).expect(200)).body.connectionStatus).toBe(
+    'connecting',
+  );
+  await browser
+    .post(cancel)
+    .send({ flowId: displayed.flowId, attemptId: displayed.id })
+    .expect(200);
 });
 
 it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
@@ -2314,7 +2420,7 @@ it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'succes
     expect({ flowId, id, generation }).toEqual(initial.body.oauthAttempt);
     expect(generation).toBeGreaterThan(0);
     await withRuntimeRoutes(caller)
-      .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)
+      .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`)
       .expect(403);
     const cancel = () =>
       reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId: id });
@@ -2367,7 +2473,7 @@ it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'succes
       await reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(409);
       await cancel().expect(409);
       await browser
-        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)
+        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`)
         .expect(200)
         .expect(({ body }) =>
           expect(body).toMatchObject({

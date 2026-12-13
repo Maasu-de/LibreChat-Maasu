@@ -34,8 +34,7 @@ export default function MCPServerCard({
   const localize = useLocalize();
   const administration = useMCPAdministration();
   const triggerRef = useRef<HTMLDivElement>(null);
-  const { initializeServer, revokeOAuthForServer, getOAuthUrl, cancelOAuthFlow } =
-    useMCPServerManager();
+  const { initializeServer, revokeOAuthForServer, getOAuthUrl } = useMCPServerManager();
   const [dialogOpen, setDialogOpen] = useState(false);
 
   const statusIconProps = getServerStatusIconProps(server.serverName);
@@ -90,13 +89,6 @@ export default function MCPServerCard({
 
   const handleRevoke = () => {
     revokeOAuthForServer(server.serverName);
-  };
-
-  const handleCancel = (event: React.MouseEvent) => {
-    if (!administration) return onCancel(event);
-    event.stopPropagation();
-    event.preventDefault();
-    cancelOAuthFlow(server.serverName);
   };
 
   const handleEditClick = (e: React.MouseEvent) => {
@@ -177,7 +169,7 @@ export default function MCPServerCard({
           {recoveredOAuth && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
               <span>{localize('com_ui_mcp_oauth_pending')}</span>
-              <Button size="sm" variant="outline" onClick={handleCancel}>
+              <Button size="sm" variant="outline" onClick={onCancel}>
                 {localize('com_ui_mcp_cancel_authorization')}
               </Button>
             </div>
@@ -200,7 +192,7 @@ export default function MCPServerCard({
             onEditClick={handleEditClick}
             onConfigClick={onConfigClick}
             onInitialize={handleInitialize}
-            onCancel={handleCancel}
+            onCancel={onCancel}
             onRevoke={handleRevoke}
           />
         </div>

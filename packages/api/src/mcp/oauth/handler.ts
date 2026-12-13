@@ -64,6 +64,13 @@ function trackMetadataAbsence(fetchFn: FetchLike) {
 export class MCPOAuthHandler {
   private static readonly FLOW_TYPE = 'mcp_oauth';
 
+  static matchesGovernedView(
+    metadata: Pick<MCPOAuthFlowMetadata, 'governedRuntime'> | undefined,
+    runtime: boolean,
+  ): boolean {
+    return Boolean(metadata?.governedRuntime) === runtime;
+  }
+
   static matchesReviewedDestination(
     expected: ReviewedOAuthDestination,
     metadata?: Pick<OAuthMetadata, 'authorization_endpoint' | 'token_endpoint'>,
@@ -1425,12 +1432,12 @@ export class MCPOAuthHandler {
     const flow = await flowManager.getFlowState(flowId, 'mcp_oauth');
     if (flow?.status !== 'PENDING') return;
     const metadata = flow.metadata as MCPOAuthFlowMetadata;
-    const { authorizationUrl, state, governedRuntime } = metadata;
+    const { authorizationUrl, state } = metadata;
     const expiresAt = flow.createdAt + PENDING_STALE_MS;
     if (
       !authorizationUrl ||
       (expectedUrl != null && expectedUrl !== authorizationUrl) ||
-      Boolean(governedRuntime) !== runtime ||
+      !this.matchesGovernedView(metadata, runtime) ||
       !Number.isFinite(expiresAt) ||
       !URL.canParse(authorizationUrl) ||
       new URL(authorizationUrl).searchParams.get('state') !== state ||

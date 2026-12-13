@@ -742,6 +742,29 @@ describe('governed MCP management isolation', () => {
     expect(useMCPSelect).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
   });
 
+  it('uses the displayed inspection attempt for Cancel after reload', () => {
+    mockStartupConfig = { governancePilotEnabled: true };
+    mockConnectionStatus = { remote: { requiresOAuth: true, connectionState: 'disconnected' } };
+    const { result, rerender } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(true),
+    });
+    expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(false);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).not.toHaveBeenCalled();
+
+    const attempt = { id: 'inspection-attempt', flowId: 'shared-flow', generation: 2 };
+    mockConnectionStatus = {
+      remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: attempt },
+    };
+    rerender();
+    expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(true);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).toHaveBeenCalledWith(
+      { serverName: 'remote', attempt },
+      expect.any(Object),
+    );
+  });
+
   it('invalidates the saved governance definitions after a successful reinitialization', async () => {
     mockReinitialize.mockResolvedValueOnce({ success: true, oauthRequired: false });
     const client = new QueryClient();
@@ -960,6 +983,23 @@ describe('OAuth authorization completion polling', () => {
       message: 'com_ui_mcp_init_failed',
       status: 'error',
     });
+  });
+
+  it('retires an inspection sign-in superseded by the composer without a failure toast', async () => {
+    mockGetOAuthStatus.mockResolvedValueOnce({
+      completed: false,
+      failed: true,
+      superseded: true,
+      attemptGeneration: 2,
+    });
+    const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(true) });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.getOAuthUrl('remote')).toBeNull();
+    expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(false);
+    expect(mockShowToast).not.toHaveBeenCalled();
   });
 
   it('keeps ordinary chat polling on the connection-status API', async () => {

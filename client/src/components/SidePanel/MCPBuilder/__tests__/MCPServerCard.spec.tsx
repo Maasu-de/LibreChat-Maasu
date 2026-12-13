@@ -24,7 +24,6 @@ jest.mock('~/hooks', () => ({
     initializeServer: jest.fn(),
     revokeOAuthForServer: jest.fn(),
     getOAuthUrl: mockGetOAuthUrl,
-    cancelOAuthFlow: mockCancelOAuth,
   }),
 }));
 jest.mock('../MCPServerDialog', () => ({ __esModule: true, default: () => null }));
@@ -152,7 +151,7 @@ describe('administrator OAuth authorization status', () => {
               isInitializing: true,
               canCancel: true,
               onConfigClick: jest.fn(),
-              onCancel: jest.fn(),
+              onCancel: mockCancelOAuth,
               serverStatus: { connectionState: 'connecting', requiresOAuth: true },
             })}
           />
@@ -162,7 +161,7 @@ describe('administrator OAuth authorization status', () => {
 
     expect(screen.getByText('com_ui_mcp_oauth_pending')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_cancel_authorization' }));
-    expect(mockCancelOAuth).toHaveBeenCalledWith('remote');
+    expect(mockCancelOAuth).toHaveBeenCalledTimes(1);
     expect(
       screen.queryByRole('link', { name: 'com_ui_mcp_continue_oauth' }),
     ).not.toBeInTheDocument();
