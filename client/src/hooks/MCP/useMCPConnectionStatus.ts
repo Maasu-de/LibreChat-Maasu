@@ -16,10 +16,18 @@ export function useMCPConnectionStatus({
   recoverPendingOAuth = false,
   runtime = false,
   userId,
-}: { enabled?: boolean; recoverPendingOAuth?: boolean; runtime?: boolean; userId?: string } = {}) {
+  onSuccess,
+}: {
+  enabled?: boolean;
+  recoverPendingOAuth?: boolean;
+  runtime?: boolean;
+  userId?: string;
+  onSuccess?: (data: MCPConnectionStatusResponse) => void;
+} = {}) {
   const { data, isError, isFetching, isSuccess, refetch } = useMCPConnectionStatusQuery(
     {
       enabled,
+      onSuccess,
       ...(recoverPendingOAuth && {
         refetchOnMount: 'always',
         refetchInterval: pendingOAuthInterval,

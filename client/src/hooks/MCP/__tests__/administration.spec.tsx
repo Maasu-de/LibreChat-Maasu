@@ -3,7 +3,11 @@ import { Provider } from 'jotai';
 import { act, renderHook } from '@testing-library/react';
 import { PermissionBits, QueryKeys } from 'librechat-data-provider';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { MCPServerStatus, MCPServersListResponse } from 'librechat-data-provider';
+import type {
+  MCPReinitializeResponse,
+  MCPServerStatus,
+  MCPServersListResponse,
+} from 'librechat-data-provider';
 import { MCPAdministrationContext } from '~/components/SidePanel/MCPBuilder/administration';
 import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
 import { useMCPServerManager } from '../useMCPServerManager';
@@ -42,10 +46,19 @@ jest.mock('~/hooks', () => ({
   useHasAccess: () => true,
   useAuthContext: () => ({ user: { id: mockUserId } }),
   useMCPSelect: jest.fn(() => ({ mcpValues: [], setMCPValues: jest.fn() })),
-  useMCPConnectionStatus: () => ({
-    connectionStatus: mockConnectionStatus,
-    isConnectionStatusSuccess: true,
-  }),
+  useMCPConnectionStatus: ({
+    onSuccess,
+  }: Parameters<typeof import('../useMCPConnectionStatus').useMCPConnectionStatus>[0] = {}) => {
+    const { useEffect, useRef } = jest.requireActual<typeof React>('react');
+    const status = mockConnectionStatus;
+    const lastStatus = useRef<typeof status>();
+    useEffect(() => {
+      if (lastStatus.current === status) return;
+      lastStatus.current = status;
+      onSuccess?.({ success: true, connectionStatus: status });
+    }, [status, onSuccess]);
+    return { connectionStatus: status, isConnectionStatusSuccess: true };
+  },
 }));
 
 jest.mock('~/data-provider', () => ({
@@ -155,6 +168,97 @@ describe('governed MCP cancellation', () => {
     act(() => result.current.cancelOAuthFlow('remote'));
     expect(mockCancelOAuth).not.toHaveBeenCalled();
   });
+
+  it.each(['success', 'conflict'])(
+    'keeps the server-reported replacement when cancellation of the old attempt returns %s',
+    async (outcome) => {
+      const queryClient = new QueryClient();
+      const { result, rerender, unmount } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false, queryClient),
+      });
+      try {
+        mockReinitialize.mockResolvedValueOnce({
+          success: true,
+          oauthRequired: true,
+          oauthUrl: originalUrl,
+          oauthAttempt: original,
+        });
+        await act(async () => {
+          await result.current.initializeServer('remote', false);
+        });
+        act(() => result.current.cancelOAuthFlow('remote'));
+        const [target, callbacks] = mockCancelOAuth.mock.lastCall!;
+        expect(target).toEqual({ serverName: 'remote', attempt: original });
+
+        mockConnectionStatus = {
+          remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: replacement },
+        };
+        rerender();
+        expect(result.current.getOAuthUrl('remote')).toBeNull();
+
+        mockConnectionStatus = {};
+        mockServers = {};
+        rerender();
+        act(() => {
+          if (outcome === 'success') callbacks.onSuccess();
+          else callbacks.onError({ response: { status: 409 } });
+        });
+        expect(result.current.hiddenPendingOAuthServers).toEqual(['remote']);
+        act(() => result.current.cancelOAuthFlow('remote'));
+        expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+          { serverName: 'remote', attempt: replacement },
+          expect.any(Object),
+        );
+      } finally {
+        unmount();
+        queryClient.clear();
+      }
+    },
+  );
+
+  it.each(['superseded', 'current', 'failed'])(
+    'keeps the observed attempt when an in-flight sign-in returns %s',
+    async (outcome) => {
+      const { result, rerender } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false),
+      });
+      const { promise, resolve, reject } = Promise.withResolvers<MCPReinitializeResponse>();
+      mockReinitialize.mockReturnValueOnce(promise);
+      let initializing: ReturnType<typeof result.current.initializeServer> | undefined;
+      act(() => {
+        initializing = result.current.initializeServer('remote', false);
+      });
+
+      mockConnectionStatus = {
+        remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: replacement },
+      };
+      rerender();
+      expect(result.current.isCancellable('remote')).toBe(true);
+
+      await act(async () => {
+        if (outcome === 'failed') reject(new Error('Synthetic sign-in failure'));
+        else {
+          resolve({
+            success: true,
+            message: '',
+            serverName: 'remote',
+            oauthRequired: true,
+            oauthUrl: outcome === 'current' ? replacementUrl : originalUrl,
+            oauthAttempt: outcome === 'current' ? replacement : original,
+          });
+        }
+        await initializing;
+      });
+      expect(result.current.getOAuthUrl('remote')).toBe(
+        outcome === 'current' ? replacementUrl : null,
+      );
+      act(() => result.current.cancelOAuthFlow('remote'));
+      expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+        { serverName: 'remote', attempt: replacement },
+        expect.any(Object),
+      );
+    },
+  );
 
   it.each(['recovered', 'local'])(
     'preserves a replacement sign-in when a %s cancellation response arrives late',
