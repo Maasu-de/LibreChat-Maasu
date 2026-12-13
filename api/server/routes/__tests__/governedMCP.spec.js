@@ -2091,10 +2091,12 @@ it.each(
 )('reports a %s dispatch with %s exactly once', async (path, variant) => {
   const httpRefusal = variant.startsWith('HTTP');
   if (httpRefusal) refusedRequest = { method: 'tools/call', status: Number(variant.slice(5)) };
-  const unknown = ['lost response', 'HTTP 409', 'HTTP 503'].includes(variant);
+  const unknown = ['lost response', 'provider timeout code', 'HTTP 409', 'HTTP 503'].includes(
+    variant,
+  );
   const expected = unknown ? 'OUTCOME_UNKNOWN' : 'FAILED';
   onToolCall = (res) => {
-    if (unknown) {
+    if (variant === 'lost response') {
       res.destroy();
       return;
     }
@@ -2200,6 +2202,7 @@ it.each(
       'parse error',
       'invalid request',
       'unknown method',
+      'internal error',
       'mismatched',
       'oversized',
       'malformed',
@@ -2236,7 +2239,9 @@ it.each(
             ? { result: {} }
             : {
                 error: {
-                  code: refusalWithoutId ?? ErrorCode.InvalidParams,
+                  code:
+                    refusalWithoutId ??
+                    (body === 'internal error' ? ErrorCode.InternalError : ErrorCode.InvalidParams),
                   message: body === 'oversized' ? 'x'.repeat(20_000) : 'synthetic-private-error',
                 },
               }),
@@ -2258,11 +2263,9 @@ it.each(
     ['sse', 'application/json'],
     ['sse', 'text/event-stream'],
   ].flatMap(([transport, contentType]) =>
-    ['matching ID', 'null ID', 'unrelated ID', 'ambiguous error'].map((variant) => [
-      transport,
-      contentType,
-      variant,
-    ]),
+    ['matching ID', 'null ID', 'unrelated ID', 'ambiguous error', 'write then error'].map(
+      (variant) => [transport, contentType, variant],
+    ),
   ),
 )(
   'classifies a %s HTTP 200 %s tool response with %s before SDK handling',
@@ -2284,14 +2287,17 @@ it.each(
       body: ({ id }) => {
         toolPosts++;
         let replyId = null;
-        if (variant === 'matching ID') replyId = id;
+        if (variant === 'matching ID' || variant === 'write then error') replyId = id;
         if (variant === 'unrelated ID') replyId = 'unrelated';
+        if (variant === 'write then error') calls.push({ name: 'lookup' });
         const response = {
           jsonrpc: '2.0',
           id: replyId,
           error: {
             code:
-              variant === 'ambiguous error' ? ErrorCode.InternalError : ErrorCode.InvalidRequest,
+              variant === 'ambiguous error' || variant === 'write then error'
+                ? ErrorCode.InternalError
+                : ErrorCode.InvalidRequest,
             message: 'synthetic-private-error',
           },
         };
@@ -2308,9 +2314,67 @@ it.each(
       known ? 'FAILURE' : 'UNKNOWN',
     );
     expect(toolPosts).toBe(2);
-    expect(calls).toHaveLength(0);
+    expect(calls).toHaveLength(variant === 'write then error' ? 2 : 0);
   },
 );
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    [200, 400].map((httpStatus) => [transport, httpStatus]),
+  ),
+)('recognizes a %s HTTP %s tool refusal after 1,600 keepalives', async (transport, httpStatus) => {
+  const name = `rpc_keepalive_${transport}_${httpStatus}`;
+  const config = await managedConfig(name, {
+    type: transport,
+    url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    timeout: 750,
+  });
+  modelToolId = await reviewAsCaller(name, config);
+  refusedRequest = {
+    method: 'tools/call',
+    status: httpStatus,
+    headers: { 'Content-Type': 'text/event-stream' },
+    body: ({ id }) =>
+      `${': keepalive\r\n\r\n'.repeat(1600)}event: message\r\ndata: ${JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        error: { code: ErrorCode.InvalidParams, message: 'synthetic-private-error' },
+      })}\r\n\r\n`,
+  };
+  await expectDirectAndChatOutcome(name, config.dbId, 'FAILED', 'FAILURE');
+  expect(calls).toHaveLength(0);
+});
+
+it.each(['streamable-http', 'sse'])(
+  'keeps a %s SDK-delivered internal error uncertain after a write',
+  async (transport) => {
+    const name = `rpc_commit_${transport}`;
+    const config = await managedConfig(name, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    });
+    modelToolId = await reviewAsCaller(name, config);
+    onToolCall = () => {
+      throw new McpError(ErrorCode.InternalError, 'synthetic-private-error');
+    };
+    await expectDirectAndChatOutcome(name, config.dbId, 'OUTCOME_UNKNOWN', 'UNKNOWN');
+    expect(calls).toHaveLength(2);
+  },
+);
+
+it('preserves successful direct and chat results delivered over the legacy SSE stream', async () => {
+  const name = 'legacy_sse_result';
+  const config = await managedConfig(name, { type: 'sse', url: `${remoteUrl}/sse` });
+  modelToolId = await reviewAsCaller(name, config);
+  await direct(caller, 'lookup', {}, config.dbId).expect(200);
+  await runGovernedChat(name);
+  const tool = lastModelRequest.messages.find(({ role }) => role === 'tool');
+  expect(tool.content).toContain('synthetic-tool-result');
+  expect(calls).toHaveLength(2);
+  await flushGovernanceGroupAudit();
+  const completions = deliveries.filter(({ action }) => action === 'mcp.execution.completed');
+  expect(completions.map(({ outcome }) => outcome)).toEqual(['SUCCESS', 'SUCCESS']);
+});
 
 it.each(['MAX_LINE_BYTES', 'MAX_RESPONSE_BYTES'])(
   'reports an uncertain result when the local Streamable HTTP guard discards it at %s',
@@ -2331,20 +2395,25 @@ it.each(['MAX_LINE_BYTES', 'MAX_RESPONSE_BYTES'])(
 
 async function expectDirectAndChatOutcome(serverName, id, status, outcome) {
   const response = await direct(caller, 'lookup', {}, id).expect(502);
-  expect(response.body.status).toBe(status);
-  const warning = 'Retrying may repeat the operation.';
-  if (status === 'OUTCOME_UNKNOWN') expect(response.text).toContain(warning);
-  else expect(response.text).not.toContain(warning);
-  expect(response.text).not.toContain('synthetic-private-error');
   await runGovernedChat(serverName);
   const tool = lastModelRequest.messages.find(({ role }) => role === 'tool');
-  expect(tool.content).toContain(`"status":"${status}"`);
-  if (status === 'OUTCOME_UNKNOWN') expect(tool.content).toContain(warning);
-  else expect(tool.content).not.toContain(warning);
-  expect(tool.content).not.toContain('synthetic-private-error');
   await flushGovernanceGroupAudit();
   const completions = deliveries.filter(({ action }) => action === 'mcp.execution.completed');
-  expect(completions.map((entry) => entry.outcome)).toEqual([outcome, outcome]);
+  expect({
+    direct: response.body.status,
+    streamed: tool.content,
+    audit: completions.map((entry) => entry.outcome),
+  }).toEqual({
+    direct: status,
+    streamed: expect.stringContaining(`"status":"${status}"`),
+    audit: [outcome, outcome],
+  });
+  const warning = 'Retrying may repeat the operation.';
+  for (const content of [response.text, tool.content]) {
+    if (status === 'OUTCOME_UNKNOWN') expect(content).toContain(warning);
+    else expect(content).not.toContain(warning);
+    expect(content).not.toContain('synthetic-private-error');
+  }
   const attempts = deliveries.filter(({ action }) => action === 'mcp.execution.attempted');
   const callIds = attempts.map(({ execution }) => execution.call_id);
   expect(new Set(callIds).size).toBe(2);

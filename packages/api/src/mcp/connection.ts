@@ -350,26 +350,34 @@ function getMCPStreamableHTTPResponseLimits(): {
   };
 }
 
+type MCPRpcClassification = 'refusal' | 'settled';
+
+function isMCPRpcRefusal(
+  id: RequestId | null | undefined,
+  code: number,
+  requestId: RequestId,
+  onlyRequest: boolean,
+): boolean {
+  const correlated = id === requestId || (onlyRequest && id == null);
+  return correlated && MCP_RPC_REQUEST_REFUSALS.has(code);
+}
+
 function classifyMCPRpcResponse(
   data: string,
   requestId: RequestId,
   onlyRequest: boolean,
-): 'refusal' | 'result' | undefined {
+): MCPRpcClassification | undefined {
   try {
     const message: unknown = JSON.parse(data);
     const parsed = MCPHttpErrorSchema.safeParse(message);
     if (parsed.success) {
       const { id, error } = parsed.data;
-      if (
-        id === requestId ||
-        (onlyRequest && id == null && MCP_RPC_REQUEST_REFUSALS.has(error.code))
-      ) {
-        return 'refusal';
-      }
-      return;
+      if (isMCPRpcRefusal(id, error.code, requestId, onlyRequest)) return 'refusal';
+      // A matching internal error can follow a side effect. It still ends this response.
+      return id === requestId ? 'settled' : undefined;
     }
     const result = JSONRPCResultResponseSchema.safeParse(message);
-    if (result.success && result.data.id === requestId) return 'result';
+    if (result.success && result.data.id === requestId) return 'settled';
   } catch {
     // The SDK handles malformed messages independently of outcome classification.
   }
@@ -379,11 +387,12 @@ function classifyMCPRpcResponse(
 function createMCPEventObserver(
   requestId: RequestId,
   onlyRequest: boolean,
-  onRefusal: () => void,
-): (bytes: Uint8Array) => void {
-  const event = new Uint8Array(MAX_MCP_HTTP_ERROR_BYTES);
+  limit = MAX_MCP_HTTP_ERROR_BYTES,
+): (bytes: Uint8Array) => MCPRpcClassification | undefined {
+  const event = new Uint8Array(limit);
   let size = 0;
   let hasLineData = false;
+  let comment = false;
   let previousCR = false;
   let settled = false;
 
@@ -394,13 +403,16 @@ function createMCPEventObserver(
       previousCR = byte === 13;
       if (skipLF) continue;
       if (byte !== 10 && byte !== 13) {
+        if (!hasLineData) comment = byte === 58; // SSE comment (including keepalives)
         hasLineData = true;
+        if (comment) continue;
         if (size < event.length) event[size] = byte;
         size = Math.min(size + 1, event.length + 1);
         continue;
       }
       if (hasLineData) {
         hasLineData = false;
+        if (comment) continue;
         if (size < event.length) event[size] = 10;
         size = Math.min(size + 1, event.length + 1);
         continue;
@@ -420,8 +432,7 @@ function createMCPEventObserver(
           const classification = classifyMCPRpcResponse(data.join('\n'), requestId, onlyRequest);
           if (classification) {
             settled = true;
-            if (classification === 'refusal') onRefusal();
-            return;
+            return classification;
           }
         }
       }
@@ -432,6 +443,14 @@ function createMCPEventObserver(
 
 function isMCPEventStream(response: UndiciResponse): boolean {
   return response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') === true;
+}
+
+function withoutMCPResponseBody(response: UndiciResponse): UndiciResponse {
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers as unknown as HeadersInit,
+  }) as unknown as UndiciResponse;
 }
 
 async function isCorrelatedMCPHttpError(
@@ -445,11 +464,8 @@ async function isCorrelatedMCPHttpError(
   const limit = Math.min(maxResponseBytes || MAX_MCP_HTTP_ERROR_BYTES, MAX_MCP_HTTP_ERROR_BYTES);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
-  let refused = false;
   const observeEvent = isMCPEventStream(response)
-    ? createMCPEventObserver(requestId, onlyRequest, () => {
-        refused = true;
-      })
+    ? createMCPEventObserver(requestId, onlyRequest, limit)
     : undefined;
   let size = 0;
   try {
@@ -457,13 +473,13 @@ async function isCorrelatedMCPHttpError(
       const { value, done } = await withAbort(() => reader.read(), signal);
       if (done) break;
       if (observeEvent) {
-        observeEvent(value.subarray(0, limit - size));
-        if (refused) return true;
-      } else if (size + value.byteLength <= limit) {
-        chunks.push(value);
+        const classification = observeEvent(value);
+        if (classification) return classification === 'refusal';
+        continue;
       }
       size += value.byteLength;
       if (size > limit) return false;
+      chunks.push(value);
     }
     return (
       !observeEvent &&
@@ -487,16 +503,19 @@ async function observeMCPToolPost(
 ): Promise<UndiciResponse> {
   if (!response.ok || !response.body) return response;
   if (streamable && response.status !== 202 && isMCPEventStream(response)) {
-    const observeEvent = createMCPEventObserver(id, onlyRequest, () => {
-      if (request.signal?.aborted || request.responseBlocked) return;
-      request.providerRejected = true;
-      request.reportStreamRefusal();
-    });
+    const observeEvent = createMCPEventObserver(id, onlyRequest);
     const body = (response.body as unknown as ReadableStream<unknown>).pipeThrough(
       new TransformStream<unknown, Uint8Array>({
         transform(chunk, controller) {
           const bytes = getChunkBytes(chunk);
-          observeEvent(bytes);
+          if (
+            observeEvent(bytes) === 'refusal' &&
+            !request.signal?.aborted &&
+            !request.responseBlocked
+          ) {
+            request.providerRejected = true;
+            request.reportStreamRefusal();
+          }
           controller.enqueue(bytes);
         },
       }),
@@ -508,17 +527,20 @@ async function observeMCPToolPost(
     }) as unknown as UndiciResponse;
   }
 
-  // Legacy SSE drops successful POST bodies. Inspect them as well as Streamable HTTP JSON.
+  // The SDK discards legacy SSE POST bodies and accepted Streamable HTTP responses.
+  // Read those directly so a long stream cannot build up in an unread clone branch.
+  const sdkReadsBody = streamable && response.status !== 202;
   const deadline = AbortSignal.timeout(timeout);
   const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
-  if (await isCorrelatedMCPHttpError(response.clone(), id, onlyRequest, signal)) {
+  const evidence = sdkReadsBody ? response.clone() : response;
+  if (await isCorrelatedMCPHttpError(evidence, id, onlyRequest, signal)) {
     if (!signal.aborted) {
       request.providerRejected = true;
-      void response.body.cancel().catch(() => undefined);
+      if (sdkReadsBody) void response.body.cancel().catch(() => undefined);
       throw new Error('MCP tool POST refused');
     }
   }
-  return response;
+  return sdkReadsBody ? response : withoutMCPResponseBody(response);
 }
 
 async function guardMCPStreamableHTTPResponse(
@@ -1759,11 +1781,7 @@ export class MCPConnection extends EventEmitter {
               )));
           await observeBearerRefusal(response, currentInit);
           if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
-          return new Response(null, {
-            status: response.status,
-            statusText: response.statusText,
-            headers: response.headers as unknown as HeadersInit,
-          }) as unknown as UndiciResponse;
+          return withoutMCPResponseBody(response);
         }
         await observeBearerRefusal(response, currentInit);
 
@@ -2467,9 +2485,9 @@ export class MCPConnection extends EventEmitter {
       const request = this.governedToolRequest;
       if (
         request &&
-        id != null &&
-        id === request.id &&
+        request.id != null &&
         'error' in msg &&
+        isMCPRpcRefusal(id, msg.error.code, request.id, false) &&
         !request.responseBlocked &&
         !request.signal?.aborted
       ) {
