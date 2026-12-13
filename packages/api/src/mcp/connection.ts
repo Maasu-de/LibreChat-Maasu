@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
 import {
+  ErrorCode,
   CallToolResultSchema,
   JSONRPCErrorResponseSchema,
   ResourceListChangedNotificationSchema,
@@ -141,10 +142,22 @@ function isStreamableHTTPOptions(options: t.MCPOptions): options is t.Streamable
 
 const FIVE_MINUTES = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT = 60000;
-/** HTTP responses that explicitly refuse the correlated request before processing it. */
+/** Refusals of the tool POST itself, including a missing MCP endpoint or session.
+ * Generic errors such as 400, 409 and gateway failures need correlated JSON-RPC evidence.
+ */
 const MCP_HTTP_REFUSALS = new Set([
-  401, 403, 405, 411, 412, 413, 414, 415, 417, 421, 425, 426, 428, 431,
+  401, 403, 404, 405, 406, 407, 408, 410, 411, 412, 413, 414, 415, 416, 417, 421, 422, 425, 426,
+  428, 429, 431, 451, 501, 505,
 ]);
+const MCP_RPC_REQUEST_REFUSALS = new Set([
+  ErrorCode.ParseError,
+  ErrorCode.InvalidRequest,
+  ErrorCode.MethodNotFound,
+  ErrorCode.InvalidParams,
+]);
+const MCPHttpErrorSchema = JSONRPCErrorResponseSchema.extend({
+  id: JSONRPCErrorResponseSchema.shape.id.nullable(),
+});
 const MAX_MCP_HTTP_ERROR_BYTES = 16 * 1024;
 /** SSE connections through proxies may need longer initial handshake time */
 const SSE_CONNECT_TIMEOUT = 120000;
@@ -322,6 +335,7 @@ function getMCPStreamableHTTPResponseLimits(): {
 async function isCorrelatedMCPHttpError(
   response: UndiciResponse,
   requestId: RequestId,
+  onlyRequest: boolean,
   signal: AbortSignal,
 ): Promise<boolean> {
   if (!response.body) return false;
@@ -338,10 +352,14 @@ async function isCorrelatedMCPHttpError(
       if (size > limit) return false;
       chunks.push(value);
     }
-    const parsed = JSONRPCErrorResponseSchema.safeParse(
+    const parsed = MCPHttpErrorSchema.safeParse(
       JSON.parse(textDecoder.decode(concatBytes(chunks))),
     );
-    return parsed.success && parsed.data.id === requestId;
+    if (!parsed.success) return false;
+    const { id, error } = parsed.data;
+    return (
+      id === requestId || (onlyRequest && id == null && MCP_RPC_REQUEST_REFUSALS.has(error.code))
+    );
   } catch {
     return false;
   } finally {
@@ -1568,7 +1586,12 @@ export class MCPConnection extends EventEmitter {
           request.providerRejected =
             !signal.aborted &&
             (MCP_HTTP_REFUSALS.has(response.status) ||
-              (await isCorrelatedMCPHttpError(response, id, signal)));
+              (await isCorrelatedMCPHttpError(
+                response,
+                id,
+                responseContext.requestIds.length === 1,
+                signal,
+              )));
           await observeBearerRefusal(response, currentInit);
           if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
           return new Response(null, {

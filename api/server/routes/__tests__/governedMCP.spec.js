@@ -2067,72 +2067,117 @@ it.each(
   ]);
 });
 
-it.each([405, 412, 413, 415, 421, 425, 426, 503])(
+it.each([405, 412, 413, 415, 421, 425, 426])(
   'correlates SSE tool POST refusal %s through direct and chat dispatch',
   async (status) => {
     const serverName = `sse_http_${status}`;
     const config = await managedConfig(serverName, { type: 'sse', url: `${remoteUrl}/sse` });
     modelToolId = await reviewAsCaller(serverName, config);
     refusedRequest = { method: 'tools/call', status };
-    const expected = status === 503 ? 'OUTCOME_UNKNOWN' : 'FAILED';
-    const response = await direct(caller, 'lookup', {}, config.dbId).expect(502);
-    expect(response.body).toMatchObject({ status: expected });
-    await runGovernedChat(serverName);
-    expect(lastModelRequest.messages).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          role: 'tool',
-          content: expect.stringContaining(`"status":"${expected}"`),
-        }),
-      ]),
-    );
+    await expectDirectAndChatOutcome(serverName, config.dbId, 'FAILED', 'FAILURE');
     expect(calls).toHaveLength(0);
-    await flushGovernanceGroupAudit();
-    const completion = expect.objectContaining({ outcome: status === 503 ? 'UNKNOWN' : 'FAILURE' });
-    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
-      completion,
-      completion,
-    ]);
   },
 );
 
 it.each(
   ['streamable-http', 'sse'].flatMap((transport) =>
-    ['correlated', 'untyped', 'mismatched', 'oversized', 'malformed', 'result'].map((body) => [
-      transport,
-      body,
-    ]),
+    [
+      ...[404, 406, 407, 408, 410, 416, 422, 429, 451, 501, 505].map((status) => [
+        status,
+        'FAILED',
+      ]),
+      ...[400, 409, 500, 502, 503, 504].map((status) => [status, 'OUTCOME_UNKNOWN']),
+    ].map(([status, expected]) => [transport, status, expected]),
   ),
 )(
-  'uses only verifiable %s JSON-RPC refusal evidence in an HTTP 400 with %s content',
-  async (transport, body) => {
-    const serverName = `rpc_refusal_${transport}_${body}`;
+  'classifies a correlated %s tool POST returning HTTP %s as %s',
+  async (transport, status, expected) => {
+    const serverName = `http_outcome_${transport}_${status}`;
     const config = await managedConfig(serverName, {
       type: transport,
       url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
     });
     modelToolId = await reviewAsCaller(serverName, config);
+    const nullId = [400, 404, 406, 422, 429].includes(status);
+    refusedRequest = {
+      method: 'tools/call',
+      status,
+      ...(nullId && {
+        headers: { 'Content-Type': 'application/json' },
+        body: () =>
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: status === 400 ? ErrorCode.InternalError : ErrorCode.InvalidParams,
+              message: 'synthetic-private-error',
+            },
+          }),
+      }),
+    };
+    await expectDirectAndChatOutcome(
+      serverName,
+      config.dbId,
+      expected,
+      expected === 'FAILED' ? 'FAILURE' : 'UNKNOWN',
+    );
+    expect(calls).toHaveLength(0);
+  },
+);
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    [
+      'correlated',
+      'untyped',
+      'null ID',
+      'parse error',
+      'invalid request',
+      'unknown method',
+      'mismatched',
+      'oversized',
+      'malformed',
+      'result',
+    ].map((body) => [transport, body]),
+  ),
+)(
+  'uses only verifiable %s JSON-RPC refusal evidence in an HTTP 400 with %s content',
+  async (transport, body) => {
+    const serverName = `rpc_refusal_${transport}_${body.replace(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    });
+    modelToolId = await reviewAsCaller(serverName, config);
+    const refusalWithoutId = {
+      'null ID': ErrorCode.InvalidParams,
+      'parse error': ErrorCode.ParseError,
+      'invalid request': ErrorCode.InvalidRequest,
+      'unknown method': ErrorCode.MethodNotFound,
+    }[body];
     refusedRequest = {
       method: 'tools/call',
       status: 400,
       headers: body === 'untyped' ? {} : { 'Content-Type': 'application/json' },
       body: ({ id }) => {
         if (body === 'malformed') return '{"jsonrpc":"2.0",';
+        let replyId = body === 'mismatched' ? 'unrelated' : id;
+        if (refusalWithoutId != null) replyId = body === 'invalid request' ? undefined : null;
         return JSON.stringify({
           jsonrpc: '2.0',
-          id: body === 'mismatched' ? 'unrelated' : id,
+          id: replyId,
           ...(body === 'result'
             ? { result: {} }
             : {
                 error: {
-                  code: ErrorCode.InvalidParams,
+                  code: refusalWithoutId ?? ErrorCode.InvalidParams,
                   message: body === 'oversized' ? 'x'.repeat(20_000) : 'synthetic-private-error',
                 },
               }),
         });
       },
     };
-    const correlated = body === 'correlated' || body === 'untyped';
+    const correlated = body === 'correlated' || body === 'untyped' || refusalWithoutId != null;
     const status = correlated ? 'FAILED' : 'OUTCOME_UNKNOWN';
     const outcome = correlated ? 'FAILURE' : 'UNKNOWN';
     await expectDirectAndChatOutcome(serverName, config.dbId, status, outcome);
@@ -2173,6 +2218,10 @@ async function expectDirectAndChatOutcome(serverName, id, status, outcome) {
   await flushGovernanceGroupAudit();
   const completions = deliveries.filter(({ action }) => action === 'mcp.execution.completed');
   expect(completions.map((entry) => entry.outcome)).toEqual([outcome, outcome]);
+  const attempts = deliveries.filter(({ action }) => action === 'mcp.execution.attempted');
+  const callIds = attempts.map(({ execution }) => execution.call_id);
+  expect(new Set(callIds).size).toBe(2);
+  expect(new Set(completions.map(({ execution }) => execution.call_id))).toEqual(new Set(callIds));
 }
 
 it.each(['direct', 'chat'])(
