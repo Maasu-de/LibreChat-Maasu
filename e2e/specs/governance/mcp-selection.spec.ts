@@ -545,8 +545,16 @@ for (const ordering of ['replacement from polling', 'stale connection status'] a
   });
 }
 
-for (const newestSource of ['per-flow status', 'connection status'] as const) {
-  test(`Cancel retains the newest OAuth attempt reported by ${newestSource}`, async ({ page }) => {
+for (const scenario of [
+  { newestSource: 'per-flow status', outcome: 'PENDING' },
+  { newestSource: 'connection status', outcome: 'PENDING' },
+  { newestSource: 'per-flow status', outcome: 'COMPLETED' },
+  { newestSource: 'per-flow status', outcome: 'FAILED' },
+] as const) {
+  const { newestSource, outcome } = scenario;
+  test(`OAuth controls follow the newest ${outcome} attempt reported by ${newestSource}`, async ({
+    page,
+  }) => {
     await page.route('**/api/config', async (route) => {
       const response = await route.fetch();
       await route.fulfill({
@@ -559,8 +567,8 @@ for (const newestSource of ['per-flow status', 'connection status'] as const) {
     const newest = { ...first, id: 'attempt-c', generation: 3 };
     const fromPoll = newestSource === 'per-flow status' ? newest : second;
     const fromList = newestSource === 'connection status' ? newest : second;
-    const listStarted = Promise.withResolvers<void>();
-    const pollStarted = Promise.withResolvers<void>();
+    const listStarted = Promise.withResolvers<Request>();
+    const pollStarted = Promise.withResolvers<Request>();
     const releaseList = Promise.withResolvers<void>();
     const releasePoll = Promise.withResolvers<void>();
     let available = true;
@@ -576,7 +584,7 @@ for (const newestSource of ['per-flow status', 'connection status'] as const) {
     await page.route('**/api/mcp/connection/status?view=runtime', async (route) => {
       const overlap = overlapping && !listReleased;
       if (overlap) {
-        listStarted.resolve();
+        listStarted.resolve(route.request());
         await releaseList.promise;
       }
       return route.fulfill({
@@ -608,16 +616,17 @@ for (const newestSource of ['per-flow status', 'connection status'] as const) {
       const overlap = overlapping && !heldPoll;
       if (overlap) {
         heldPoll = true;
-        pollStarted.resolve();
+        pollStarted.resolve(route.request());
         await releasePoll.promise;
       }
       let attempt = overlapping ? second : first;
       if (overlap) attempt = fromPoll;
+      const status = attempt === newest ? outcome : 'PENDING';
       return route.fulfill({
         json: {
-          status: 'PENDING',
-          completed: false,
-          failed: false,
+          status,
+          completed: status === 'COMPLETED',
+          failed: status === 'FAILED',
           attemptId: attempt.id,
           attemptGeneration: attempt.generation,
         },
@@ -649,20 +658,19 @@ for (const newestSource of ['per-flow status', 'connection status'] as const) {
       const continueButton = dialog.getByRole('button', { name: 'Continue with OAuth' });
       await expect(continueButton).toBeVisible();
       overlapping = true;
-      await Promise.all([listStarted.promise, pollStarted.promise]);
+      const [heldListRequest, heldPollRequest] = await Promise.all([
+        listStarted.promise,
+        pollStarted.promise,
+      ]);
 
       const listIsNewest = newestSource === 'connection status';
-      listReleased = !listIsNewest;
-      (listIsNewest ? releasePoll : releaseList).resolve();
-      await expect(continueButton).toHaveCount(0);
-      const newestResponse = page.waitForResponse((response) =>
-        response
-          .url()
-          .endsWith(
-            listIsNewest
-              ? '/api/mcp/connection/status?view=runtime'
-              : '/api/mcp/oauth/status/same-flow',
-          ),
+      if (outcome === 'PENDING') {
+        listReleased = !listIsNewest;
+        (listIsNewest ? releasePoll : releaseList).resolve();
+        await expect(continueButton).toHaveCount(0);
+      }
+      const newestResponse = page.waitForResponse(
+        (response) => response.request() === (listIsNewest ? heldListRequest : heldPollRequest),
       );
       listReleased = true;
       (listIsNewest ? releaseList : releasePoll).resolve();
@@ -670,6 +678,15 @@ for (const newestSource of ['per-flow status', 'connection status'] as const) {
       expect(listIsNewest ? body.connectionStatus.personal.oauthAttempt.id : body.attemptId).toBe(
         newest.id,
       );
+      if (outcome !== 'PENDING') {
+        const staleResponse = page.waitForResponse(
+          (response) => response.request() === heldListRequest,
+        );
+        releaseList.resolve();
+        expect((await (await staleResponse).json()).connectionStatus.personal.oauthAttempt.id).toBe(
+          second.id,
+        );
+      }
 
       available = false;
       await Promise.all([
@@ -678,6 +695,12 @@ for (const newestSource of ['per-flow status', 'connection status'] as const) {
         ),
         page.evaluate(() => window.dispatchEvent(new Event('focus'))),
       ]);
+      if (outcome !== 'PENDING') {
+        await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(0);
+        await expect(continueButton).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'MCP Servers', exact: true })).toHaveCount(0);
+        return;
+      }
       await expect(dialog.getByRole('button', { name: 'Authenticate', exact: true })).toHaveCount(
         0,
       );

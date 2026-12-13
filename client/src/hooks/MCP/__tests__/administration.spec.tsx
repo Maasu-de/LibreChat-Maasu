@@ -501,6 +501,122 @@ describe('governed MCP cancellation', () => {
     });
     expect(result.current.isCancellable('remote')).toBe(false);
   });
+
+  it.each([
+    ['completed', 'older'],
+    ['completed', 'same'],
+    ['completed', 'current'],
+    ['failed', 'older'],
+    ['failed', 'same'],
+    ['failed', 'current'],
+  ])(
+    'keeps OAuth controls retired after a %s observation and a %s pending read',
+    async (outcome, age) => {
+      const first = { ...original, generation: 1 };
+      const second = { ...replacement, generation: 2 };
+      const terminal =
+        age === 'current' ? first : { ...original, id: 'terminal-attempt', generation: 3 };
+      const queryClient = new QueryClient();
+      const { result, rerender } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false, queryClient),
+      });
+      const poll = Promise.withResolvers<{
+        attemptId: string;
+        attemptGeneration: number;
+        completed: boolean;
+        failed: boolean;
+      }>();
+      const delayed = Promise.withResolvers<MCPConnectionStatusResponse>();
+      mockReinitialize.mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: originalUrl,
+        oauthAttempt: first,
+      });
+      mockGetOAuthStatus.mockReturnValueOnce(poll.promise);
+      await act(async () => {
+        await result.current.initializeServer('remote', false);
+        await jest.advanceTimersByTimeAsync(5000);
+      });
+      mockGetConnectionStatus.mockReturnValueOnce(delayed.promise);
+      const status = result.current.refetchConnectionStatus?.();
+      await act(async () => {
+        poll.resolve({
+          attemptId: terminal.id,
+          attemptGeneration: terminal.generation,
+          completed: outcome === 'completed',
+          failed: outcome === 'failed',
+        });
+      });
+      await act(async () => {
+        delayed.resolve({
+          success: true,
+          connectionStatus: {
+            remote: {
+              requiresOAuth: true,
+              connectionState: 'connecting',
+              oauthAttempt: age === 'older' ? second : terminal,
+            },
+          },
+        });
+        await status;
+        mockServers = {};
+        rerender();
+      });
+      expect(result.current.hiddenPendingOAuthServers).toEqual([]);
+      expect(result.current.getOAuthUrl('remote')).toBeNull();
+      expect(result.current.isCancellable('remote')).toBe(false);
+      act(() => result.current.cancelOAuthFlow('remote'));
+      expect(mockCancelOAuth).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['completed', 'failed'])(
+    'preserves a newer Continue URL and Cancel target when an older poll reports %s',
+    async (outcome) => {
+      const first = { ...original, generation: 1 };
+      const newer = { ...replacement, generation: 2 };
+      const poll = Promise.withResolvers<{
+        attemptId: string;
+        attemptGeneration: number;
+        completed: boolean;
+        failed: boolean;
+      }>();
+      const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+      mockReinitialize.mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: originalUrl,
+        oauthAttempt: first,
+      });
+      mockGetOAuthStatus.mockReturnValueOnce(poll.promise);
+      await act(async () => {
+        await result.current.initializeServer('remote', false);
+        await jest.advanceTimersByTimeAsync(5000);
+      });
+      mockReinitialize.mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: replacementUrl,
+        oauthAttempt: newer,
+      });
+      await act(async () => {
+        await result.current.initializeServer('remote', false);
+        poll.resolve({
+          attemptId: first.id,
+          attemptGeneration: first.generation,
+          completed: outcome === 'completed',
+          failed: outcome === 'failed',
+        });
+      });
+      expect(result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+      act(() => result.current.cancelOAuthFlow('remote'));
+      expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+        { serverName: 'remote', attempt: newer },
+        expect.any(Object),
+      );
+    },
+  );
 });
 
 describe('governed MCP management isolation', () => {
