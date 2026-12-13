@@ -169,9 +169,10 @@ function serveMCP() {
     }
     const message = refusedRequest && req.method === 'POST' ? await read(req) : undefined;
     if (message?.method === refusedRequest?.method && refusedRequest) {
-      res
-        .writeHead(refusedRequest.status, refusedRequest.headers)
-        .end(refusedRequest.body?.(message));
+      res.writeHead(refusedRequest.status, refusedRequest.headers);
+      const body = refusedRequest.body?.(message);
+      if (refusedRequest.keepOpen) res.write(body);
+      else res.end(body);
       return;
     }
     const url = new URL(req.url, 'http://localhost');
@@ -2246,6 +2247,67 @@ it.each(
     const status = correlated ? 'FAILED' : 'OUTCOME_UNKNOWN';
     const outcome = correlated ? 'FAILURE' : 'UNKNOWN';
     await expectDirectAndChatOutcome(serverName, config.dbId, status, outcome);
+    expect(calls).toHaveLength(0);
+  },
+);
+
+it.each(
+  [
+    ['streamable-http', 'application/json'],
+    ['streamable-http', 'text/event-stream'],
+    ['sse', 'application/json'],
+    ['sse', 'text/event-stream'],
+  ].flatMap(([transport, contentType]) =>
+    ['matching ID', 'null ID', 'unrelated ID', 'ambiguous error'].map((variant) => [
+      transport,
+      contentType,
+      variant,
+    ]),
+  ),
+)(
+  'classifies a %s HTTP 200 %s tool response with %s before SDK handling',
+  async (transport, contentType, variant) => {
+    const name = `rpc_success_${transport}_${randomUUID().slice(0, 8)}`;
+    const config = await managedConfig(name, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+      timeout: 750,
+    });
+    modelToolId = await reviewAsCaller(name, config);
+    let toolPosts = 0;
+    const known = variant === 'matching ID' || variant === 'null ID';
+    refusedRequest = {
+      method: 'tools/call',
+      status: 200,
+      headers: { 'Content-Type': contentType },
+      keepOpen: known && transport === 'streamable-http' && contentType === 'text/event-stream',
+      body: ({ id }) => {
+        toolPosts++;
+        let replyId = null;
+        if (variant === 'matching ID') replyId = id;
+        if (variant === 'unrelated ID') replyId = 'unrelated';
+        const response = {
+          jsonrpc: '2.0',
+          id: replyId,
+          error: {
+            code:
+              variant === 'ambiguous error' ? ErrorCode.InternalError : ErrorCode.InvalidRequest,
+            message: 'synthetic-private-error',
+          },
+        };
+        if (contentType === 'application/json') return JSON.stringify(response);
+        // Streamable HTTP can send progress and keep the stream open for unrelated messages.
+        const preamble = transport === 'streamable-http' ? `: ${'x'.repeat(17_000)}\r\n\r\n` : '';
+        return `${preamble}event: message\r\ndata: ${JSON.stringify(response, null, 2).replace(/\n/g, '\r\ndata: ')}\r\n\r\n`;
+      },
+    };
+    await expectDirectAndChatOutcome(
+      name,
+      config.dbId,
+      known ? 'FAILED' : 'OUTCOME_UNKNOWN',
+      known ? 'FAILURE' : 'UNKNOWN',
+    );
+    expect(toolPosts).toBe(2);
     expect(calls).toHaveLength(0);
   },
 );
