@@ -545,6 +545,158 @@ for (const ordering of ['replacement from polling', 'stale connection status'] a
   });
 }
 
+for (const newestSource of ['per-flow status', 'connection status'] as const) {
+  test(`Cancel retains the newest OAuth attempt reported by ${newestSource}`, async ({ page }) => {
+    await page.route('**/api/config', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), governanceMCPExecutionEnabled: true },
+      });
+    });
+    const first = { flowId: 'same-flow', id: 'attempt-a', generation: 1 };
+    const second = { ...first, id: 'attempt-b', generation: 2 };
+    const newest = { ...first, id: 'attempt-c', generation: 3 };
+    const fromPoll = newestSource === 'per-flow status' ? newest : second;
+    const fromList = newestSource === 'connection status' ? newest : second;
+    const listStarted = Promise.withResolvers<void>();
+    const pollStarted = Promise.withResolvers<void>();
+    const releaseList = Promise.withResolvers<void>();
+    const releasePoll = Promise.withResolvers<void>();
+    let available = true;
+    let dialogOpening = false;
+    let overlapping = false;
+    let listReleased = false;
+    let heldPoll = false;
+    await page.route('**/api/mcp/servers?view=runtime', (route) =>
+      route.fulfill({
+        json: available ? { personal: { title: 'Personal records', requiresOAuth: true } } : {},
+      }),
+    );
+    await page.route('**/api/mcp/connection/status?view=runtime', async (route) => {
+      const overlap = overlapping && !listReleased;
+      if (overlap) {
+        listStarted.resolve();
+        await releaseList.promise;
+      }
+      return route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: available
+            ? {
+                personal: {
+                  requiresOAuth: true,
+                  connectionState: dialogOpening ? 'connecting' : 'disconnected',
+                  ...(overlap && { oauthAttempt: fromList }),
+                },
+              }
+            : {},
+        },
+      });
+    });
+    await page.route('**/api/mcp/personal/reinitialize?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          oauthRequired: true,
+          oauthUrl: 'https://authorization.example.test/original',
+          oauthAttempt: first,
+        },
+      }),
+    );
+    await page.route('**/api/mcp/oauth/status/same-flow', async (route) => {
+      const overlap = overlapping && !heldPoll;
+      if (overlap) {
+        heldPoll = true;
+        pollStarted.resolve();
+        await releasePoll.promise;
+      }
+      let attempt = overlapping ? second : first;
+      if (overlap) attempt = fromPoll;
+      return route.fulfill({
+        json: {
+          status: 'PENDING',
+          completed: false,
+          failed: false,
+          attemptId: attempt.id,
+          attemptGeneration: attempt.generation,
+        },
+      });
+    });
+    await page.route('**/api/mcp/oauth/cancel/personal?view=runtime', (route) => {
+      const { flowId, attemptId } = route.request().postDataJSON();
+      return flowId === newest.flowId && attemptId === newest.id
+        ? route.fulfill({ json: { success: true } })
+        : route.fulfill({ status: 409 });
+    });
+
+    try {
+      await newGovernedChat(page);
+      await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+      const configure = page
+        .getByRole('menuitemcheckbox', { name: /Personal records/ })
+        .getByRole('button');
+      await expect(configure).toBeVisible();
+      dialogOpening = true;
+      await Promise.all([
+        page.waitForResponse((response) =>
+          response.url().endsWith('/api/mcp/connection/status?view=runtime'),
+        ),
+        configure.click(),
+      ]);
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('button', { name: 'Authenticate', exact: true }).click();
+      const continueButton = dialog.getByRole('button', { name: 'Continue with OAuth' });
+      await expect(continueButton).toBeVisible();
+      overlapping = true;
+      await Promise.all([listStarted.promise, pollStarted.promise]);
+
+      const listIsNewest = newestSource === 'connection status';
+      listReleased = !listIsNewest;
+      (listIsNewest ? releasePoll : releaseList).resolve();
+      await expect(continueButton).toHaveCount(0);
+      const newestResponse = page.waitForResponse((response) =>
+        response
+          .url()
+          .endsWith(
+            listIsNewest
+              ? '/api/mcp/connection/status?view=runtime'
+              : '/api/mcp/oauth/status/same-flow',
+          ),
+      );
+      listReleased = true;
+      (listIsNewest ? releaseList : releasePoll).resolve();
+      const body = await (await newestResponse).json();
+      expect(listIsNewest ? body.connectionStatus.personal.oauthAttempt.id : body.attemptId).toBe(
+        newest.id,
+      );
+
+      available = false;
+      await Promise.all([
+        page.waitForResponse((response) =>
+          response.url().includes('/api/mcp/servers?view=runtime'),
+        ),
+        page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+      ]);
+      await expect(dialog.getByRole('button', { name: 'Authenticate', exact: true })).toHaveCount(
+        0,
+      );
+      const [cancelled] = await Promise.all([
+        page.waitForResponse((response) => response.url().includes('/api/mcp/oauth/cancel/')),
+        dialog.getByRole('button', { name: 'Cancel', exact: true }).click(),
+      ]);
+      expect(cancelled.request().postDataJSON()).toEqual({
+        flowId: newest.flowId,
+        attemptId: newest.id,
+      });
+      expect(cancelled.status()).toBe(200);
+    } finally {
+      releaseList.resolve();
+      releasePoll.resolve();
+    }
+  });
+}
+
 test('a known OAuth attempt remains cancellable during a runtime-list outage', async ({ page }) => {
   await page.route('**/api/config', async (route) => {
     const response = await route.fetch();

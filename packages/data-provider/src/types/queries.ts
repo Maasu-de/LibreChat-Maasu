@@ -204,10 +204,13 @@ export interface MCPServerStatus {
 export interface MCPOAuthAttempt {
   flowId: string;
   id: string;
+  /** Monotonic within the authenticated owner and tenant. Older flows may omit it. */
+  generation?: number;
 }
 
 export interface MCPOAuthStatusResponse {
   attemptId?: string;
+  attemptGeneration?: number;
   completed: boolean;
   failed: boolean;
 }

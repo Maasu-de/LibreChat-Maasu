@@ -42,6 +42,28 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+it('orders OAuth retries independently of grants and across connection bindings', async () => {
+  const begin = (connection: string, attempt: string) =>
+    fixture.runAsSystem(async () => {
+      let order: number | undefined;
+      const grantGeneration = await authorization.beginGovernanceMCPOAuthAttempt(
+        actor.id,
+        connection,
+        attempt,
+        async (_generation, attemptGeneration) => {
+          order = attemptGeneration;
+        },
+      );
+      return { grantGeneration, order };
+    });
+  const first = await begin(connectionId, 'first');
+  const second = await begin(connectionId, 'second');
+  const rebound = await begin('507f1f77bcf86cd799439012', 'rebound');
+  expect(second.grantGeneration).toBe(first.grantGeneration);
+  expect(second.order).toBeGreaterThan(first.order!);
+  expect(rebound.order).toBeGreaterThan(second.order!);
+});
+
 const callbackOutcomes = [
   'success',
   'audit failure',

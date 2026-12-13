@@ -833,7 +833,10 @@ router.get('/oauth/status/:flowId', requireJwtAuth, async (req, res) => {
       status: flowState.status,
       completed: flowState.status === 'COMPLETED',
       failed: flowState.status === 'FAILED',
-      ...(governed && { attemptId: getGovernanceMCPOAuthAttemptId(flowState.metadata?.state) }),
+      ...(governed && {
+        attemptId: getGovernanceMCPOAuthAttemptId(flowState.metadata?.state),
+        attemptGeneration: flowState.metadata?.governedAttempt?.attemptGeneration,
+      }),
       error: flowState.error && governed ? 'OAuth authorization failed' : flowState.error,
     });
   } catch (error) {
@@ -959,7 +962,11 @@ router.post(
           oauthRequired: true,
           oauthUrl,
           serverName,
-          oauthAttempt: { id, flowId },
+          oauthAttempt: {
+            id,
+            flowId,
+            generation: flow.metadata.governedAttempt?.attemptGeneration,
+          },
         });
       } catch {
         return res.status(503).json({ success: false, error: 'OAuth is unavailable' });

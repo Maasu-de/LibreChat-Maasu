@@ -184,9 +184,21 @@ export async function beginGovernanceMCPOAuthAttempt(
   userId: string,
   connectionId: string,
   attemptId: string,
-  initialize?: (generation: number) => Promise<void>,
+  initialize?: (generation: number, attemptGeneration: number) => Promise<void>,
 ): Promise<number> {
   const generation = await getGovernanceMCPOAuthGeneration(userId, connectionId);
+  const database = mongoose.connection.db;
+  if (!database) throw new Error('MCP OAuth authorization storage unavailable');
+  const generations = database.collection<{ _id: string; generation: number }>(
+    'governance_mcp_oauth_attempt_generations',
+  );
+  // A retry can use a different connection ID or configuration binding for the same name.
+  const owner = { _id: JSON.stringify([getTenantId() ?? null, userId]) };
+  await generations
+    .updateOne(owner, { $setOnInsert: { generation: 0 } }, { upsert: true })
+    .catch((error) => {
+      if (!(error instanceof mongoose.mongo.MongoServerError) || error.code !== 11000) throw error;
+    });
   const session = await mongoose.startSession();
   try {
     await session.withTransaction(
@@ -197,8 +209,16 @@ export async function beginGovernanceMCPOAuthAttempt(
           { session },
         );
         if (result.matchedCount !== 1) throw new GovernanceMCPOAuthStaleError();
+        const sequence = await generations.findOneAndUpdate(
+          owner,
+          { $inc: { generation: 1 } },
+          { returnDocument: 'after', session },
+        );
+        if (!sequence || !Number.isSafeInteger(sequence.generation)) {
+          throw new Error('MCP OAuth attempt generation unavailable');
+        }
         // Serialize writes to the shared pending-flow slot with competing starts.
-        await initialize?.(generation);
+        await initialize?.(generation, sequence.generation);
       },
       { writeConcern: { w: 'majority' } },
     );

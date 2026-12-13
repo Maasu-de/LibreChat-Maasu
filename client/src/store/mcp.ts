@@ -42,6 +42,8 @@ export interface MCPServerInitState {
   oauthStartTime: number | null;
   oauthAttempt?: MCPOAuthAttempt;
   oauthOwnerId?: string;
+  /** Highest generation observed for this owner, retained after the attempt ends. */
+  oauthAttemptGeneration?: number;
 }
 
 const defaultServerInitState: MCPServerInitState = {
@@ -49,6 +51,9 @@ const defaultServerInitState: MCPServerInitState = {
   isCancellable: false,
   oauthUrl: null,
   oauthStartTime: null,
+  oauthAttempt: undefined,
+  oauthOwnerId: undefined,
+  oauthAttemptGeneration: undefined,
 };
 
 /**

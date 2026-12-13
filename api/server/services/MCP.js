@@ -1024,7 +1024,13 @@ async function checkOAuthFlowStatus(userId, serverName, tenantId = getTenantId()
       return {
         hasActiveFlow: true,
         hasFailedFlow: false,
-        ...(id && { oauthAttempt: { id, flowId } }),
+        ...(id && {
+          oauthAttempt: {
+            id,
+            flowId,
+            generation: flowState.metadata.governedAttempt?.attemptGeneration,
+          },
+        }),
       };
     }
 

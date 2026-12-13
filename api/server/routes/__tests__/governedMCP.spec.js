@@ -1773,8 +1773,12 @@ it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'succes
     const initial = await start();
     const reloaded = withRuntimeRoutes(other);
     const status = await reloaded.get('/mcp/connection/status?view=runtime').expect(200);
-    const { flowId, id } = status.body.connectionStatus[serverName].oauthAttempt;
-    expect({ flowId, id }).toEqual(initial.body.oauthAttempt);
+    const { flowId, id, generation } = status.body.connectionStatus[serverName].oauthAttempt;
+    expect({ flowId, id, generation }).toEqual(initial.body.oauthAttempt);
+    expect(generation).toBeGreaterThan(0);
+    await withRuntimeRoutes(caller)
+      .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)
+      .expect(403);
     const cancel = () =>
       reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId: id });
     await withRuntimeRoutes(caller)
@@ -1822,13 +1826,18 @@ it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'succes
       const next = replacement.body.oauthAttempt;
       expect(next).toMatchObject({ flowId });
       expect(next.id).not.toBe(id);
+      expect(next.generation).toBeGreaterThan(generation);
       await reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(409);
       await cancel().expect(409);
       await browser
         .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)
         .expect(200)
         .expect(({ body }) =>
-          expect(body).toMatchObject({ status: 'PENDING', attemptId: next.id }),
+          expect(body).toMatchObject({
+            status: 'PENDING',
+            attemptId: next.id,
+            attemptGeneration: next.generation,
+          }),
         );
       const initialExchanges = reason.endsWith('exchange') ? 1 : 0;
       expect(exchangedCodes).toBe(initialExchanges);

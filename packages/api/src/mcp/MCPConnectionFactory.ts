@@ -1120,8 +1120,12 @@ export class MCPConnectionFactory {
     const attemptId = getGovernanceMCPOAuthAttemptId(flow.state);
     if (!attemptId) throw new Error('MCP OAuth attempt is missing state');
     await this.runWithCapturedTenant(() =>
-      beginGovernanceMCPOAuthAttempt(flow.userId, connectionId, attemptId, (generation) =>
-        initialize({ ...flow, governedAttempt: { connectionId, generation } }),
+      beginGovernanceMCPOAuthAttempt(
+        flow.userId,
+        connectionId,
+        attemptId,
+        (generation, attemptGeneration) =>
+          initialize({ ...flow, governedAttempt: { connectionId, generation, attemptGeneration } }),
       ),
     );
   }

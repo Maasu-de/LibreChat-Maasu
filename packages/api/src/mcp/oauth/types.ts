@@ -92,7 +92,7 @@ export interface ReviewedOAuthDestination {
 
 export interface MCPOAuthFlowMetadata extends FlowMetadata {
   governedRuntime?: true;
-  governedAttempt?: { connectionId: string; generation: number };
+  governedAttempt?: { connectionId: string; generation: number; attemptGeneration?: number };
   /** Managed connection identity and authorization target captured at initiation. */
   binding?: string;
   serverName: string;
