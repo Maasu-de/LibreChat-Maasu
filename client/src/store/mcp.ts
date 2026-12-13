@@ -61,6 +61,7 @@ const defaultServerInitState: MCPServerInitState = {
  * Keyed by server name.
  */
 export const mcpServerInitStatesAtom = atom<Record<string, MCPServerInitState>>({});
+export const runtimeMCPServerInitStatesAtom = atom<Record<string, MCPServerInitState>>({});
 
 /**
  * Helper to get or create a server's init state

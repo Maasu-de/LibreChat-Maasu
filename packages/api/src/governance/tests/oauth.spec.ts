@@ -270,8 +270,8 @@ it.each(callbackOutcomes)(
           outcome: 'failure',
         });
         await expect(request(app).post(`/${serverName}/cancel`)).resolves.toMatchObject({
-          status: 200,
-          body: { success: true, message: 'No active OAuth flow to cancel' },
+          status: 409,
+          body: { error: 'MCP OAuth authorization is no longer pending' },
         });
         expect(await outbox().countDocuments({ 'payload.action': 'mcp.oauth.cancelled' })).toBe(1);
         expect(

@@ -2220,6 +2220,77 @@ it('withholds a runtime URL when registration disappears during the final policy
     .expect(200);
 });
 
+it('keeps inspection attempts out of runtime polls and acknowledges only the matching cancellation', async () => {
+  const serverName = 'oauth_runtime_inspection';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const admin = await models.User.create({
+    email: 'inspection-admin@example.test',
+    provider: 'openid',
+    role: 'GOVERNANCE_ADMIN',
+    openidIssuer: 'https://identity.example.test',
+    openidId: 'inspection-admin',
+  });
+  const browser = withRuntimeRoutes(admin);
+  const start = `/mcp/${serverName}/reinitialize`;
+  const cancel = `/mcp/oauth/cancel/${serverName}`;
+  const runtime = (await browser.post(`${start}?view=runtime`).expect(200)).body.oauthAttempt;
+  const status = `/mcp/oauth/status/${encodeURIComponent(runtime.flowId)}`;
+  expect((await browser.get(`${status}?view=runtime`).expect(200)).body).toMatchObject({
+    status: 'PENDING',
+    attemptId: runtime.id,
+  });
+  const wrongInspectionCancel = await browser
+    .post(cancel)
+    .send({ flowId: runtime.flowId, attemptId: runtime.id });
+  const inspection = (await browser.post(start).expect(200)).body.oauthAttempt;
+  expect(inspection.flowId).toBe(runtime.flowId);
+  expect(inspection.id).not.toBe(runtime.id);
+  const activeInspection = (await browser.get(status).expect(200)).body;
+  expect(activeInspection).toMatchObject({ status: 'PENDING', attemptId: inspection.id });
+  const scoped = await browser.get(`${status}?view=runtime`).expect(200);
+  await withRuntimeRoutes(other).get(`${status}?view=runtime`).expect(403);
+  expect(scoped.body).toEqual({
+    status: 'FAILED',
+    completed: false,
+    failed: true,
+    superseded: true,
+    attemptGeneration: activeInspection.attemptGeneration,
+  });
+  expect(activeInspection.attemptGeneration).toBeGreaterThan(runtime.generation);
+  expect(wrongInspectionCancel.status).toBe(409);
+  const list = await browser.get('/mcp/connection/status?view=runtime').expect(200);
+  expect(list.body.connectionStatus[serverName].oauthAttempt).toBeUndefined();
+  for (const attemptId of [runtime.id, inspection.id]) {
+    await browser
+      .post(`${cancel}?view=runtime`)
+      .send({ flowId: runtime.flowId, attemptId })
+      .expect(409);
+  }
+  expect((await browser.get(status).expect(200)).body).toEqual(activeInspection);
+  const cancelled = await browser
+    .post(cancel)
+    .send({ flowId: inspection.flowId, attemptId: inspection.id })
+    .expect(200);
+  expect(cancelled.body.success).toBe(true);
+  await browser
+    .post(cancel)
+    .send({ flowId: inspection.flowId, attemptId: inspection.id })
+    .expect(409);
+  expect((await browser.get(status).expect(200)).body).toMatchObject({
+    status: 'FAILED',
+    attemptId: inspection.id,
+  });
+});
+
 it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
   'preserves a newer attempt when %s publishes late',
   async (reason) => {

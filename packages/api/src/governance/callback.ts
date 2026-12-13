@@ -97,12 +97,9 @@ export function createGovernanceMCPOAuthCancellation(
         flow.metadata.userId !== userId ||
         runtime !== Boolean(flow.metadata.governedRuntime) ||
         typeof state !== 'string' ||
-        !attemptId
+        !attemptId ||
+        (req.body?.attemptId != null && req.body.attemptId !== attemptId)
       ) {
-        res.json({ success: true, message: 'No active OAuth flow to cancel' });
-        return;
-      }
-      if (req.body?.attemptId != null && req.body.attemptId !== attemptId) {
         res.status(409).json({ error: 'MCP OAuth authorization is no longer pending' });
         return;
       }

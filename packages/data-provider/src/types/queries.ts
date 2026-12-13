@@ -211,6 +211,8 @@ export interface MCPOAuthAttempt {
 export interface MCPOAuthStatusResponse {
   attemptId?: string;
   attemptGeneration?: number;
+  /** A newer attempt in another view replaced the runtime attempt. This response omits its ID. */
+  superseded?: true;
   completed: boolean;
   failed: boolean;
 }

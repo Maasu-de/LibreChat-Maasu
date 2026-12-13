@@ -830,6 +830,15 @@ router.get('/oauth/status/:flowId', requireJwtAuth, async (req, res) => {
 
     const governed = isGovernancePilotEnabled();
     if (governed) res.set('Cache-Control', 'no-store');
+    if (governed && req.query.view === 'runtime' && !flowState.metadata?.governedRuntime) {
+      return res.json({
+        status: 'FAILED',
+        completed: false,
+        failed: true,
+        superseded: true,
+        attemptGeneration: flowState.metadata?.governedAttempt?.attemptGeneration,
+      });
+    }
     res.json({
       status: flowState.status,
       completed: flowState.status === 'COMPLETED',

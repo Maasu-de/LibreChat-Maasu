@@ -227,8 +227,11 @@ export const reinitializeMCPServer = (
   return request.post(mcpRuntimeView(endpoints.mcpReinitialize(serverName), runtime));
 };
 
-export const getMCPOAuthStatus = (flowId: string): Promise<q.MCPOAuthStatusResponse> =>
-  request.get(endpoints.mcpOAuthStatus(flowId));
+export const getMCPOAuthStatus = (
+  flowId: string,
+  runtime = false,
+): Promise<q.MCPOAuthStatusResponse> =>
+  request.get(mcpRuntimeView(endpoints.mcpOAuthStatus(flowId), runtime));
 
 export const bindMCPOAuth = (serverName: string): Promise<{ success: boolean }> => {
   return request.post(endpoints.mcpOAuthBind(serverName));
