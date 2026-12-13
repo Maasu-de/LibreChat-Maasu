@@ -377,7 +377,9 @@ export async function getReviewedOAuthRouting(
         destination,
         metadata.metadata,
         metadata.authorizationServer,
-      );
+      ) &&
+      flowManager &&
+      (await MCPOAuthHandler.hasStateMapping(metadata.state, flowId, flowManager));
     if (
       !canResume &&
       !(await MCPOAuthHandler.getReusableOAuthClient(

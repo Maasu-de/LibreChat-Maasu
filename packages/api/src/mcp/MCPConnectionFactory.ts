@@ -1121,23 +1121,30 @@ export class MCPConnectionFactory {
           flow.userId,
           connectionId,
           attemptId,
-          (generation, attemptGeneration) =>
-            manager.publishPendingOAuthAttempt(flowId, {
+          async (generation, attemptGeneration) => {
+            await MCPOAuthHandler.storeStateMapping(flow.state, flowId, manager);
+            if (!(await MCPOAuthHandler.hasStateMapping(flow.state, flowId, manager))) {
+              throw new Error('MCP OAuth callback state could not be stored');
+            }
+            await manager.publishPendingOAuthAttempt(flowId, {
               ...flow,
               governedAttempt: { connectionId, generation, attemptGeneration },
-            }),
+            });
+          },
         ),
       );
-    } else {
-      await manager.initFlow(flowId, 'mcp_oauth', flow);
+      return;
     }
+    await manager.initFlow(flowId, 'mcp_oauth', flow);
     await MCPOAuthHandler.storeStateMapping(flow.state, flowId, manager);
   }
 
-  private waitForOAuthAttempt(flowId: string, state: string): Promise<MCPOAuthTokens | null> {
-    return this.oauthBinding
-      ? this.flowManager!.waitForOAuthAttempt(flowId, state, this.signal)
-      : this.flowManager!.createFlow(flowId, 'mcp_oauth', {}, this.signal);
+  private waitForOAuthAttempt(flowId: string, state?: string): Promise<MCPOAuthTokens | null> {
+    if (!this.oauthBinding) {
+      return this.flowManager!.createFlow(flowId, 'mcp_oauth', {}, this.signal);
+    }
+    if (!state) throw new Error('MCP OAuth attempt is missing state');
+    return this.flowManager!.waitForOAuthAttempt(flowId, state, this.signal);
   }
 
   /** Sets up OAuth event handlers for the connection */
@@ -1209,7 +1216,11 @@ export class MCPConnectionFactory {
               ? Date.now() - existingFlow.createdAt
               : Infinity;
 
-            if (pendingAge < PENDING_STALE_MS) {
+            if (
+              pendingAge < PENDING_STALE_MS &&
+              (!this.oauthBinding ||
+                (await MCPOAuthHandler.hasStateMapping(flowMeta?.state, flowId, this.flowManager!)))
+            ) {
               logger.debug(
                 `${this.logPrefix} Recent PENDING OAuth flow exists (${Math.round(pendingAge / 1000)}s old), skipping new initiation`,
               );
@@ -1234,7 +1245,7 @@ export class MCPConnectionFactory {
             }
 
             logger.debug(
-              `${this.logPrefix} Found stale PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
+              `${this.logPrefix} Cannot replay PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
             );
           }
 
@@ -1541,7 +1552,11 @@ export class MCPConnectionFactory {
             ? Date.now() - existingFlow.createdAt
             : Infinity;
 
-          if (pendingAge < PENDING_STALE_MS) {
+          if (
+            pendingAge < PENDING_STALE_MS &&
+            (!this.oauthBinding ||
+              (await MCPOAuthHandler.hasStateMapping(flowMeta?.state, flowId, this.flowManager)))
+          ) {
             logger.debug(
               `${this.logPrefix} Found recent PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), joining instead of creating new one`,
             );
@@ -1559,7 +1574,8 @@ export class MCPConnectionFactory {
             }
 
             reusedStoredClient = flowMeta?.reusedStoredClient === true;
-            const tokens = await this.flowManager.createFlow(flowId, 'mcp_oauth', {}, this.signal);
+            const result = await this.waitForOAuthAttempt(flowId, flowMeta?.state);
+            const tokens = this.oauthBinding ? await this.getOAuthTokens() : result;
             if (typeof this.oauthEnd === 'function') {
               await this.oauthEnd();
             }
@@ -1576,7 +1592,7 @@ export class MCPConnectionFactory {
           }
 
           logger.debug(
-            `${this.logPrefix} Found stale PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will delete and start fresh`,
+            `${this.logPrefix} Cannot replay PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
           );
         }
 

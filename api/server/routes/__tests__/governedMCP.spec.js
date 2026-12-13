@@ -31,6 +31,7 @@ const {
   MCPOAuthHandler,
   MCPManager,
   MCPServersRegistry,
+  bindGovernanceMCPOAuthBrowser,
   enforceGovernancePilot,
   flushGovernanceGroupAudit,
   GovernedMCPDenial,
@@ -823,7 +824,7 @@ it.each(['policy', 'fingerprint', 'confirmation'])(
   },
 );
 
-function withRuntimeRoutes(user) {
+function withRuntimeRoutes(user, inspectionFlowId) {
   const app = express();
   app.use(cookieParser(), express.json(), (req, _res, next) => {
     req.user = user;
@@ -831,6 +832,12 @@ function withRuntimeRoutes(user) {
     req.session = {};
     next();
   });
+  if (inspectionFlowId) {
+    app.post('/bind-inspection-browser', (req, res) => {
+      bindGovernanceMCPOAuthBrowser(req, res, inspectionFlowId);
+      res.sendStatus(204);
+    });
+  }
   app.use(enforceGovernancePilot);
   app.use('/mcp', mcpRouter);
   return request(app);
@@ -1539,12 +1546,14 @@ it.each([
   ['configured client', 'configured-client'],
   ['stored client', 'stored-client'],
   ['new registration', 'dynamically-registered-client'],
+  ['registration with lost callback state', 'dynamically-registered-client'],
 ])(
   'validates registration only when required for a %s (%s)',
   async (mode, clientId) => {
     const serverName = `registration_${mode.replace(' ', '_')}`;
     const configured = mode === 'configured client';
-    const dynamic = mode === 'new registration';
+    const lostCallbackState = mode === 'registration with lost callback state';
+    const dynamic = mode === 'new registration' || lostCallbackState;
     advertisedTokenPath = '/token';
     advertisedRegistrationEndpoint = 'http://127.0.0.1:1/register';
     const config = await managedConfig(serverName, {
@@ -1593,6 +1602,24 @@ it.each([
       const replay = await start().expect(200);
       expect(replay.body.oauthAttempt).toEqual(attempt.body.oauthAttempt);
       expect(registrations).toBe(1);
+    }
+    if (lostCallbackState) {
+      const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
+      const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+      await MCPOAuthHandler.deleteStateMapping(state, flowManager);
+      await verifyOffers(false);
+      await start().expect(403);
+      expect(registrations).toBe(1);
+      const { flowId, id } = attempt.body.oauthAttempt;
+      await browser
+        .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+        .send({ flowId, attemptId: id })
+        .expect(200);
+      await browser
+        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`)
+        .expect(200)
+        .expect(({ body }) => expect(body).toMatchObject({ status: 'FAILED', attemptId: id }));
+      return;
     }
     onTokenExchange = (res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1948,6 +1975,181 @@ it('waits for durable publication before starting an interactive OAuth monitor',
     await connection;
   }
 });
+
+describe.each(['runtime redirect', 'interactive wait'])(
+  '%s OAuth callback registration',
+  (mode) => {
+    it.each([
+      ['delayed', 'decline'],
+      ['rejected', 'decline'],
+      ['rejected', 'exchange'],
+      ['unacknowledged', 'exchange'],
+      ['unacknowledged flow publication', 'exchange'],
+      ['missing after publication', 'decline'],
+      ['existing mapping', 'exchange'],
+    ])(
+      'serves a usable callback URL with %s cache state (%s)',
+      async (fault, outcome) => {
+        const runtime = mode === 'runtime redirect';
+        const serverName = `oauth_mapping_${mode.split(' ')[0]}_${fault.replaceAll(' ', '_')}_${outcome}`;
+        const config = await managedConfig(serverName, {
+          requiresOAuth: true,
+          oauth: {
+            authorization_url: `${remoteUrl}/authorize`,
+            token_url: `${remoteUrl}/token`,
+            client_id: 'fixture-client',
+          },
+        });
+        await storeGrant(caller, serverName, config, 'caller-access', '');
+        await reviewAsCaller(serverName, config);
+        const user = runtime
+          ? other
+          : await models.User.create({
+              email: `${serverName}@example.test`,
+              provider: 'openid',
+              role: 'GOVERNANCE_ADMIN',
+              openidIssuer: 'https://identity.example.test',
+              openidId: serverName,
+            });
+        const flowId = MCPOAuthHandler.generateFlowId(
+          user.id,
+          serverName,
+          undefined,
+          getGovernanceMCPOAuthBinding(config),
+        );
+        const browser = withRuntimeRoutes(user, runtime ? undefined : flowId);
+        const cookieHeader = (response) =>
+          response.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+        const inspectionCookie = runtime
+          ? undefined
+          : cookieHeader(await browser.post('/bind-inspection-browser').expect(204));
+        const cache = getLogStores(CacheKeys.FLOWS);
+        const flowManager = getFlowStateManager(cache);
+        const poll = () => browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`);
+        const abort = new AbortController();
+        const connections = [];
+        let established = 0;
+        const start = () => {
+          if (runtime) {
+            return browser
+              .post(`/mcp/${serverName}/reinitialize?view=runtime`)
+              .then((response) => ({
+                url: response.body.oauthUrl,
+                cookie: response.body.oauthUrl ? cookieHeader(response) : undefined,
+                status: response.status,
+              }));
+          }
+          const redirect = Promise.withResolvers();
+          const connection = manager
+            .getUserConnection({
+              user,
+              serverName,
+              serverConfig: config,
+              ephemeralConnection: true,
+              returnOnOAuth: false,
+              signal: abort.signal,
+              oauthStart: async (url) => redirect.resolve({ url, cookie: inspectionCookie }),
+              flowManager,
+              tokenMethods: createMethods(mongoose),
+            })
+            .then(
+              (value) => {
+                established++;
+                return value.dispose();
+              },
+              () => undefined,
+            );
+          connections.push(connection);
+          return Promise.race([redirect.promise, connection.then(() => ({}))]);
+        };
+        const stateOf = (url) => new URL(url).searchParams.get('state');
+        const writeReached = Promise.withResolvers();
+        const releaseWrite = Promise.withResolvers();
+        const set = cache.set.bind(cache);
+        const writePrefix =
+          fault === 'unacknowledged flow publication' ? 'mcp_oauth:' : 'mcp_oauth_state:';
+        const write = jest.spyOn(cache, 'set').mockImplementation(async (key, ...args) => {
+          if (!key.startsWith(writePrefix)) return set(key, ...args);
+          write.mockRestore();
+          if (fault === 'delayed') {
+            writeReached.resolve();
+            await releaseWrite.promise;
+          }
+          if (fault === 'rejected') throw new Error('Fixture interrupted OAuth cache write');
+          if (fault.startsWith('unacknowledged')) return false;
+          return set(key, ...args);
+        });
+        const first = start();
+        try {
+          let statusBeforeRetry;
+          let previousState;
+          if (fault === 'delayed') {
+            await Promise.race([
+              writeReached.promise,
+              first.then(() => {
+                throw new Error('OAuth returned before the state-write barrier');
+              }),
+            ]);
+            statusBeforeRetry = (await poll()).status;
+          } else {
+            const initial = await first;
+            if (fault === 'missing after publication' || fault === 'existing mapping') {
+              previousState = stateOf(initial.url);
+              if (fault === 'missing after publication') {
+                await MCPOAuthHandler.deleteStateMapping(previousState, flowManager);
+              }
+            } else {
+              expect(initial.url).toBeUndefined();
+              if (runtime) expect(initial.status).toBe(503);
+              statusBeforeRetry = (await poll()).status;
+            }
+          }
+          const retry = await start();
+          expect(retry.url).toBeDefined();
+          if (runtime) expect(retry.status).toBe(200);
+          const state = stateOf(retry.url);
+          if (fault === 'existing mapping') expect(state).toBe(previousState);
+          if (fault === 'missing after publication') expect(state).not.toBe(previousState);
+          const attemptId = createHash('sha256').update(state).digest('hex');
+          expect((await poll().expect(200)).body).toMatchObject({ status: 'PENDING', attemptId });
+          const exchange = outcome === 'exchange';
+          onTokenExchange = (res) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ access_token: 'replacement-token', token_type: 'Bearer' }));
+          };
+          const response = await browser
+            .post(`/mcp/${serverName}/oauth/callback`)
+            .set('Cookie', retry.cookie)
+            .send({ state, ...(exchange ? { code: 'fixture-code' } : { error: 'access_denied' }) })
+            .expect(302);
+          expect(response.headers.location).toContain(exchange ? '/oauth/success' : '/oauth/error');
+          expect((await poll().expect(200)).body).toMatchObject({
+            status: exchange ? 'COMPLETED' : 'FAILED',
+            attemptId,
+          });
+          expect(exchangedCodes).toBe(exchange ? 1 : 0);
+          if (fault === 'existing mapping' && !runtime) {
+            await Promise.all(connections);
+            expect(established).toBe(2);
+          }
+          if (statusBeforeRetry !== undefined) expect(statusBeforeRetry).toBe(404);
+          if (fault === 'delayed') {
+            releaseWrite.resolve();
+            expect((await first).url).toBeUndefined();
+            expect((await poll().expect(200)).body).toMatchObject({ status: 'FAILED', attemptId });
+          }
+        } finally {
+          releaseWrite.resolve();
+          abort.abort();
+          write.mockRestore();
+          await first;
+          await Promise.all(connections);
+        }
+      },
+      30000,
+    );
+  },
+);
 
 it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
   'preserves a newer attempt when %s publishes late',

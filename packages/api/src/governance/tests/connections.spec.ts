@@ -8,6 +8,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
+import type { OAuthStartHandler } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import type { MCPConnection } from '~/mcp/connection';
 import { trackSockets } from '~/mcp/__tests__/helpers/oauthTestServer';
@@ -24,6 +25,7 @@ let ConnectionsRepository: typeof import('~/mcp/ConnectionsRepository').Connecti
 let MCPServersRegistry: typeof import('~/mcp/registry/MCPServersRegistry').MCPServersRegistry;
 let ServerConfigsDB: typeof import('~/mcp/registry/db/ServerConfigsDB').ServerConfigsDB;
 let FlowStateManager: typeof import('~/flow/manager').FlowStateManager;
+let MCPOAuthHandler: typeof import('~/mcp/oauth').MCPOAuthHandler;
 let MCPTokenStorage: typeof import('~/mcp/oauth').MCPTokenStorage;
 let MCPConnectionFactory: typeof import('~/mcp/MCPConnectionFactory').MCPConnectionFactory;
 const environment = process.env;
@@ -50,7 +52,7 @@ beforeAll(async () => {
   MCPServersRegistry = (await import('~/mcp/registry/MCPServersRegistry')).MCPServersRegistry;
   ServerConfigsDB = (await import('~/mcp/registry/db/ServerConfigsDB')).ServerConfigsDB;
   FlowStateManager = (await import('~/flow/manager')).FlowStateManager;
-  MCPTokenStorage = (await import('~/mcp/oauth')).MCPTokenStorage;
+  ({ MCPOAuthHandler, MCPTokenStorage } = await import('~/mcp/oauth'));
   MCPConnectionFactory = (await import('~/mcp/MCPConnectionFactory')).MCPConnectionFactory;
   replica = await MongoMemoryReplSet.create({
     binary: { version: '8.2.1' },
@@ -176,7 +178,7 @@ async function createFixture(pauseHandshake = false) {
   const controller = new AbortController();
   const oauthStart = jest.fn();
   const attempts: Promise<MCPConnection>[] = [];
-  const start = () => {
+  const start = (startOptions?: { returnOnOAuth: boolean; oauthStart: OAuthStartHandler }) => {
     const pending = manager.getUserConnection({
       user: actor,
       serverName: created.serverName,
@@ -186,6 +188,7 @@ async function createFixture(pauseHandshake = false) {
       returnOnOAuth: true,
       oauthStart,
       signal: controller.signal,
+      ...startOptions,
     });
     attempts.push(pending);
     void pending.catch(() => {});
@@ -226,6 +229,7 @@ async function createFixture(pauseHandshake = false) {
     actor,
     serverName: created.serverName,
     manager,
+    flowManager,
     requests,
     started: initialGate.started,
     release: initialGate.release,
@@ -249,6 +253,46 @@ async function createFixture(pauseHandshake = false) {
     },
   };
 }
+
+it.each([true, false])(
+  'replays an in-flight governed OAuth URL only while the state mapping resolves (%s)',
+  async (keepMapping) => {
+    const fixture = await createFixture();
+    try {
+      await fixture.revoke();
+      const firstUrl = Promise.withResolvers<string>();
+      const first = fixture.start({
+        returnOnOAuth: false,
+        oauthStart: async (url) => firstUrl.resolve(url),
+      });
+      const url = await Promise.race([firstUrl.promise, first]);
+      if (typeof url !== 'string') throw new Error('Expected the first inspection to start OAuth');
+      const state = new URL(url).searchParams.get('state');
+      if (!state) throw new Error('Expected an OAuth state parameter');
+      if (!keepMapping) await MCPOAuthHandler.deleteStateMapping(state, fixture.flowManager);
+
+      const readCompleted = Promise.withResolvers<void>();
+      const getFlowState = fixture.flowManager.getFlowState.bind(fixture.flowManager);
+      jest.spyOn(fixture.flowManager, 'getFlowState').mockImplementationOnce(async (...args) => {
+        const current = await getFlowState(...args);
+        readCompleted.resolve();
+        return current;
+      });
+      const joinedStart = jest.fn();
+      const joined = fixture.start({ returnOnOAuth: false, oauthStart: joinedStart });
+      await Promise.race([readCompleted.promise, joined]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (keepMapping) {
+        expect(joinedStart).toHaveBeenCalledWith(url, { expiresAt: expect.any(Number) });
+      } else {
+        expect(joinedStart).not.toHaveBeenCalled();
+      }
+    } finally {
+      await fixture.close();
+    }
+  },
+  30000,
+);
 
 it('does not cache a connection whose authenticated handshake finishes after revocation', async () => {
   const fixture = await createFixture(true);

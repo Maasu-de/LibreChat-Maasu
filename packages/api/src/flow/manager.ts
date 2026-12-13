@@ -137,6 +137,10 @@ export class FlowStateManager<T = unknown> {
         );
         if (status !== 'PENDING') throw new GovernanceMCPOAuthStaleError();
         await this.initFlow(flowId, 'mcp_oauth', metadata);
+        const published = await this.readFlow(key);
+        if (published?.status !== 'PENDING' || published.metadata.state !== metadata.state) {
+          throw new GovernanceMCPOAuthStaleError();
+        }
       });
     this.pendingOAuthPublications.set(key, write);
     try {

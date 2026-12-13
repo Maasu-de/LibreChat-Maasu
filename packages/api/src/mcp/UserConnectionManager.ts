@@ -272,7 +272,7 @@ export abstract class UserConnectionManager {
 
     pendingOAuth.oauthStarts.add(oauthStart);
     const lastOAuthStart = pendingOAuth.lastOAuthStart;
-    if (lastOAuthStart) {
+    if (lastOAuthStart && !getGovernanceMCPOAuthBinding(opts.serverConfig)) {
       try {
         const pendingOAuthStart =
           lastOAuthStart.options?.expiresAt == null
@@ -352,7 +352,15 @@ export abstract class UserConnectionManager {
       ...(binding ? [binding] : []),
     );
     const existingFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
-    return this.getPendingOAuthStart(existingFlow);
+    const pending = this.getPendingOAuthStart(existingFlow);
+    if (
+      pending &&
+      binding &&
+      !(await MCPOAuthHandler.hasStateMapping(existingFlow?.metadata.state, flowId, flowManager))
+    ) {
+      return undefined;
+    }
+    return pending;
   }
 
   private async reissuePendingOAuthStart(

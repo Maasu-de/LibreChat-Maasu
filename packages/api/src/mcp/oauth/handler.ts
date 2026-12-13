@@ -1402,6 +1402,16 @@ export class MCPOAuthHandler {
     return (mapping?.metadata?.flowId as string) ?? null;
   }
 
+  static async hasStateMapping(
+    state: unknown,
+    flowId: string,
+    flowManager: FlowStateManager<MCPOAuthTokens | null>,
+  ): Promise<boolean> {
+    return (
+      typeof state === 'string' && (await this.resolveStateToFlowId(state, flowManager)) === flowId
+    );
+  }
+
   /**
    * Deletes an orphaned state mapping when a flow is replaced.
    * Prevents old authorization URLs from resolving after a flow restart.
