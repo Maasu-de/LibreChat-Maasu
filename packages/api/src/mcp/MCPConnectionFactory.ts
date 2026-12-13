@@ -1111,23 +1111,27 @@ export class MCPConnectionFactory {
   }
 
   private async initializeOAuthAttempt(flowId: string, flow: MCPOAuthFlowMetadata): Promise<void> {
-    const initialize = async (metadata: MCPOAuthFlowMetadata) => {
-      await this.flowManager!.initFlow(flowId, 'mcp_oauth', metadata);
-      await MCPOAuthHandler.storeStateMapping(flow.state, flowId, this.flowManager!);
-    };
+    const manager = this.flowManager!;
     const connectionId = this.oauthConnectionId;
-    if (!connectionId || !this.oauthBinding) return initialize(flow);
-    const attemptId = getGovernanceMCPOAuthAttemptId(flow.state);
-    if (!attemptId) throw new Error('MCP OAuth attempt is missing state');
-    await this.runWithCapturedTenant(() =>
-      beginGovernanceMCPOAuthAttempt(
-        flow.userId,
-        connectionId,
-        attemptId,
-        (generation, attemptGeneration) =>
-          initialize({ ...flow, governedAttempt: { connectionId, generation, attemptGeneration } }),
-      ),
-    );
+    if (connectionId && this.oauthBinding) {
+      const attemptId = getGovernanceMCPOAuthAttemptId(flow.state);
+      if (!attemptId) throw new Error('MCP OAuth attempt is missing state');
+      await this.runWithCapturedTenant(() =>
+        beginGovernanceMCPOAuthAttempt(
+          flow.userId,
+          connectionId,
+          attemptId,
+          (generation, attemptGeneration) =>
+            manager.publishPendingOAuthAttempt(flowId, {
+              ...flow,
+              governedAttempt: { connectionId, generation, attemptGeneration },
+            }),
+        ),
+      );
+    } else {
+      await manager.initFlow(flowId, 'mcp_oauth', flow);
+    }
+    await MCPOAuthHandler.storeStateMapping(flow.state, flowId, manager);
   }
 
   private waitForOAuthAttempt(flowId: string, state: string): Promise<MCPOAuthTokens | null> {
@@ -1259,9 +1263,9 @@ export class MCPConnectionFactory {
             ),
           );
 
-          if (existingFlow) {
+          if (existingFlow && !this.oauthBinding) {
             const oldState = flowMeta?.state;
-            if (!this.oauthBinding) await this.flowManager!.deleteFlow(flowId, 'mcp_oauth');
+            await this.flowManager!.deleteFlow(flowId, 'mcp_oauth');
             if (oldState) {
               await MCPOAuthHandler.deleteStateMapping(oldState, this.flowManager!);
             }
@@ -1603,20 +1607,23 @@ export class MCPConnectionFactory {
           }
         }
 
-        logger.debug(
-          `${this.logPrefix} Found existing OAuth flow (status: ${existingFlow.status}), cleaning up to start fresh`,
-        );
-        try {
-          const oldState = flowMeta?.state;
-          if (!this.oauthBinding) await this.flowManager.deleteFlow(flowId, 'mcp_oauth');
-          if (oldState) {
-            await MCPOAuthHandler.deleteStateMapping(oldState, this.flowManager);
-          }
-        } catch (error) {
-          logger.warn(
-            `${this.logPrefix} Failed to clean up existing OAuth flow`,
-            sanitizeMCPErrorForLogging(error),
+        // Bound states expire independently, so an aborted replacement leaves the prior callback usable.
+        if (!this.oauthBinding) {
+          logger.debug(
+            `${this.logPrefix} Found existing OAuth flow (status: ${existingFlow.status}), cleaning up to start fresh`,
           );
+          try {
+            const oldState = flowMeta?.state;
+            await this.flowManager.deleteFlow(flowId, 'mcp_oauth');
+            if (oldState) {
+              await MCPOAuthHandler.deleteStateMapping(oldState, this.flowManager);
+            }
+          } catch (error) {
+            logger.warn(
+              `${this.logPrefix} Failed to clean up existing OAuth flow`,
+              sanitizeMCPErrorForLogging(error),
+            );
+          }
         }
       }
 

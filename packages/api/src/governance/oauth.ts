@@ -184,7 +184,7 @@ export async function beginGovernanceMCPOAuthAttempt(
   userId: string,
   connectionId: string,
   attemptId: string,
-  initialize?: (generation: number, attemptGeneration: number) => Promise<void>,
+  publish?: (generation: number, attemptGeneration: number) => Promise<void>,
 ): Promise<number> {
   const generation = await getGovernanceMCPOAuthGeneration(userId, connectionId);
   const database = mongoose.connection.db;
@@ -200,8 +200,8 @@ export async function beginGovernanceMCPOAuthAttempt(
       if (!(error instanceof mongoose.mongo.MongoServerError) || error.code !== 11000) throw error;
     });
   const session = await mongoose.startSession();
-  try {
-    await session.withTransaction(
+  const attemptGeneration = await session
+    .withTransaction(
       async () => {
         const result = await authorizations().updateOne(
           { _id: governanceMCPOAuthScope(userId, connectionId), generation },
@@ -217,15 +217,13 @@ export async function beginGovernanceMCPOAuthAttempt(
         if (!sequence || !Number.isSafeInteger(sequence.generation)) {
           throw new Error('MCP OAuth attempt generation unavailable');
         }
-        // Serialize writes to the shared pending-flow slot with competing starts.
-        await initialize?.(generation, sequence.generation);
+        return sequence.generation;
       },
       { writeConcern: { w: 'majority' } },
-    );
-    return generation;
-  } finally {
-    await session.endSession();
-  }
+    )
+    .finally(() => session.endSession());
+  await publish?.(generation, attemptGeneration);
+  return generation;
 }
 
 function matchesPendingAttempt(attemptId: string, registered: boolean) {
@@ -264,9 +262,10 @@ export async function readGovernanceMCPOAuthAttemptStatus(
   generation: number,
   attemptId: string,
 ): Promise<'PENDING' | 'COMPLETED' | 'FAILED'> {
-  const current = await authorizations().findOne({
-    _id: oauthScope(userId, connectionId, tenantId),
-  });
+  const current = await authorizations().findOne(
+    { _id: oauthScope(userId, connectionId, tenantId) },
+    { readPreference: 'primary', readConcern: { level: 'majority' } },
+  );
   if (current?.committedAttempt === attemptId) return 'COMPLETED';
   if (current?.pendingAttempt === attemptId && current.generation === generation) return 'PENDING';
   return 'FAILED';

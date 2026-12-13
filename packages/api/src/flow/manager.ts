@@ -6,6 +6,7 @@ import type { MCPOAuthFlowMetadata } from '~/mcp/oauth/types';
 import { registerShutdownTask } from '../app/shutdown';
 import { FlowStateStorage } from './storage';
 import {
+  GovernanceMCPOAuthStaleError,
   getGovernanceMCPOAuthAttemptId,
   readGovernanceMCPOAuthAttemptStatus,
 } from '~/governance/oauth';
@@ -40,6 +41,7 @@ export class FlowStateManager<T = unknown> {
   private storage: FlowStateStorage<T>;
   private ttl: number;
   private intervals: Set<NodeJS.Timeout>;
+  private readonly pendingOAuthPublications = new Map<string, Promise<void>>();
 
   constructor(store: Keyv, options?: FlowManagerOptions) {
     if (!options) {
@@ -103,6 +105,47 @@ export class FlowStateManager<T = unknown> {
       return { ...flow, status, result: null as T, completedAt: Date.now() };
     }
     return { ...flow, status, error: 'OAuth authorization failed', failedAt: Date.now() };
+  }
+
+  /** Serialize the generation check and cache write for one flow in the pilot process. */
+  async publishPendingOAuthAttempt(
+    flowId: string,
+    metadata: MCPOAuthFlowMetadata & { governedAttempt: { attemptGeneration: number } },
+  ): Promise<void> {
+    const { governedAttempt, userId, tenantId } = metadata;
+    const attemptId = getGovernanceMCPOAuthAttemptId(metadata.state);
+    if (!attemptId) throw new Error('MCP OAuth attempt is missing state');
+    const key = this.getFlowKey(flowId, 'mcp_oauth');
+    const write = (this.pendingOAuthPublications.get(key) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        const cached = (await this.storage.get(key))?.metadata as MCPOAuthFlowMetadata | undefined;
+        const cachedGeneration = cached?.governedAttempt?.attemptGeneration;
+        if (
+          cachedGeneration !== undefined &&
+          cachedGeneration >= governedAttempt.attemptGeneration
+        ) {
+          throw new GovernanceMCPOAuthStaleError();
+        }
+        // The durable attempt also fences delayed writes after cache expiry or revocation.
+        const status = await readGovernanceMCPOAuthAttemptStatus(
+          userId,
+          governedAttempt.connectionId,
+          tenantId,
+          governedAttempt.generation,
+          attemptId,
+        );
+        if (status !== 'PENDING') throw new GovernanceMCPOAuthStaleError();
+        await this.initFlow(flowId, 'mcp_oauth', metadata);
+      });
+    this.pendingOAuthPublications.set(key, write);
+    try {
+      await write;
+    } finally {
+      if (this.pendingOAuthPublications.get(key) === write) {
+        this.pendingOAuthPublications.delete(key);
+      }
+    }
   }
 
   /** Publish a committed outcome under its own attempt key, independent of a retry's cache writes. */

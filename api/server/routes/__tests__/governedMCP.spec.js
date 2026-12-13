@@ -1758,6 +1758,197 @@ it.each(
   },
 );
 
+it.each(['commit', 'abort', 'superseded', 'superseded with cache eviction'])(
+  'publishes only the current committed OAuth attempt when a replacement is %s',
+  async (outcome) => {
+    const serverName = `oauth_publication_${outcome.replaceAll(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+    const initialResponse = await start().expect(200);
+    const initial = initialResponse.body.oauthAttempt;
+    const { flowId } = initial;
+    const poll = () => browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`).expect(200);
+    const getListedAttempt = async () =>
+      (await browser.get('/mcp/connection/status?view=runtime').expect(200)).body.connectionStatus[
+        serverName
+      ].oauthAttempt;
+    const cancel = (attemptId) =>
+      browser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId });
+    const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+    const getFlowState = flowManager.getFlowState.bind(flowManager);
+    const ageOnRetry = jest
+      .spyOn(flowManager, 'getFlowState')
+      .mockImplementation(async (id, type) => {
+        const flow = await getFlowState(id, type);
+        if (id !== flowId || type !== 'mcp_oauth' || !flow) return flow;
+        ageOnRetry.mockRestore();
+        return { ...flow, createdAt: 1 };
+      });
+    const commitReached = Promise.withResolvers();
+    const releaseCommit = Promise.withResolvers();
+    const superseded = outcome.startsWith('superseded');
+    const commit = mongoose.mongo.ClientSession.prototype.commitTransaction;
+    const commitSpy = jest
+      .spyOn(mongoose.mongo.ClientSession.prototype, 'commitTransaction')
+      .mockImplementationOnce(async function (...args) {
+        if (superseded) await commit.apply(this, args);
+        commitReached.resolve();
+        await releaseCommit.promise;
+        if (outcome === 'abort') {
+          await this.abortTransaction();
+          throw new mongoose.mongo.MongoServerError({ message: 'Fixture aborted creation' });
+        }
+        if (!superseded) await commit.apply(this, args);
+      });
+    const replacement = start().then((response) => response);
+    let newer;
+    try {
+      await Promise.race([
+        commitReached.promise,
+        replacement.then(({ status }) => {
+          throw new Error(`OAuth initiation returned ${status} before reaching the commit barrier`);
+        }),
+      ]);
+      expect((await poll()).body).toMatchObject({
+        status: superseded ? 'FAILED' : 'PENDING',
+        attemptId: initial.id,
+        attemptGeneration: initial.generation,
+      });
+      expect(await getListedAttempt()).toEqual(superseded ? undefined : initial);
+      if (superseded) {
+        newer = (await start().expect(200)).body.oauthAttempt;
+        expect(newer.id).not.toBe(initial.id);
+        expect((await poll()).body).toMatchObject({ status: 'PENDING', attemptId: newer.id });
+        if (outcome.endsWith('eviction')) {
+          await flowManager.deleteFlow(flowId, 'mcp_oauth');
+        }
+      }
+    } finally {
+      releaseCommit.resolve();
+      try {
+        await replacement;
+      } finally {
+        ageOnRetry.mockRestore();
+        commitSpy.mockRestore();
+      }
+    }
+    const response = await replacement;
+    expect(response.status).toBe(outcome === 'commit' ? 200 : 503);
+    if (outcome === 'abort') {
+      expect((await poll()).body).toMatchObject({ status: 'PENDING', attemptId: initial.id });
+      expect(await getListedAttempt()).toEqual(initial);
+      const { oauthUrl } = initialResponse.body;
+      const cookies = initialResponse.headers['set-cookie'].map((cookie) => cookie.split(';')[0]);
+      await browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies.join('; '))
+        .send({ state: new URL(oauthUrl).searchParams.get('state'), error: 'access_denied' })
+        .expect(302);
+      expect((await poll()).body).toMatchObject({ status: 'FAILED', attemptId: initial.id });
+      return;
+    }
+    if (outcome.endsWith('eviction')) {
+      await browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`).expect(404);
+      expect(await getListedAttempt()).toBeUndefined();
+      return;
+    }
+    const current = newer ?? response.body.oauthAttempt;
+    expect(current.flowId).toBe(flowId);
+    expect(current.id).not.toBe(initial.id);
+    expect(current.generation).toBeGreaterThan(initial.generation);
+    expect(await getListedAttempt()).toEqual(current);
+    expect((await poll()).body).toMatchObject({
+      status: 'PENDING',
+      attemptId: current.id,
+      attemptGeneration: current.generation,
+    });
+    await cancel(initial.id).expect(409);
+    outage = true;
+    await browser.get('/mcp/connection/status?view=runtime').expect(503);
+    await cancel(current.id).expect(200);
+    expect((await poll()).body).toMatchObject({ status: 'FAILED', attemptId: current.id });
+  },
+  40000,
+);
+
+it('waits for durable publication before starting an interactive OAuth monitor', async () => {
+  const serverName = 'oauth_wait_for_commit';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  const flowId = MCPOAuthHandler.generateFlowId(
+    other.id,
+    serverName,
+    undefined,
+    getGovernanceMCPOAuthBinding(config),
+  );
+  const browser = withRuntimeRoutes(other);
+  const poll = () => browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`);
+  const commitReached = Promise.withResolvers();
+  const releaseCommit = Promise.withResolvers();
+  const authorizationUrl = Promise.withResolvers();
+  const abort = new AbortController();
+  const commit = mongoose.mongo.ClientSession.prototype.commitTransaction;
+  const commitSpy = jest
+    .spyOn(mongoose.mongo.ClientSession.prototype, 'commitTransaction')
+    .mockImplementationOnce(async function (...args) {
+      commitReached.resolve();
+      await releaseCommit.promise;
+      await commit.apply(this, args);
+    });
+  const connection = manager
+    .getUserConnection({
+      user: other,
+      serverName,
+      serverConfig: config,
+      ephemeralConnection: true,
+      returnOnOAuth: false,
+      signal: abort.signal,
+      oauthStart: async (url) => authorizationUrl.resolve(url),
+      flowManager: getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+      tokenMethods: createMethods(mongoose),
+    })
+    .then(
+      (value) => value.dispose(),
+      (error) => error,
+    );
+  const connectionEnded = connection.then((error) => {
+    throw new Error('OAuth connection ended before the expected checkpoint', { cause: error });
+  });
+  try {
+    await Promise.race([commitReached.promise, connectionEnded]);
+    await poll().expect(404);
+    releaseCommit.resolve();
+    const url = await Promise.race([authorizationUrl.promise, connectionEnded]);
+    const state = new URL(url).searchParams.get('state');
+    expect((await poll().expect(200)).body).toMatchObject({
+      status: 'PENDING',
+      attemptId: createHash('sha256').update(state).digest('hex'),
+      attemptGeneration: expect.any(Number),
+    });
+  } finally {
+    releaseCommit.resolve();
+    abort.abort();
+    commitSpy.mockRestore();
+    await connection;
+  }
+});
+
 it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
   'preserves a newer attempt when %s publishes late',
   async (reason) => {
