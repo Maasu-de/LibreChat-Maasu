@@ -120,6 +120,7 @@ beforeAll(async () => {
     getManager: () => ({ disconnectUserConnection: mockDisconnectUserConnection }),
     reinitialize: mockReinitialize,
     getFlowId: async () => 'test-flow',
+    getFlowManager: jest.fn(),
     queueAudit: (await import('../audit')).queueGovernanceMCPAudit,
   });
   app.post('/servers/:serverName/reinitialize', requireGovernanceMCPAdministrator, reinitialize);

@@ -1130,6 +1130,16 @@ export class MCPConnectionFactory {
               ...flow,
               governedAttempt: { connectionId, generation, attemptGeneration },
             });
+            if (
+              !(await MCPOAuthHandler.getPendingGovernedAuthorization(
+                flowId,
+                manager,
+                this.forceOAuthAuthorization,
+                flow.authorizationUrl,
+              ))
+            ) {
+              throw new Error('MCP OAuth authorization is unavailable');
+            }
           },
         ),
       );
@@ -1219,7 +1229,13 @@ export class MCPConnectionFactory {
             if (
               pendingAge < PENDING_STALE_MS &&
               (!this.oauthBinding ||
-                (await MCPOAuthHandler.hasStateMapping(flowMeta?.state, flowId, this.flowManager!)))
+                (flowMeta?.authorizationUrl &&
+                  (await MCPOAuthHandler.getPendingGovernedAuthorization(
+                    flowId,
+                    this.flowManager!,
+                    this.forceOAuthAuthorization,
+                    flowMeta.authorizationUrl,
+                  ))))
             ) {
               logger.debug(
                 `${this.logPrefix} Recent PENDING OAuth flow exists (${Math.round(pendingAge / 1000)}s old), skipping new initiation`,
@@ -1555,7 +1571,13 @@ export class MCPConnectionFactory {
           if (
             pendingAge < PENDING_STALE_MS &&
             (!this.oauthBinding ||
-              (await MCPOAuthHandler.hasStateMapping(flowMeta?.state, flowId, this.flowManager)))
+              (flowMeta?.authorizationUrl &&
+                (await MCPOAuthHandler.getPendingGovernedAuthorization(
+                  flowId,
+                  this.flowManager,
+                  this.forceOAuthAuthorization,
+                  flowMeta.authorizationUrl,
+                ))))
           ) {
             logger.debug(
               `${this.logPrefix} Found recent PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), joining instead of creating new one`,
@@ -1670,6 +1692,7 @@ export class MCPConnectionFactory {
         ...flowMetadata,
         authorizationUrl,
         tenantId: this.tenantId,
+        ...(this.forceOAuthAuthorization && { governedRuntime: true as const }),
       };
       await this.initializeOAuthAttempt(newFlowId, metadataWithUrl);
 

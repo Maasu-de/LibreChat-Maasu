@@ -142,7 +142,11 @@ export abstract class UserConnectionManager {
           forceNew: true,
           ephemeralConnection: true,
           serverConfig: config,
-          oauthStart: this.createPendingOAuthStart(serverName, userId, pendingOAuth),
+          oauthStart: this.createPendingOAuthStart(
+            { ...opts, serverConfig: config },
+            userId,
+            pendingOAuth,
+          ),
         },
         userId,
         forceNew === true,
@@ -193,7 +197,11 @@ export abstract class UserConnectionManager {
         forceNew: forceNewConnection,
         ephemeralConnection,
         serverConfig: config,
-        oauthStart: this.createPendingOAuthStart(serverName, userId, pendingOAuth),
+        oauthStart: this.createPendingOAuthStart(
+          { ...opts, serverConfig: config },
+          userId,
+          pendingOAuth,
+        ),
       },
       userId,
       clearCooldown,
@@ -230,10 +238,14 @@ export abstract class UserConnectionManager {
   }
 
   private createPendingOAuthStart(
-    serverName: string,
+    { serverName, serverConfig, flowManager, forceOAuthAuthorization }: t.UserMCPConnectionOptions,
     userId: string,
     pendingOAuth: PendingOAuthState,
   ): t.OAuthStartHandler {
+    const binding = getGovernanceMCPOAuthBinding(serverConfig);
+    const flowId = binding
+      ? MCPOAuthHandler.generateFlowId(userId, serverName, getTenantId(), binding)
+      : undefined;
     return async (authURL, options) => {
       pendingOAuth.lastOAuthStart = { authURL, options };
 
@@ -241,6 +253,18 @@ export abstract class UserConnectionManager {
       const oauthStarts = Array.from(pendingOAuth.oauthStarts);
       for (const oauthStart of oauthStarts) {
         try {
+          if (
+            flowId &&
+            (!flowManager ||
+              !(await MCPOAuthHandler.getPendingGovernedAuthorization(
+                flowId,
+                flowManager,
+                forceOAuthAuthorization === true,
+                authURL,
+              )))
+          ) {
+            throw new Error('MCP OAuth authorization is unavailable');
+          }
           await this.emitPendingOAuthStart(pendingOAuth, oauthStart, authURL, options);
         } catch (error) {
           if (oauthStart === pendingOAuth.primaryOAuthStart) {
@@ -333,11 +357,7 @@ export abstract class UserConnectionManager {
   }
 
   private async getFlowPendingOAuthStart(
-    {
-      flowManager,
-      serverName,
-      serverConfig,
-    }: Pick<t.UserMCPConnectionOptions, 'flowManager' | 'serverName' | 'serverConfig'>,
+    { flowManager, serverName, serverConfig, forceOAuthAuthorization }: t.UserMCPConnectionOptions,
     userId: string,
   ): Promise<PendingOAuthStart | undefined> {
     if (!flowManager) {
@@ -351,32 +371,31 @@ export abstract class UserConnectionManager {
       getTenantId(),
       ...(binding ? [binding] : []),
     );
-    const existingFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
-    const pending = this.getPendingOAuthStart(existingFlow);
-    if (
-      pending &&
-      binding &&
-      !(await MCPOAuthHandler.hasStateMapping(existingFlow?.metadata.state, flowId, flowManager))
-    ) {
-      return undefined;
+    if (binding) {
+      const pending = await MCPOAuthHandler.getPendingGovernedAuthorization(
+        flowId,
+        flowManager,
+        forceOAuthAuthorization === true,
+      );
+      return (
+        pending && { authURL: pending.authorizationUrl, options: { expiresAt: pending.expiresAt } }
+      );
     }
-    return pending;
+    return this.getPendingOAuthStart(await flowManager.getFlowState(flowId, 'mcp_oauth'));
   }
 
   private async reissuePendingOAuthStart(
-    { flowManager, oauthStart, serverName, serverConfig }: t.UserMCPConnectionOptions,
+    opts: t.UserMCPConnectionOptions,
     userId: string,
     pendingOAuth?: PendingOAuthState,
   ): Promise<void> {
+    const { flowManager, oauthStart, serverName } = opts;
     if (!flowManager || typeof oauthStart !== 'function') {
       return;
     }
 
     try {
-      const pendingOAuthStart = await this.getFlowPendingOAuthStart(
-        { flowManager, serverName, serverConfig },
-        userId,
-      );
+      const pendingOAuthStart = await this.getFlowPendingOAuthStart(opts, userId);
       if (!pendingOAuthStart) {
         return;
       }

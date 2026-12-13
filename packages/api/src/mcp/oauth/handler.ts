@@ -36,6 +36,7 @@ import { isSSRFTarget, resolveHostnameSSRF, isOAuthUrlAllowed } from '~/auth';
 import { probeResourceMetadataHint } from './resourceHint';
 import { createHardenedOAuthFetch } from './hardenedFetch';
 import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from '~/mcp/utils';
+import { PENDING_STALE_MS } from '~/flow/manager';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { MCPTokenStorage } from './tokens';
 import { getOAuthUrlPort } from './url';
@@ -1410,6 +1411,35 @@ export class MCPOAuthHandler {
     return (
       typeof state === 'string' && (await this.resolveStateToFlowId(state, flowManager)) === flowId
     );
+  }
+
+  /** Read the current, callback-resolvable attempt for the view issuing the URL. */
+  static async getPendingGovernedAuthorization(
+    flowId: string,
+    flowManager: FlowStateManager<MCPOAuthTokens | null>,
+    runtime: boolean,
+    expectedUrl?: string,
+  ): Promise<
+    { metadata: MCPOAuthFlowMetadata; authorizationUrl: string; expiresAt: number } | undefined
+  > {
+    const flow = await flowManager.getFlowState(flowId, 'mcp_oauth');
+    if (flow?.status !== 'PENDING') return;
+    const metadata = flow.metadata as MCPOAuthFlowMetadata;
+    const { authorizationUrl, state, governedRuntime } = metadata;
+    const expiresAt = flow.createdAt + PENDING_STALE_MS;
+    if (
+      !authorizationUrl ||
+      (expectedUrl != null && expectedUrl !== authorizationUrl) ||
+      Boolean(governedRuntime) !== runtime ||
+      !Number.isFinite(expiresAt) ||
+      !URL.canParse(authorizationUrl) ||
+      new URL(authorizationUrl).searchParams.get('state') !== state ||
+      !(await this.hasStateMapping(state, flowId, flowManager)) ||
+      expiresAt <= Date.now()
+    ) {
+      return;
+    }
+    return { metadata, authorizationUrl, expiresAt };
   }
 
   /**

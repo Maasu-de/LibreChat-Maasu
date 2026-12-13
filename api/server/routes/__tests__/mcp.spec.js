@@ -510,22 +510,31 @@ describe('MCP Routes', () => {
           oauthUrl,
         });
 
+        const binding = getGovernanceMCPOAuthBinding(config);
+        const { MCPOAuthHandler } = require('@librechat/api');
+        const flowId = MCPOAuthHandler.generateFlowId(actor.id, 'server', undefined, binding);
+        const getFlowState = jest
+          .fn()
+          .mockResolvedValueOnce({
+            status: 'PENDING',
+            metadata: { state, authorizationUrl: oauthUrl },
+            createdAt: Date.now(),
+          })
+          .mockResolvedValueOnce({ metadata: { flowId } })
+          .mockResolvedValueOnce({ status: 'PENDING', metadata: { state } })
+          .mockResolvedValueOnce({ status: 'COMPLETED', metadata: { state } })
+          .mockResolvedValueOnce({ status: 'COMPLETED', metadata: { state: 'other-attempt' } });
+        require('~/config').getFlowStateManager.mockReturnValue({ getFlowState });
         const response = await request(app).post('/api/mcp/server/reinitialize');
 
         expect(response.status).toBe(200);
-        const { flowId, id } = response.body.oauthAttempt;
+        const { id } = response.body.oauthAttempt;
         expect(response.body).toMatchObject({
           message: 'OAuth authorization required',
           oauthRequired: true,
           oauthUrl,
           oauthAttempt: { flowId: expect.any(String), id: expect.stringMatching(/^[a-f0-9]{64}$/) },
         });
-        const getFlowState = jest
-          .fn()
-          .mockResolvedValueOnce({ status: 'PENDING', metadata: { state } })
-          .mockResolvedValueOnce({ status: 'COMPLETED', metadata: { state } })
-          .mockResolvedValueOnce({ status: 'COMPLETED', metadata: { state: 'other-attempt' } });
-        require('~/config').getFlowStateManager.mockReturnValue({ getFlowState });
         const path = `/api/mcp/oauth/status/${encodeURIComponent(flowId)}`;
         const pending = await request(app)
           .get(path)
@@ -543,6 +552,35 @@ describe('MCP Routes', () => {
         const replaced = await request(app).get(path).expect(200);
         expect(replaced.body.attemptId).not.toBe(id);
         expect(require('@librechat/api').queueGovernanceMCPAudit).not.toHaveBeenCalled();
+      });
+
+      it('withholds an inspection URL when its callback mapping is missing at response time', async () => {
+        mockRegistryInstance.getServerConfig.mockResolvedValue({
+          type: 'streamable-http',
+          url: 'https://mcp.test/server',
+          dbId: connectionId,
+          oauth: {},
+        });
+        const state = 'test-provider-state';
+        const oauthUrl = `https://provider.test/authorize?state=${state}`;
+        require('~/server/services/Tools/mcp').reinitMCPServer.mockResolvedValue({
+          success: true,
+          oauthRequired: true,
+          oauthUrl,
+        });
+        const getFlowState = jest
+          .fn()
+          .mockResolvedValueOnce({
+            status: 'PENDING',
+            metadata: { state, authorizationUrl: oauthUrl },
+            createdAt: Date.now(),
+          })
+          .mockResolvedValueOnce(null);
+        require('~/config').getFlowStateManager.mockReturnValue({ getFlowState });
+        const response = await request(app).post('/api/mcp/server/reinitialize').expect(500);
+        expect(response.body.oauthUrl).toBeUndefined();
+        expect(response.body.oauthAttempt).toBeUndefined();
+        expect(response.headers['set-cookie']).toBeUndefined();
       });
 
       it.each([false, true])(

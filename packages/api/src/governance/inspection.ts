@@ -3,8 +3,10 @@ import type { MCPOAuthAttempt } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ParsedServerConfig, ToolDiscoveryResult } from '~/mcp/types';
 import type { MCPManager } from '~/mcp/MCPManager';
+import type { MCPOAuthTokens } from '~/mcp/oauth';
 import type { RequestHandler } from 'express';
 import type { ServerRequest } from '~/types/http';
+import type { FlowStateManager } from '~/flow/manager';
 import type { queueGovernanceMCPAudit } from './audit';
 import { isGovernanceRemoteMCP, isGovernanceStoredRemoteMCP } from './mcp';
 import { getGovernanceMCPOAuthAttemptId } from './callback';
@@ -13,6 +15,7 @@ import { observeMCPDefinitions } from './definitions';
 import { isGovernancePilotEnabled } from './mode';
 import { createSafeUser } from '~/utils/env';
 import { bindGovernanceMCPOAuthBrowser } from './browser';
+import { MCPOAuthHandler } from '~/mcp/oauth';
 
 type InitializationResult = Omit<ToolDiscoveryResult, 'tools'> & {
   tools?: ToolDiscoveryResult['tools'];
@@ -31,6 +34,7 @@ interface GovernanceMCPReinitializationDependencies {
     observeGovernance: true;
   }) => Promise<InitializationResult | undefined>;
   getFlowId: (userId: string, serverName: string) => Promise<string>;
+  getFlowManager: () => FlowStateManager<MCPOAuthTokens | null>;
   queueAudit: typeof queueGovernanceMCPAudit;
   beginInspection?: typeof beginMCPDefinitionInspection;
 }
@@ -100,6 +104,15 @@ export function createGovernanceMCPReinitialization(
           const id = getGovernanceMCPOAuthAttemptId(authorizationUrl.searchParams.get('state'));
           if (!id) throw new Error('MCP OAuth attempt is missing state');
           const flowId = await deps.getFlowId(user.id, serverName);
+          const pending = await MCPOAuthHandler.getPendingGovernedAuthorization(
+            flowId,
+            deps.getFlowManager(),
+            false,
+            result.oauthUrl,
+          );
+          if (!pending) {
+            throw new Error('MCP OAuth authorization is unavailable');
+          }
           bindGovernanceMCPOAuthBrowser(req, res, flowId);
           oauthAttempt = { flowId, id };
         }
@@ -122,7 +135,7 @@ export function createGovernanceMCPReinitialization(
       res.json({
         success: inspected || oauthAttempt != null,
         message: oauthAttempt ? 'OAuth authorization required' : inspectionMessage,
-        oauthUrl,
+        oauthUrl: oauthAttempt ? oauthUrl : null,
         serverName,
         oauthRequired,
         ...(oauthAttempt && { oauthAttempt }),

@@ -183,6 +183,7 @@ const reinitializeGovernanceMCP = createGovernanceMCPReinitialization({
   getManager: getMCPManager,
   reinitialize: reinitMCPServer,
   getFlowId: getOAuthFlowId,
+  getFlowManager: () => getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
   queueAudit: queueGovernanceMCPAudit,
 });
 
@@ -954,7 +955,15 @@ router.post(
         ) {
           return res.status(403).json({ success: false, error: 'OAuth is unavailable' });
         }
-        const id = getGovernanceMCPOAuthAttemptId(state);
+        const pending = await MCPOAuthHandler.getPendingGovernedAuthorization(
+          flowId,
+          flowManager,
+          true,
+          oauthUrl,
+        );
+        if (!pending)
+          return res.status(503).json({ success: false, error: 'OAuth is unavailable' });
+        const id = getGovernanceMCPOAuthAttemptId(pending.metadata.state);
         if (!id) return res.sendStatus(503);
         bindGovernanceMCPOAuthBrowser(req, res, flowId);
         return res.json({
@@ -965,7 +974,7 @@ router.post(
           oauthAttempt: {
             id,
             flowId,
-            generation: flow.metadata.governedAttempt?.attemptGeneration,
+            generation: pending.metadata.governedAttempt?.attemptGeneration,
           },
         });
       } catch {

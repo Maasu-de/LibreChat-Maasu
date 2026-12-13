@@ -1985,6 +1985,8 @@ describe.each(['runtime redirect', 'interactive wait'])(
       ['rejected', 'exchange'],
       ['unacknowledged', 'exchange'],
       ['unacknowledged flow publication', 'exchange'],
+      ['mapping lost during publication', 'decline'],
+      ['mapping lost during publication', 'exchange'],
       ['missing after publication', 'decline'],
       ['existing mapping', 'exchange'],
     ])(
@@ -2066,9 +2068,14 @@ describe.each(['runtime redirect', 'interactive wait'])(
         const writeReached = Promise.withResolvers();
         const releaseWrite = Promise.withResolvers();
         const set = cache.set.bind(cache);
+        const loseMappingDuringPublish = fault === 'mapping lost during publication';
+        let mappingKey;
         const writePrefix =
-          fault === 'unacknowledged flow publication' ? 'mcp_oauth:' : 'mcp_oauth_state:';
+          fault === 'unacknowledged flow publication' || loseMappingDuringPublish
+            ? 'mcp_oauth:'
+            : 'mcp_oauth_state:';
         const write = jest.spyOn(cache, 'set').mockImplementation(async (key, ...args) => {
+          if (loseMappingDuringPublish && key.startsWith('mcp_oauth_state:')) mappingKey = key;
           if (!key.startsWith(writePrefix)) return set(key, ...args);
           write.mockRestore();
           if (fault === 'delayed') {
@@ -2077,6 +2084,10 @@ describe.each(['runtime redirect', 'interactive wait'])(
           }
           if (fault === 'rejected') throw new Error('Fixture interrupted OAuth cache write');
           if (fault.startsWith('unacknowledged')) return false;
+          if (loseMappingDuringPublish) {
+            expect(mappingKey).toBeDefined();
+            await cache.delete(mappingKey);
+          }
           return set(key, ...args);
         });
         const first = start();
@@ -2101,7 +2112,18 @@ describe.each(['runtime redirect', 'interactive wait'])(
             } else {
               expect(initial.url).toBeUndefined();
               if (runtime) expect(initial.status).toBe(503);
-              statusBeforeRetry = (await poll()).status;
+              const pending = await poll();
+              if (loseMappingDuringPublish) {
+                expect(pending.body).toMatchObject({ status: 'PENDING' });
+                if (outcome === 'decline') {
+                  await browser
+                    .post(`/mcp/oauth/cancel/${serverName}${runtime ? '?view=runtime' : ''}`)
+                    .send({ flowId, attemptId: pending.body.attemptId })
+                    .expect(200);
+                }
+              } else {
+                statusBeforeRetry = pending.status;
+              }
             }
           }
           const retry = await start();
@@ -2150,6 +2172,53 @@ describe.each(['runtime redirect', 'interactive wait'])(
     );
   },
 );
+
+it('withholds a runtime URL when registration disappears during the final policy check', async () => {
+  const serverName = 'oauth_mapping_final_policy_check';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const cache = getLogStores(CacheKeys.FLOWS);
+  const set = cache.set.bind(cache);
+  let mappingKey;
+  let published = false;
+  const write = jest.spyOn(cache, 'set').mockImplementation(async (key, ...args) => {
+    const result = await set(key, ...args);
+    if (key.startsWith('mcp_oauth_state:')) mappingKey = key;
+    if (key.startsWith('mcp_oauth:')) published = true;
+    return result;
+  });
+  onAccessLookup = async () => {
+    if (!published) return;
+    onAccessLookup = undefined;
+    expect(mappingKey).toBeDefined();
+    await cache.delete(mappingKey);
+  };
+  const browser = withRuntimeRoutes(other);
+  const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+  try {
+    const withheld = await start().expect(503);
+    expect(withheld.body.oauthUrl).toBeUndefined();
+    expect(withheld.headers['set-cookie']).toBeUndefined();
+  } finally {
+    write.mockRestore();
+    onAccessLookup = undefined;
+  }
+  const retry = await start().expect(200);
+  expect(retry.body.oauthUrl).toBeDefined();
+  const { flowId, id } = retry.body.oauthAttempt;
+  await browser
+    .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+    .send({ flowId, attemptId: id })
+    .expect(200);
+});
 
 it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
   'preserves a newer attempt when %s publishes late',
