@@ -156,6 +156,7 @@ const MCP_RPC_REQUEST_REFUSALS = new Set([
   ErrorCode.InvalidRequest,
   ErrorCode.MethodNotFound,
   ErrorCode.InvalidParams,
+  ErrorCode.UrlElicitationRequired,
 ]);
 const MCPHttpErrorSchema = JSONRPCErrorResponseSchema.extend({
   id: JSONRPCErrorResponseSchema.shape.id.nullable(),

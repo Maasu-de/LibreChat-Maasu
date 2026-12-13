@@ -21,6 +21,7 @@ const {
   ErrorCode,
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  UrlElicitationRequiredError,
 } = require('@modelcontextprotocol/sdk/types.js');
 const { createModels, createMethods, encryptV2 } = require('@librechat/data-schemas');
 const { Constants, GOVERNANCE_ENDPOINT } = require('librechat-data-provider');
@@ -82,6 +83,7 @@ let deliveries;
 let group;
 let onAccessLookup;
 let onToolsList;
+let onToolPreflight;
 let onToolCall;
 let reviewedName;
 let includeLookup;
@@ -203,6 +205,7 @@ function serveMCP() {
       };
     });
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      onToolPreflight?.();
       calls.push({ name: request.params.name, authorization: req.headers.authorization });
       return onToolCall
         ? onToolCall(res)
@@ -401,6 +404,7 @@ beforeEach(async () => {
   onAccessLookup = undefined;
   onToolsList = undefined;
   onToolCall = undefined;
+  onToolPreflight = undefined;
   includeLookup = true;
   reviewedName = 'lookup';
   modelToolId = lookupId;
@@ -2368,6 +2372,68 @@ it.each(['streamable-http', 'sse'])(
     };
     await expectDirectAndChatOutcome(name, config.dbId, 'OUTCOME_UNKNOWN', 'UNKNOWN');
     expect(calls).toHaveLength(2);
+  },
+);
+
+const urlElicitation = {
+  mode: 'url',
+  elicitationId: 'synthetic-elicitation',
+  url: 'https://example.test/sign-in',
+  message: 'Sign in before using the tool',
+};
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) => [
+    ...[200, 400].flatMap((status) =>
+      ['application/json', 'text/event-stream'].flatMap((type) =>
+        ['matching', 'unrelated'].map((id) => [transport, status, type, id]),
+      ),
+    ),
+    [transport, 'SDK', 'transport default', 'matching'],
+  ]),
+)(
+  'classifies a %s URL elicitation refusal delivered via %s %s with a %s ID',
+  async (transport, status, contentType, correlation) => {
+    const name = `rpc_unauthorized_${transport}_${randomUUID().slice(0, 8)}`;
+    const config = await managedConfig(name, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+      timeout: 750,
+    });
+    modelToolId = await reviewAsCaller(name, config);
+    const error = new UrlElicitationRequiredError([urlElicitation]);
+    let toolPosts = 0;
+    if (status === 'SDK') {
+      onToolPreflight = () => {
+        toolPosts++;
+        throw error;
+      };
+    } else {
+      refusedRequest = {
+        method: 'tools/call',
+        status,
+        headers: { 'Content-Type': contentType },
+        body: ({ id }) => {
+          toolPosts++;
+          const reply = JSON.stringify({
+            jsonrpc: '2.0',
+            id: correlation === 'matching' ? id : 'unrelated',
+            error: { code: error.code, message: error.message, data: error.data },
+          });
+          return contentType === 'text/event-stream' ? `data: ${reply}\n\n` : reply;
+        },
+      };
+    }
+    const known = correlation === 'matching';
+    await expectDirectAndChatOutcome(
+      name,
+      config.dbId,
+      known ? 'FAILED' : 'OUTCOME_UNKNOWN',
+      known ? 'FAILURE' : 'UNKNOWN',
+    );
+    expect(toolPosts).toBe(2);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(deliveries)).not.toContain(urlElicitation.url);
   },
 );
 
