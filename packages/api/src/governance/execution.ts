@@ -119,9 +119,11 @@ export async function callGovernedMCPTool(
   let outcome: 'SUCCESS' | 'FAILURE' | 'UNKNOWN' | 'NOT_EXECUTED' = 'NOT_EXECUTED';
   const readPolicy = async () => {
     execution.policy = null;
-    const current = await loadGovernedMCPAccess(user, signal).catch(() => {
-      throw connectionDenial('DECISION_UNAVAILABLE');
-    });
+    const current = await loadGovernedMCPAccess(user, signal, { connectionId, toolId }).catch(
+      () => {
+        throw connectionDenial('DECISION_UNAVAILABLE');
+      },
+    );
     execution.policy = current.policy;
     const denial = evaluateGovernedTool(current, connectionId, toolId);
     if (denial) throw new GovernedMCPDenial(denial);

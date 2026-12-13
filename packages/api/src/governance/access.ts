@@ -33,6 +33,20 @@ const connectionAccess = z
     tools: z.record(toolId, toolAccess).refine((tools) => Object.keys(tools).length > 0),
   })
   .strict();
+interface PolicyDispatchDenial {
+  reason: 'NOT_IN_POLICY' | 'GROUP_ACCESS_DENIED';
+  resource: { type: 'MCP_CONNECTION' | 'MCP_TOOL'; id: string };
+}
+
+const dispatchDenial: z.ZodType<PolicyDispatchDenial> = z
+  .object({
+    reason: z.enum(['NOT_IN_POLICY', 'GROUP_ACCESS_DENIED']),
+    resource: z.discriminatedUnion('type', [
+      z.object({ type: z.literal('MCP_CONNECTION'), id: connectionId }).strict(),
+      z.object({ type: z.literal('MCP_TOOL'), id: toolId }).strict(),
+    ]),
+  })
+  .strict();
 export interface GovernedMCPAccess {
   policy: { id: string; version: number } | null;
   connections: Record<
@@ -42,6 +56,7 @@ export interface GovernedMCPAccess {
       tools: Record<string, { reviewed_fingerprint: string; require_confirmation: boolean }>;
     }
   >;
+  dispatch_denial?: PolicyDispatchDenial;
 }
 
 const accessResponse: z.ZodType<GovernedMCPAccess> = z
@@ -51,13 +66,18 @@ const accessResponse: z.ZodType<GovernedMCPAccess> = z
       .strict()
       .nullable(),
     connections: z.record(connectionId, connectionAccess),
+    dispatch_denial: dispatchDenial.optional(),
   })
   .strict()
-  .refine(({ policy, connections }) => policy != null || Object.keys(connections).length === 0);
+  .refine(
+    ({ policy, connections, dispatch_denial }) =>
+      policy != null || (!dispatch_denial && Object.keys(connections).length === 0),
+  );
 
 export async function loadGovernedMCPAccess(
   user: IUser,
   signal?: AbortSignal,
+  target?: { connectionId: string; toolId: string },
 ): Promise<GovernedMCPAccess & { groupIds: string[] }> {
   const base = process.env.GOVERNANCE_API_BASE_URL;
   const credential = process.env.LIBRECHAT_SERVICE_CREDENTIAL;
@@ -76,6 +96,10 @@ export async function loadGovernedMCPAccess(
     throw new Error('MCP policy service is unavailable');
   }
   url.pathname = url.pathname.replace(/\/v1\/?$/, '/api/v1/internal/mcp-access');
+  if (target) {
+    url.searchParams.set('connection_id', target.connectionId);
+    url.searchParams.set('tool_id', target.toolId);
+  }
   const methods = createMethods(mongoose);
   const authenticated = await methods.findUser({ _id: userId });
   if (
@@ -100,7 +124,16 @@ export async function loadGovernedMCPAccess(
     },
   });
   if (!response.ok) throw new Error('MCP policy service is unavailable');
-  return { ...accessResponse.parse(await response.json()), groupIds: groups };
+  const access = accessResponse.parse(await response.json());
+  const denied = access.dispatch_denial?.resource;
+  if (
+    denied &&
+    (!target ||
+      denied.id !== (denied.type === 'MCP_CONNECTION' ? target.connectionId : target.toolId))
+  ) {
+    throw new Error('MCP policy decision does not match the request');
+  }
+  return { ...access, groupIds: groups };
 }
 
 export async function loadGovernedMCPConfigs(
@@ -140,6 +173,7 @@ export function matchesGovernedTool(
 export type MCPDispatchDenial = {
   reason:
     | 'NOT_IN_POLICY'
+    | 'GROUP_ACCESS_DENIED'
     | 'MISSING'
     | 'UNVERIFIED'
     | 'UNAVAILABLE'
@@ -170,6 +204,10 @@ export function evaluateGovernedTool(
     resource: 'MCP_TOOL',
     id: toolId,
   });
+  if (access.dispatch_denial) {
+    const { reason, resource } = access.dispatch_denial;
+    return { reason, resource: resource.type, id: resource.id };
+  }
   const connection = access.connections[connectionId];
   if (!access.policy || !connection) return connectionDenied('NOT_IN_POLICY');
   const tool = connection.tools[toolId];

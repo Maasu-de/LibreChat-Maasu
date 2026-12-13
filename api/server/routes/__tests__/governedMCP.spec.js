@@ -73,6 +73,7 @@ let instructions;
 let calls;
 let outage;
 let groupsRequired;
+let groupDenial;
 let lastModelRequest;
 let modelRequests;
 let modelGroupHeaders;
@@ -218,6 +219,7 @@ function serveMCP() {
 
 function serveGovernanceFixture() {
   return http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
     if (req.headers.authorization !== 'Bearer synthetic-test-service') {
       res.writeHead(401).end();
       return;
@@ -227,15 +229,37 @@ function serveGovernanceFixture() {
       res.writeHead(204).end();
       return;
     }
-    if (outage && req.url === '/api/v1/internal/mcp-access') {
+    if (outage && url.pathname === '/api/v1/internal/mcp-access') {
       res.writeHead(503).end();
       return;
     }
     res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/api/v1/internal/mcp-access') {
+    if (url.pathname === '/api/v1/internal/mcp-access') {
       const groups = JSON.parse(req.headers['x-librechat-group-ids']);
       const allowed = !groupsRequired || groups.includes(group.id);
-      const decision = allowed ? currentPolicy : { ...currentPolicy, connections: {} };
+      let decision = allowed ? currentPolicy : { ...currentPolicy, connections: {} };
+      if (groupDenial) {
+        const connections = structuredClone(decision.connections);
+        if (groupDenial.resource.type === 'MCP_CONNECTION') delete connections[connectionId];
+        else {
+          const tools = connections[connectionId].tools;
+          if (groupDenial.keepSibling) {
+            tools[resourceId(connectionId, 'search')] = tools[lookupId];
+          }
+          delete tools[lookupId];
+          if (!Object.keys(tools).length) delete connections[connectionId];
+        }
+        decision = { ...decision, connections };
+        if (
+          url.searchParams.get('connection_id') === connectionId &&
+          url.searchParams.get('tool_id') === lookupId
+        ) {
+          decision.dispatch_denial = {
+            reason: 'GROUP_ACCESS_DENIED',
+            resource: groupDenial.resource,
+          };
+        }
+      }
       const snapshot = JSON.stringify(decision);
       await onAccessLookup?.();
       res.end(snapshot);
@@ -368,6 +392,7 @@ beforeEach(async () => {
   deliveries = [];
   outage = false;
   groupsRequired = false;
+  groupDenial = undefined;
   lastModelRequest = undefined;
   modelRequests = [];
   modelGroupHeaders = [];
@@ -1998,6 +2023,43 @@ it('keeps a tenant mismatch out of the configured audit stream', async () => {
   await flushGovernanceGroupAudit();
   expect(deliveries).toEqual([]);
   expect(calls).toEqual([]);
+});
+
+it.each([
+  ['MCP_CONNECTION', false],
+  ['MCP_TOOL', false],
+  ['MCP_TOOL', true],
+])('audits the group denial on %s with an eligible sibling: %s', async (type, keepSibling) => {
+  const deny = () => {
+    groupDenial = {
+      resource: { type, id: type === 'MCP_CONNECTION' ? connectionId : lookupId },
+      keepSibling,
+    };
+  };
+  deny();
+  await direct().expect(403);
+  groupDenial = undefined;
+  onModelRequest = deny;
+  await runGovernedChat();
+  expect(calls).toEqual([]);
+
+  await flushGovernanceGroupAudit();
+  const policyDenial = {
+    resource: { id: connectionId },
+    execution: {
+      tool_id: lookupId,
+      policy: originalPolicy.policy,
+      decision: 'DENIED',
+      denial: { reason: 'GROUP_ACCESS_DENIED', resource: type },
+    },
+  };
+  for (const action of ['mcp.policy.decided', 'mcp.execution.completed']) {
+    const events = deliveries.filter((event) => event.action === action);
+    const outcome = action === 'mcp.execution.completed' ? { outcome: 'NOT_EXECUTED' } : {};
+    expect(events).toHaveLength(2);
+    for (const event of events) expect(event).toMatchObject({ ...policyDenial, ...outcome });
+  }
+  expect(deliveries.some(({ action }) => action === 'mcp.execution.attempted')).toBe(false);
 });
 
 it.each(
