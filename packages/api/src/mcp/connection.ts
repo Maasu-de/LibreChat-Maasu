@@ -167,6 +167,22 @@ const MAX_REDIRECTS = 5;
 const DEFAULT_MCP_STREAMABLE_HTTP_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MCP_STREAMABLE_HTTP_MAX_LINE_BYTES = 5 * 1024 * 1024;
 
+function governedToolDispatcher(dispatcher: Dispatcher, request: GovernedToolRequest): Dispatcher {
+  return dispatcher.compose((dispatch) => (options, handler) => {
+    const onResponseStart = handler.onResponseStart;
+    handler.onResponseStart = (controller, status, headers, message) => {
+      // Fetch hides 407 as a network error and can resend the POST on 421.
+      if (status === 407 || status === 421) {
+        request.providerRejected = !controller.aborted && !request.signal?.aborted;
+        controller.abort(new Error('MCP tool POST refused'));
+        return;
+      }
+      onResponseStart?.call(handler, controller, status, headers, message);
+    };
+    return dispatch(options, handler);
+  });
+}
+
 function getNonNegativeIntegerEnv(name: string, defaultValue: number): number {
   const raw = process.env[name];
   if (raw == null || raw.trim() === '') {
@@ -1565,8 +1581,6 @@ export class MCPConnection extends EventEmitter {
           currentAllowedAddresses,
         );
         const toolRequest = getToolRequest();
-        const response = await undiciFetch(currentUrlString, currentInit);
-        const isMethodPreservingRedirect = response.status === 307 || response.status === 308;
         const responseContext = {
           logPrefix,
           method: (currentInit?.method ?? 'GET').toUpperCase(),
@@ -1579,6 +1593,19 @@ export class MCPConnection extends EventEmitter {
           responseContext.requestIds.includes(toolRequest.id)
             ? { request: toolRequest, id: toolRequest.id }
             : undefined;
+        const response = await undiciFetch(
+          currentUrlString,
+          correlatedRequest && currentInit.dispatcher
+            ? {
+                ...currentInit,
+                dispatcher: governedToolDispatcher(
+                  currentInit.dispatcher,
+                  correlatedRequest.request,
+                ),
+              }
+            : currentInit,
+        );
+        const isMethodPreservingRedirect = response.status === 307 || response.status === 308;
         if (correlatedRequest && response.status >= 400) {
           const { request, id } = correlatedRequest;
           const deadline = AbortSignal.timeout(effectiveTimeout);

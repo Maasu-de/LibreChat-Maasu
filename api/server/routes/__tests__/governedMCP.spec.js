@@ -2067,7 +2067,7 @@ it.each(
   ]);
 });
 
-it.each([405, 412, 413, 415, 421, 425, 426])(
+it.each([405, 412, 413, 415, 425, 426])(
   'correlates SSE tool POST refusal %s through direct and chat dispatch',
   async (status) => {
     const serverName = `sse_http_${status}`;
@@ -2082,7 +2082,7 @@ it.each([405, 412, 413, 415, 421, 425, 426])(
 it.each(
   ['streamable-http', 'sse'].flatMap((transport) =>
     [
-      ...[404, 406, 407, 408, 410, 416, 422, 429, 451, 501, 505].map((status) => [
+      ...[404, 406, 407, 408, 410, 416, 421, 422, 429, 451, 501, 505].map((status) => [
         status,
         'FAILED',
       ]),
@@ -2099,21 +2099,23 @@ it.each(
     });
     modelToolId = await reviewAsCaller(serverName, config);
     const nullId = [400, 404, 406, 422, 429].includes(status);
+    let toolPosts = 0;
     refusedRequest = {
       method: 'tools/call',
       status,
-      ...(nullId && {
-        headers: { 'Content-Type': 'application/json' },
-        body: () =>
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: null,
-            error: {
-              code: status === 400 ? ErrorCode.InternalError : ErrorCode.InvalidParams,
-              message: 'synthetic-private-error',
-            },
-          }),
-      }),
+      ...(nullId && { headers: { 'Content-Type': 'application/json' } }),
+      body: () => {
+        toolPosts++;
+        if (!nullId) return;
+        return JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: status === 400 ? ErrorCode.InternalError : ErrorCode.InvalidParams,
+            message: 'synthetic-private-error',
+          },
+        });
+      },
     };
     await expectDirectAndChatOutcome(
       serverName,
@@ -2121,6 +2123,7 @@ it.each(
       expected,
       expected === 'FAILED' ? 'FAILURE' : 'UNKNOWN',
     );
+    expect(toolPosts).toBe(2);
     expect(calls).toHaveLength(0);
   },
 );
