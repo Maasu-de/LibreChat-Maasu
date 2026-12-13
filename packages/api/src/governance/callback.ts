@@ -27,7 +27,7 @@ import { failGovernanceMCPOAuthAttempt, resolveGovernanceMCPOAuthAttempt } from 
 import { isGovernancePilotEnabled } from './mode';
 import { isGovernanceRemoteMCP } from './mcp';
 import { MCPOAuthHandler } from '~/mcp/oauth';
-import { PENDING_STALE_MS } from '~/flow/manager';
+import { isWithinOAuthHandlingWindow } from '~/flow/manager';
 import { getBasePath } from '~/utils/path';
 
 export { getGovernanceMCPOAuthAttemptId } from './oauth';
@@ -53,52 +53,35 @@ export function createGovernanceMCPOAuthCancellation(
       const { serverName } = req.params;
       const runtime = req.query.view === 'runtime';
       if (runtime) getGovernedMCPTenant(request.user as IUser);
+      const { flowId, attemptId: requestedAttemptId } = req.body ?? {};
+      const parsed = typeof flowId === 'string' && MCPOAuthHandler.parseFlowId(flowId);
+      if (
+        !parsed ||
+        parsed.userId !== userId ||
+        parsed.serverName !== serverName ||
+        parsed.tenantId !== getTenantId() ||
+        !parsed.binding ||
+        typeof requestedAttemptId !== 'string' ||
+        !requestedAttemptId
+      ) {
+        res.status(409).json({ error: 'MCP OAuth authorization is no longer pending' });
+        return;
+      }
       const resolveConfig = async () =>
         runtime
           ? deps.getTerminationConfig?.(serverName)
           : deps.getServerConfig(serverName, userId);
-      let flowId: string;
-      let binding: string;
-      if (runtime || req.body?.flowId != null || req.body?.attemptId != null) {
-        const requestedFlowId = req.body?.flowId;
-        const parsed =
-          typeof requestedFlowId === 'string' && MCPOAuthHandler.parseFlowId(requestedFlowId);
-        if (
-          !parsed ||
-          parsed.userId !== userId ||
-          parsed.serverName !== serverName ||
-          parsed.tenantId !== getTenantId() ||
-          !parsed.binding ||
-          typeof req.body?.attemptId !== 'string' ||
-          !req.body.attemptId
-        ) {
-          res.status(409).json({ error: 'MCP OAuth authorization is no longer pending' });
-          return;
-        }
-        flowId = requestedFlowId;
-        binding = parsed.binding;
-      } else {
-        const config = await resolveConfig();
-        const currentBinding = getGovernanceMCPOAuthBinding(config);
-        if (!currentBinding) {
-          res.status(404).json({ error: 'MCP connection not found' });
-          return;
-        }
-        binding = currentBinding;
-        flowId = MCPOAuthHandler.generateFlowId(userId, serverName, getTenantId(), binding);
-      }
       const manager = deps.getFlowManager();
       const flow = await manager.getFlowState(flowId, 'mcp_oauth');
       const state = flow?.metadata.state;
       const attemptId = getGovernanceMCPOAuthAttemptId(state);
       if (
         flow?.status !== 'PENDING' ||
-        flow.metadata.binding !== binding ||
+        flow.metadata.binding !== parsed.binding ||
         flow.metadata.userId !== userId ||
         !MCPOAuthHandler.matchesGovernedView(flow.metadata, runtime) ||
         typeof state !== 'string' ||
-        !attemptId ||
-        (req.body?.attemptId != null && req.body.attemptId !== attemptId)
+        attemptId !== requestedAttemptId
       ) {
         res.status(409).json({ error: 'MCP OAuth authorization is no longer pending' });
         return;
@@ -114,6 +97,9 @@ export function createGovernanceMCPOAuthCancellation(
         request,
         'mcp.oauth.cancelled',
         async (session) => {
+          if (!isWithinOAuthHandlingWindow(flow.createdAt)) {
+            throw new GovernanceMCPOAuthStaleError();
+          }
           const cancelled = await cancelGovernanceMCPOAuthGeneration(
             userId,
             id,
@@ -208,12 +194,9 @@ export function createGovernanceMCPOAuthCompletion(
           : deps.getServerConfig(serverName, flowState.userId);
       try {
         const pendingFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
-        const age = pendingFlow ? Date.now() - pendingFlow.createdAt : Infinity;
         if (
           pendingFlow?.status !== 'PENDING' ||
-          !Number.isFinite(age) ||
-          age < 0 ||
-          age >= PENDING_STALE_MS ||
+          !isWithinOAuthHandlingWindow(pendingFlow.createdAt) ||
           pendingFlow.metadata.state !== state ||
           pendingFlow.metadata.binding !== flowState.binding ||
           !flowState.binding ||

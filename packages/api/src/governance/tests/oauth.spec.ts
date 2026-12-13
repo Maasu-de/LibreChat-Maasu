@@ -116,6 +116,7 @@ it.each(callbackOutcomes)(
     };
     await flowManager.initFlow(flowId, 'mcp_oauth', flowState);
     const app = express();
+    app.use(express.json());
     const cancel = createGovernanceMCPOAuthCancellation({
       getFlowManager: () => flowManager,
       getServerConfig: async () => config,
@@ -159,7 +160,12 @@ it.each(callbackOutcomes)(
             const auditFailure =
               outcome === 'cancellation audit failure' ? failAuditWrites() : null;
             try {
-              cancelResponse = await request(app).post(`/${serverName}/cancel`);
+              cancelResponse = await request(app)
+                .post(`/${serverName}/cancel`)
+                .send({
+                  flowId,
+                  attemptId: authorization.getGovernanceMCPOAuthAttemptId(flowState.state),
+                });
             } finally {
               auditFailure?.mockRestore();
             }

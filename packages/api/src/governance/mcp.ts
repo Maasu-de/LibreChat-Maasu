@@ -51,7 +51,7 @@ import { validateGovernanceMCPOAuthBrowser } from './browser';
 import { mcpRevocationStore } from '~/mcp/revocationStore';
 import { observeMCPDefinitions } from './definitions';
 import { isMCPDomainAllowed } from '~/auth/domain';
-import { PENDING_STALE_MS } from '~/flow/manager';
+import { isWithinOAuthHandlingWindow } from '~/flow/manager';
 import { createSafeUser } from '~/utils/env';
 import { isOAuthServer } from '~/mcp/utils';
 import { getBasePath } from '~/utils/path';
@@ -574,15 +574,12 @@ export function createGovernanceMCPOAuthFailureHandler(
         return;
       }
       const flow = await manager.getFlowState(flowId, 'mcp_oauth');
-      const age = flow ? Date.now() - flow.createdAt : Infinity;
       const tenantId = getTenantId();
       if (
         !flow ||
         flow.type !== 'mcp_oauth' ||
         flow.status !== 'PENDING' ||
-        !Number.isFinite(age) ||
-        age < 0 ||
-        age >= PENDING_STALE_MS ||
+        !isWithinOAuthHandlingWindow(flow.createdAt) ||
         flow.metadata.state !== state ||
         flow.metadata.userId !== parsed.userId ||
         flow.metadata.serverName !== serverName ||

@@ -212,7 +212,9 @@ it.each([
   if (invalid === 'wrong-tenant') flow.metadata.tenantId = 'different-tenant';
   if (invalid === 'expired') flow.createdAt = Date.now() - staleMs;
   if (invalid === 'completed') flow.status = 'COMPLETED';
-  await new FlowStorage<MCPOAuthTokens | null>(store, 600000).set(`mcp_oauth:${flowId}`, flow);
+  const storage = new FlowStorage<MCPOAuthTokens | null>(store, 600000);
+  const key = `mcp_oauth:${flowId}`;
+  await storage.set(key, flow);
   const { server } = app(invalid === 'request-tenant' ? 'another-tenant' : undefined);
   const callback = request(server)
     .post(`/callback/${invalid === 'wrong-path' ? 'different-server' : serverName}`)
@@ -228,7 +230,12 @@ it.each([
   const response = await callback;
   expect(response.headers.location).toBe('/chat/oauth/error?error=authorization_failed');
   expect(await outbox().countDocuments()).toBe(0);
-  expect(await manager.getFlowState(flowId, 'mcp_oauth')).toMatchObject({ status: flow.status });
+  expect(await storage.get(key)).toEqual(flow);
+  expect(await manager.getFlowState(flowId, 'mcp_oauth')).toMatchObject(
+    invalid === 'expired'
+      ? { status: 'FAILED', error: 'OAuth authorization expired' }
+      : { status: flow.status },
+  );
 });
 
 it('does not audit a callback after the administrator entitlement is removed', async () => {

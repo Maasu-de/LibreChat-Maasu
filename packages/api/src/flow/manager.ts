@@ -22,6 +22,11 @@ export const PENDING_STALE_MS: number = math(
   process.env.MCP_OAUTH_HANDLING_TIMEOUT ?? 10 * 60 * 1000,
 );
 
+export function isWithinOAuthHandlingWindow(createdAt: number): boolean {
+  const age = Date.now() - createdAt;
+  return age >= 0 && age < PENDING_STALE_MS;
+}
+
 const SECONDS_THRESHOLD = 1e10;
 
 type OAuthAttemptOutcome<T> =
@@ -88,23 +93,31 @@ export class FlowStateManager<T = unknown> {
     const flow = await this.storage.get(key);
     if (flow?.status !== 'PENDING' || !key.startsWith('mcp_oauth:bound:')) return flow;
     const attemptId = getGovernanceMCPOAuthAttemptId(flow.metadata.state);
-    if (!attemptId) return flow;
-    const terminal = await this.keyv.get<OAuthAttemptOutcome<T>>(`${key}:outcome:${attemptId}`);
-    if (terminal) return { ...flow, ...terminal };
+    if (attemptId) {
+      const terminal = await this.keyv.get<OAuthAttemptOutcome<T>>(`${key}:outcome:${attemptId}`);
+      if (terminal) return { ...flow, ...terminal };
+    }
     const { governedAttempt, userId, tenantId } = flow.metadata as MCPOAuthFlowMetadata;
-    if (!governedAttempt) return flow;
-    const status = await readGovernanceMCPOAuthAttemptStatus(
-      userId,
-      governedAttempt.connectionId,
-      tenantId,
-      governedAttempt.generation,
-      attemptId,
-    );
-    if (status === 'PENDING') return flow;
+    const status =
+      governedAttempt && attemptId
+        ? await readGovernanceMCPOAuthAttemptStatus(
+            userId,
+            governedAttempt.connectionId,
+            tenantId,
+            governedAttempt.generation,
+            attemptId,
+          )
+        : 'PENDING';
+    if (status === 'PENDING' && isWithinOAuthHandlingWindow(flow.createdAt)) return flow;
     if (status === 'COMPLETED') {
       return { ...flow, status, result: null as T, completedAt: Date.now() };
     }
-    return { ...flow, status, error: 'OAuth authorization failed', failedAt: Date.now() };
+    return {
+      ...flow,
+      status: 'FAILED',
+      error: status === 'PENDING' ? 'OAuth authorization expired' : 'OAuth authorization failed',
+      failedAt: Date.now(),
+    };
   }
 
   /** Serialize the generation check and cache write for one flow in the pilot process. */

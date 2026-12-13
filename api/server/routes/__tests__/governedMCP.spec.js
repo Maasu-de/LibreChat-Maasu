@@ -31,6 +31,7 @@ const {
   MCPOAuthHandler,
   MCPManager,
   MCPServersRegistry,
+  PENDING_STALE_MS,
   bindGovernanceMCPOAuthBrowser,
   enforceGovernancePilot,
   flushGovernanceGroupAudit,
@@ -2396,6 +2397,124 @@ it('keeps pending and declined composer sign-ins out of both inspection status r
     .send({ flowId: displayed.flowId, attemptId: displayed.id })
     .expect(200);
 });
+
+async function governedOAuthViewFixture(serverName, view) {
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const user =
+    view === 'composer'
+      ? other
+      : await models.User.create({
+          email: `${serverName}@example.test`,
+          provider: 'openid',
+          role: 'GOVERNANCE_ADMIN',
+          openidIssuer: 'https://identity.example.test',
+          openidId: serverName,
+        });
+  const browser = withRuntimeRoutes(user);
+  const query = view === 'composer' ? '?view=runtime' : '';
+  return {
+    browser,
+    start: () => browser.post(`/mcp/${serverName}/reinitialize${query}`).expect(200),
+    cancel: () => browser.post(`/mcp/oauth/cancel/${serverName}${query}`),
+    poll: (flowId) =>
+      browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}${query}`).expect(200),
+    list: () => browser.get(`/mcp/connection/status${query}`).expect(200),
+  };
+}
+
+it.each(['composer', 'inspection'])(
+  'requires the exact selected %s attempt even when a stale tab omits its IDs',
+  async (view) => {
+    const { start, cancel, poll } = await governedOAuthViewFixture(`exact_oauth_${view}`, view);
+    const { flowId, id: first } = (await start()).body.oauthAttempt;
+    await cancel().send({ flowId, attemptId: first }).expect(200);
+    const { id: replacement } = (await start()).body.oauthAttempt;
+    expect(replacement).not.toBe(first);
+
+    await cancel().expect(409);
+    await cancel().send({ flowId }).expect(409);
+    await cancel().send({ attemptId: replacement }).expect(409);
+    await cancel().send({ flowId, attemptId: first }).expect(409);
+    const status = await poll(flowId);
+    expect(status.body).toMatchObject({ status: 'PENDING', attemptId: replacement });
+    await cancel().send({ flowId, attemptId: replacement }).expect(200);
+  },
+);
+
+it.each(['composer', 'inspection'])(
+  'retires a cached %s attempt at the OAuth handling deadline',
+  async (view) => {
+    const serverName = `expired_oauth_${view}`;
+    const { browser, start, list, poll, cancel } = await governedOAuthViewFixture(serverName, view);
+    const started = await start();
+    const attempt = started.body.oauthAttempt;
+    const { flowId, id: attemptId } = attempt;
+    const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+    const { createdAt } = await flowManager.getFlowState(flowId, 'mcp_oauth');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(createdAt + PENDING_STALE_MS - 1);
+    try {
+      const { body: pending } = await poll(flowId);
+      expect(pending).toMatchObject({
+        status: 'PENDING',
+        attemptId,
+        attemptGeneration: expect.any(Number),
+      });
+      const { attemptGeneration } = pending;
+      expect((await list()).body.connectionStatus[serverName]).toMatchObject({
+        connectionState: 'connecting',
+        oauthAttempt: attempt,
+      });
+
+      clock.mockReturnValue(createdAt + PENDING_STALE_MS);
+      const expired = await poll(flowId);
+      const cancelled = await cancel().send({ flowId, attemptId });
+      expect({ poll: expired.body, cancellation: cancelled.status }).toMatchObject({
+        poll: { status: 'FAILED', failed: true, completed: false, attemptId, attemptGeneration },
+        cancellation: 409,
+      });
+      const listed = (await list()).body.connectionStatus[serverName];
+      expect(listed.connectionState).not.toBe('connecting');
+      expect(listed).not.toHaveProperty('oauthAttempt');
+      if (view === 'inspection') {
+        const individual = await browser.get(`/mcp/connection/status/${serverName}`).expect(200);
+        expect(individual.body.connectionStatus).not.toBe('connecting');
+      }
+
+      const cookies = started.headers['set-cookie']
+        .map((cookie) => cookie.split(';')[0])
+        .join('; ');
+      await browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send({
+          state: new URL(started.body.oauthUrl).searchParams.get('state'),
+          code: 'late-code',
+        })
+        .expect(302)
+        .expect('Location', /\/oauth\/error/);
+      expect(exchangedCodes).toBe(0);
+
+      const replacement = (await start()).body.oauthAttempt;
+      expect(replacement.id).not.toBe(attemptId);
+      await cancel().send({ flowId, attemptId }).expect(409);
+      const current = (await poll(flowId)).body;
+      expect(current).toMatchObject({ status: 'PENDING', attemptId: replacement.id });
+      expect(current.attemptGeneration).toBeGreaterThan(attemptGeneration);
+      await cancel().send({ flowId: replacement.flowId, attemptId: replacement.id }).expect(200);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
 
 it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
   'preserves a newer attempt when %s publishes late',
