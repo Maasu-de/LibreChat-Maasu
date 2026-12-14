@@ -8,7 +8,7 @@ import type { MCPDefinitionChange, MCPDefinitionObservation } from './definition
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import { isGovernancePilotEnabled } from './mode';
-import { pseudonymizeUserId } from './subjects';
+import { canonicalTenantId, pseudonymizeUserId } from './subjects';
 
 export type GroupMutationAction =
   | 'group.created'
@@ -124,7 +124,7 @@ export function isGovernanceGroupAuditConfigured(req: ServerRequest): boolean {
       getGovernanceAuditUrl() &&
         process.env.LIBRECHAT_SERVICE_CREDENTIAL &&
         process.env.USAGE_PSEUDONYMIZATION_SECRET &&
-        process.env.PILOT_TENANT_ID &&
+        canonicalTenantId(process.env.PILOT_TENANT_ID) &&
         req.user?.openidIssuer &&
         req.user.openidId,
     )
@@ -312,11 +312,15 @@ export async function mutateGovernanceGroup(
   operation: (session?: ClientSession) => Promise<IGroup | null>,
   previousGroup?: (session?: ClientSession) => Promise<IGroup | null>,
   resolveMembers?: (ids: string[], session: ClientSession) => Promise<Map<string, Set<string>>>,
+  inputMemberIds: readonly string[] = [],
 ): Promise<IGroup | null> {
   if (!isGovernancePilotEnabled()) return operation();
   const actor = req.user;
   if (!isGovernanceGroupAuditConfigured(req) || !actor?.openidIssuer || !actor.openidId) {
     throw new Error('Governance group audit is not configured');
+  }
+  if (inputMemberIds.some((id) => typeof id !== 'string' || !id.trim() || id.length > 256)) {
+    throw new Error('Invalid affected user identifier');
   }
   const identity = { issuer: actor.openidIssuer, user_id: actor.openidId };
   const session = await mongoose.startSession();

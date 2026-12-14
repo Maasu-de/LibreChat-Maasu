@@ -27,9 +27,11 @@ Set `GOVERNANCE_PILOT_ENABLED=true`, `GOVERNANCE_DLP_ENABLED=true`,
 The gateway repository's Compose deployment fixes these switches for the pilot
 and passes the tenant ID and pseudonymization secret to both servers.
 
-`PILOT_TENANT_ID` must be the Gateway tenant UUID. References use its lowercase
-canonical form in membership audits and usage-label resolution, matching the
-Gateway's UUID representation. `USAGE_PSEUDONYMIZATION_SECRET` must be the same
+`PILOT_TENANT_ID` must be the Gateway tenant UUID. Hyphenated, compact 32-hex,
+braced, and `urn:uuid:` spellings are normalized to the same lowercase,
+hyphenated UUID in membership audits and usage-label resolution, matching the
+Gateway's UUID representation. Malformed or unsupported UUID spellings prevent
+pilot group mutations with 503 before any write. `USAGE_PSEUDONYMIZATION_SECRET` must be the same
 stable server-only secret used by the Gateway backend for request audit actors
 and usage pseudonyms. Copy both values from that deployment into LibreChat's
 `.env`; do not generate a separate LibreChat secret or rotate it on restart.
@@ -228,6 +230,19 @@ Replay resets the selected quarantined records to pending with immediate retry.
 It preserves mutation IDs, actor/resource, and occurrence time. There is no
 browser-facing replay endpoint.
 
+
+Raw member-ID validation remains independent of audit subject resolution.
+Outside pilot mode, creation and removal retain the existing database casting
+and validation behavior. In pilot mode, the existing raw-ID checks for creation,
+addition, and individual removal run before the mutation transaction: identifiers
+must be non-empty strings of at most 256 characters. Rejected removals do not
+change the stored members or create an audit delivery. Deleting a group still
+uses its actual stored members rather than imposing new input restrictions.
+
+Source identifiers remain case-sensitive, including identifiers that look like
+24-hex MongoDB IDs. Audit resolution suppresses a case variant only when it is
+established to be an ineffective native ObjectId alias; a lowercase source alias
+alone is not evidence of such a native identity.
 
 Group audit comparisons follow the effective membership lookup: when a user has
 `idOnTheSource`, only that exact source identifier grants membership. A leftover

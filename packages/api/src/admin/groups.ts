@@ -24,7 +24,6 @@ type GroupListFilter = Pick<GroupFilterOptions, 'source' | 'search'>;
 
 const VALID_GROUP_SOURCES: ReadonlySet<string> = new Set(['local', 'entra']);
 const MAX_CREATE_MEMBER_IDS = 500;
-const MAX_MEMBER_ID_LENGTH = 256;
 const MAX_SEARCH_LENGTH = 200;
 const MAX_NAME_LENGTH = 500;
 const MAX_DESCRIPTION_LENGTH = 2000;
@@ -127,8 +126,10 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
     if (objectIds.length) conditions.push({ _id: { $in: objectIds } });
     const users = await findUsers({ $or: conditions }, 'idOnTheSource', { session });
     const resolved = new Map<string, Set<string>>();
+    const nativeIds = new Set<string>();
     for (const user of users) {
       const nativeId = user._id.toString();
+      nativeIds.add(nativeId);
       const effectiveMemberId = user.idOnTheSource || nativeId;
       if (!resolved.has(nativeId)) resolved.set(nativeId, new Set<string>());
       const subjects = resolved.get(effectiveMemberId) ?? new Set<string>();
@@ -136,7 +137,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
       resolved.set(effectiveMemberId, subjects);
     }
     for (const id of objectIds) {
-      if (!resolved.has(id) && resolved.has(id.toLowerCase())) resolved.set(id, new Set<string>());
+      if (!resolved.has(id) && nativeIds.has(id.toLowerCase())) resolved.set(id, new Set<string>());
     }
     return resolved;
   }
@@ -229,15 +230,6 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
           .status(400)
           .json({ error: `memberIds must not exceed ${MAX_CREATE_MEMBER_IDS} entries` });
       }
-      if (
-        rawIds.some(
-          (id) => typeof id !== 'string' || !id.trim() || id.length > MAX_MEMBER_ID_LENGTH,
-        )
-      ) {
-        return res.status(400).json({
-          error: `memberIds must contain non-empty strings of at most ${MAX_MEMBER_ID_LENGTH} characters`,
-        });
-      }
       let memberIds = rawIds;
       const objectIds = rawIds.filter(isValidObjectIdString);
       if (objectIds.length > 0) {
@@ -275,6 +267,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
           ),
         undefined,
         resolveAuditMembers,
+        rawIds,
       );
       return res.status(201).json({ group });
     } catch (error) {
@@ -497,6 +490,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
         async (session) => (await addUserToGroup(userId, id, ...groupSessionArgs(session))).group,
         (session) => findGroupById(id, undefined, session),
         resolveAuditMembers,
+        [userId],
       );
       if (!group) {
         return res.status(404).json({ error: 'Group not found' });
@@ -554,6 +548,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
             : removeMemberById(id, userId, ...groupSessionArgs(session)),
         (session) => findGroupById(id, undefined, session),
         resolveAuditMembers,
+        [userId],
       );
 
       if (!group) {

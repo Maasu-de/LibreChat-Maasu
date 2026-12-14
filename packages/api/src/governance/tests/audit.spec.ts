@@ -722,31 +722,76 @@ it('canonicalizes uppercase tenant UUIDs like the Gateway', () => {
   );
 });
 
-describe.each(['true', 'false'])('raw member validation with pilot mode %s', (enabled) => {
-  it.each([
-    { label: 'an empty string', id: '' },
-    { label: 'a whitespace-only string', id: ' \t\n' },
-    { label: 'a string longer than 256 characters', id: 'x'.repeat(257) },
-    { label: 'a number', id: 42 },
-    { label: 'a boolean', id: false },
-    { label: 'null', id: null },
-    { label: 'an object', id: { member: 'external' } },
-    { label: 'an array', id: ['external'] },
-  ])('rejects $label before creating a group or audit delivery', async ({ id }) => {
-    process.env.GOVERNANCE_PILOT_ENABLED = enabled;
+describe('member-ID rules remain specific to the deployment mode', () => {
+  const cases = [
+    { label: 'an empty string', id: '', status: 201, stored: '' },
+    { label: 'a whitespace-only string', id: ' \t\n', status: 201, stored: ' \t\n' },
+    {
+      label: 'a long external identifier',
+      id: 'x'.repeat(257),
+      status: 201,
+      stored: 'x'.repeat(257),
+    },
+    { label: 'a number', id: 42, status: 201, stored: '42' },
+    { label: 'a boolean', id: false, status: 201, stored: 'false' },
+    { label: 'null', id: null, status: 201, stored: null },
+    { label: 'an object', id: { member: 'external' }, status: 400, stored: null },
+    { label: 'an array', id: ['external'], status: 400, stored: null },
+  ];
+  it.each(cases)(
+    'preserves non-pilot creation/casting of $label',
+    async ({ id, status, stored }) => {
+      process.env.GOVERNANCE_PILOT_ENABLED = 'false';
+      const response = await request(app)
+        .post('/groups')
+        .send({
+          name: 'Existing non-pilot rules',
+          memberIds: [actor._id.toString(), id],
+        });
+      expect(response.status).toBe(status);
+      if (status === 201) {
+        const group = await runAsSystem(() => methods.findGroupById(response.body.group._id));
+        expect(group?.memberIds).toEqual([actor._id.toString(), stored]);
+      } else {
+        expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+      }
+      expect(await outbox().countDocuments()).toBe(0);
+    },
+  );
+  it.each(cases)('preserves pilot rejection of $label before any write', async ({ id }) => {
     const response = await request(app)
       .post('/groups')
       .send({
-        name: 'Invalid members',
+        name: 'Existing pilot rules',
         memberIds: [actor._id.toString(), id],
       });
-    expect(response.status).toBe(400);
-    expect(response.body.error).toBe(
-      'memberIds must contain non-empty strings of at most 256 characters',
-    );
+    expect(response.status).toBe(500);
+    expect(response.body.error).toBe('Failed to create group');
     expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
     expect(await outbox().countDocuments()).toBe(0);
   });
+  it.each(['true', 'false'])(
+    'preserves invalid-ID removal rules with pilot mode %s',
+    async (enabled) => {
+      process.env.GOVERNANCE_PILOT_ENABLED = enabled;
+      for (const memberId of ['x'.repeat(257), ' \t\n']) {
+        const group = await runAsSystem(() =>
+          methods.createGroup({
+            name: 'Legacy member',
+            source: 'local',
+            memberIds: [memberId],
+          }),
+        );
+        const response = await request(app).delete(
+          `/groups/${group._id}/members/${encodeURIComponent(memberId)}`,
+        );
+        expect(response.status).toBe(enabled === 'true' ? 500 : 200);
+        const current = await runAsSystem(() => methods.findGroupById(group._id));
+        expect(current?.memberIds).toEqual(enabled === 'true' ? [memberId] : []);
+        expect(await outbox().countDocuments()).toBe(0);
+      }
+    },
+  );
 });
 
 it('accepts external member identifiers at the 1- and 256-character boundaries', async () => {
@@ -1021,3 +1066,183 @@ it.each([false, true])(
     }
   },
 );
+
+it.each([
+  'ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF',
+  'ABCDEFAB1234456789ABABCDEFABCDEF',
+  '{ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF}',
+  'urn:uuid:ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF',
+])(
+  'uses the canonical Gateway reference for every membership path with tenant %s',
+  async (tenant) => {
+    process.env.PILOT_TENANT_ID = tenant;
+    const user = await runAsSystem(() =>
+      models.User.create({
+        _id: new mongoose.Types.ObjectId('665f1c2e9b1e8a0012345678'),
+        email: 'uuid-member@test.example',
+        provider: 'openid',
+        role: 'USER',
+        idOnTheSource: 'uuid-source',
+      }),
+    );
+    const created = await request(app)
+      .post('/groups')
+      .send({ name: 'Canonical tenant', memberIds: ['uuid-source'] });
+    expect(created.status).toBe(201);
+    const id = created.body.group._id;
+    expect((await request(app).delete(`/groups/${id}/members/${user._id}`)).status).toBe(200);
+    expect(
+      (await request(app).post(`/groups/${id}/members`).send({ userId: user._id.toString() }))
+        .status,
+    ).toBe(200);
+    expect((await request(app).delete(`/groups/${id}`)).status).toBe(200);
+    const records = await outbox().find().toArray();
+    const memberships = records.filter((record) => record.payload.action.startsWith('membership.'));
+    expect(memberships).toHaveLength(4);
+    for (const record of memberships) {
+      expect(record.payload.resource.affected_subject_ref).toBe(
+        'sha256:1a68672a35f70a17cf00e015c6217b14cf5105075809159e30c1d6fe0b7adcd7',
+      );
+      expect(record.payload.resource.affected_subject_ref_kind).toBe('user');
+    }
+  },
+);
+
+it.each(['not-a-uuid', '{abcdefab-1234-4567-89ab-abcdefabcdef'])(
+  'rejects invalid tenant configuration %s before group writes',
+  async (tenant) => {
+    process.env.PILOT_TENANT_ID = tenant;
+    expect((await request(app).post('/groups').send({ name: 'Must not persist' })).status).toBe(
+      503,
+    );
+    expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+    expect(await outbox().countDocuments()).toBe(0);
+  },
+);
+
+it.each(['delete', 'individual', 'provision-after-create'] as const)(
+  'keeps case-distinct external member histories independent (%s)',
+  async (scenario) => {
+    const lower = 'abcdef1234567890abcdef12';
+    const upper = lower.toUpperCase();
+    const createUser = () =>
+      runAsSystem(() =>
+        models.User.create({
+          email: 'case-source@test.example',
+          provider: 'openid',
+          role: 'USER',
+          idOnTheSource: lower,
+        }),
+      );
+    const initialUser = scenario === 'provision-after-create' ? undefined : await createUser();
+    const created = await request(app)
+      .post('/groups')
+      .send({
+        name: 'Case-sensitive members',
+        memberIds: scenario === 'provision-after-create' ? [upper] : [upper, lower],
+      });
+    expect(created.status).toBe(201);
+    const id = created.body.group._id;
+    const user = initialUser ?? (await createUser());
+    if (!initialUser) {
+      expect(
+        (await request(app).post(`/groups/${id}/members`).send({ userId: user._id.toString() }))
+          .status,
+      ).toBe(200);
+    }
+    expect(
+      (await runAsSystem(() => methods.findGroupsByMemberId(user._id))).map((group) =>
+        group._id.toString(),
+      ),
+    ).toContain(id);
+    if (scenario === 'individual') {
+      expect((await request(app).delete(`/groups/${id}/members/${upper}`)).status).toBe(200);
+      const remaining = await runAsSystem(() => methods.findGroupById(id));
+      expect(remaining?.memberIds).toEqual([lower]);
+      expect(
+        (await runAsSystem(() => methods.findGroupsByMemberId(user._id))).map((group) =>
+          group._id.toString(),
+        ),
+      ).toContain(id);
+    }
+    expect((await request(app).delete(`/groups/${id}`)).status).toBe(200);
+    const records = await outbox().find().toArray();
+    const additions = records.filter((record) => record.payload.action === 'membership.added');
+    const removals = records.filter((record) => record.payload.action === 'membership.removed');
+    const expected = [affectedSubjectRef(upper), affectedSubjectRef(user._id.toString())].sort();
+    expect(additions.map((record) => record.payload.resource.affected_subject_ref).sort()).toEqual(
+      expected,
+    );
+    expect(removals.map((record) => record.payload.resource.affected_subject_ref).sort()).toEqual(
+      expected,
+    );
+    const upperRemoval = removals.find(
+      (record) => record.payload.resource.affected_subject_ref === affectedSubjectRef(upper),
+    );
+    expect(upperRemoval?.payload.resource.affected_subject_ref_kind).toBe('unresolved_member');
+    expect(upperRemoval?.payload.cause).toBe(
+      scenario === 'individual' ? 'member_removed' : 'group_deleted',
+    );
+  },
+);
+
+it('still recognizes uppercase case variants of actual native ObjectIds as ineffective aliases', async () => {
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'native-case@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'native-case-source',
+    }),
+  );
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'Known native alias',
+      memberIds: [user._id.toString().toUpperCase(), 'native-case-source'],
+    });
+  expect(created.status).toBe(201);
+  expect((await request(app).delete(`/groups/${created.body.group._id}`)).status).toBe(200);
+  const records = await outbox().find().toArray();
+  const memberships = records.filter((record) => record.payload.action.startsWith('membership.'));
+  expect(memberships).toHaveLength(2);
+  for (const record of memberships)
+    expect(record.payload.resource.affected_subject_ref).toBe(
+      affectedSubjectRef(user._id.toString()),
+    );
+});
+
+it('validates the raw native ID independently of its longer resolved source alias', async () => {
+  const externalId = 'x'.repeat(257);
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'long-resolved-source@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: externalId,
+    }),
+  );
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'Long resolved alias',
+      memberIds: [user._id.toString()],
+    });
+  expect(created.status).toBe(201);
+  expect(created.body.group.memberIds).toEqual([externalId]);
+  const id = created.body.group._id;
+  expect((await request(app).delete(`/groups/${id}/members/${externalId}`)).status).toBe(500);
+  expect((await runAsSystem(() => methods.findGroupById(id)))?.memberIds).toEqual([externalId]);
+  expect((await request(app).delete(`/groups/${id}/members/${user._id}`)).status).toBe(200);
+  expect((await runAsSystem(() => methods.findGroupById(id)))?.memberIds).toEqual([]);
+  const records = await outbox().find().toArray();
+  const memberships = records.filter((record) => record.payload.action.startsWith('membership.'));
+  expect(memberships).toHaveLength(2);
+  for (const record of memberships) {
+    expect(record.payload.resource.affected_subject_ref).toBe(
+      affectedSubjectRef(user._id.toString()),
+    );
+    expect(record.payload.resource.affected_subject_ref_kind).toBe('user');
+  }
+  expect(JSON.stringify(records)).not.toContain(externalId);
+});
