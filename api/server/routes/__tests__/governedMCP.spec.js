@@ -685,11 +685,13 @@ it('uses the real governed chat initializer and agent graph to dispatch a stream
   }
 });
 
-it.each(['internal error', 'tool error'])(
-  'stops further chat dispatch after %s and lets the model finish',
+it.each(['internal error', 'tool error result'])(
+  'stops further chat dispatch after a provider write followed by %s',
   async (failure) => {
     maxModelToolCalls = 2;
+    const writtenRecords = [];
     onToolCall = () => {
+      writtenRecords.push({ id: 'synthetic-record' });
       if (failure === 'internal error') {
         throw new McpError(ErrorCode.InternalError, 'synthetic-private-error');
       }
@@ -699,12 +701,13 @@ it.each(['internal error', 'tool error'])(
     await runGovernedChat();
 
     expect(calls).toHaveLength(1);
+    expect(writtenRecords).toEqual([{ id: 'synthetic-record' }]);
     const toolResults = lastModelRequest.messages
       .filter(({ role }) => role === 'tool')
       .map(({ content }) => JSON.parse(content));
     expect(toolResults).toEqual([
       {
-        status: failure === 'internal error' ? 'OUTCOME_UNKNOWN' : 'FAILED',
+        status: 'OUTCOME_UNKNOWN',
         message: expect.stringContaining('Retrying may repeat the operation.'),
       },
       {
@@ -715,8 +718,10 @@ it.each(['internal error', 'tool error'])(
     await flushGovernanceGroupAudit();
     expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toHaveLength(1);
     expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
-      expect.objectContaining({ outcome: failure === 'internal error' ? 'UNKNOWN' : 'FAILURE' }),
+      expect.objectContaining({ outcome: 'UNKNOWN' }),
     ]);
+    expect(JSON.stringify(deliveries)).not.toContain('synthetic-record');
+    expect(JSON.stringify(deliveries)).not.toContain('synthetic-private-error');
   },
 );
 
@@ -2901,9 +2906,13 @@ it.each(
 )('reports a %s dispatch with %s exactly once', async (path, variant) => {
   const httpRefusal = variant.startsWith('HTTP');
   if (httpRefusal) refusedRequest = { method: 'tools/call', status: Number(variant.slice(5)) };
-  const unknown = ['lost response', 'provider timeout code', 'HTTP 409', 'HTTP 503'].includes(
-    variant,
-  );
+  const unknown = [
+    'lost response',
+    'provider timeout code',
+    'tool error',
+    'HTTP 409',
+    'HTTP 503',
+  ].includes(variant);
   const expected = unknown ? 'OUTCOME_UNKNOWN' : 'FAILED';
   onToolCall = (res) => {
     if (variant === 'lost response') {

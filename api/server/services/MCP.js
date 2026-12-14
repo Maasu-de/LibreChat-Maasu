@@ -1174,7 +1174,7 @@ function createGovernedMCPTool(req, entry, signal, run) {
           ];
         }
         if (error instanceof GovernedMCPExecutionFailure) {
-          if (error.retryMayRepeatOperation) run.dispatchPaused = true;
+          if (error.status === 'OUTCOME_UNKNOWN') run.dispatchPaused = true;
           return [JSON.stringify({ status: error.status, message: error.message }), undefined];
         }
         throw error;

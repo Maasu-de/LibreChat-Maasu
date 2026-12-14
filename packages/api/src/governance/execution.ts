@@ -65,15 +65,12 @@ export class GovernedMCPDenial extends Error {
 }
 
 export class GovernedMCPExecutionFailure extends Error {
-  constructor(
-    readonly status: 'FAILED' | 'OUTCOME_UNKNOWN',
-    readonly retryMayRepeatOperation: boolean = status === 'OUTCOME_UNKNOWN',
-  ) {
-    const message =
+  constructor(readonly status: 'FAILED' | 'OUTCOME_UNKNOWN') {
+    super(
       status === 'FAILED'
         ? 'The MCP call failed.'
-        : 'The MCP call was sent, but its outcome could not be confirmed.';
-    super(retryMayRepeatOperation ? `${message} Retrying may repeat the operation.` : message);
+        : 'The MCP call was sent, but its outcome could not be confirmed. Retrying may repeat the operation.',
+    );
   }
 }
 
@@ -308,7 +305,7 @@ export async function callGovernedMCPTool(
     }
     const { result } = delivery;
     // A tool can report an execution error after it has already made changes.
-    if (result.isError) throw new GovernedMCPExecutionFailure('FAILED', true);
+    if (result.isError) throw new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
     const formatted = formatToolContent(result as MCPToolCallResponse, call.provider);
     outcome = 'SUCCESS';
     return formatted;
