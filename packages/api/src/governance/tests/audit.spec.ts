@@ -1,6 +1,8 @@
 import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
+import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { createModels, createMethods, runAsSystem } from '@librechat/data-schemas';
 import type { IUser } from '@librechat/data-schemas';
@@ -854,5 +856,168 @@ it.each([
     ).toEqual(references);
     for (const user of users) expect(JSON.stringify(records)).not.toContain(user._id.toString());
     expect(JSON.stringify(records)).not.toContain(sharedAlias);
+  },
+);
+
+it('drains legacy deliveries before cutover without rewriting their audit payloads', async () => {
+  const createdAt = new Date('2026-10-22T09:00:00Z');
+  const actions = [
+    'group.created',
+    'group.updated',
+    'group.deleted',
+    'membership.added',
+    'membership.removed',
+  ];
+  const records = actions.map((action, index) => {
+    const id = randomUUID();
+    return {
+      _id: id,
+      createdAt,
+      status: index === 0 ? 'quarantined' : 'pending',
+      retryCount: 0,
+      nextAttemptAt: createdAt,
+      payload: {
+        mutation_id: id,
+        action,
+        outcome: 'success',
+        actor: { issuer: 'https://identity.example', user_id: 'stable-subject' },
+        resource: {
+          type: 'group',
+          id: 'a'.repeat(24),
+          ...(action.startsWith('membership.') ? { affected_user_id: 'legacy-member' } : {}),
+        },
+      },
+    };
+  });
+  await mongoose.connection
+    .db!.collection<(typeof records)[number]>('governance_group_audit_outbox')
+    .insertMany(records);
+  const groupBacklog = { 'payload.resource.type': 'group' };
+  expect(await outbox().countDocuments(groupBacklog)).toBe(5);
+  const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+  await flushGovernanceGroupAudit();
+  expect(await outbox().countDocuments(groupBacklog)).toBe(1);
+  expect(await replayGovernanceGroupAudit([records[0]._id])).toBe(1);
+  await flushGovernanceGroupAudit();
+  expect(await outbox().countDocuments(groupBacklog)).toBe(0);
+  const delivered = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+  for (const record of records) {
+    expect(delivered.find((event) => event.mutation_id === record._id)).toEqual({
+      ...record.payload,
+      occurred_at: createdAt.toISOString(),
+    });
+  }
+});
+
+it('captures actual producer deliveries for the Gateway ingestion and CSV contract', async () => {
+  const first = await runAsSystem(() =>
+    models.User.create({
+      email: 'contract-first@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'contract-source',
+    }),
+  );
+  const second = await runAsSystem(() =>
+    models.User.create({
+      email: 'contract-second@test.example',
+      provider: 'openid',
+      role: 'USER',
+    }),
+  );
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'Producer contract',
+      memberIds: ['contract-source', 'not-provisioned'],
+    });
+  expect(created.status).toBe(201);
+  const id = created.body.group._id;
+  expect(
+    (await request(app).post(`/groups/${id}/members`).send({ userId: second._id.toString() }))
+      .status,
+  ).toBe(200);
+  expect(
+    (await request(app).patch(`/groups/${id}`).send({ name: 'Renamed contract' })).status,
+  ).toBe(200);
+  expect((await request(app).delete(`/groups/${id}/members/${first._id}`)).status).toBe(200);
+  expect((await request(app).delete(`/groups/${id}`)).status).toBe(200);
+  const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+  await flushGovernanceGroupAudit();
+  const deliveries = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+  expect(deliveries).toHaveLength(9);
+  const memberships = deliveries.filter((event) => event.action.startsWith('membership.'));
+  expect(memberships).toHaveLength(6);
+  expect(
+    memberships.filter((event) => event.resource.affected_subject_ref_kind === 'user'),
+  ).toHaveLength(4);
+  expect(
+    memberships.filter((event) => event.resource.affected_subject_ref_kind === 'unresolved_member'),
+  ).toHaveLength(2);
+  expect(memberships.filter((event) => event.cause === 'member_removed')).toHaveLength(1);
+  expect(memberships.filter((event) => event.cause === 'group_deleted')).toHaveLength(2);
+  expect(JSON.stringify(deliveries)).not.toContain('not-provisioned');
+  expect(JSON.stringify(deliveries)).not.toContain(first._id.toString());
+  expect(JSON.stringify(deliveries)).not.toContain(second._id.toString());
+  const fixturePath = process.env.GOVERNANCE_GROUP_AUDIT_FIXTURE_PATH;
+  if (fixturePath) {
+    const producerRef = process.env.GOVERNANCE_GROUP_AUDIT_PRODUCER_REF;
+    if (!producerRef) throw new Error('A producer commit is required for contract fixture capture');
+    await writeFile(
+      fixturePath,
+      JSON.stringify({ producer_ref: producerRef, deliveries }, null, 2) + '\n',
+    );
+  }
+});
+
+it.each([false, true])(
+  'preserves existing long group names in deliveries (rename: %s)',
+  async (rename) => {
+    const name = 'Directory team ' + 'x'.repeat(501);
+    const user = await runAsSystem(() =>
+      models.User.create({
+        email: 'long-name@test.example',
+        provider: 'openid',
+        role: 'USER',
+      }),
+    );
+    const group = await runAsSystem(() => methods.createGroup({ name, source: 'local' }));
+    expect(
+      (
+        await request(app)
+          .post(`/groups/${group._id}/members`)
+          .send({ userId: user._id.toString() })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await request(app)
+          .patch(`/groups/${group._id}`)
+          .send(rename ? { name: 'Short name' } : { description: 'Set' })
+      ).status,
+    ).toBe(200);
+    expect((await request(app).delete(`/groups/${group._id}/members/${user._id}`)).status).toBe(
+      200,
+    );
+    expect(
+      (
+        await request(app)
+          .post(`/groups/${group._id}/members`)
+          .send({ userId: user._id.toString() })
+      ).status,
+    ).toBe(200);
+    expect((await request(app).delete(`/groups/${group._id}`)).status).toBe(200);
+    const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+    await flushGovernanceGroupAudit();
+    const deliveries = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+    const update = deliveries.find((event) => event.action === 'group.updated');
+    expect(update.before.name).toBe(name);
+    expect(update.after.name).toBe(rename ? 'Short name' : name);
+    const deletion = deliveries.find((event) => event.action === 'group.deleted');
+    expect(deletion.resource.name).toBe(rename ? 'Short name' : name);
+    expect(deliveries.filter((event) => event.action === 'membership.removed')).toHaveLength(2);
+    for (const event of deliveries.filter((event) => event.cause === 'group_deleted')) {
+      expect(event.resource.name).toBe(deletion.resource.name);
+    }
   },
 );

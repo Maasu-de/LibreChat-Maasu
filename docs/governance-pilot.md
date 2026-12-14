@@ -152,6 +152,49 @@ verified comparison evidence even when the displayed fingerprint matches.
 
 ## Group audit delivery and recovery
 
+### Format-upgrade maintenance window
+
+Drain the old wire format before switching the Gateway. Disable all group writes
+on every LibreChat instance (including configured background writers), but leave
+the previous compatible Gateway and delivery workers running. Pending legacy
+payloads may contain raw member IDs and omit names, causes, or update snapshots;
+changing their UUIDs or replaying them against a new strict endpoint does not
+upgrade that data.
+
+Resolve failures and replay quarantined records against their previous compatible
+endpoint, preserving their payloads and IDs. In the LibreChat MongoDB database,
+check every group outbox entry, including quarantined records and active leases:
+
+```sh
+mongosh "$MONGO_URI" --quiet --eval '
+const remaining = await db.getCollection("governance_group_audit_outbox")
+  .countDocuments({"payload.resource.type": "group"});
+if (remaining !== 0) {
+  print("Upgrade blocked: " + remaining + " group audit deliveries remain");
+  quit(1);
+}
+print("Group audit outbox drained");
+'
+```
+
+Only proceed on success, with group writes still disabled. Stop the old LibreChat
+instances, deploy the compatible Gateway first, then the published producer from
+the release manifest. Verify delivery using synthetic accounts before resuming
+group mutations. Never discard queued deliveries or invent missing audit details.
+If the upgrade fails before writes resume, keep maintenance enabled and restore
+the previous compatible pair. Once new writes have resumed, check queued payload
+compatibility before any rollback.
+
+The compatible Gateway acknowledges old-format retries only when their mutation
+receipt already exists for the authenticated tenant. It never stores that old
+payload as a new event. Unseen legacy payloads still require their old compatible
+endpoint, so the empty-outbox check is mandatory. Regression tests cover old
+creation, update, deletion, addition, and removal payloads, quarantine replay,
+and preservation of the original mutation IDs and occurrence times.
+
+### Delivery worker and replay
+
+
 MongoDB must support transactions (replica set). A group mutation and its outbox
 event commit atomically; the request returns without contacting the Gateway.
 The background worker polls every five seconds, claims events with a 30-second
@@ -211,3 +254,9 @@ The Gateway preserves the kind in audit queries and CSV exports and displays a
 warning for unresolved references. Older events without a kind remain unspecified.
 Deploy the Gateway that accepts this optional field before the updated LibreChat
 producer; older Gateway versions reject unknown audit fields.
+
+
+An unresolved source identifier is not a verified person: one alias can grant
+membership to multiple accounts under different issuers. Its marker deliberately
+does not claim a link to one future account. Strict correlation across account
+provisioning requires a separately agreed issuer-scoped identity-binding contract.
