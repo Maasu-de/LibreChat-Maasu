@@ -80,6 +80,7 @@ let groupDenial;
 let lastModelRequest;
 let modelRequests;
 let modelGroupHeaders;
+let maxModelToolCalls;
 let onModelRequest;
 let deliveries;
 let group;
@@ -290,8 +291,8 @@ function serveGovernanceFixture() {
     const proposed = lastModelRequest.tools?.some(
       ({ function: tool }) => tool.name === modelToolId,
     );
-    const continuing = lastModelRequest.messages.some(({ role }) => role === 'tool');
-    const toolCall = proposed && !continuing;
+    const completedToolCalls = lastModelRequest.messages.filter(({ role }) => role === 'tool');
+    const toolCall = proposed && completedToolCalls.length < maxModelToolCalls;
     if (toolCall) onModelRequest?.();
     const delta = toolCall
       ? {
@@ -300,14 +301,16 @@ function serveGovernanceFixture() {
             {
               index: 0,
               type: 'function',
-              id: 'call_lookup',
+              id: completedToolCalls.length
+                ? `call_lookup_${completedToolCalls.length}`
+                : 'call_lookup',
               function: { name: modelToolId, arguments: '{}' },
             },
           ],
         }
       : { role: 'assistant', content: 'Finished' };
     const chunk = {
-      id: 'test-chat',
+      id: `test-chat-${modelRequests.length}`,
       object: 'chat.completion.chunk',
       created: 1800000000,
       model: 'test-model',
@@ -402,6 +405,7 @@ beforeEach(async () => {
   lastModelRequest = undefined;
   modelRequests = [];
   modelGroupHeaders = [];
+  maxModelToolCalls = 1;
   onModelRequest = undefined;
   onAccessLookup = undefined;
   onToolsList = undefined;
@@ -680,6 +684,41 @@ it('uses the real governed chat initializer and agent graph to dispatch a stream
     });
   }
 });
+
+it.each(['internal error', 'tool error'])(
+  'stops further chat dispatch after %s and lets the model finish',
+  async (failure) => {
+    maxModelToolCalls = 2;
+    onToolCall = () => {
+      if (failure === 'internal error') {
+        throw new McpError(ErrorCode.InternalError, 'synthetic-private-error');
+      }
+      return { isError: true, content: [{ type: 'text', text: 'synthetic-private-error' }] };
+    };
+
+    await runGovernedChat();
+
+    expect(calls).toHaveLength(1);
+    const toolResults = lastModelRequest.messages
+      .filter(({ role }) => role === 'tool')
+      .map(({ content }) => JSON.parse(content));
+    expect(toolResults).toEqual([
+      {
+        status: failure === 'internal error' ? 'OUTCOME_UNKNOWN' : 'FAILED',
+        message: expect.stringContaining('Retrying may repeat the operation.'),
+      },
+      {
+        status: 'NOT_EXECUTED',
+        message: expect.stringContaining('paused for this chat run'),
+      },
+    ]);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toHaveLength(1);
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: failure === 'internal error' ? 'UNKNOWN' : 'FAILURE' }),
+    ]);
+  },
+);
 
 it.each([true, false])(
   'uses current groups in the model transport when selected tools remain eligible: %s',
@@ -2883,6 +2922,9 @@ it.each(
     const response = await direct();
     expect(response.status).toBe(502);
     expect(response.body).toMatchObject({ status: expected });
+    if (variant === 'tool error') {
+      expect(response.body.message).toContain('Retrying may repeat the operation.');
+    }
     expect(response.text).not.toContain('synthetic-private-error');
   } else {
     await runGovernedChat();

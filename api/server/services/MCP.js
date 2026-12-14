@@ -1135,11 +1135,21 @@ function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, ch
   });
 }
 
-function createGovernedMCPTool(req, entry, signal) {
+function createGovernedMCPTool(req, entry, signal, run) {
   const { definition, name, connectionId } = entry;
   const schema = normalizeJsonSchema(resolveJsonSchemaRefs(definition.inputSchema));
   return tool(
     async (args, config) => {
+      if (run.dispatchPaused) {
+        return [
+          JSON.stringify({
+            status: 'NOT_EXECUTED',
+            message:
+              'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
+          }),
+          undefined,
+        ];
+      }
       try {
         const callSignal =
           signal && config?.signal
@@ -1164,6 +1174,7 @@ function createGovernedMCPTool(req, entry, signal) {
           ];
         }
         if (error instanceof GovernedMCPExecutionFailure) {
+          if (error.retryMayRepeatOperation) run.dispatchPaused = true;
           return [JSON.stringify({ status: error.status, message: error.message }), undefined];
         }
         throw error;

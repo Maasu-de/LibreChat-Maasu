@@ -207,12 +207,13 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
    */
   const agentToolContexts = new Map();
 
+  const governedMCPRun = { dispatchPaused: false };
   const toolExecuteOptions = {
     loadTools: async (toolNames, agentId) => {
       if (req.governanceMCPTools) {
         const loadedTools = toolNames.flatMap((name) => {
           const entry = req.governanceMCPTools.get(name);
-          return entry ? [createGovernedMCPTool(req, entry, signal)] : [];
+          return entry ? [createGovernedMCPTool(req, entry, signal, governedMCPRun)] : [];
         });
         return { loadedTools, configurable: {} };
       }
