@@ -30,6 +30,9 @@ const MAX_DESCRIPTION_LENGTH = 2000;
 const MAX_EMAIL_LENGTH = 500;
 const MAX_AVATAR_LENGTH = 2000;
 const MAX_EXTERNAL_ID_LENGTH = 500;
+/** PostgreSQL JSONB cannot store U+0000, so the Gateway could never record such a name. */
+const NUL = '\u0000';
+const NUL_NAME_ERROR = 'name must not contain NUL characters';
 
 interface GroupIdParams {
   id: string;
@@ -200,6 +203,9 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
           .status(400)
           .json({ error: `name must not exceed ${MAX_NAME_LENGTH} characters` });
       }
+      if (body.name.includes(NUL)) {
+        return res.status(400).json({ error: NUL_NAME_ERROR });
+      }
       if (body.source && !VALID_GROUP_SOURCES.has(body.source)) {
         return res.status(400).json({ error: 'Invalid source value' });
       }
@@ -300,6 +306,9 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
         return res
           .status(400)
           .json({ error: `name must not exceed ${MAX_NAME_LENGTH} characters` });
+      }
+      if (body.name !== undefined && body.name.includes(NUL)) {
+        return res.status(400).json({ error: NUL_NAME_ERROR });
       }
       if (body.description !== undefined && body.description.length > MAX_DESCRIPTION_LENGTH) {
         return res
