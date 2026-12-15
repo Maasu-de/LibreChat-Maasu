@@ -207,7 +207,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
    */
   const agentToolContexts = new Map();
 
-  const governedMCPRun = { dispatchPaused: false };
+  const governedMCPRun = { dispatchPaused: false, calls: new Set() };
   const toolExecuteOptions = {
     loadTools: async (toolNames, agentId) => {
       if (req.governanceMCPTools) {

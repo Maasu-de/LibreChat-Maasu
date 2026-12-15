@@ -157,8 +157,10 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
   }
   if (
     isGovernanceMCPExecutionEnabled() &&
-    req.method === 'POST' &&
-    /^\/agents\/tools\/mcp:[a-f0-9]{24}:[a-f0-9]{64}\/call$/.test(path)
+    ((req.method === 'POST' &&
+      (/^\/agents\/tools\/mcp:[a-f0-9]{24}:[a-f0-9]{64}\/call$/.test(path) ||
+        path === '/agents/tools/mcp-approvals/resolve')) ||
+      (req.method === 'GET' && path === '/agents/tools/mcp-approvals/pending'))
   ) {
     next();
     return;

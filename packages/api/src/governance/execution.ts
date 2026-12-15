@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { IUser } from '@librechat/data-schemas';
+import type { MCPApprovalResolution, MCPUnsupportedApproval } from 'librechat-data-provider';
+import type { MCPApprovalPath, MCPApprovalEvaluation } from './approvals';
 import type { FormattedToolResponse, MCPToolCallResponse, Provider } from '~/mcp/types';
 import type { MCPDispatchDenial, GovernedMCPAccess } from './access';
 import type { UserMCPConnectionOptions } from '~/mcp/types';
@@ -15,7 +17,7 @@ import {
   sameGovernedMCPRuntimeConfig,
 } from './access';
 import { createGovernanceMCPExecutionAudit } from './audit';
-import { getGovernedMCPTenant } from './authorization';
+import { awaitMCPApproval } from './approvals';
 import { getMCPToolResourceId } from './definitions';
 import { GovernanceMCPOAuthStaleError } from './oauth';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
@@ -23,38 +25,10 @@ import { ReauthenticationRequiredError } from '~/mcp/oauth/tokens';
 import { MCPDispatchEvidenceError } from '~/mcp/errors';
 import { formatToolContent } from '~/mcp/parsers';
 
-interface UnsupportedToolApproval {
-  status: 'UNSUPPORTED';
-  stage: 'MCP_ARGUMENTS';
-  confirmation: { required: true; reasons: ['TOOL_CONFIRMATION'] };
-}
-
-interface ApprovalCall {
-  tenantId: string | null;
-  userId: string;
-  callId: string;
-  conversationId?: string;
-  runId?: string;
-  policy: NonNullable<GovernedMCPAccess['policy']>;
-  connectionId: string;
-  connectionFingerprint: string;
-  toolId: string;
-  toolFingerprint: string;
-  arguments?: Record<string, unknown>;
-}
-
-export type MCPApprovalCheck = (
-  call: ApprovalCall,
-) => Promise<
-  | { approval_id: string; status: 'INVALID'; stage?: never }
-  | { approval_id: string; status: 'REJECTED' | 'EXPIRED' | 'CANCELLED'; stage: 'MCP_ARGUMENTS' }
-  | undefined
->;
-
 export class GovernedMCPDenial extends Error {
   constructor(
     readonly detail: MCPDispatchDenial | undefined = undefined,
-    readonly approval: UnsupportedToolApproval | undefined = undefined,
+    readonly approval: MCPUnsupportedApproval | MCPApprovalResolution | undefined = undefined,
   ) {
     super(approval ? 'This MCP tool requires confirmation.' : 'This MCP tool is unavailable.');
   }
@@ -78,18 +52,19 @@ interface GovernedMCPCall extends Pick<UserMCPConnectionOptions, 'flowManager' |
   user: IUser;
   connectionId: string;
   toolId: string;
-  expected?: Pick<GovernedTool, 'connectionFingerprint' | 'toolFingerprint'>;
+  expected?: Pick<GovernedTool, 'connectionFingerprint' | 'toolFingerprint' | 'definition'>;
   toolArguments?: Record<string, unknown>;
   provider: Provider;
   options?: RequestOptions;
   conversationId?: string;
   runId?: string;
+  approvalPath?: MCPApprovalPath;
+  assertRunDispatch?: () => void;
 }
 
 export async function callGovernedMCPTool(
   call: GovernedMCPCall,
   connect: (options: UserMCPConnectionOptions) => Promise<MCPConnection>,
-  checkApproval?: MCPApprovalCheck,
 ): Promise<FormattedToolResponse> {
   const { user, connectionId, toolId, options } = call;
   const signal = options?.signal;
@@ -106,9 +81,7 @@ export async function callGovernedMCPTool(
   const toolDenial = (reason: MCPDispatchDenial['reason']) =>
     new GovernedMCPDenial({ reason, resource: 'MCP_TOOL', id: toolId });
   let audit: ReturnType<typeof createGovernanceMCPExecutionAudit>;
-  let tenantId: string | null;
   try {
-    tenantId = getGovernedMCPTenant(user);
     audit = createGovernanceMCPExecutionAudit(user, connectionId, execution.call_id);
   } catch {
     throw connectionDenial('DECISION_UNAVAILABLE');
@@ -221,35 +194,86 @@ export async function callGovernedMCPTool(
       });
       signal?.throwIfAborted();
     };
-    const enforceConfirmation = async (access: GovernedMCPAccess, { evidence }: ObservedTool) => {
-      if (!access.policy || !access.connections[connectionId].tools[toolId].require_confirmation) {
-        return;
-      }
-      const resolution = await checkApproval?.({
-        tenantId,
-        userId: user.id,
-        callId: execution.call_id,
-        conversationId: call.conversationId,
-        runId: call.runId,
-        policy: access.policy,
-        connectionId,
-        connectionFingerprint: evidence.connection.fingerprint,
-        toolId,
-        toolFingerprint: evidence.tool.fingerprint,
-        arguments: call.toolArguments,
-      });
-      signal?.throwIfAborted();
+    const payload = JSON.stringify(call.toolArguments ?? {});
+    const argumentsForDispatch = call.toolArguments == null ? undefined : JSON.parse(payload);
+    let approvedPolicy: GovernedMCPAccess['policy'] = null;
+    const requiresConfirmation = (access: GovernedMCPAccess) =>
+      access.connections[connectionId].tools[toolId].require_confirmation;
+    const unsupported = (): MCPUnsupportedApproval => ({
+      status: 'UNSUPPORTED',
+      stage: 'MCP_ARGUMENTS',
+      confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
+    });
+    if (initial.policy && requiresConfirmation(initial)) {
+      const reviewed = initial.connections[connectionId];
+      if (
+        call.expected &&
+        `sha256:${call.expected.connectionFingerprint}` !== reviewed.reviewed_fingerprint
+      )
+        throw connectionDenial('FINGERPRINT_MISMATCH');
+      if (
+        call.expected &&
+        `sha256:${call.expected.toolFingerprint}` !== reviewed.tools[toolId].reviewed_fingerprint
+      )
+        throw toolDenial('FINGERPRINT_MISMATCH');
       execution.decision = 'CONFIRMATION_REQUIRED';
-      if (resolution) execution.approval_status = resolution.status;
-      throw new GovernedMCPDenial(undefined, {
-        status: 'UNSUPPORTED',
-        stage: 'MCP_ARGUMENTS',
-        confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
+      const evaluation: MCPApprovalEvaluation = {
+        policy: initial.policy,
+        target: {
+          stage: 'MCP_ARGUMENTS',
+          receiver: {
+            kind: 'MCP_TOOL',
+            connection_id: connectionId,
+            connection_fingerprint: reviewed.reviewed_fingerprint,
+            tool_id: toolId,
+            tool_fingerprint: reviewed.tools[toolId].reviewed_fingerprint,
+          },
+        },
+        access: { status: 'GRANTED' },
+        action: 'ALLOW',
+        findings: [],
+        confirmation: unsupported().confirmation,
+      };
+      const resolution = await awaitMCPApproval({
+        user,
+        path: call.approvalPath,
+        callId: execution.call_id,
+        evaluation,
+        payload,
+        identity: {
+          connection: { id: connectionId, name: serverName },
+          tool: { id: toolId, name: call.expected?.definition.name ?? toolId },
+        },
+        signal,
+        groupIds: initial.groupIds,
       });
+      if (resolution.status !== 'APPROVED') {
+        if (resolution.status !== 'UNSUPPORTED') execution.approval_status = resolution.status;
+        throw new GovernedMCPDenial(undefined, resolution);
+      }
+      approvedPolicy = initial.policy;
+    }
+
+    const assertConfirmation = (access: GovernedMCPAccess) => {
+      if (approvedPolicy) {
+        if (
+          access.policy?.id !== approvedPolicy.id ||
+          access.policy.version !== approvedPolicy.version ||
+          !requiresConfirmation(access)
+        )
+          throw connectionDenial('STALE');
+      } else if (requiresConfirmation(access)) {
+        execution.decision = 'CONFIRMATION_REQUIRED';
+        throw new GovernedMCPDenial(undefined, unsupported());
+      }
     };
 
+    signal?.throwIfAborted();
+    const afterApproval = approvedPolicy ? await readPolicy() : initial;
+    assertConfirmation(afterApproval);
+    await assertCurrentConfig();
     connection = await open();
-    const candidate = await observe(connection, initial);
+    const candidate = await observe(connection, afterApproval);
     await connection.dispose();
     connection = undefined;
     const current = await readPolicy();
@@ -267,7 +291,7 @@ export async function callGovernedMCPTool(
     const denial = evaluateGovernedTool(latest, connectionId, toolId, reviewed.evidence);
     if (denial) throw new GovernedMCPDenial(denial);
     await verifyContext(connection, reviewed);
-    await enforceConfirmation(latest, reviewed);
+    assertConfirmation(latest);
 
     execution.decision = 'ALLOWED';
     audit.record('mcp.policy.decided', execution);
@@ -286,7 +310,7 @@ export async function callGovernedMCPTool(
       throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
     });
     await verifyContext(connection, dispatch);
-    await enforceConfirmation(dispatch.access, dispatch);
+    assertConfirmation(dispatch.access);
     if (
       dispatch.access.policy?.id !== latest.policy?.id ||
       dispatch.access.policy?.version !== latest.policy?.version
@@ -294,10 +318,11 @@ export async function callGovernedMCPTool(
       throw connectionDenial('STALE');
     }
     signal?.throwIfAborted();
+    call.assertRunDispatch?.();
     dispatched = true;
     const delivery = await connection.requestGovernedTool(
       dispatch.name,
-      call.toolArguments,
+      argumentsForDispatch,
       options,
     );
     if ('status' in delivery) {

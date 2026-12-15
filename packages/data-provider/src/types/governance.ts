@@ -1,4 +1,49 @@
 export type GovernanceDecision = 'ALLOW' | 'WARN' | 'MASK' | 'BLOCK';
+export const MCP_APPROVAL_HEADER = 'X-LibreChat-MCP-Approval';
+
+export type MCPApprovalStage = 'MCP_ARGUMENTS' | 'MCP_RESULT';
+export type MCPApprovalReason = 'TOOL_CONFIRMATION' | 'DATA_PROTECTION_WARN';
+export type MCPApprovalDecision = 'APPROVE' | 'REJECT' | 'CANCEL';
+export interface MCPApprovalConfirmation {
+  required: true;
+  reasons: MCPApprovalReason[];
+}
+
+export interface MCPApprovalResolutionRequest {
+  approval_id: string;
+  token: string;
+  decision: MCPApprovalDecision;
+}
+
+export interface MCPUnsupportedApproval {
+  status: 'UNSUPPORTED';
+  stage: MCPApprovalStage;
+  confirmation: MCPApprovalConfirmation;
+}
+
+export type MCPApprovalResolution =
+  | { approval_id: string; status: 'INVALID' }
+  | {
+      approval_id: string;
+      stage: MCPApprovalStage;
+      status: 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'EXPIRED';
+    };
+
+export interface MCPPendingApproval {
+  status: 'PENDING';
+  approval_id: string;
+  token: string;
+  expires_at: number;
+  stage: MCPApprovalStage;
+  confirmation: MCPApprovalConfirmation;
+}
+
+export interface MCPApprovalView extends MCPPendingApproval {
+  connection: { id: string; name: string };
+  tool: { id: string; name: string };
+  model?: { model_id: string; tier: string };
+  payload: string;
+}
 
 export interface GovernanceFinding {
   location: string;

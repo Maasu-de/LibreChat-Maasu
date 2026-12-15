@@ -1,9 +1,13 @@
 const express = require('express');
 const { callTool, verifyToolAuth, getToolCalls } = require('~/server/controllers/tools');
+const { readMCPApproval, decideMCPApproval } = require('@librechat/api');
 const { getAvailableTools } = require('~/server/controllers/PluginController');
 const { toolCallLimiter } = require('~/server/middleware');
 
 const router = express.Router();
+
+router.get('/mcp-approvals/pending', readMCPApproval);
+router.post('/mcp-approvals/resolve', decideMCPApproval);
 
 /**
  * Get a list of available tools for agents.

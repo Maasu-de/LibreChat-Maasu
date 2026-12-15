@@ -37,6 +37,7 @@ const {
   Constants,
   Permissions,
   PermissionTypes,
+  MCP_APPROVAL_HEADER,
   isAssistantsEndpoint,
 } = require('librechat-data-provider');
 const {
@@ -1131,6 +1132,8 @@ function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, ch
     ...(chat && {
       expectedGovernedTool: chat.tool,
       governanceCorrelation: chat.correlation,
+      governanceApprovalPath: chat.approvalPath,
+      assertRunDispatch: chat.assertRunDispatch,
     }),
   });
 }
@@ -1140,7 +1143,8 @@ function createGovernedMCPTool(req, entry, signal, run) {
   const schema = normalizeJsonSchema(resolveJsonSchemaRefs(definition.inputSchema));
   return tool(
     async (args, config) => {
-      if (run.dispatchPaused) {
+      const toolCallId = config?.toolCall?.id;
+      if (run.dispatchPaused || (toolCallId && run.calls.has(toolCallId))) {
         return [
           JSON.stringify({
             status: 'NOT_EXECUTED',
@@ -1150,16 +1154,28 @@ function createGovernedMCPTool(req, entry, signal, run) {
           undefined,
         ];
       }
+      if (toolCallId) run.calls.add(toolCallId);
       try {
         const callSignal =
           signal && config?.signal
             ? AbortSignal.any([signal, config.signal])
             : (signal ?? config?.signal);
+        const conversationId = config?.configurable?.thread_id;
+        const messageId = config?.configurable?.requestBody?.messageId;
+        const runId = req.governanceMCPRunId;
         return await executeGovernedMCP(req, connectionId, name, args, callSignal, {
           tool: entry,
-          correlation: {
-            conversationId: config?.configurable?.thread_id,
-            runId: req.governanceMCPRunId,
+          correlation: { conversationId, runId },
+          approvalPath:
+            req.get?.(MCP_APPROVAL_HEADER) === 'v1' &&
+            toolCallId &&
+            conversationId &&
+            messageId &&
+            runId
+              ? { conversationId, runId, location: { conversationId, messageId, toolCallId } }
+              : undefined,
+          assertRunDispatch: () => {
+            if (run.dispatchPaused) throw new GovernedMCPDenial();
           },
         });
       } catch (error) {
