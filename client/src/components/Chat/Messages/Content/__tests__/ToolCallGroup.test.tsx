@@ -3,6 +3,7 @@ import { RecoilRoot } from 'recoil';
 import { Tools, Constants, ContentTypes } from 'librechat-data-provider';
 import type { TAttachment, TMessageContentParts } from 'librechat-data-provider';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useMCPToolsQuery } from '~/data-provider';
 import ToolCallGroup from '../ToolCallGroup';
 import { scheduleMessageContentLayoutReconcile } from '~/hooks';
 
@@ -14,6 +15,7 @@ jest.mock('~/hooks', () => ({
     if (key === 'com_ui_via_server') {
       return `via ${values?.[0]}`;
     }
+    if (key === 'com_ui_tool_name_mcp') return 'MCP tool';
     return key;
   },
   useExpandCollapse: (isExpanded: boolean) => ({
@@ -24,6 +26,13 @@ jest.mock('~/hooks', () => ({
     ref: { current: null },
   }),
   scheduleMessageContentLayoutReconcile: jest.fn(() => jest.fn()),
+}));
+
+jest.mock('~/data-provider', () => ({
+  useGetStartupConfig: () => ({
+    data: { governancePilotEnabled: true, governanceMCPExecutionEnabled: true },
+  }),
+  useMCPToolsQuery: jest.fn(() => ({})),
 }));
 
 jest.mock('~/hooks/MCP', () => ({
@@ -120,6 +129,36 @@ describe('ToolCallGroup image hoisting', () => {
 
   beforeEach(() => {
     mockScheduleMessageContentLayoutReconcile.mockClear();
+  });
+
+  it('shows names or fallback labels for governed MCP tools in a collapsed group', () => {
+    const listed = 'a'.repeat(64);
+    const unlisted = 'b'.repeat(64);
+    (useMCPToolsQuery as jest.Mock).mockReturnValue({
+      isSuccess: true,
+      isFetchedAfterMount: true,
+      fetchStatus: 'idle',
+      data: {
+        servers: {
+          inventory: {
+            tools: [{ name: 'lookup_stock', pluginKey: `mcp:inventory:${listed}` }],
+          },
+        },
+      },
+    });
+    renderGroup({
+      ...baseProps,
+      parts: [
+        { part: makePart('t1', 'done', listed), idx: 0 },
+        { part: makePart('t2', 'done', unlisted), idx: 1 },
+      ],
+    });
+
+    const header = screen.getByRole('button', { name: 'Used 2 tools' });
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    expect(header).toHaveTextContent('lookup stock, MCP tool');
+    expect(header).not.toHaveTextContent(listed);
+    expect(header).not.toHaveTextContent(unlisted);
   });
 
   it('renders an AttachmentGroup outside the collapsible container with all attachments', () => {

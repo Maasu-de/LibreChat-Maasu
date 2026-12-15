@@ -1,21 +1,35 @@
 import React from 'react';
-import { Provider } from 'jotai';
+import { createStore, Provider } from 'jotai';
 import { act, renderHook } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { PermissionBits, QueryKeys } from 'librechat-data-provider';
-import type { MCPServersListResponse } from 'librechat-data-provider';
-import { useMCPSelect } from '~/hooks';
-import { useMCPServersQuery } from '~/data-provider';
-import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type {
+  MCPReinitializeResponse,
+  MCPConnectionStatusResponse,
+  MCPServerStatus,
+  MCPServersListResponse,
+} from 'librechat-data-provider';
 import { MCPAdministrationContext } from '~/components/SidePanel/MCPBuilder/administration';
+import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
 import { useMCPServerManager } from '../useMCPServerManager';
+import { useMCPServersQuery } from '~/data-provider';
+import { useMCPSelect } from '~/hooks';
 
-let mockStartupConfig: { governancePilotEnabled: boolean } | undefined;
+let mockStartupConfig:
+  | {
+      governancePilotEnabled: boolean;
+      governanceMCPExecutionEnabled?: boolean;
+    }
+  | undefined;
 let mockServers: MCPServersListResponse;
 const mockShowToast = jest.fn();
 const mockReinitialize = jest.fn();
 const mockGetOAuthStatus = jest.fn();
+const mockGetConnectionStatus = jest.fn();
 const mockRevokeMCPOAuth = jest.fn();
+const mockCancelOAuth = jest.fn();
+let mockConnectionStatus: Record<string, MCPServerStatus>;
+let mockUserId: string;
 
 jest.mock('librechat-data-provider', () => {
   const original = jest.requireActual('librechat-data-provider');
@@ -24,6 +38,7 @@ jest.mock('librechat-data-provider', () => {
     dataService: {
       ...original.dataService,
       getMCPOAuthStatus: (...args: unknown[]) => mockGetOAuthStatus(...args),
+      getMCPConnectionStatus: (...args: unknown[]) => mockGetConnectionStatus(...args),
       revokeMCPOAuth: (...args: unknown[]) => mockRevokeMCPOAuth(...args),
     },
   };
@@ -32,8 +47,25 @@ jest.mock('librechat-data-provider', () => {
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
   useHasAccess: () => true,
+  useAuthContext: () => ({ user: { id: mockUserId } }),
   useMCPSelect: jest.fn(() => ({ mcpValues: [], setMCPValues: jest.fn() })),
-  useMCPConnectionStatus: () => ({ connectionStatus: {} }),
+  useMCPConnectionStatus: ({
+    fetchStatus,
+  }: Parameters<typeof import('../useMCPConnectionStatus').useMCPConnectionStatus>[0] = {}) => {
+    const { useEffect, useRef } = jest.requireActual<typeof React>('react');
+    const status = mockConnectionStatus;
+    const lastStatus = useRef<typeof status>();
+    useEffect(() => {
+      if (lastStatus.current === status) return;
+      lastStatus.current = status;
+      void fetchStatus?.();
+    }, [status, fetchStatus]);
+    return {
+      connectionStatus: status,
+      isConnectionStatusSuccess: true,
+      refetchConnectionStatus: fetchStatus,
+    };
+  },
 }));
 
 jest.mock('~/data-provider', () => ({
@@ -46,17 +78,22 @@ jest.mock('~/data-provider', () => ({
 
 jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: mockShowToast }) }));
 jest.mock('librechat-data-provider/react-query', () => ({
-  useCancelMCPOAuthMutation: () => ({}),
+  invalidateMCPTools: jest.requireActual('librechat-data-provider/react-query').invalidateMCPTools,
+  useCancelMCPOAuthMutation: () => ({ mutate: mockCancelOAuth }),
   useUpdateUserPluginsMutation: () => ({}),
   useReinitializeMCPServerMutation: () => ({ mutateAsync: mockReinitialize }),
   useGetAllEffectivePermissionsQuery: () => ({ data: {} }),
 }));
 
-function wrapper(administration: boolean, queryClient = new QueryClient()) {
+function wrapper(
+  administration: boolean,
+  queryClient = new QueryClient(),
+  store?: ReturnType<typeof createStore>,
+) {
   return function Wrapper({ children }: { children: React.ReactNode }) {
     return (
       <QueryClientProvider client={queryClient}>
-        <Provider>
+        <Provider store={store}>
           <MCPAdministrationContext.Provider value={administration}>
             {children}
           </MCPAdministrationContext.Provider>
@@ -67,6 +104,12 @@ function wrapper(administration: boolean, queryClient = new QueryClient()) {
 }
 
 beforeEach(() => {
+  mockUserId = 'signed-in-user';
+  mockConnectionStatus = {};
+  mockGetConnectionStatus.mockImplementation(async () => ({
+    success: true,
+    connectionStatus: mockConnectionStatus,
+  }));
   mockServers = {
     remote: {
       serverName: 'remote',
@@ -75,6 +118,599 @@ beforeEach(() => {
       url: 'https://remote.example/mcp',
     },
   };
+});
+
+describe('governed MCP cancellation', () => {
+  const original = { flowId: 'same-flow', id: 'original-attempt' };
+  const replacement = { ...original, id: 'replacement-attempt' };
+  const originalUrl = 'https://identity.example/original';
+  const replacementUrl = 'https://identity.example/replacement';
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    mockStartupConfig = { governancePilotEnabled: true, governanceMCPExecutionEnabled: true };
+  });
+
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  });
+
+  it.each(['connecting', 'connected'] as const)(
+    'cancels the displayed attempt recovered from a %s status after reload',
+    async (connectionState) => {
+      mockConnectionStatus = {
+        remote: { requiresOAuth: true, connectionState, oauthAttempt: original },
+      };
+      const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+      await act(async () => {});
+      const { canCancel } = result.current.getServerStatusIconProps('remote');
+      expect(canCancel).toBe(true);
+      act(() => result.current.cancelOAuthFlow('remote'));
+      expect(mockCancelOAuth).toHaveBeenCalledWith(
+        { serverName: 'remote', attempt: original },
+        expect.any(Object),
+      );
+    },
+  );
+
+  it('does not send a server-name-only runtime cancellation', () => {
+    mockConnectionStatus = { remote: { requiresOAuth: true, connectionState: 'connecting' } };
+    const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+    expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(false);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).not.toHaveBeenCalled();
+  });
+
+  it('keeps inspection state out of both composer controls when the views share a store', async () => {
+    const store = createStore();
+    const chat = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(false, undefined, store),
+    });
+    const admin = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(true, undefined, store),
+    });
+    const runtimeAttempt = { ...original, generation: 1 };
+    mockReinitialize
+      .mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: originalUrl,
+        oauthAttempt: runtimeAttempt,
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: replacementUrl,
+        oauthAttempt: replacement,
+      });
+    await act(async () => {
+      await chat.result.current.initializeServer('remote', false);
+      await admin.result.current.initializeServer('remote', false);
+    });
+    expect(chat.result.current.getOAuthUrl('remote')).toBe(originalUrl);
+    expect(admin.result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+
+    mockGetOAuthStatus.mockImplementation(async (_flowId, runtime) =>
+      runtime
+        ? { completed: false, failed: true, superseded: true, attemptGeneration: 2 }
+        : { completed: false, failed: false, attemptId: replacement.id },
+    );
+    await act(async () => jest.advanceTimersByTimeAsync(5000));
+    expect(mockGetOAuthStatus).toHaveBeenCalledWith(original.flowId, true);
+    expect(chat.result.current.getOAuthUrl('remote')).toBeNull();
+    expect(chat.result.current.getServerStatusIconProps('remote').canCancel).toBe(false);
+    expect(chat.result.current.hiddenPendingOAuthServers).toEqual([]);
+    expect(admin.result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+
+    mockConnectionStatus = {
+      remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: runtimeAttempt },
+    };
+    await act(async () => chat.rerender());
+    act(() => chat.result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).not.toHaveBeenCalled();
+  });
+
+  it('rejects a delayed inspection observation after a newer runtime sign-in', async () => {
+    const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+    const current = { ...replacement, generation: 3 };
+    mockReinitialize
+      .mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: originalUrl,
+        oauthAttempt: { ...original, generation: 1 },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: replacementUrl,
+        oauthAttempt: current,
+      });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+    });
+    const poll = Promise.withResolvers();
+    mockGetOAuthStatus.mockReturnValueOnce(poll.promise);
+    await act(async () => jest.advanceTimersByTimeAsync(5000));
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+      poll.resolve({ completed: false, failed: true, superseded: true, attemptGeneration: 2 });
+    });
+    expect(result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+      { serverName: 'remote', attempt: current },
+      expect.any(Object),
+    );
+    const [, callbacks] = mockCancelOAuth.mock.lastCall!;
+    act(() => callbacks.onSuccess({ success: false }));
+    expect(mockShowToast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'com_ui_mcp_oauth_cancelled' }),
+    );
+    expect(result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+  });
+
+  it('keeps a hidden local attempt cancellable only for the user who started it', async () => {
+    const { result, rerender } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(false),
+    });
+    mockReinitialize.mockResolvedValueOnce({
+      success: true,
+      oauthRequired: true,
+      oauthUrl: originalUrl,
+      oauthAttempt: original,
+    });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+    });
+    mockServers = {};
+    rerender();
+    expect(result.current.hiddenPendingOAuthServers).toEqual(['remote']);
+    mockUserId = 'other-user';
+    rerender();
+    expect(result.current.hiddenPendingOAuthServers).toEqual([]);
+    expect(result.current.getOAuthUrl('remote')).toBeNull();
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'conflict'])(
+    'keeps the server-reported replacement when cancellation of the old attempt returns %s',
+    async (outcome) => {
+      const queryClient = new QueryClient();
+      const { result, rerender, unmount } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false, queryClient),
+      });
+      try {
+        mockReinitialize.mockResolvedValueOnce({
+          success: true,
+          oauthRequired: true,
+          oauthUrl: originalUrl,
+          oauthAttempt: original,
+        });
+        await act(async () => {
+          await result.current.initializeServer('remote', false);
+        });
+        act(() => result.current.cancelOAuthFlow('remote'));
+        const [target, callbacks] = mockCancelOAuth.mock.lastCall!;
+        expect(target).toEqual({ serverName: 'remote', attempt: original });
+
+        mockConnectionStatus = {
+          remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: replacement },
+        };
+        await act(async () => rerender());
+        expect(result.current.getOAuthUrl('remote')).toBeNull();
+
+        mockConnectionStatus = {};
+        mockServers = {};
+        rerender();
+        act(() => {
+          if (outcome === 'success') callbacks.onSuccess({ success: true });
+          else callbacks.onError({ response: { status: 409 } });
+        });
+        expect(result.current.hiddenPendingOAuthServers).toEqual(['remote']);
+        act(() => result.current.cancelOAuthFlow('remote'));
+        expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+          { serverName: 'remote', attempt: replacement },
+          expect.any(Object),
+        );
+      } finally {
+        unmount();
+        queryClient.clear();
+      }
+    },
+  );
+
+  it.each(['superseded', 'current', 'failed'])(
+    'keeps the observed attempt when an in-flight sign-in returns %s',
+    async (outcome) => {
+      const { result, rerender } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false),
+      });
+      const { promise, resolve, reject } = Promise.withResolvers<MCPReinitializeResponse>();
+      mockReinitialize.mockReturnValueOnce(promise);
+      let initializing: ReturnType<typeof result.current.initializeServer> | undefined;
+      act(() => {
+        initializing = result.current.initializeServer('remote', false);
+      });
+
+      mockConnectionStatus = {
+        remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: replacement },
+      };
+      await act(async () => rerender());
+      expect(result.current.isCancellable('remote')).toBe(true);
+
+      await act(async () => {
+        if (outcome === 'failed') reject(new Error('Synthetic sign-in failure'));
+        else {
+          resolve({
+            success: true,
+            message: '',
+            serverName: 'remote',
+            oauthRequired: true,
+            oauthUrl: outcome === 'current' ? replacementUrl : originalUrl,
+            oauthAttempt: outcome === 'current' ? replacement : original,
+          });
+        }
+        await initializing;
+      });
+      expect(result.current.getOAuthUrl('remote')).toBe(
+        outcome === 'current' ? replacementUrl : null,
+      );
+      act(() => result.current.cancelOAuthFlow('remote'));
+      expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+        { serverName: 'remote', attempt: replacement },
+        expect.any(Object),
+      );
+    },
+  );
+
+  it.each(['recovered', 'local'])(
+    'preserves a replacement sign-in when a %s cancellation response arrives late',
+    async (origin) => {
+      const queryClient = new QueryClient();
+      jest.spyOn(queryClient, 'refetchQueries').mockResolvedValue(undefined);
+      const { result, rerender, unmount } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false, queryClient),
+      });
+      try {
+        if (origin === 'local') {
+          mockReinitialize.mockResolvedValueOnce({
+            success: true,
+            oauthRequired: true,
+            oauthUrl: originalUrl,
+            oauthAttempt: original,
+          });
+          await act(async () => {
+            await result.current.initializeServer('remote', false);
+          });
+        } else {
+          mockConnectionStatus = {
+            remote: {
+              requiresOAuth: true,
+              connectionState: 'connecting',
+              oauthAttempt: original,
+            },
+          };
+          await act(async () => rerender());
+        }
+        act(() => result.current.cancelOAuthFlow('remote'));
+        const [target, { onSuccess }] = mockCancelOAuth.mock.lastCall!;
+        expect(target).toEqual({ serverName: 'remote', attempt: original });
+
+        mockReinitialize.mockResolvedValueOnce({
+          success: true,
+          oauthRequired: true,
+          oauthUrl: replacementUrl,
+          oauthAttempt: replacement,
+        });
+        mockGetOAuthStatus.mockResolvedValueOnce({
+          attemptId: replacement.id,
+          completed: false,
+          failed: false,
+        });
+        await act(async () => {
+          await result.current.initializeServer('remote', false);
+          onSuccess({ success: true });
+          await jest.advanceTimersByTimeAsync(5000);
+        });
+
+        expect(result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+        expect(result.current.isCancellable('remote')).toBe(true);
+        expect(mockGetOAuthStatus).toHaveBeenCalledTimes(1);
+      } finally {
+        unmount();
+        queryClient.clear();
+      }
+    },
+  );
+
+  it.each(['recovered', 'local'])(
+    'adopts the replacement from per-flow polling after a %s attempt is hidden',
+    async (origin) => {
+      const queryClient = new QueryClient();
+      const refresh = Promise.withResolvers<void>();
+      jest.spyOn(queryClient, 'refetchQueries').mockReturnValue(refresh.promise);
+      if (origin === 'recovered') {
+        mockConnectionStatus = {
+          remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: original },
+        };
+      }
+      const { result, rerender, unmount } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false, queryClient),
+      });
+      try {
+        await act(async () => {
+          if (origin === 'local') {
+            mockReinitialize.mockResolvedValueOnce({
+              success: true,
+              oauthRequired: true,
+              oauthUrl: originalUrl,
+              oauthAttempt: original,
+            });
+            await result.current.initializeServer('remote', false);
+          }
+        });
+        mockConnectionStatus = {};
+        mockServers = {};
+        await act(async () => rerender());
+        mockGetOAuthStatus.mockResolvedValue({
+          attemptId: replacement.id,
+          completed: false,
+          failed: false,
+        });
+        await act(async () => jest.advanceTimersByTimeAsync(5000));
+        expect(result.current.getOAuthUrl('remote')).toBeNull();
+        expect(result.current.hiddenPendingOAuthServers).toEqual(['remote']);
+        act(() => result.current.cancelOAuthFlow('remote'));
+        expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+          { serverName: 'remote', attempt: replacement },
+          expect.any(Object),
+        );
+        await act(async () => jest.advanceTimersByTimeAsync(5000));
+        expect(mockGetOAuthStatus).toHaveBeenCalledTimes(2);
+      } finally {
+        refresh.resolve();
+        unmount();
+        queryClient.clear();
+      }
+    },
+  );
+
+  it('ignores a connection status request begun before local replacement sign-in', async () => {
+    const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+    const stale = Promise.withResolvers<MCPConnectionStatusResponse>();
+    mockGetConnectionStatus.mockReturnValueOnce(stale.promise);
+    const fetch = result.current.refetchConnectionStatus?.();
+    mockReinitialize.mockResolvedValueOnce({
+      success: true,
+      oauthRequired: true,
+      oauthUrl: replacementUrl,
+      oauthAttempt: replacement,
+    });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+      stale.resolve({
+        success: true,
+        connectionStatus: {
+          remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: original },
+        },
+      });
+      await fetch;
+    });
+    expect(result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+      { serverName: 'remote', attempt: replacement },
+      expect.any(Object),
+    );
+  });
+
+  it.each([
+    ['poll', 'oldest first'],
+    ['poll', 'newest first'],
+    ['connection status', 'oldest first'],
+    ['connection status', 'newest first'],
+  ])('retains the newest attempt from %s when reads return %s', async (source, ordering) => {
+    const first = { ...original, generation: 1 };
+    const second = { ...replacement, generation: 2 };
+    const newest = { ...original, id: 'newest-attempt', generation: 3 };
+    const fromPoll = source === 'poll' ? newest : second;
+    const fromList = source === 'poll' ? second : newest;
+    const poll = Promise.withResolvers<{
+      attemptId: string;
+      attemptGeneration: number;
+      completed: boolean;
+      failed: boolean;
+    }>();
+    const list = Promise.withResolvers<MCPConnectionStatusResponse>();
+    const { result, rerender } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(false),
+    });
+    mockReinitialize.mockResolvedValueOnce({
+      success: true,
+      oauthRequired: true,
+      oauthUrl: originalUrl,
+      oauthAttempt: first,
+    });
+    mockGetOAuthStatus.mockReturnValueOnce(poll.promise);
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(mockGetOAuthStatus).toHaveBeenCalledWith(first.flowId, true);
+    mockGetConnectionStatus.mockReturnValueOnce(list.promise);
+    const listRequest = result.current.refetchConnectionStatus?.();
+    const resolvePoll = () =>
+      poll.resolve({
+        attemptId: fromPoll.id,
+        attemptGeneration: fromPoll.generation,
+        completed: false,
+        failed: false,
+      });
+    const resolveList = async () => {
+      list.resolve({
+        success: true,
+        connectionStatus: {
+          remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: fromList },
+        },
+      });
+      await listRequest;
+    };
+    const oldestFirst = ordering === 'oldest first';
+    const listFirst = oldestFirst === (source === 'poll');
+    await act(async () => (listFirst ? resolveList() : resolvePoll()));
+    await act(async () => (listFirst ? resolvePoll() : resolveList()));
+
+    mockServers = {};
+    mockConnectionStatus = {};
+    await act(async () => rerender());
+    expect(result.current.hiddenPendingOAuthServers).toEqual(['remote']);
+    expect(result.current.getOAuthUrl('remote')).toBeNull();
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+      { serverName: 'remote', attempt: newest },
+      expect.any(Object),
+    );
+  });
+
+  it('does not restore a cancelled attempt from an in-flight connection status read', async () => {
+    const attempt = { ...original, generation: 1 };
+    mockConnectionStatus = {
+      remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: attempt },
+    };
+    const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+    await act(async () => {});
+    const delayed = Promise.withResolvers<MCPConnectionStatusResponse>();
+    mockGetConnectionStatus.mockReturnValueOnce(delayed.promise);
+    const status = result.current.refetchConnectionStatus?.();
+    act(() => result.current.cancelOAuthFlow('remote'));
+    const [, callbacks] = mockCancelOAuth.mock.lastCall!;
+    await act(async () => {
+      callbacks.onSuccess({ success: true });
+      delayed.resolve({ success: true, connectionStatus: mockConnectionStatus });
+      await status;
+      await result.current.refetchConnectionStatus?.();
+    });
+    expect(result.current.isCancellable('remote')).toBe(false);
+  });
+
+  it.each([
+    ['completed', 'older'],
+    ['completed', 'same'],
+    ['completed', 'current'],
+    ['failed', 'older'],
+    ['failed', 'same'],
+    ['failed', 'current'],
+  ])(
+    'keeps OAuth controls retired after a %s observation and a %s pending read',
+    async (outcome, age) => {
+      const first = { ...original, generation: 1 };
+      const second = { ...replacement, generation: 2 };
+      const terminal =
+        age === 'current' ? first : { ...original, id: 'terminal-attempt', generation: 3 };
+      const queryClient = new QueryClient();
+      const { result, rerender } = renderHook(() => useMCPServerManager(), {
+        wrapper: wrapper(false, queryClient),
+      });
+      const poll = Promise.withResolvers<{
+        attemptId: string;
+        attemptGeneration: number;
+        completed: boolean;
+        failed: boolean;
+      }>();
+      const delayed = Promise.withResolvers<MCPConnectionStatusResponse>();
+      mockReinitialize.mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: originalUrl,
+        oauthAttempt: first,
+      });
+      mockGetOAuthStatus.mockReturnValueOnce(poll.promise);
+      await act(async () => {
+        await result.current.initializeServer('remote', false);
+        await jest.advanceTimersByTimeAsync(5000);
+      });
+      mockGetConnectionStatus.mockReturnValueOnce(delayed.promise);
+      const status = result.current.refetchConnectionStatus?.();
+      await act(async () => {
+        poll.resolve({
+          attemptId: terminal.id,
+          attemptGeneration: terminal.generation,
+          completed: outcome === 'completed',
+          failed: outcome === 'failed',
+        });
+      });
+      await act(async () => {
+        delayed.resolve({
+          success: true,
+          connectionStatus: {
+            remote: {
+              requiresOAuth: true,
+              connectionState: 'connecting',
+              oauthAttempt: age === 'older' ? second : terminal,
+            },
+          },
+        });
+        await status;
+        mockServers = {};
+        rerender();
+      });
+      expect(result.current.hiddenPendingOAuthServers).toEqual([]);
+      expect(result.current.getOAuthUrl('remote')).toBeNull();
+      expect(result.current.isCancellable('remote')).toBe(false);
+      act(() => result.current.cancelOAuthFlow('remote'));
+      expect(mockCancelOAuth).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['completed', 'failed'])(
+    'preserves a newer Continue URL and Cancel target when an older poll reports %s',
+    async (outcome) => {
+      const first = { ...original, generation: 1 };
+      const newer = { ...replacement, generation: 2 };
+      const poll = Promise.withResolvers<{
+        attemptId: string;
+        attemptGeneration: number;
+        completed: boolean;
+        failed: boolean;
+      }>();
+      const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+      mockReinitialize.mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: originalUrl,
+        oauthAttempt: first,
+      });
+      mockGetOAuthStatus.mockReturnValueOnce(poll.promise);
+      await act(async () => {
+        await result.current.initializeServer('remote', false);
+        await jest.advanceTimersByTimeAsync(5000);
+      });
+      mockReinitialize.mockResolvedValueOnce({
+        success: true,
+        oauthRequired: true,
+        oauthUrl: replacementUrl,
+        oauthAttempt: newer,
+      });
+      await act(async () => {
+        await result.current.initializeServer('remote', false);
+        poll.resolve({
+          attemptId: first.id,
+          attemptGeneration: first.generation,
+          completed: outcome === 'completed',
+          failed: outcome === 'failed',
+        });
+      });
+      expect(result.current.getOAuthUrl('remote')).toBe(replacementUrl);
+      act(() => result.current.cancelOAuthFlow('remote'));
+      expect(mockCancelOAuth).toHaveBeenLastCalledWith(
+        { serverName: 'remote', attempt: newer },
+        expect.any(Object),
+      );
+    },
+  );
 });
 
 describe('governed MCP management isolation', () => {
@@ -105,6 +741,29 @@ describe('governed MCP management isolation', () => {
       'remote',
     ]);
     expect(useMCPSelect).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
+  });
+
+  it('uses the displayed inspection attempt for Cancel after reload', () => {
+    mockStartupConfig = { governancePilotEnabled: true };
+    mockConnectionStatus = { remote: { requiresOAuth: true, connectionState: 'disconnected' } };
+    const { result, rerender } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(true),
+    });
+    expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(false);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).not.toHaveBeenCalled();
+
+    const attempt = { id: 'inspection-attempt', flowId: 'shared-flow', generation: 2 };
+    mockConnectionStatus = {
+      remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: attempt },
+    };
+    rerender();
+    expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(true);
+    act(() => result.current.cancelOAuthFlow('remote'));
+    expect(mockCancelOAuth).toHaveBeenCalledWith(
+      { serverName: 'remote', attempt },
+      expect.any(Object),
+    );
   });
 
   it('invalidates the saved governance definitions after a successful reinitialization', async () => {
@@ -251,7 +910,7 @@ describe('OAuth authorization completion polling', () => {
         await jest.advanceTimersByTimeAsync(5000);
       });
 
-      expect(mockGetOAuthStatus).toHaveBeenCalledWith(oauthAttempt.flowId);
+      expect(mockGetOAuthStatus).toHaveBeenCalledWith(oauthAttempt.flowId, false);
       expect(result.current.isInitializing('remote')).toBe(true);
       expect(mockShowToast).not.toHaveBeenCalled();
       await act(async () => {
@@ -327,6 +986,23 @@ describe('OAuth authorization completion polling', () => {
     });
   });
 
+  it('retires an inspection sign-in superseded by the composer without a failure toast', async () => {
+    mockGetOAuthStatus.mockResolvedValueOnce({
+      completed: false,
+      failed: true,
+      superseded: true,
+      attemptGeneration: 2,
+    });
+    const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(true) });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.getOAuthUrl('remote')).toBeNull();
+    expect(result.current.getServerStatusIconProps('remote').canCancel).toBe(false);
+    expect(mockShowToast).not.toHaveBeenCalled();
+  });
+
   it('keeps ordinary chat polling on the connection-status API', async () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData([QueryKeys.mcpConnectionStatus], {
@@ -349,5 +1025,32 @@ describe('OAuth authorization completion polling', () => {
       status: 'success',
     });
     queryClient.clear();
+  });
+
+  it('stops a finished governed attempt whose grant still cannot be used', async () => {
+    mockStartupConfig = { governancePilotEnabled: true, governanceMCPExecutionEnabled: true };
+    const queryClient = new QueryClient();
+    queryClient.setQueryData([QueryKeys.mcpConnectionStatus, 'runtime', mockUserId], {
+      connectionStatus: { remote: { connectionState: 'disconnected', requiresOAuth: true } },
+    });
+    jest.spyOn(queryClient, 'refetchQueries').mockResolvedValue(undefined);
+    mockGetOAuthStatus.mockResolvedValueOnce({
+      attemptId: oauthAttempt.id,
+      completed: true,
+      failed: false,
+    });
+    const { result } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(false, queryClient),
+    });
+    await act(async () => {
+      await result.current.initializeServer('remote', false);
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(mockGetOAuthStatus).toHaveBeenCalledWith(oauthAttempt.flowId, true);
+    expect(result.current.isInitializing('remote')).toBe(false);
+    expect(mockShowToast).toHaveBeenCalledWith({
+      message: 'com_ui_mcp_init_failed',
+      status: 'error',
+    });
   });
 });

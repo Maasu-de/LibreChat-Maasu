@@ -160,12 +160,19 @@ async function createStreamableServer(): Promise<TestServer> {
   };
 }
 
-async function createSSEServer(): Promise<TestServer> {
+async function createSSEServer(refusal?: 'connect' | 'tools/call'): Promise<TestServer> {
   const transports = new Map<string, SSEServerTransport>();
-  const mcpServer = new McpServerCore({ name: 'test-sse', version: '0.0.1' }, { capabilities: {} });
+  const mcpServer = new McpServerCore(
+    { name: 'test-sse', version: '0.0.1' },
+    { capabilities: refusal ? { tools: {} } : {} },
+  );
 
   const httpServer = http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/sse') {
+      if (refusal === 'connect' && req.headers.authorization === 'Bearer test-access') {
+        res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end();
+        return;
+      }
       const t = new SSEServerTransport('/messages', res);
       transports.set(t.sessionId, t);
       t.onclose = () => transports.delete(t.sessionId);
@@ -178,6 +185,17 @@ async function createSSEServer(): Promise<TestServer> {
       const t = transports.get(sid);
       if (!t) {
         res.writeHead(404).end();
+        return;
+      }
+      if (refusal === 'tools/call') {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const message = JSON.parse(Buffer.concat(chunks).toString()) as { method?: string };
+        if (message.method === 'tools/call') {
+          res.writeHead(403).end();
+          return;
+        }
+        await t.handlePostMessage(req, res, message);
         return;
       }
       await t.handlePostMessage(req, res);
@@ -201,6 +219,36 @@ async function createSSEServer(): Promise<TestServer> {
     },
   };
 }
+
+describe('governed OAuth refusals on SSE', () => {
+  it.each(['connect', 'tools/call'] as const)('handles a refusal during %s', async (phase) => {
+    const server = await createSSEServer(phase);
+    const rejectOAuthGrant = jest.fn().mockResolvedValue(undefined);
+    const connection = new MCPConnection({
+      serverName: 'governed-sse-test',
+      serverConfig: { type: 'sse', url: server.url },
+      oauthTokens: { access_token: 'test-access', token_type: 'Bearer', obtained_at: Date.now() },
+      rejectOAuthGrant,
+      ephemeralConnection: true,
+    });
+    connection.on('oauthRequired', () => connection.emit('oauthFailed', new Error('Rejected')));
+    try {
+      if (phase === 'connect') {
+        await expect(connection.connect()).rejects.toThrow();
+        expect(rejectOAuthGrant).toHaveBeenCalledTimes(1);
+      } else {
+        await connection.connect();
+        await expect(connection.requestGovernedTool('refused', {})).resolves.toEqual({
+          status: 'FAILED',
+        });
+        expect(rejectOAuthGrant).not.toHaveBeenCalled();
+      }
+    } finally {
+      await safeDisconnect(connection);
+      await server.close();
+    }
+  });
+});
 
 describe('MCPConnection Agent lifecycle – streamable-http', () => {
   let server: TestServer;

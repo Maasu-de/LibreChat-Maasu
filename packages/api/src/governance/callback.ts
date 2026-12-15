@@ -1,40 +1,41 @@
-import { createHash } from 'node:crypto';
-import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
 import { SystemRoles } from 'librechat-data-provider';
+import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
 import type { AllMethods, IUser, TokenMethods } from '@librechat/data-schemas';
-import type { MCPOAuthFlowMetadata, MCPOAuthTokens } from '~/mcp/oauth';
-import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
-import type { ParsedServerConfig } from '~/mcp/types';
-import type { FlowStateManager } from '~/flow/manager';
-import type { ServerRequest } from '~/types/http';
 import type { Request, RequestHandler, Response } from 'express';
+import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import type { MCPOAuthFlowMetadata, MCPOAuthTokens } from '~/mcp/oauth';
+import type { FlowStateManager } from '~/flow/manager';
+import type { ParsedServerConfig } from '~/mcp/types';
+import type { storeGovernanceMCPOAuth } from './mcp';
+import type { getEligibleGovernedMCPOAuth } from './access';
+import type { ServerRequest } from '~/types/http';
+import {
+  GovernanceMCPOAuthStaleError,
+  cancelGovernanceMCPOAuthGeneration,
+  getGovernanceMCPOAuthAttemptId,
+  claimGovernanceMCPOAuthExchange,
+  withGovernanceMCPOAuthGeneration,
+} from './oauth';
 import {
   isGovernanceMCPAuditConfigured,
   mutateGovernanceMCP,
   recordGovernanceMCPFailure,
 } from './audit';
-import { getGovernanceMCPOAuthBinding } from './authorization';
-import type { storeGovernanceMCPOAuth } from './mcp';
-import { isGovernanceRemoteMCP } from './mcp';
-import type { withGovernanceMCPOAuthGeneration } from './oauth';
-import {
-  GovernanceMCPOAuthStaleError,
-  cancelGovernanceMCPOAuthGeneration,
-  getGovernanceMCPOAuthGeneration,
-} from './oauth';
-import { MCPOAuthHandler } from '~/mcp/oauth';
-import { getBasePath } from '~/utils/path';
+import { getGovernanceMCPOAuthBinding, getGovernedMCPTenant } from './authorization';
+import { sameGovernedMCPRuntimeConfig } from './access';
+import { failGovernanceMCPOAuthAttempt, resolveGovernanceMCPOAuthAttempt } from './attempt';
 import { isGovernancePilotEnabled } from './mode';
+import { isGovernanceRemoteMCP } from './mcp';
+import { MCPOAuthHandler } from '~/mcp/oauth';
+import { isWithinOAuthHandlingWindow } from '~/flow/manager';
+import { getBasePath } from '~/utils/path';
 
-/** A flow ID is reused across retries. Identify each attempt without exposing its OAuth state. */
-export function getGovernanceMCPOAuthAttemptId(state: unknown): string | undefined {
-  if (typeof state !== 'string' || !state) return;
-  return createHash('sha256').update(state).digest('hex');
-}
+export { getGovernanceMCPOAuthAttemptId } from './oauth';
 
 interface GovernanceMCPOAuthCancellationDependencies {
   getFlowManager: () => FlowStateManager<MCPOAuthTokens | null>;
   getServerConfig: MCPServersRegistry['getServerConfig'];
+  getTerminationConfig?: MCPServersRegistry['getGovernedOAuthTerminationConfig'];
 }
 
 export function createGovernanceMCPOAuthCancellation(
@@ -50,43 +51,73 @@ export function createGovernanceMCPOAuthCancellation(
     let connectionId: string | undefined;
     try {
       const { serverName } = req.params;
-      const config = await deps.getServerConfig(serverName, userId);
-      const binding = getGovernanceMCPOAuthBinding(config);
-      if (!config?.dbId || !binding) {
-        res.status(404).json({ error: 'MCP connection not found' });
+      const runtime = req.query.view === 'runtime';
+      if (runtime) getGovernedMCPTenant(request.user as IUser);
+      const { flowId, attemptId: requestedAttemptId } = req.body ?? {};
+      const parsed = typeof flowId === 'string' && MCPOAuthHandler.parseFlowId(flowId);
+      if (
+        !parsed ||
+        parsed.userId !== userId ||
+        parsed.serverName !== serverName ||
+        parsed.tenantId !== getTenantId() ||
+        !parsed.binding ||
+        typeof requestedAttemptId !== 'string' ||
+        !requestedAttemptId
+      ) {
+        res.status(409).json({ error: 'MCP OAuth authorization is no longer pending' });
         return;
       }
-      const id = config.dbId;
-      connectionId = id;
-      const generation = await getGovernanceMCPOAuthGeneration(userId, id);
-      const flowId = MCPOAuthHandler.generateFlowId(userId, serverName, getTenantId(), binding);
+      const resolveConfig = async () =>
+        runtime
+          ? deps.getTerminationConfig?.(serverName)
+          : deps.getServerConfig(serverName, userId);
       const manager = deps.getFlowManager();
       const flow = await manager.getFlowState(flowId, 'mcp_oauth');
-      const attemptId = getGovernanceMCPOAuthAttemptId(flow?.metadata.state);
-      if (flow?.status !== 'PENDING' || flow.metadata.binding !== binding || !attemptId) {
-        res.json({ success: true, message: 'No active OAuth flow to cancel' });
+      const state = flow?.metadata.state;
+      const attemptId = getGovernanceMCPOAuthAttemptId(state);
+      if (
+        flow?.status !== 'PENDING' ||
+        flow.metadata.binding !== parsed.binding ||
+        flow.metadata.userId !== userId ||
+        !MCPOAuthHandler.matchesGovernedView(flow.metadata, runtime) ||
+        typeof state !== 'string' ||
+        attemptId !== requestedAttemptId
+      ) {
+        res.status(409).json({ error: 'MCP OAuth authorization is no longer pending' });
         return;
       }
+      const attempt = await resolveGovernanceMCPOAuthAttempt(
+        flow.metadata as MCPOAuthFlowMetadata,
+        resolveConfig,
+      );
+      if (!attempt) throw new GovernanceMCPOAuthStaleError();
+      const id = attempt.connectionId;
+      connectionId = id;
       await mutateGovernanceMCP(
         request,
         'mcp.oauth.cancelled',
         async (session) => {
+          if (!isWithinOAuthHandlingWindow(flow.createdAt)) {
+            throw new GovernanceMCPOAuthStaleError();
+          }
           const cancelled = await cancelGovernanceMCPOAuthGeneration(
             userId,
             id,
-            generation,
+            attempt.generation,
             attemptId,
             session,
+            attempt.registered,
           );
           if (!cancelled) throw new GovernanceMCPOAuthStaleError();
         },
         id,
       );
       try {
-        const current = await manager.getFlowState(flowId, 'mcp_oauth');
-        if (current?.status === 'PENDING' && current.metadata.state === flow.metadata.state) {
-          await manager.failFlow(flowId, 'mcp_oauth', 'User cancelled OAuth flow');
-        }
+        await manager.publishOAuthAttempt(flowId, attemptId, {
+          status: 'FAILED',
+          error: 'User cancelled OAuth flow',
+          failedAt: Date.now(),
+        });
       } catch {
         logger.warn('[MCP OAuth] Committed cancellation could not be published');
       }
@@ -120,13 +151,14 @@ export async function getMCPAuthorizationFlowId(
 
 interface GovernanceMCPOAuthCompletionDependencies {
   findUser: AllMethods['findUser'];
+  getEligibleConfig?: typeof getEligibleGovernedMCPOAuth;
   getServerConfig: MCPServersRegistry['getServerConfig'];
+  getTerminationConfig?: MCPServersRegistry['getGovernedOAuthTerminationConfig'];
   tokenMethods: Pick<TokenMethods, 'createToken' | 'updateToken' | 'findToken'>;
   handler: Pick<
     typeof MCPOAuthHandler,
     'completeOAuthFlow' | 'buildStoredClientMetadata' | 'generateTokenFlowId'
   >;
-  getGeneration: typeof getGovernanceMCPOAuthGeneration;
   storeAuthorization: typeof storeGovernanceMCPOAuth;
   withGeneration: typeof withGovernanceMCPOAuthGeneration;
 }
@@ -155,35 +187,70 @@ export function createGovernanceMCPOAuthCompletion(
       let administrator: IUser | null = null;
       let config: ParsedServerConfig | undefined;
       let committed = false;
+      let verifiedAttempt = false;
+      const terminationConfig = () =>
+        flowState.governedRuntime && deps.getTerminationConfig
+          ? deps.getTerminationConfig(serverName)
+          : deps.getServerConfig(serverName, flowState.userId);
       try {
-        administrator = await deps.findUser({ _id: flowState.userId });
-        config = await deps.getServerConfig(serverName, flowState.userId);
-        if (
-          administrator?.provider !== 'openid' ||
-          administrator.role !== SystemRoles.GOVERNANCE_ADMIN ||
-          flowState.userId === 'system' ||
-          flowState.serverName !== serverName ||
-          !config?.dbId ||
-          !flowState.binding ||
-          parsedFlowId.binding !== flowState.binding ||
-          getGovernanceMCPOAuthBinding(config) !== flowState.binding ||
-          !isGovernanceMCPAuditConfigured({ user: administrator } as ServerRequest)
-        ) {
-          throw new Error('OIDC administrator entitlement required');
-        }
-        const attemptId = getGovernanceMCPOAuthAttemptId(state);
-        const generation = await deps.getGeneration(flowState.userId, config.dbId);
         const pendingFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
         if (
-          !attemptId ||
           pendingFlow?.status !== 'PENDING' ||
-          pendingFlow.metadata?.state !== state ||
-          pendingFlow.metadata?.binding !== flowState.binding
+          !isWithinOAuthHandlingWindow(pendingFlow.createdAt) ||
+          pendingFlow.metadata.state !== state ||
+          pendingFlow.metadata.binding !== flowState.binding ||
+          !flowState.binding ||
+          parsedFlowId.binding !== flowState.binding ||
+          parsedFlowId.userId !== flowState.userId ||
+          parsedFlowId.serverName !== serverName ||
+          flowState.serverName !== serverName ||
+          parsedFlowId.tenantId !== flowState.tenantId ||
+          (flowState.governedRuntime && getTenantId() !== flowState.tenantId) ||
+          flowState.state !== state
         ) {
           throw new GovernanceMCPOAuthStaleError();
         }
+        verifiedAttempt = true;
+        administrator = await deps.findUser({ _id: flowState.userId });
+        const isAdministrator =
+          administrator?.role === SystemRoles.GOVERNANCE_ADMIN && !flowState.governedRuntime;
+        const eligibility =
+          administrator?.provider === 'openid' && !isAdministrator
+            ? await deps.getEligibleConfig?.(administrator, serverName, flowState)
+            : undefined;
+        if (administrator?.provider === 'openid') {
+          config = isAdministrator
+            ? await deps.getServerConfig(serverName, flowState.userId)
+            : eligibility?.config;
+        }
+        if (
+          administrator?.provider !== 'openid' ||
+          flowState.userId === 'system' ||
+          (flowState.governedRuntime && !flowState.metadata?.token_endpoint) ||
+          !config?.dbId ||
+          getGovernanceMCPOAuthBinding(config) !== flowState.binding ||
+          !isGovernanceMCPAuditConfigured({ user: administrator } as ServerRequest)
+        ) {
+          throw new Error('OIDC MCP authorization is unavailable');
+        }
+        const attempt = await resolveGovernanceMCPOAuthAttempt(flowState, async () => config);
+        const exchanging = await flowManager.getFlowState(flowId, 'mcp_oauth');
         if (!isGovernanceRemoteMCP(config)) {
           throw new Error('MCP routing is not allowed');
+        }
+        if (
+          attempt?.connectionId !== config.dbId ||
+          exchanging?.status !== 'PENDING' ||
+          exchanging.metadata.state !== state ||
+          !(await claimGovernanceMCPOAuthExchange(
+            flowState.userId,
+            attempt.connectionId,
+            attempt.generation,
+            attempt.id,
+            attempt.registered,
+          ))
+        ) {
+          throw new GovernanceMCPOAuthStaleError();
         }
         const tokens = await deps.handler.completeOAuthFlow(
           flowId,
@@ -191,8 +258,19 @@ export function createGovernanceMCPOAuthCompletion(
           flowManager,
           flowState.oauthHeaders ?? config.oauth_headers ?? {},
           false,
+          { state, routing: eligibility?.routing },
         );
         if (!tokens) throw new Error('OAuth authorization returned no tokens');
+        if (!isAdministrator) {
+          const current = await deps.getEligibleConfig?.(administrator, serverName, flowState);
+          if (!sameGovernedMCPRuntimeConfig(config, current?.config)) {
+            throw new Error('MCP OAuth authorization is no longer eligible');
+          }
+        }
+        const currentFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
+        if (currentFlow?.status !== 'PENDING' || currentFlow.metadata?.state !== state) {
+          throw new GovernanceMCPOAuthStaleError();
+        }
         await deps.storeAuthorization(
           { user: administrator } as ServerRequest,
           config.dbId,
@@ -208,25 +286,31 @@ export function createGovernanceMCPOAuthCompletion(
             ),
             binding: flowState.binding,
           },
-          generation,
-          attemptId,
+          attempt.generation,
+          attempt.id,
+          attempt.registered,
         );
         committed = true;
-        await deps.withGeneration(flowState.userId, config.dbId, generation + 1, async () => {
-          try {
-            await flowManager.completeFlow(flowId, 'mcp_oauth', null);
-          } catch {
-            logger.warn('[MCP OAuth] Committed authorization flow could not be published');
-          }
-          const tokenFlowId = deps.handler.generateTokenFlowId(
-            flowState.userId,
-            serverName,
-            flowState.tenantId,
-            flowState.binding,
-          );
-          await flowManager.deleteFlow(tokenFlowId, 'mcp_get_tokens');
-          if (tokenFlowId !== flowId) await flowManager.deleteFlow(flowId, 'mcp_get_tokens');
+        await flowManager.publishOAuthAttempt(flowId, attempt.id, {
+          status: 'COMPLETED',
+          result: null,
+          completedAt: Date.now(),
         });
+        const tokenFlowId = deps.handler.generateTokenFlowId(
+          flowState.userId,
+          serverName,
+          flowState.tenantId,
+          flowState.binding,
+        );
+        await deps.withGeneration(
+          flowState.userId,
+          config.dbId,
+          attempt.generation + 1,
+          async () => {
+            await flowManager.deleteFlow(tokenFlowId, 'mcp_get_tokens');
+            if (tokenFlowId !== flowId) await flowManager.deleteFlow(flowId, 'mcp_get_tokens');
+          },
+        );
         res.redirect(successUrl);
       } catch (error) {
         if (committed) {
@@ -234,22 +318,30 @@ export function createGovernanceMCPOAuthCompletion(
           res.redirect(successUrl);
           return;
         }
-        if (administrator) {
-          await recordGovernanceMCPFailure(
-            { user: administrator } as ServerRequest,
-            'mcp.oauth.authorized',
-            config?.dbId,
-          );
+        let failedConnection: string | undefined;
+        if (
+          verifiedAttempt &&
+          (flowState.governedRuntime || administrator?.provider === 'openid') &&
+          !(error instanceof GovernanceMCPOAuthStaleError)
+        ) {
           try {
-            if (!(error instanceof GovernanceMCPOAuthStaleError)) {
-              const current = await flowManager.getFlowState(flowId, 'mcp_oauth');
-              if (current?.status === 'PENDING' && current.metadata.state === state) {
-                await flowManager.failFlow(flowId, 'mcp_oauth', 'OAuth authorization failed');
-              }
-            }
+            failedConnection = await failGovernanceMCPOAuthAttempt(
+              flowManager,
+              flowId,
+              flowState,
+              terminationConfig,
+            );
           } catch {
             logger.warn('[MCP OAuth] Failed authorization flow could not be cleared');
           }
+        }
+        const actor = administrator ?? (req as ServerRequest).user;
+        if (actor?.provider === 'openid') {
+          await recordGovernanceMCPFailure(
+            { user: actor } as ServerRequest,
+            'mcp.oauth.authorized',
+            failedConnection ?? config?.dbId ?? flowState.governedAttempt?.connectionId,
+          );
         }
         logger.error('[MCP OAuth] OAuth callback error', 'MCP operation failed');
         res.redirect(`${basePath}/oauth/error?error=callback_failed`);

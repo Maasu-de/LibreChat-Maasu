@@ -1,6 +1,7 @@
 const express = require('express');
 const {
   isEnabled,
+  isGovernanceMCPExecutionEnabled,
   getBalanceConfig,
   getCloudFrontConfig,
   resolveBuildInfo,
@@ -130,6 +131,7 @@ function buildPostLoginPayload() {
   /** @type {Partial<TStartupConfig>} */
   const payload = {
     governancePilotEnabled: isEnabled(process.env.GOVERNANCE_PILOT_ENABLED),
+    ...(isGovernanceMCPExecutionEnabled() && { governanceMCPExecutionEnabled: true }),
     showBirthdayIcon:
       isBirthday() ||
       isEnabled(process.env.SHOW_BIRTHDAY_ICON) ||

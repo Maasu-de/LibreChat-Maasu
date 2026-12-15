@@ -1,0 +1,3619 @@
+const previousEnvironment = { ...process.env };
+process.env.CREDS_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+process.env.CREDS_IV = '0123456789abcdef0123456789abcdef';
+
+const http = require('node:http');
+const { createHash, randomUUID } = require('node:crypto');
+const express = require('express');
+const mongoose = require('mongoose');
+const request = require('supertest');
+const cookieParser = require('cookie-parser');
+const { MongoMemoryReplSet } = require('mongodb-memory-server');
+const { Tokenizer: AiTokenizer } = require('ai-tokenizer');
+const encoding = require('ai-tokenizer/encoding/o200k_base');
+const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
+const { SSEServerTransport } = require('@modelcontextprotocol/sdk/server/sse.js');
+const {
+  StreamableHTTPServerTransport,
+} = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
+const {
+  McpError,
+  ErrorCode,
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  UrlElicitationRequiredError,
+} = require('@modelcontextprotocol/sdk/types.js');
+const { createModels, createMethods, encryptV2 } = require('@librechat/data-schemas');
+const { Constants, GOVERNANCE_ENDPOINT } = require('librechat-data-provider');
+const {
+  OAuthReconnectionManager,
+  MCPConnection,
+  MCPOAuthHandler,
+  MCPManager,
+  MCPServersRegistry,
+  PENDING_STALE_MS,
+  bindGovernanceMCPOAuthBrowser,
+  enforceGovernancePilot,
+  flushGovernanceGroupAudit,
+  GovernedMCPDenial,
+  Tokenizer,
+  getGovernanceMCPOAuthBinding,
+  getGovernanceMCPOAuthGeneration,
+  storeGovernanceMCPOAuth,
+} = require('@librechat/api');
+
+jest.unmock('~/config');
+
+jest.mock('~/server/middleware', () => ({
+  requireJwtAuth: (req, res, next) => (req.user ? next() : res.sendStatus(401)),
+  toolCallLimiter: (_req, _res, next) => next(),
+  canAccessMCPServerResource: () => (_req, _res, next) => next(),
+}));
+
+const { callTool } = require('~/server/controllers/tools');
+const mcpRouter = require('~/server/routes/mcp');
+const { getFlowStateManager } = require('~/config');
+const { getLogStores } = require('~/cache');
+const { CacheKeys } = require('librechat-data-provider');
+const { initializeClient } = require('~/server/services/Endpoints/agents/initialize');
+const { executeGovernedMCP } = require('~/server/services/MCP');
+
+const models = createModels(mongoose);
+let replica;
+let caller;
+let other;
+let manager;
+let remote;
+let gateway;
+let remoteUrl;
+let gatewayUrl;
+let connectionId;
+let lookupId;
+let currentPolicy;
+let originalPolicy;
+let description;
+let instructions;
+let calls;
+let outage;
+let groupsRequired;
+let groupDenial;
+let lastModelRequest;
+let modelRequests;
+let modelGroupHeaders;
+let maxModelToolCalls;
+let onModelRequest;
+let deliveries;
+let group;
+let onAccessLookup;
+let onToolsList;
+let onToolPreflight;
+let onToolCall;
+let reviewedName;
+let includeLookup;
+let modelToolId;
+let advertisedTokenPath;
+let advertisedRegistrationEndpoint;
+let registrations;
+let exchangedCodes;
+let onTokenExchange;
+let rejectedBearer;
+let onBearerRefused;
+let refusedRequest;
+let providerUnavailable;
+const approvalCheck = jest.fn();
+const resourceId = (id, name) =>
+  createHash('sha256')
+    .update(JSON.stringify([id, name]))
+    .digest('hex');
+
+const read = async (req) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString());
+};
+
+async function listen(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function close(server) {
+  if (!server) return;
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+}
+
+function serveMCP() {
+  const sseSessions = new Map();
+  return http.createServer(async (req, res) => {
+    if (advertisedTokenPath && req.url === '/.well-known/oauth-protected-resource') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ resource: remoteUrl, authorization_servers: [remoteUrl] }));
+      return;
+    }
+    if (advertisedTokenPath && req.url === '/.well-known/oauth-authorization-server') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          issuer: new URL(remoteUrl).href,
+          authorization_endpoint: `${remoteUrl}/authorize`,
+          token_endpoint: remoteUrl + advertisedTokenPath,
+          registration_endpoint: advertisedRegistrationEndpoint,
+          response_types_supported: ['code'],
+          code_challenge_methods_supported: ['S256'],
+          token_endpoint_auth_methods_supported: ['none'],
+          scopes_supported: ['records:read'],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/register') {
+      registrations++;
+      const client = await read(req);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ...client, client_id: 'dynamically-registered-client' }));
+      return;
+    }
+    if (req.url === '/token' || req.url === '/new-token') {
+      exchangedCodes++;
+      if (onTokenExchange) {
+        await onTokenExchange(res);
+        return;
+      }
+      res.writeHead(400).end();
+      return;
+    }
+    if (providerUnavailable) {
+      res.writeHead(503).end();
+      return;
+    }
+    if (rejectedBearer && req.headers.authorization === `Bearer ${rejectedBearer}`) {
+      await onBearerRefused?.();
+      res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end();
+      return;
+    }
+    const message = refusedRequest && req.method === 'POST' ? await read(req) : undefined;
+    if (message?.method === refusedRequest?.method && refusedRequest) {
+      res.writeHead(refusedRequest.status, refusedRequest.headers);
+      const body = refusedRequest.body?.(message);
+      if (refusedRequest.keepOpen) res.write(body);
+      else res.end(body);
+      return;
+    }
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && url.pathname === '/sse/messages') {
+      const session = sseSessions.get(url.searchParams.get('sessionId'));
+      if (!session) return res.writeHead(404).end();
+      await session.handlePostMessage(req, res, message);
+      return;
+    }
+    const sse = req.method === 'GET' && url.pathname === '/sse';
+    const transport = sse
+      ? new SSEServerTransport('/sse/messages', res)
+      : new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const server = new Server(
+      { name: 'records', version: '1' },
+      { capabilities: { tools: {} }, instructions },
+    );
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      await onToolsList?.();
+      return {
+        tools: [
+          ...(includeLookup
+            ? [{ name: reviewedName, description, inputSchema: { type: 'object' } }]
+            : []),
+          { name: 'search', description: 'Search records', inputSchema: { type: 'object' } },
+          { name: 'unreviewed', inputSchema: { type: 'object' } },
+        ],
+      };
+    });
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      onToolPreflight?.();
+      calls.push({ name: request.params.name, authorization: req.headers.authorization });
+      return onToolCall
+        ? onToolCall(res)
+        : { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+    });
+    res.on('close', () => {
+      if (sse) sseSessions.delete(transport.sessionId);
+      void server.close();
+    });
+    if (sse) sseSessions.set(transport.sessionId, transport);
+    await server.connect(transport);
+    if (!sse) await transport.handleRequest(req, res, message);
+  });
+}
+
+function serveGovernanceFixture() {
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.headers.authorization !== 'Bearer synthetic-test-service') {
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.url === '/api/v1/internal/mcp-audit') {
+      deliveries.push(await read(req));
+      res.writeHead(204).end();
+      return;
+    }
+    if (outage && url.pathname === '/api/v1/internal/mcp-access') {
+      res.writeHead(503).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    if (url.pathname === '/api/v1/internal/mcp-access') {
+      const groups = JSON.parse(req.headers['x-librechat-group-ids']);
+      const allowed = !groupsRequired || groups.includes(group.id);
+      let decision = allowed ? currentPolicy : { ...currentPolicy, connections: {} };
+      if (groupDenial) {
+        const connections = structuredClone(decision.connections);
+        if (groupDenial.resource.type === 'MCP_CONNECTION') delete connections[connectionId];
+        else {
+          const tools = connections[connectionId].tools;
+          if (groupDenial.keepSibling) {
+            tools[resourceId(connectionId, 'search')] = tools[lookupId];
+          }
+          delete tools[lookupId];
+          if (!Object.keys(tools).length) delete connections[connectionId];
+        }
+        decision = { ...decision, connections };
+        if (
+          url.searchParams.get('connection_id') === connectionId &&
+          url.searchParams.get('tool_id') === lookupId
+        ) {
+          decision.dispatch_denial = {
+            reason: 'GROUP_ACCESS_DENIED',
+            resource: groupDenial.resource,
+          };
+        }
+      }
+      const snapshot = JSON.stringify(decision);
+      await onAccessLookup?.();
+      res.end(snapshot);
+      return;
+    }
+    if (req.url === '/v1/models') {
+      res.end(
+        JSON.stringify({
+          object: 'list',
+          data: [{ id: 'test-model', object: 'model', governance_tier: { id: 'S1' } }],
+        }),
+      );
+      return;
+    }
+    if (req.url !== '/v1/chat/completions') {
+      res.writeHead(404).end();
+      return;
+    }
+    lastModelRequest = await read(req);
+    modelRequests.push(lastModelRequest);
+    modelGroupHeaders.push(JSON.parse(req.headers['x-librechat-group-ids']));
+    const proposed = lastModelRequest.tools?.some(
+      ({ function: tool }) => tool.name === modelToolId,
+    );
+    const completedToolCalls = lastModelRequest.messages.filter(({ role }) => role === 'tool');
+    const toolCall = proposed && completedToolCalls.length < maxModelToolCalls;
+    if (toolCall) onModelRequest?.();
+    const delta = toolCall
+      ? {
+          role: 'assistant',
+          tool_calls: [
+            {
+              index: 0,
+              type: 'function',
+              id: completedToolCalls.length
+                ? `call_lookup_${completedToolCalls.length}`
+                : 'call_lookup',
+              function: { name: modelToolId, arguments: '{}' },
+            },
+          ],
+        }
+      : { role: 'assistant', content: 'Finished' };
+    const chunk = {
+      id: `test-chat-${modelRequests.length}`,
+      object: 'chat.completion.chunk',
+      created: 1800000000,
+      model: 'test-model',
+      choices: [{ index: 0, delta, finish_reason: toolCall ? 'tool_calls' : 'stop' }],
+    };
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+  });
+}
+
+beforeAll(async () => {
+  Object.assign(process.env, {
+    GOVERNANCE_PILOT_ENABLED: 'true',
+    GOVERNANCE_DLP_ENABLED: 'true',
+    GOVERNANCE_MCP_COMPARISON_KEY: '3'.repeat(64),
+    TEST_GOVERNANCE_MCP_EXECUTION: 'true',
+    LIBRECHAT_SERVICE_CREDENTIAL: 'synthetic-test-service',
+  });
+  replica = await MongoMemoryReplSet.create({
+    binary: { version: '8.2.1' },
+    replSet: { count: 1 },
+  });
+  await mongoose.connect(replica.getUri());
+  await Promise.all(Object.values(models).map((model) => model.init()));
+  [caller, other] = await models.User.create(
+    ['caller', 'other'].map((name) => ({
+      email: `${name}@example.test`,
+      provider: 'openid',
+      role: 'USER',
+      openidIssuer: 'https://identity.example.test',
+      openidId: name,
+    })),
+  );
+  group = await models.Group.create({ name: 'Finance', source: 'local', memberIds: [caller.id] });
+  instructions = 'Use safe records';
+  description = 'Look up a record';
+  includeLookup = true;
+  reviewedName = 'lookup';
+  remote = serveMCP();
+  remoteUrl = await listen(remote);
+  MCPServersRegistry.createInstance(mongoose, [remoteUrl]);
+  manager = await MCPManager.createInstance({}, approvalCheck);
+  await OAuthReconnectionManager.createInstance(
+    getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+    createMethods(mongoose),
+  );
+  const config = await managedConfig('records', {});
+  connectionId = config.dbId;
+  const live = await manager.getUserConnection({
+    user: caller,
+    serverName: 'records',
+    serverConfig: config,
+  });
+  const lookup = await live.observeToolForDispatch('lookup');
+  const search = await live.observeToolForDispatch('search');
+  if (lookup.status !== 'verified' || search.status !== 'verified') {
+    throw new Error('The fixture must have verified tool fingerprints');
+  }
+  lookupId = lookup.tool.id;
+  originalPolicy = {
+    policy: { id: randomUUID(), version: 1 },
+    connections: {
+      [connectionId]: {
+        reviewed_fingerprint: `sha256:${lookup.connection.fingerprint}`,
+        tools: Object.fromEntries(
+          [lookup, search].map(({ tool }) => [
+            tool.id,
+            { reviewed_fingerprint: `sha256:${tool.fingerprint}`, require_confirmation: false },
+          ]),
+        ),
+      },
+    },
+  };
+  gateway = serveGovernanceFixture();
+  gatewayUrl = await listen(gateway);
+  process.env.GOVERNANCE_API_BASE_URL = `${gatewayUrl}/v1`;
+}, 60000);
+
+beforeEach(async () => {
+  await mongoose.connection.db.collection('governance_group_audit_outbox').deleteMany({});
+  // Backend CI sets NODE_ENV=CI. The execution gate only accepts the test environment.
+  process.env.NODE_ENV = 'test';
+  process.env.TEST_GOVERNANCE_MCP_EXECUTION = 'true';
+  currentPolicy = structuredClone(originalPolicy);
+  description = 'Look up a record';
+  instructions = 'Use safe records';
+  calls = [];
+  deliveries = [];
+  outage = false;
+  groupsRequired = false;
+  groupDenial = undefined;
+  lastModelRequest = undefined;
+  modelRequests = [];
+  modelGroupHeaders = [];
+  maxModelToolCalls = 1;
+  onModelRequest = undefined;
+  onAccessLookup = undefined;
+  onToolsList = undefined;
+  onToolCall = undefined;
+  onToolPreflight = undefined;
+  includeLookup = true;
+  reviewedName = 'lookup';
+  modelToolId = lookupId;
+  advertisedTokenPath = undefined;
+  advertisedRegistrationEndpoint = undefined;
+  registrations = 0;
+  exchangedCodes = 0;
+  onTokenExchange = undefined;
+  rejectedBearer = undefined;
+  onBearerRefused = undefined;
+  refusedRequest = undefined;
+  providerUnavailable = false;
+  approvalCheck.mockReset();
+});
+
+afterAll(async () => {
+  if (manager && caller) await manager.disconnectUserConnections(caller.id);
+  if (manager && other) await manager.disconnectUserConnections(other.id);
+  await close(remote);
+  await close(gateway);
+  await mongoose.disconnect();
+  await replica?.stop();
+  process.env = previousEnvironment;
+});
+
+function direct(user = caller, name = 'lookup', args = {}, target = connectionId) {
+  const app = express();
+  app.use(
+    express.json(),
+    (req, _res, next) => {
+      req.user = user;
+      next();
+    },
+    enforceGovernancePilot,
+  );
+  app.post('/agents/tools/:toolId/call', callTool);
+  return request(app)
+    .post(`/agents/tools/${encodeURIComponent(`mcp:${target}:${resourceId(target, name)}`)}/call`)
+    .send(args);
+}
+
+it('dispatches one direct call and delivers only metadata', async () => {
+  let durableAttempt;
+  onToolCall = async () => {
+    durableAttempt = await mongoose.connection.db
+      .collection('governance_group_audit_outbox')
+      .findOne({
+        'payload.action': 'mcp.execution.attempted',
+      });
+    return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+  };
+  const response = await direct(caller, 'lookup', {
+    query: 'synthetic-private-input',
+    text: 'normal tool argument',
+    conversationId: 'a'.repeat(500),
+    runId: randomUUID(),
+  });
+  expect(response.status).toBe(200);
+  expect(calls).toEqual([{ name: 'lookup', authorization: undefined }]);
+  expect(durableAttempt?.payload.execution).toMatchObject({
+    decision: 'ALLOWED',
+    tool_id: lookupId,
+  });
+  await flushGovernanceGroupAudit();
+  expect(deliveries.map(({ action }) => action).sort()).toEqual([
+    'mcp.execution.attempted',
+    'mcp.execution.completed',
+    'mcp.policy.decided',
+  ]);
+  expect(new Set(deliveries.map(({ execution }) => execution.call_id)).size).toBe(1);
+  expect(deliveries.every(({ execution }) => !execution.conversation_id && !execution.run_id)).toBe(
+    true,
+  );
+  expect(JSON.stringify(deliveries)).not.toMatch(/synthetic-private-input|synthetic-tool-result/);
+  expect(deliveries.find(({ outcome }) => outcome === 'SUCCESS')).toMatchObject({
+    actor: { user_id: 'caller' },
+    resource: { id: connectionId },
+    execution: {
+      tool_id: lookupId,
+      policy: originalPolicy.policy,
+      decision: 'ALLOWED',
+    },
+  });
+});
+
+it('denies only the changed tool and every tool on a connection mismatch', async () => {
+  description = 'A modified definition';
+  expect((await direct()).status).toBe(403);
+  expect((await direct(caller, 'unreviewed')).status).toBe(403);
+  expect((await direct(caller, 'search')).status).toBe(200);
+  instructions = 'Changed connection instructions';
+  expect((await direct(caller, 'search')).status).toBe(403);
+  expect(calls.map(({ name }) => name)).toEqual(['search']);
+});
+
+it('uses only activated fingerprints across review, draft save, later changes and rollback', async () => {
+  const active = structuredClone(currentPolicy);
+  const { records: config } = await MCPServersRegistry.getInstance().getGovernedRuntimeConfigs([
+    connectionId,
+  ]);
+  description = 'Reviewed revision';
+  await reviewAsCaller('records', config);
+  const draft = { ...currentPolicy, policy: { id: randomUUID(), version: 2 } };
+  currentPolicy = active;
+  expect((await direct()).status).toBe(403);
+  description = 'Changed again before activation';
+  currentPolicy = draft;
+  expect((await direct()).status).toBe(403);
+  description = 'Reviewed revision';
+  expect((await direct()).status).toBe(200);
+  currentPolicy = active;
+  expect((await direct()).status).toBe(403);
+  expect(calls).toHaveLength(1);
+});
+
+it.each(['REJECTED', 'EXPIRED', 'CANCELLED', 'INVALID'])(
+  'enforces a trusted %s resolution through direct calls and the chat graph',
+  async (status) => {
+    currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    approvalCheck.mockImplementation(async () => ({
+      approval_id: randomUUID(),
+      status,
+      ...(status !== 'INVALID' && { stage: 'MCP_ARGUMENTS' }),
+    }));
+    const response = await direct(caller, 'lookup', { approval: { status: 'APPROVED' } });
+    expect(response.status).toBe(409);
+    expect(response.body).toEqual({
+      status: 'UNSUPPORTED',
+      stage: 'MCP_ARGUMENTS',
+      confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
+    });
+    await runGovernedChat();
+    expect(approvalCheck).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    for (const [binding] of approvalCheck.mock.calls) {
+      expect(binding).toMatchObject({
+        userId: caller.id,
+        connectionId,
+        toolId: lookupId,
+        policy: originalPolicy.policy,
+      });
+      const events = deliveries.filter(({ execution }) => execution.call_id === binding.callId);
+      expect(events).toHaveLength(2);
+      expect(events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            action: 'mcp.policy.decided',
+            execution: expect.objectContaining({
+              decision: 'CONFIRMATION_REQUIRED',
+              approval_status: status,
+            }),
+          }),
+          expect.objectContaining({ action: 'mcp.execution.completed', outcome: 'NOT_EXECUTED' }),
+        ]),
+      );
+    }
+  },
+);
+
+it('fails closed on abort, missing decisions and governance outage', async () => {
+  await expect(
+    executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, AbortSignal.abort()),
+  ).rejects.toBeInstanceOf(GovernedMCPDenial);
+  groupsRequired = true;
+  expect((await direct(other)).status).toBe(403);
+  currentPolicy = { policy: null, connections: {} };
+  expect((await direct()).status).toBe(403);
+  currentPolicy = structuredClone(originalPolicy);
+  outage = true;
+  expect((await direct()).status).toBe(503);
+  expect(calls).toHaveLength(0);
+});
+
+it.each(['test', 'CI', 'production'])(
+  'requires both the test environment and explicit opt-in for execution (NODE_ENV=%s)',
+  async (nodeEnv) => {
+    process.env.NODE_ENV = nodeEnv;
+    if (nodeEnv === 'test') {
+      delete process.env.TEST_GOVERNANCE_MCP_EXECUTION;
+    }
+    expect((await direct()).status).toBe(403);
+    await expect(
+      executeGovernedMCP({ user: caller }, connectionId, lookupId, {}),
+    ).rejects.toBeInstanceOf(GovernedMCPDenial);
+    expect(calls).toHaveLength(0);
+  },
+);
+
+async function runGovernedChat(
+  serverName = 'records',
+  abortController = new AbortController(),
+  user = caller,
+) {
+  const req = {
+    user,
+    governanceGroupIds: [group.id],
+    body: {
+      endpoint: GOVERNANCE_ENDPOINT,
+      conversationId: randomUUID(),
+      text: 'Look up a record',
+      ephemeralAgent: { mcp: [serverName] },
+    },
+    config: {
+      endpoints: {
+        custom: [
+          {
+            name: GOVERNANCE_ENDPOINT,
+            baseURL: process.env.GOVERNANCE_API_BASE_URL,
+            apiKey: process.env.LIBRECHAT_SERVICE_CREDENTIAL,
+            models: { default: ['test-model'], fetch: true },
+          },
+        ],
+        agents: { capabilities: [], allowedProviders: [GOVERNANCE_ENDPOINT] },
+      },
+      interfaceConfig: {},
+      summarization: { enabled: false },
+    },
+  };
+  const res = { write: jest.fn(), end: jest.fn(), on: jest.fn() };
+  const { client } = await initializeClient({
+    req,
+    res,
+    signal: abortController.signal,
+    endpointOption: {
+      endpoint: GOVERNANCE_ENDPOINT,
+      model_parameters: { model: 'test-model' },
+      agent: Promise.resolve({
+        id: Constants.EPHEMERAL_AGENT_ID,
+        provider: GOVERNANCE_ENDPOINT,
+        model: 'test-model',
+        tools: [],
+        model_parameters: { model: 'test-model' },
+      }),
+    },
+  });
+  client.conversationId = req.body.conversationId;
+  client.responseMessageId = randomUUID();
+  const tokenizer = new AiTokenizer(encoding);
+  const count = jest
+    .spyOn(Tokenizer, 'getTokenCount')
+    .mockImplementation((text) => tokenizer.count(text));
+  try {
+    await client.chatCompletion({
+      payload: [{ role: 'user', content: req.body.text }],
+      abortController,
+    });
+  } finally {
+    count.mockRestore();
+  }
+  return req;
+}
+
+it('uses the real governed chat initializer and agent graph to dispatch a streamed tool call', async () => {
+  const chat = await runGovernedChat();
+  expect(calls).toEqual([{ name: 'lookup', authorization: undefined }]);
+  expect(modelRequests[0].tools.map(({ function: tool }) => tool.name).sort()).toEqual(
+    [lookupId, resourceId(connectionId, 'search')].sort(),
+  );
+  expect(modelRequests[0].mcp_access).toMatchObject({
+    policy: originalPolicy.policy,
+    tools: { [lookupId]: { connection_id: connectionId } },
+  });
+  expect(lastModelRequest.messages.some(({ role }) => role === 'tool')).toBe(true);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toHaveLength(3);
+  for (const { execution } of deliveries) {
+    expect(execution).toMatchObject({
+      conversation_id: chat.body.conversationId,
+      run_id: chat.governanceMCPRunId,
+    });
+  }
+});
+
+it.each(['internal error', 'tool error result'])(
+  'stops further chat dispatch after a provider write followed by %s',
+  async (failure) => {
+    maxModelToolCalls = 2;
+    const writtenRecords = [];
+    onToolCall = () => {
+      writtenRecords.push({ id: 'synthetic-record' });
+      if (failure === 'internal error') {
+        throw new McpError(ErrorCode.InternalError, 'synthetic-private-error');
+      }
+      return { isError: true, content: [{ type: 'text', text: 'synthetic-private-error' }] };
+    };
+
+    await runGovernedChat();
+
+    expect(calls).toHaveLength(1);
+    expect(writtenRecords).toEqual([{ id: 'synthetic-record' }]);
+    const toolResults = lastModelRequest.messages
+      .filter(({ role }) => role === 'tool')
+      .map(({ content }) => JSON.parse(content));
+    expect(toolResults).toEqual([
+      {
+        status: 'OUTCOME_UNKNOWN',
+        message: expect.stringContaining('Retrying may repeat the operation.'),
+      },
+      {
+        status: 'NOT_EXECUTED',
+        message: expect.stringContaining('paused for this chat run'),
+      },
+    ]);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toHaveLength(1);
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: 'UNKNOWN' }),
+    ]);
+    expect(JSON.stringify(deliveries)).not.toContain('synthetic-record');
+    expect(JSON.stringify(deliveries)).not.toContain('synthetic-private-error');
+  },
+);
+
+it.each([true, false])(
+  'uses current groups in the model transport when selected tools remain eligible: %s',
+  async (keepTools) => {
+    groupsRequired = !keepTools;
+    let lookups = 0;
+    onAccessLookup = async () => {
+      if (++lookups === 2) {
+        await models.Group.updateOne({ _id: group.id }, { $pull: { memberIds: caller.id } });
+      }
+    };
+    try {
+      await runGovernedChat();
+      expect(modelGroupHeaders.length).toBeGreaterThan(0);
+      expect(modelGroupHeaders.every((groups) => groups.length === 0)).toBe(true);
+      expect(calls).toHaveLength(keepTools ? 1 : 0);
+      expect(Boolean(modelRequests[0].tools)).toBe(keepTools);
+      expect(Boolean(modelRequests[0].require_user_approval)).toBe(!keepTools);
+    } finally {
+      await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
+    }
+  },
+);
+
+it.each([2, 3])(
+  'keeps direct and chat dispatch eligible after a display edit at policy lookup %s',
+  async (lookup) => {
+    const edit = (title, owner) => async () =>
+      models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { author: owner._id, 'config.title': title, 'config.description': title } },
+      );
+    const arm = (editing) => {
+      let lookups = 0;
+      onAccessLookup = async () => {
+        if (++lookups === lookup) await editing();
+      };
+    };
+    arm(edit('Direct title', other));
+    expect((await direct()).status).toBe(200);
+    onAccessLookup = undefined;
+    onModelRequest = () => arm(edit('Chat title', caller));
+    await runGovernedChat();
+    expect(calls).toHaveLength(2);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ outcome }) => outcome === 'SUCCESS')).toHaveLength(2);
+  },
+);
+
+it('keeps eligible tools visible during display edits in listings and model refresh', async () => {
+  let lookups = 0;
+  onAccessLookup = async () => {
+    lookups++;
+    if (lookups % 2 === 0) {
+      await models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { 'config.title': `Records ${lookups}`, 'config.iconPath': '/records.png' } },
+      );
+    }
+  };
+  const listing = await withRuntimeRoutes(caller).get('/mcp/tools?view=runtime').expect(200);
+  expect(listing.body.servers.records.tools.map(({ name }) => name).sort()).toEqual([
+    'lookup',
+    'search',
+  ]);
+  await runGovernedChat();
+  expect(modelRequests[0].tools).toHaveLength(2);
+  expect(calls).toHaveLength(1);
+});
+
+it('keeps matching siblings in runtime lists and chat when a new policy activates during discovery', async () => {
+  const next = structuredClone(originalPolicy);
+  next.policy = { id: randomUUID(), version: 2 };
+  next.connections[connectionId].tools[resourceId(connectionId, 'search')].reviewed_fingerprint =
+    `sha256:${'b'.repeat(64)}`;
+  onToolsList = () => {
+    currentPolicy = next;
+  };
+  const browser = withRuntimeRoutes(caller);
+  for (const path of ['/mcp/servers', '/mcp/tools', '/mcp/connection/status']) {
+    currentPolicy = originalPolicy;
+    const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+    const row = (body.servers ?? body.connectionStatus ?? body).records;
+    expect(row).toBeDefined();
+    if (body.servers) expect(row.tools.map(({ name }) => name)).toEqual(['lookup']);
+  }
+  currentPolicy = originalPolicy;
+  await runGovernedChat();
+  expect(modelRequests[0].mcp_access.policy).toEqual(next.policy);
+  expect(modelRequests[0].tools.map(({ function: tool }) => tool.name)).toEqual([lookupId]);
+  expect(calls).toHaveLength(1);
+});
+
+it.each([1, 2])(
+  'audits unavailable provider evidence from connection open %s in direct and chat execution',
+  async (open) => {
+    const recoverProvider = () => {
+      providerUnavailable = false;
+      MCPConnection.clearCooldown('records');
+    };
+    const arm = () => {
+      let lookups = 0;
+      onAccessLookup = () => {
+        if (++lookups === open) providerUnavailable = true;
+        else if (providerUnavailable) recoverProvider();
+      };
+    };
+    arm();
+    expect((await direct()).status).toBe(403);
+    recoverProvider();
+    onAccessLookup = undefined;
+    onModelRequest = arm;
+    await runGovernedChat();
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries).toHaveLength(4);
+    for (const { execution } of deliveries) {
+      expect(execution).toMatchObject({
+        denial: { reason: 'UNAVAILABLE', resource: 'MCP_CONNECTION' },
+      });
+    }
+  },
+  45000,
+);
+
+it.each(['policy', 'fingerprint', 'confirmation'])(
+  'uses the real agent graph to reject a %s change or restriction before execution',
+  async (reason) => {
+    if (reason === 'confirmation') {
+      currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    } else if (reason === 'policy') {
+      onModelRequest = () => {
+        currentPolicy.connections = {};
+      };
+    } else {
+      onModelRequest = () => {
+        description = 'Updated during model completion';
+      };
+    }
+    await runGovernedChat();
+    expect(modelRequests[0].tools).toHaveLength(2);
+    expect(calls).toHaveLength(0);
+  },
+);
+
+function withRuntimeRoutes(user, inspectionFlowId) {
+  const app = express();
+  app.use(cookieParser(), express.json(), (req, _res, next) => {
+    req.user = user;
+    req.sessionID = `test-session-${user.id}`;
+    req.session = {};
+    next();
+  });
+  if (inspectionFlowId) {
+    app.post('/bind-inspection-browser', (req, res) => {
+      bindGovernanceMCPOAuthBrowser(req, res, inspectionFlowId);
+      res.sendStatus(204);
+    });
+  }
+  app.use(enforceGovernancePilot);
+  app.use('/mcp', mcpRouter);
+  return request(app);
+}
+
+async function storeGrant(user, serverName, config, accessToken, scope, client) {
+  await storeGovernanceMCPOAuth(
+    { user },
+    config.dbId,
+    {
+      userId: user.id,
+      serverName,
+      binding: getGovernanceMCPOAuthBinding(config),
+      ...createMethods(mongoose),
+      tokens: { access_token: accessToken, token_type: 'Bearer', scope, expires_in: 3600 },
+      ...client,
+    },
+    await getGovernanceMCPOAuthGeneration(user.id, config.dbId),
+  );
+}
+
+async function managedConfig(serverName, settings) {
+  const record = await models.MCPServer.create({
+    serverName,
+    author: caller._id,
+    managedByGovernance: true,
+    config: { type: 'streamable-http', url: remoteUrl, ...settings },
+  });
+  const configs = await MCPServersRegistry.getInstance().getGovernedRuntimeConfigs([record.id]);
+  return configs[serverName];
+}
+
+async function reviewAsCaller(serverName, serverConfig, toolName = 'lookup') {
+  const connection = await manager.getUserConnection({
+    user: caller,
+    serverName,
+    serverConfig,
+    ephemeralConnection: true,
+    allowInteractiveOAuth: false,
+    flowManager: getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+    tokenMethods: createMethods(mongoose),
+  });
+  try {
+    const observed = await connection.observeToolForDispatch(toolName);
+    expect(observed.status).toBe('verified');
+    currentPolicy.connections[serverConfig.dbId] = {
+      reviewed_fingerprint: `sha256:${observed.connection.fingerprint}`,
+      tools: {
+        [observed.tool.id]: {
+          reviewed_fingerprint: `sha256:${observed.tool.fingerprint}`,
+          require_confirmation: false,
+        },
+      },
+    };
+    return observed.tool.id;
+  } finally {
+    await connection.dispose();
+  }
+}
+
+it('uses configured service credentials for observation and dispatch and fails if the key is unavailable', async () => {
+  const key = 'synthetic-service-key';
+  const config = await managedConfig('service_records', {
+    apiKey: { source: 'admin', authorization_type: 'bearer', key: await encryptV2(key) },
+  });
+  await reviewAsCaller('service_records', config);
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(200);
+  expect(calls).toEqual([{ name: 'lookup', authorization: `Bearer ${key}` }]);
+  await models.MCPServer.updateOne({ _id: config.dbId }, { $unset: { 'config.apiKey.key': 1 } });
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(403);
+  expect(calls).toHaveLength(1);
+});
+
+it('stops an in-flight call when its service key rotates under the same reviewed definition', async () => {
+  const serverName = 'rotating_service_key';
+  const config = await managedConfig(serverName, {
+    apiKey: { source: 'admin', authorization_type: 'bearer', key: await encryptV2('old-key') },
+  });
+  await reviewAsCaller(serverName, config);
+  let lookups = 0;
+  onAccessLookup = async () => {
+    if (++lookups === 3) {
+      await models.MCPServer.updateOne(
+        { _id: config.dbId },
+        { $set: { 'config.apiKey.key': await encryptV2('new-key') } },
+      );
+    }
+  };
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(403);
+  expect(calls).toHaveLength(0);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toHaveLength(2);
+  for (const { execution } of deliveries) {
+    expect(execution.denial).toEqual({
+      reason: 'CREDENTIAL_CONTEXT_CHANGED',
+      resource: 'MCP_CONNECTION',
+    });
+  }
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(200);
+  expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer new-key' }]);
+});
+
+it.each([
+  '/mcp/servers',
+  '/mcp/tools',
+  '/mcp/connection/status',
+  'initial model',
+  'refreshed model',
+])(
+  'discards caller grant evidence revoked before publishing %s',
+  async (view) => {
+    const serverName = `revoked_for_${view.replace(/[^a-z]+/g, '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    modelToolId = await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(caller);
+    let lookups = 0;
+    const finalLookup = view === 'refreshed model' ? 4 : 2;
+    onAccessLookup = async () => {
+      if (++lookups === finalLookup) {
+        await browser.post(`/mcp/${serverName}/oauth/revoke?view=runtime`).expect(200);
+      }
+    };
+    if (view.startsWith('/')) {
+      const { body } = await browser.get(`${view}?view=runtime`).expect(200);
+      expect((body.servers ?? body.connectionStatus ?? body)[serverName]).toBeUndefined();
+    } else {
+      await runGovernedChat(serverName);
+      expect(modelRequests).toHaveLength(1);
+      expect(modelRequests[0].tools).toBeUndefined();
+      expect(calls).toHaveLength(0);
+    }
+    expect(lookups).toBeGreaterThanOrEqual(finalLookup);
+  },
+  40000,
+);
+
+it.each([1, 2, 3])(
+  'distinguishes unreadable OAuth credentials at dispatch lookup %s',
+  async (lookup) => {
+    const serverName = `unreadable_oauth_${lookup}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+        client_secret: await encryptV2('fixture-secret'),
+      },
+    });
+    await storeGrant(caller, serverName, config, 'fixture-access', 'records:read');
+    modelToolId = await reviewAsCaller(serverName, config);
+    const arm = () => {
+      let reads = 0;
+      onAccessLookup = async () => {
+        if (++reads !== lookup) return;
+        await models.MCPServer.updateOne(
+          { _id: config.dbId },
+          { $set: { 'config.oauth.client_secret': '00:00' } },
+        );
+      };
+    };
+    arm();
+    await direct(caller, 'lookup', {}, config.dbId).expect(403);
+    await withRuntimeRoutes(caller)
+      .get('/mcp/servers?view=runtime')
+      .expect(200)
+      .expect(({ body }) => expect(body[serverName]).toBeUndefined());
+    await models.MCPServer.updateOne(
+      { _id: config.dbId },
+      { $set: { 'config.oauth.client_secret': await encryptV2('fixture-secret') } },
+    );
+    onAccessLookup = undefined;
+    onModelRequest = arm;
+    await runGovernedChat(serverName);
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    const executionEvents = deliveries.filter(({ execution }) => execution != null);
+    expect(executionEvents).toHaveLength(4);
+    for (const { execution, resource } of executionEvents) {
+      expect(resource.id).toBe(config.dbId);
+      expect(execution.denial).toEqual({
+        reason: 'CREDENTIALS_UNAVAILABLE',
+        resource: 'MCP_CONNECTION',
+      });
+    }
+  },
+);
+
+it('audits a missing reviewed connection separately from a credential failure', async () => {
+  const missing = 'cafebabecafebabecafebabe';
+  currentPolicy.connections[missing] = {
+    ...currentPolicy.connections[connectionId],
+    tools: {
+      [resourceId(missing, 'lookup')]: currentPolicy.connections[connectionId].tools[lookupId],
+    },
+  };
+  await direct(caller, 'lookup', {}, missing).expect(403);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toHaveLength(2);
+  for (const { execution, resource } of deliveries) {
+    expect(resource.id).toBe(missing);
+    expect(execution.denial).toEqual({ reason: 'MISSING', resource: 'MCP_CONNECTION' });
+  }
+});
+
+it('gates OAuth by policy and uses the executing user’s scoped grant', async () => {
+  const serverName = 'oauth_records';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'test-client',
+      redirect_uri: `${gatewayUrl}/api/mcp/oauth_records/oauth/callback`,
+      scope: 'records:read',
+    },
+  });
+  const browser = withRuntimeRoutes(caller);
+  await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
+  const store = (user, accessToken, scope) =>
+    storeGrant(user, serverName, config, accessToken, scope);
+
+  await store(caller, 'synthetic-caller-token', 'records:read');
+  await reviewAsCaller(serverName, config);
+  const listings = await browser.get('/mcp/tools?view=runtime').expect(200);
+  expect(listings.body.servers[serverName].tools.map(({ name }) => name)).toEqual(['lookup']);
+  expect(JSON.stringify(listings.body)).not.toContain('synthetic-caller-token');
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(200);
+  expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(403);
+  const otherBrowser = withRuntimeRoutes(other);
+  const started = await otherBrowser
+    .post(`/mcp/${serverName}/reinitialize?view=runtime`)
+    .expect(200);
+  expect(started.body).toMatchObject({ success: true, oauthRequired: true });
+  expect(new URL(started.body.oauthUrl).pathname).toBe('/authorize');
+  expect(started.body.oauthAttempt.flowId).toContain(other.id);
+  const policy = currentPolicy;
+  currentPolicy = { policy: policy.policy, connections: {} };
+  outage = true;
+  await otherBrowser
+    .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+    .send({ flowId: started.body.oauthAttempt.flowId, attemptId: started.body.oauthAttempt.id })
+    .expect(200);
+  const attempt = await otherBrowser
+    .get(`/mcp/oauth/status/${encodeURIComponent(started.body.oauthAttempt.flowId)}?view=runtime`)
+    .expect(200);
+  expect(attempt.body).toMatchObject({ failed: true, attemptId: started.body.oauthAttempt.id });
+  outage = false;
+  currentPolicy = policy;
+  await store(other, 'synthetic-other-token', 'records:write');
+  expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(403);
+  await withRuntimeRoutes(other)
+    .get('/mcp/tools?view=runtime')
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.servers[serverName]).toMatchObject({ authenticated: false, tools: [] });
+    });
+  await store(other, 'synthetic-other-token', 'records:read');
+  await models.Token.updateMany(
+    { userId: other.id, type: 'mcp_oauth' },
+    { $set: { expiresAt: new Date(0) } },
+  );
+  await otherBrowser
+    .get('/mcp/servers?view=runtime')
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body[serverName]).toBeDefined();
+    });
+  await otherBrowser
+    .get('/mcp/connection/status?view=runtime')
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.connectionStatus[serverName]).toMatchObject({
+        connectionState: 'disconnected',
+        requiresOAuth: true,
+      });
+    });
+  const pending = await otherBrowser
+    .post(`/mcp/${serverName}/reinitialize?view=runtime`)
+    .expect(200);
+  await otherBrowser
+    .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+    .send({ flowId: pending.body.oauthAttempt.flowId, attemptId: pending.body.oauthAttempt.id })
+    .expect(200);
+  await store(other, 'synthetic-other-token', 'records:read');
+  expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(200);
+  outage = true;
+  await otherBrowser
+    .post(`/mcp/${serverName}/oauth/revoke?view=runtime`)
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.local_disconnection).toMatchObject({ outcome: 'success' });
+    });
+  outage = false;
+  expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(403);
+  expect((await direct(caller, 'lookup', {}, config.dbId)).status).toBe(200);
+  expect(calls.map(({ authorization }) => authorization)).toEqual([
+    'Bearer synthetic-caller-token',
+    'Bearer synthetic-other-token',
+    'Bearer synthetic-caller-token',
+  ]);
+  await models.MCPServer.updateOne(
+    { _id: config.dbId },
+    { $set: { 'config.oauth.authorization_url': `${remoteUrl}/unreviewed-destination` } },
+  );
+  for (const scopedBrowser of [browser, otherBrowser]) {
+    await scopedBrowser
+      .get('/mcp/servers?view=runtime')
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body[serverName]).toBeUndefined();
+      });
+    await scopedBrowser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
+  }
+}, 50000);
+
+it.each(
+  ['configured', 'discovered'].flatMap((mode) =>
+    ['expired', 'rejected'].map((unusable) => [mode, unusable]),
+  ),
+)(
+  'requires fresh checked sign-in for %s OAuth after the access token is %s',
+  async (mode, unusable) => {
+    const serverName = `renewal_${mode}_${unusable}`;
+    const oauth = { client_id: 'test-client' };
+    if (mode === 'configured') {
+      oauth.authorization_url = `${remoteUrl}/authorize`;
+      oauth.token_url = `${remoteUrl}/token`;
+      oauth.scope = 'records:read';
+    } else {
+      advertisedTokenPath = '/token';
+    }
+    const config = await managedConfig(serverName, { requiresOAuth: true, oauth });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    modelToolId = await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'old-access', 'records:read', {
+      tokens: {
+        access_token: 'old-access',
+        refresh_token: 'unused-test-refresh',
+        token_type: 'Bearer',
+        scope: 'records:read',
+        expires_in: 3600,
+      },
+    });
+    if (unusable === 'expired') {
+      const accessToken = await models.Token.updateOne(
+        {
+          userId: other.id,
+          type: 'mcp_oauth',
+          identifier: `mcp:${serverName}:${getGovernanceMCPOAuthBinding(config)}`,
+        },
+        { $set: { expiresAt: new Date(0) } },
+      );
+      expect(accessToken.modifiedCount).toBe(1);
+    } else {
+      rejectedBearer = 'old-access';
+    }
+
+    const browser = withRuntimeRoutes(other);
+    if (mode === 'discovered') {
+      advertisedTokenPath = '/new-token';
+      const { body } = await browser.get('/mcp/servers?view=runtime').expect(200);
+      expect(body[serverName]).toBeUndefined();
+      await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
+      expect(exchangedCodes).toBe(0);
+      advertisedTokenPath = '/token';
+    }
+    const servers = await browser.get('/mcp/servers?view=runtime').expect(200);
+    expect(servers.body[serverName].requiresOAuth).toBe(true);
+    const tools = await browser.get('/mcp/tools?view=runtime').expect(200);
+    expect(tools.body.servers[serverName]).toMatchObject({ authenticated: false, tools: [] });
+    const status = await browser.get('/mcp/connection/status?view=runtime').expect(200);
+    expect(status.body.connectionStatus[serverName]).toMatchObject({
+      connectionState: 'disconnected',
+      requiresOAuth: true,
+    });
+    rejectedBearer = undefined;
+    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await runGovernedChat(serverName, undefined, other);
+    expect(modelRequests[0].tools).toBeUndefined();
+    expect(calls).toHaveLength(0);
+
+    const start = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    expect(start.body.oauthRequired).toBe(true);
+    expect(exchangedCodes).toBe(0);
+    onTokenExchange = (res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: 'new-access',
+          token_type: 'Bearer',
+          scope: 'records:read',
+        }),
+      );
+    };
+    const callback = await browser
+      .post(`/mcp/${serverName}/oauth/callback`)
+      .set('Cookie', start.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '))
+      .send({ state: new URL(start.body.oauthUrl).searchParams.get('state'), code: 'new-code' })
+      .expect(302);
+    expect(callback.headers.location).toContain('/oauth/success');
+    await direct(other, 'lookup', {}, config.dbId).expect(200);
+    expect(exchangedCodes).toBe(1);
+    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer new-access' }]);
+  },
+  30000,
+);
+
+it.each(['configured', 'discovered'])(
+  'keeps a newer %s OAuth grant when the provider rejects its predecessor',
+  async (mode) => {
+    const serverName = `rejected_predecessor_${mode}`;
+    const oauth = { client_id: 'test-client' };
+    if (mode === 'configured') {
+      oauth.authorization_url = `${remoteUrl}/authorize`;
+      oauth.token_url = `${remoteUrl}/token`;
+      oauth.scope = 'records:read';
+    } else {
+      advertisedTokenPath = '/token';
+    }
+    const config = await managedConfig(serverName, { requiresOAuth: true, oauth });
+    await storeGrant(caller, serverName, config, 'review-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'predecessor-access', 'records:read');
+    rejectedBearer = 'predecessor-access';
+    onBearerRefused = async () => {
+      onBearerRefused = undefined;
+      await storeGrant(other, serverName, config, 'replacement-access', 'records:read');
+    };
+    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await direct(other, 'lookup', {}, config.dbId).expect(200);
+    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer replacement-access' }]);
+  },
+);
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    [
+      [
+        'tools/list',
+        'Basic realm="other, Bearer", Bearer realm="mcp", error="invalid_token"',
+        true,
+      ],
+      ['tools/call', 'Bearer error=invalid_token, Basic realm="other"', true],
+      ['tools/call', 'Bearer realm="mcp", Basic realm="other", error="invalid_token"', false],
+      ['tools/call', 'Basic realm="other, Bearer error=invalid_token", Bearer realm="mcp"', false],
+    ].map(([method, challenge, rejected], index) => [
+      transport,
+      method,
+      challenge,
+      rejected,
+      index,
+    ]),
+  ),
+)(
+  'isolates %s Bearer challenges for %s with %s',
+  async (transport, method, challenge, rejected, index) => {
+    const serverName = `bearer_${transport}_${index}`;
+    const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'test-client',
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+      },
+    });
+    await storeGrant(caller, serverName, config, 'review-access', '');
+    await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'rejected-access', '');
+    refusedRequest = {
+      method,
+      status: 403,
+      headers: { 'WWW-Authenticate': challenge },
+    };
+    const response = await direct(other, 'lookup', {}, config.dbId);
+    expect(response.status).toBe(method === 'tools/call' ? 502 : 403);
+    if (method === 'tools/call') expect(response.body.status).toBe('FAILED');
+    refusedRequest = undefined;
+    await direct(other, 'lookup', {}, config.dbId).expect(rejected ? 403 : 200);
+    await direct(caller, 'lookup', {}, config.dbId).expect(200);
+    expect(exchangedCodes).toBe(0);
+    expect(calls.map(({ authorization }) => authorization)).toEqual([
+      ...(!rejected ? ['Bearer rejected-access'] : []),
+      'Bearer review-access',
+    ]);
+  },
+);
+
+it.each(['streamable-http', 'sse'])(
+  'withholds a rejected %s grant while invalidation storage is unavailable',
+  async (transport) => {
+    const serverName = `rejection_storage_${transport}`;
+    const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'test-client',
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+      },
+    });
+    await storeGrant(caller, serverName, config, 'review-access', '');
+    await reviewAsCaller(serverName, config);
+    await storeGrant(other, serverName, config, 'rejected-access', '');
+    const updateOne = mongoose.mongo.Collection.prototype.updateOne;
+    const spy = jest
+      .spyOn(mongoose.mongo.Collection.prototype, 'updateOne')
+      .mockImplementation(function (filter, update, options) {
+        if (
+          this.collectionName === 'governance_mcp_oauth_authorizations' &&
+          update.$set?.authorized === false
+        ) {
+          return Promise.reject(new Error('Synthetic invalidation outage'));
+        }
+        return updateOne.call(this, filter, update, options);
+      });
+    try {
+      refusedRequest = {
+        method: 'tools/call',
+        status: 403,
+        headers: { 'WWW-Authenticate': 'Bearer error=invalid_token' },
+      };
+      await direct(other, 'lookup', {}, config.dbId).expect(502);
+      refusedRequest = undefined;
+      await direct(other, 'lookup', {}, config.dbId).expect(403);
+    } finally {
+      spy.mockRestore();
+    }
+    const browser = withRuntimeRoutes(other);
+    const { body } = await browser.get('/mcp/tools?view=runtime').expect(200);
+    expect(body.servers[serverName].tools).toEqual([]);
+    const status = await browser.get('/mcp/connection/status?view=runtime').expect(200);
+    expect(status.body.connectionStatus[serverName]).toMatchObject({
+      connectionState: 'disconnected',
+      requiresOAuth: true,
+    });
+    await direct(other, 'lookup', {}, config.dbId).expect(403);
+    await storeGrant(other, serverName, config, 'replacement-access', '');
+    await direct(other, 'lookup', {}, config.dbId).expect(200);
+    expect(calls).toEqual([{ name: 'lookup', authorization: 'Bearer replacement-access' }]);
+  },
+);
+
+it.each(['rejected', 'unreadable', 'rejected and unreadable'])(
+  'allows only the owner to disconnect a %s grant',
+  async (condition) => {
+    const serverName = `disconnect_${condition.replaceAll(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'test-client',
+        client_secret: await encryptV2('fixture-secret'),
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        revocation_endpoint: `${remoteUrl}/revoke`,
+      },
+    });
+    await storeGrant(caller, serverName, config, 'rejected-access', '', {
+      clientInfo: { client_id: 'test-client' },
+    });
+    await reviewAsCaller(serverName, config);
+    if (condition.includes('rejected')) {
+      rejectedBearer = 'rejected-access';
+      await direct(caller, 'lookup', {}, config.dbId).expect(403);
+      await direct(caller, 'lookup', {}, config.dbId).expect(403);
+      rejectedBearer = undefined;
+    }
+    if (condition.includes('unreadable')) {
+      await models.MCPServer.updateOne(
+        { _id: config.dbId },
+        { $set: { 'config.oauth.client_secret': '00:00' } },
+      );
+    }
+    const revoke = `/mcp/${serverName}/oauth/revoke?view=runtime`;
+    const credentials = {
+      userId: caller.id,
+      identifier: { $regex: `^mcp:${serverName}:` },
+    };
+    expect(await models.Token.countDocuments(credentials)).toBe(2);
+    await withRuntimeRoutes(other).post(revoke).expect(404);
+    expect(await models.Token.countDocuments(credentials)).toBe(2);
+    outage = true;
+    const { body } = await withRuntimeRoutes(caller).post(revoke).expect(200);
+    expect(body.local_disconnection).toEqual({ outcome: 'success' });
+    if (condition.includes('unreadable')) {
+      expect(body.provider_revocation).toEqual({
+        outcome: 'failure',
+        reason: 'client_metadata_unavailable',
+      });
+    }
+    expect(await models.Token.countDocuments(credentials)).toBe(0);
+    await withRuntimeRoutes(caller).post(revoke).expect(404);
+  },
+);
+
+it('does not renew a grant rejected after publishing model definitions', async () => {
+  const serverName = 'renewal_model_refresh';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'test-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'old-access', '', {
+    tokens: {
+      access_token: 'old-access',
+      refresh_token: 'unused-test-refresh',
+      token_type: 'Bearer',
+      expires_in: 3600,
+    },
+  });
+  modelToolId = await reviewAsCaller(serverName, config);
+  let accessLookupsAfterPublication = 0;
+  onModelRequest = () => {
+    rejectedBearer = 'old-access';
+    onAccessLookup = () => {
+      accessLookupsAfterPublication++;
+    };
+  };
+  await runGovernedChat(serverName);
+  expect(modelRequests).toHaveLength(1);
+  expect(modelRequests[0].tools[0].function.name).toBe(modelToolId);
+  expect(accessLookupsAfterPublication).toBeGreaterThanOrEqual(3);
+  expect(calls).toHaveLength(0);
+  expect(exchangedCodes).toBe(0);
+  await flushGovernanceGroupAudit();
+  expect(deliveries.find(({ action }) => action === 'mcp.policy.decided').execution.denial).toEqual(
+    {
+      reason: 'CREDENTIALS_UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
+    },
+  );
+});
+
+it('checks live OAuth destinations before offering, starting, or exchanging a grant', async () => {
+  const serverName = 'discovered_oauth';
+  advertisedTokenPath = '/token';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: { client_id: 'public-test-client' },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+  await reviewAsCaller(serverName, config);
+  const browser = withRuntimeRoutes(other);
+  const tools = async () => (await browser.get('/mcp/tools?view=runtime').expect(200)).body.servers;
+  expect((await tools())[serverName]).toMatchObject({ authenticated: false, tools: [] });
+
+  const attempt = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+  const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
+  const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+  advertisedTokenPath = '/new-token';
+  for (const path of ['/mcp/servers', '/mcp/tools', '/mcp/connection/status']) {
+    const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+    expect((body.servers ?? body.connectionStatus ?? body)[serverName]).toBeUndefined();
+  }
+  await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(403);
+  const callback = await browser
+    .post(`/mcp/${serverName}/oauth/callback`)
+    .set('Cookie', cookies)
+    .send({ state, code: 'synthetic-provider-code' })
+    .expect(302);
+  expect(callback.headers.location).toContain('/oauth/error?error=callback_failed');
+  expect(exchangedCodes).toBe(0);
+
+  for (const grant of ['missing token', 'rejected token', 'insufficient scope']) {
+    advertisedTokenPath = '/token';
+    rejectedBearer = grant === 'rejected token' ? 'other-access' : undefined;
+    await storeGrant(
+      other,
+      serverName,
+      config,
+      'other-access',
+      grant === 'insufficient scope' ? 'records:write' : 'records:read',
+    );
+    if (grant === 'missing token')
+      await models.Token.deleteMany({ userId: other.id, type: 'mcp_oauth' });
+    expect((await tools())[serverName]).toMatchObject({ authenticated: false, tools: [] });
+    expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(403);
+    await flushGovernanceGroupAudit();
+    expect(
+      deliveries.filter(({ action }) => action === 'mcp.policy.decided').at(-1).execution.denial,
+    ).toEqual({
+      reason: grant === 'insufficient scope' ? 'INSUFFICIENT_SCOPE' : 'CREDENTIALS_UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
+    });
+    advertisedTokenPath = '/new-token';
+    expect((await tools())[serverName]).toBeUndefined();
+  }
+  expect(calls).toHaveLength(0);
+}, 50000);
+
+it.each([
+  ['configured client', 'configured-client'],
+  ['stored client', 'stored-client'],
+  ['new registration', 'dynamically-registered-client'],
+  ['registration with lost callback state', 'dynamically-registered-client'],
+])(
+  'validates registration only when required for a %s (%s)',
+  async (mode, clientId) => {
+    const serverName = `registration_${mode.replace(' ', '_')}`;
+    const configured = mode === 'configured client';
+    const lostCallbackState = mode === 'registration with lost callback state';
+    const dynamic = mode === 'new registration' || lostCallbackState;
+    advertisedTokenPath = '/token';
+    advertisedRegistrationEndpoint = 'http://127.0.0.1:1/register';
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      ...(configured && { oauth: { client_id: 'configured-client' } }),
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const paths = ['/mcp/servers', '/mcp/tools', '/mcp/connection/status'];
+    const verifyOffers = async (available) => {
+      for (const path of paths) {
+        const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+        expect(Boolean((body.servers ?? body.connectionStatus ?? body)[serverName])).toBe(
+          available,
+        );
+      }
+    };
+    if (mode === 'stored client') {
+      const clientInfo = {
+        client_id: 'stored-client',
+        redirect_uris: [MCPOAuthHandler.getDefaultRedirectUri(serverName)],
+        token_endpoint_auth_method: 'none',
+      };
+      await storeGrant(other, serverName, config, 'old-access', 'records:read', {
+        clientInfo,
+        metadata: { issuer: remoteUrl },
+      });
+      // Force the reauthorization offer while preserving the saved client registration.
+      await models.Token.deleteMany({ userId: other.id, type: 'mcp_oauth' });
+    }
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+    if (dynamic) {
+      await verifyOffers(false);
+      await start().expect(403);
+      expect(registrations).toBe(0);
+      advertisedRegistrationEndpoint = `${remoteUrl}/register`;
+    }
+    await verifyOffers(true);
+    const attempt = await start().expect(200);
+    expect(registrations).toBe(dynamic ? 1 : 0);
+    expect(new URL(attempt.body.oauthUrl).searchParams.get('client_id')).toBe(clientId);
+    advertisedRegistrationEndpoint = 'http://127.0.0.1:1/register';
+    if (dynamic) {
+      await verifyOffers(true);
+      const replay = await start().expect(200);
+      expect(replay.body.oauthAttempt).toEqual(attempt.body.oauthAttempt);
+      expect(registrations).toBe(1);
+    }
+    if (lostCallbackState) {
+      const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
+      const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+      await MCPOAuthHandler.deleteStateMapping(state, flowManager);
+      await verifyOffers(false);
+      await start().expect(403);
+      expect(registrations).toBe(1);
+      const { flowId, id } = attempt.body.oauthAttempt;
+      await browser
+        .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+        .send({ flowId, attemptId: id })
+        .expect(200);
+      await browser
+        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`)
+        .expect(200)
+        .expect(({ body }) => expect(body).toMatchObject({ status: 'FAILED', attemptId: id }));
+      return;
+    }
+    onTokenExchange = (res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'new-grant', token_type: 'Bearer' }));
+    };
+    const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+    const result = await browser
+      .post(`/mcp/${serverName}/oauth/callback`)
+      .set('Cookie', cookies)
+      .send({
+        state: new URL(attempt.body.oauthUrl).searchParams.get('state'),
+        code: 'fixture-code',
+      })
+      .expect(302);
+    expect(result.headers.location).toContain('/oauth/success');
+    expect(exchangedCodes).toBe(1);
+  },
+  50000,
+);
+
+it.each(['configured', 'discovered'])(
+  'withdraws OAuth offers and stops pending %s exchanges when current routing changes',
+  async (mode) => {
+    const serverName = `withdrawn_${mode}`;
+    const pinned = mode === 'configured';
+    if (!pinned) advertisedTokenPath = '/token';
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        client_id: 'fixture-client',
+        ...(pinned && {
+          authorization_url: `${remoteUrl}/authorize`,
+          token_url: `${remoteUrl}/token`,
+        }),
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const routes = ['/mcp/servers', '/mcp/tools', '/mcp/connection/status'];
+    const verifyOffers = async (available) => {
+      for (const path of routes) {
+        const { body } = await browser.get(`${path}?view=runtime`).expect(200);
+        expect(Boolean((body.servers ?? body.connectionStatus ?? body)[serverName])).toBe(
+          available,
+        );
+      }
+    };
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+    const callback = ({ body, headers }) =>
+      browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '))
+        .send({
+          state: new URL(body.oauthUrl).searchParams.get('state'),
+          code: 'fixture-code',
+        });
+    await verifyOffers(true);
+    const pending = await start().expect(200);
+    const routesOverride = jest.spyOn(MCPServersRegistry.getInstance(), 'resolveAllowlists');
+    try {
+      let lookups = 0;
+      onAccessLookup = () => {
+        if (++lookups === 2) {
+          routesOverride.mockResolvedValue({
+            allowedDomains: ['https://unrelated.example'],
+            useSSRFProtection: false,
+          });
+        }
+      };
+      const { body } = await browser.get('/mcp/servers?view=runtime').expect(200);
+      expect(body[serverName]).toMatchObject({ requiresOAuth: true });
+      onAccessLookup = undefined;
+      await verifyOffers(false);
+      await start().expect(403);
+      expect((await callback(pending).expect(302)).headers.location).toContain('callback_failed');
+      expect(exchangedCodes).toBe(0);
+    } finally {
+      routesOverride.mockRestore();
+    }
+
+    const retry = await start().expect(200);
+    onTokenExchange = (res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'new-caller-token', token_type: 'Bearer' }));
+    };
+    expect((await callback(retry).expect(302)).headers.location).toContain('/oauth/success');
+    expect(exchangedCodes).toBe(1);
+    expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(200);
+    expect(calls.at(-1).authorization).toBe('Bearer new-caller-token');
+  },
+  40000,
+);
+
+it.each(
+  ['membership withdrawn', 'policy unavailable'].flatMap((restriction) =>
+    ['decline', 'code'].map((outcome) => [restriction, outcome]),
+  ),
+)(
+  'terminates a caller-owned attempt on provider callback under %s (%s)',
+  async (restriction, outcome) => {
+    const serverName = outcome + '_' + restriction.replace(' ', '_');
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'test-client',
+        scope: 'records:read',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', 'records:read');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(caller);
+    const attempt = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    const state = new URL(attempt.body.oauthUrl).searchParams.get('state');
+    const cookies = attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+    const status = `/mcp/oauth/status/${encodeURIComponent(attempt.body.oauthAttempt.flowId)}?view=runtime`;
+    const payload = {
+      state,
+      ...(outcome === 'code' ? { code: 'test-code' } : { error: 'access_denied' }),
+    };
+    if (restriction === 'membership withdrawn') {
+      groupsRequired = true;
+      await models.Group.updateOne({ _id: group.id }, { $pull: { memberIds: caller.id } });
+    } else {
+      outage = true;
+    }
+    try {
+      const reloaded = withRuntimeRoutes(caller);
+      const list = await reloaded.get('/mcp/connection/status?view=runtime');
+      if (outage) {
+        expect(list.status).toBe(503);
+      } else {
+        expect(list.status).toBe(200);
+        expect(list.body.connectionStatus[serverName]).toBeUndefined();
+      }
+      await reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(409);
+      await withRuntimeRoutes(other)
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send(payload)
+        .expect(302);
+      expect((await browser.get(status).expect(200)).body.failed).toBeFalsy();
+      const callback = await browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send(payload)
+        .expect(302);
+      expect(callback.headers.location).toContain(
+        outcome === 'code'
+          ? '/oauth/error?error=callback_failed'
+          : '/oauth/error?error=authorization_failed',
+      );
+      expect((await browser.get(status).expect(200)).body).toMatchObject({
+        failed: true,
+        attemptId: attempt.body.oauthAttempt.id,
+      });
+      expect(exchangedCodes).toBe(0);
+    } finally {
+      await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
+    }
+  },
+);
+
+it.each(['commit', 'abort', 'superseded', 'superseded with cache eviction'])(
+  'publishes only the current committed OAuth attempt when a replacement is %s',
+  async (outcome) => {
+    const serverName = `oauth_publication_${outcome.replaceAll(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+    const initialResponse = await start().expect(200);
+    const initial = initialResponse.body.oauthAttempt;
+    const { flowId } = initial;
+    const poll = () =>
+      browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`).expect(200);
+    const getListedAttempt = async () =>
+      (await browser.get('/mcp/connection/status?view=runtime').expect(200)).body.connectionStatus[
+        serverName
+      ].oauthAttempt;
+    const cancel = (attemptId) =>
+      browser.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId });
+    const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+    const getFlowState = flowManager.getFlowState.bind(flowManager);
+    const ageOnRetry = jest
+      .spyOn(flowManager, 'getFlowState')
+      .mockImplementation(async (id, type) => {
+        const flow = await getFlowState(id, type);
+        if (id !== flowId || type !== 'mcp_oauth' || !flow) return flow;
+        ageOnRetry.mockRestore();
+        return { ...flow, createdAt: 1 };
+      });
+    const commitReached = Promise.withResolvers();
+    const releaseCommit = Promise.withResolvers();
+    const superseded = outcome.startsWith('superseded');
+    const commit = mongoose.mongo.ClientSession.prototype.commitTransaction;
+    const commitSpy = jest
+      .spyOn(mongoose.mongo.ClientSession.prototype, 'commitTransaction')
+      .mockImplementationOnce(async function (...args) {
+        if (superseded) await commit.apply(this, args);
+        commitReached.resolve();
+        await releaseCommit.promise;
+        if (outcome === 'abort') {
+          await this.abortTransaction();
+          throw new mongoose.mongo.MongoServerError({ message: 'Fixture aborted creation' });
+        }
+        if (!superseded) await commit.apply(this, args);
+      });
+    const replacement = start().then((response) => response);
+    let newer;
+    try {
+      await Promise.race([
+        commitReached.promise,
+        replacement.then(({ status }) => {
+          throw new Error(`OAuth initiation returned ${status} before reaching the commit barrier`);
+        }),
+      ]);
+      expect((await poll()).body).toMatchObject({
+        status: superseded ? 'FAILED' : 'PENDING',
+        attemptId: initial.id,
+        attemptGeneration: initial.generation,
+      });
+      expect(await getListedAttempt()).toEqual(superseded ? undefined : initial);
+      if (superseded) {
+        newer = (await start().expect(200)).body.oauthAttempt;
+        expect(newer.id).not.toBe(initial.id);
+        expect((await poll()).body).toMatchObject({ status: 'PENDING', attemptId: newer.id });
+        if (outcome.endsWith('eviction')) {
+          await flowManager.deleteFlow(flowId, 'mcp_oauth');
+        }
+      }
+    } finally {
+      releaseCommit.resolve();
+      try {
+        await replacement;
+      } finally {
+        ageOnRetry.mockRestore();
+        commitSpy.mockRestore();
+      }
+    }
+    const response = await replacement;
+    expect(response.status).toBe(outcome === 'commit' ? 200 : 503);
+    if (outcome === 'abort') {
+      expect((await poll()).body).toMatchObject({ status: 'PENDING', attemptId: initial.id });
+      expect(await getListedAttempt()).toEqual(initial);
+      const { oauthUrl } = initialResponse.body;
+      const cookies = initialResponse.headers['set-cookie'].map((cookie) => cookie.split(';')[0]);
+      await browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies.join('; '))
+        .send({ state: new URL(oauthUrl).searchParams.get('state'), error: 'access_denied' })
+        .expect(302);
+      expect((await poll()).body).toMatchObject({ status: 'FAILED', attemptId: initial.id });
+      return;
+    }
+    if (outcome.endsWith('eviction')) {
+      await browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`).expect(404);
+      expect(await getListedAttempt()).toBeUndefined();
+      return;
+    }
+    const current = newer ?? response.body.oauthAttempt;
+    expect(current.flowId).toBe(flowId);
+    expect(current.id).not.toBe(initial.id);
+    expect(current.generation).toBeGreaterThan(initial.generation);
+    expect(await getListedAttempt()).toEqual(current);
+    expect((await poll()).body).toMatchObject({
+      status: 'PENDING',
+      attemptId: current.id,
+      attemptGeneration: current.generation,
+    });
+    await cancel(initial.id).expect(409);
+    outage = true;
+    await browser.get('/mcp/connection/status?view=runtime').expect(503);
+    await cancel(current.id).expect(200);
+    expect((await poll()).body).toMatchObject({ status: 'FAILED', attemptId: current.id });
+  },
+  40000,
+);
+
+it('waits for durable publication before starting an interactive OAuth monitor', async () => {
+  const serverName = 'oauth_wait_for_commit';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  const flowId = MCPOAuthHandler.generateFlowId(
+    other.id,
+    serverName,
+    undefined,
+    getGovernanceMCPOAuthBinding(config),
+  );
+  const browser = withRuntimeRoutes(other);
+  const poll = () => browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}`);
+  const commitReached = Promise.withResolvers();
+  const releaseCommit = Promise.withResolvers();
+  const authorizationUrl = Promise.withResolvers();
+  const abort = new AbortController();
+  const commit = mongoose.mongo.ClientSession.prototype.commitTransaction;
+  const commitSpy = jest
+    .spyOn(mongoose.mongo.ClientSession.prototype, 'commitTransaction')
+    .mockImplementationOnce(async function (...args) {
+      commitReached.resolve();
+      await releaseCommit.promise;
+      await commit.apply(this, args);
+    });
+  const connection = manager
+    .getUserConnection({
+      user: other,
+      serverName,
+      serverConfig: config,
+      ephemeralConnection: true,
+      returnOnOAuth: false,
+      signal: abort.signal,
+      oauthStart: async (url) => authorizationUrl.resolve(url),
+      flowManager: getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+      tokenMethods: createMethods(mongoose),
+    })
+    .then(
+      (value) => value.dispose(),
+      (error) => error,
+    );
+  const connectionEnded = connection.then((error) => {
+    throw new Error('OAuth connection ended before the expected checkpoint', { cause: error });
+  });
+  try {
+    await Promise.race([commitReached.promise, connectionEnded]);
+    await poll().expect(404);
+    releaseCommit.resolve();
+    const url = await Promise.race([authorizationUrl.promise, connectionEnded]);
+    const state = new URL(url).searchParams.get('state');
+    expect((await poll().expect(200)).body).toMatchObject({
+      status: 'PENDING',
+      attemptId: createHash('sha256').update(state).digest('hex'),
+      attemptGeneration: expect.any(Number),
+    });
+  } finally {
+    releaseCommit.resolve();
+    abort.abort();
+    commitSpy.mockRestore();
+    await connection;
+  }
+});
+
+describe.each(['runtime redirect', 'interactive wait'])(
+  '%s OAuth callback registration',
+  (mode) => {
+    it.each([
+      ['delayed', 'decline'],
+      ['rejected', 'decline'],
+      ['rejected', 'exchange'],
+      ['unacknowledged', 'exchange'],
+      ['unacknowledged flow publication', 'exchange'],
+      ['mapping lost during publication', 'decline'],
+      ['mapping lost during publication', 'exchange'],
+      ['missing after publication', 'decline'],
+      ['existing mapping', 'exchange'],
+    ])(
+      'serves a usable callback URL with %s cache state (%s)',
+      async (fault, outcome) => {
+        const runtime = mode === 'runtime redirect';
+        const serverName = `oauth_mapping_${mode.split(' ')[0]}_${fault.replaceAll(' ', '_')}_${outcome}`;
+        const config = await managedConfig(serverName, {
+          requiresOAuth: true,
+          oauth: {
+            authorization_url: `${remoteUrl}/authorize`,
+            token_url: `${remoteUrl}/token`,
+            client_id: 'fixture-client',
+          },
+        });
+        await storeGrant(caller, serverName, config, 'caller-access', '');
+        await reviewAsCaller(serverName, config);
+        const user = runtime
+          ? other
+          : await models.User.create({
+              email: `${serverName}@example.test`,
+              provider: 'openid',
+              role: 'GOVERNANCE_ADMIN',
+              openidIssuer: 'https://identity.example.test',
+              openidId: serverName,
+            });
+        const flowId = MCPOAuthHandler.generateFlowId(
+          user.id,
+          serverName,
+          undefined,
+          getGovernanceMCPOAuthBinding(config),
+        );
+        const browser = withRuntimeRoutes(user, runtime ? undefined : flowId);
+        const cookieHeader = (response) =>
+          response.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+        const inspectionCookie = runtime
+          ? undefined
+          : cookieHeader(await browser.post('/bind-inspection-browser').expect(204));
+        const cache = getLogStores(CacheKeys.FLOWS);
+        const flowManager = getFlowStateManager(cache);
+        const poll = () =>
+          browser.get(
+            `/mcp/oauth/status/${encodeURIComponent(flowId)}${runtime ? '?view=runtime' : ''}`,
+          );
+        const abort = new AbortController();
+        const connections = [];
+        let established = 0;
+        const start = () => {
+          if (runtime) {
+            return browser
+              .post(`/mcp/${serverName}/reinitialize?view=runtime`)
+              .then((response) => ({
+                url: response.body.oauthUrl,
+                cookie: response.body.oauthUrl ? cookieHeader(response) : undefined,
+                status: response.status,
+              }));
+          }
+          const redirect = Promise.withResolvers();
+          const connection = manager
+            .getUserConnection({
+              user,
+              serverName,
+              serverConfig: config,
+              ephemeralConnection: true,
+              returnOnOAuth: false,
+              signal: abort.signal,
+              oauthStart: async (url) => redirect.resolve({ url, cookie: inspectionCookie }),
+              flowManager,
+              tokenMethods: createMethods(mongoose),
+            })
+            .then(
+              (value) => {
+                established++;
+                return value.dispose();
+              },
+              () => undefined,
+            );
+          connections.push(connection);
+          return Promise.race([redirect.promise, connection.then(() => ({}))]);
+        };
+        const stateOf = (url) => new URL(url).searchParams.get('state');
+        const writeReached = Promise.withResolvers();
+        const releaseWrite = Promise.withResolvers();
+        const set = cache.set.bind(cache);
+        const loseMappingDuringPublish = fault === 'mapping lost during publication';
+        let mappingKey;
+        const writePrefix =
+          fault === 'unacknowledged flow publication' || loseMappingDuringPublish
+            ? 'mcp_oauth:'
+            : 'mcp_oauth_state:';
+        const write = jest.spyOn(cache, 'set').mockImplementation(async (key, ...args) => {
+          if (loseMappingDuringPublish && key.startsWith('mcp_oauth_state:')) mappingKey = key;
+          if (!key.startsWith(writePrefix)) return set(key, ...args);
+          write.mockRestore();
+          if (fault === 'delayed') {
+            writeReached.resolve();
+            await releaseWrite.promise;
+          }
+          if (fault === 'rejected') throw new Error('Fixture interrupted OAuth cache write');
+          if (fault.startsWith('unacknowledged')) return false;
+          if (loseMappingDuringPublish) {
+            expect(mappingKey).toBeDefined();
+            await cache.delete(mappingKey);
+          }
+          return set(key, ...args);
+        });
+        const first = start();
+        try {
+          let statusBeforeRetry;
+          let previousState;
+          if (fault === 'delayed') {
+            await Promise.race([
+              writeReached.promise,
+              first.then(() => {
+                throw new Error('OAuth returned before the state-write barrier');
+              }),
+            ]);
+            statusBeforeRetry = (await poll()).status;
+          } else {
+            const initial = await first;
+            if (fault === 'missing after publication' || fault === 'existing mapping') {
+              previousState = stateOf(initial.url);
+              if (fault === 'missing after publication') {
+                await MCPOAuthHandler.deleteStateMapping(previousState, flowManager);
+              }
+            } else {
+              expect(initial.url).toBeUndefined();
+              if (runtime) expect(initial.status).toBe(503);
+              const pending = await poll();
+              if (loseMappingDuringPublish) {
+                expect(pending.body).toMatchObject({ status: 'PENDING' });
+                if (outcome === 'decline') {
+                  await browser
+                    .post(`/mcp/oauth/cancel/${serverName}${runtime ? '?view=runtime' : ''}`)
+                    .send({ flowId, attemptId: pending.body.attemptId })
+                    .expect(200);
+                }
+              } else {
+                statusBeforeRetry = pending.status;
+              }
+            }
+          }
+          const retry = await start();
+          expect(retry.url).toBeDefined();
+          if (runtime) expect(retry.status).toBe(200);
+          const state = stateOf(retry.url);
+          if (fault === 'existing mapping') expect(state).toBe(previousState);
+          if (fault === 'missing after publication') expect(state).not.toBe(previousState);
+          const attemptId = createHash('sha256').update(state).digest('hex');
+          expect((await poll().expect(200)).body).toMatchObject({ status: 'PENDING', attemptId });
+          const exchange = outcome === 'exchange';
+          onTokenExchange = (res) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ access_token: 'replacement-token', token_type: 'Bearer' }));
+          };
+          const response = await browser
+            .post(`/mcp/${serverName}/oauth/callback`)
+            .set('Cookie', retry.cookie)
+            .send({ state, ...(exchange ? { code: 'fixture-code' } : { error: 'access_denied' }) })
+            .expect(302);
+          expect(response.headers.location).toContain(exchange ? '/oauth/success' : '/oauth/error');
+          expect((await poll().expect(200)).body).toMatchObject({
+            status: exchange ? 'COMPLETED' : 'FAILED',
+            attemptId,
+          });
+          expect(exchangedCodes).toBe(exchange ? 1 : 0);
+          if (fault === 'existing mapping' && !runtime) {
+            await Promise.all(connections);
+            expect(established).toBe(2);
+          }
+          if (statusBeforeRetry !== undefined) expect(statusBeforeRetry).toBe(404);
+          if (fault === 'delayed') {
+            releaseWrite.resolve();
+            expect((await first).url).toBeUndefined();
+            expect((await poll().expect(200)).body).toMatchObject({ status: 'FAILED', attemptId });
+          }
+        } finally {
+          releaseWrite.resolve();
+          abort.abort();
+          write.mockRestore();
+          await first;
+          await Promise.all(connections);
+        }
+      },
+      30000,
+    );
+  },
+);
+
+it('withholds a runtime URL when registration disappears during the final policy check', async () => {
+  const serverName = 'oauth_mapping_final_policy_check';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const cache = getLogStores(CacheKeys.FLOWS);
+  const set = cache.set.bind(cache);
+  let mappingKey;
+  let published = false;
+  const write = jest.spyOn(cache, 'set').mockImplementation(async (key, ...args) => {
+    const result = await set(key, ...args);
+    if (key.startsWith('mcp_oauth_state:')) mappingKey = key;
+    if (key.startsWith('mcp_oauth:')) published = true;
+    return result;
+  });
+  onAccessLookup = async () => {
+    if (!published) return;
+    onAccessLookup = undefined;
+    expect(mappingKey).toBeDefined();
+    await cache.delete(mappingKey);
+  };
+  const browser = withRuntimeRoutes(other);
+  const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`);
+  try {
+    const withheld = await start().expect(503);
+    expect(withheld.body.oauthUrl).toBeUndefined();
+    expect(withheld.headers['set-cookie']).toBeUndefined();
+  } finally {
+    write.mockRestore();
+    onAccessLookup = undefined;
+  }
+  const retry = await start().expect(200);
+  expect(retry.body.oauthUrl).toBeDefined();
+  const { flowId, id } = retry.body.oauthAttempt;
+  await browser
+    .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+    .send({ flowId, attemptId: id })
+    .expect(200);
+});
+
+it('keeps inspection attempts out of runtime polls and acknowledges only the matching cancellation', async () => {
+  const serverName = 'oauth_runtime_inspection';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const admin = await models.User.create({
+    email: 'inspection-admin@example.test',
+    provider: 'openid',
+    role: 'GOVERNANCE_ADMIN',
+    openidIssuer: 'https://identity.example.test',
+    openidId: 'inspection-admin',
+  });
+  const browser = withRuntimeRoutes(admin);
+  const start = `/mcp/${serverName}/reinitialize`;
+  const cancel = `/mcp/oauth/cancel/${serverName}`;
+  const runtime = (await browser.post(`${start}?view=runtime`).expect(200)).body.oauthAttempt;
+  const status = `/mcp/oauth/status/${encodeURIComponent(runtime.flowId)}`;
+  expect((await browser.get(`${status}?view=runtime`).expect(200)).body).toMatchObject({
+    status: 'PENDING',
+    attemptId: runtime.id,
+  });
+  const wrongInspectionCancel = await browser
+    .post(cancel)
+    .send({ flowId: runtime.flowId, attemptId: runtime.id });
+  const inspection = (await browser.post(start).expect(200)).body.oauthAttempt;
+  expect(inspection.flowId).toBe(runtime.flowId);
+  expect(inspection.id).not.toBe(runtime.id);
+  const activeInspection = (await browser.get(status).expect(200)).body;
+  expect(activeInspection).toMatchObject({ status: 'PENDING', attemptId: inspection.id });
+  const scoped = await browser.get(`${status}?view=runtime`).expect(200);
+  await withRuntimeRoutes(other).get(`${status}?view=runtime`).expect(403);
+  expect(scoped.body).toEqual({
+    status: 'FAILED',
+    completed: false,
+    failed: true,
+    superseded: true,
+    attemptGeneration: activeInspection.attemptGeneration,
+  });
+  expect(activeInspection.attemptGeneration).toBeGreaterThan(runtime.generation);
+  expect(wrongInspectionCancel.status).toBe(409);
+  const list = await browser.get('/mcp/connection/status?view=runtime').expect(200);
+  expect(list.body.connectionStatus[serverName]).toMatchObject({
+    connectionState: 'disconnected',
+  });
+  expect(list.body.connectionStatus[serverName]).not.toHaveProperty('oauthAttempt');
+  const adminList = await browser
+    .get('/mcp/connection/status')
+    .expect(200)
+    .expect('Cache-Control', 'no-store');
+  expect(adminList.body.connectionStatus[serverName]).toMatchObject({
+    connectionState: 'connecting',
+    oauthAttempt: inspection,
+  });
+  for (const attemptId of [runtime.id, inspection.id]) {
+    await browser
+      .post(`${cancel}?view=runtime`)
+      .send({ flowId: runtime.flowId, attemptId })
+      .expect(409);
+  }
+  expect((await browser.get(status).expect(200)).body).toEqual(activeInspection);
+  const cancelled = await browser
+    .post(cancel)
+    .send({ flowId: inspection.flowId, attemptId: inspection.id })
+    .expect(200);
+  expect(cancelled.body.success).toBe(true);
+  await browser
+    .post(cancel)
+    .send({ flowId: inspection.flowId, attemptId: inspection.id })
+    .expect(409);
+  expect((await browser.get(status).expect(200)).body).toMatchObject({
+    status: 'FAILED',
+    attemptId: inspection.id,
+  });
+});
+
+it('keeps pending and declined composer sign-ins out of both inspection status reads', async () => {
+  const serverName = 'oauth_composer_inspection_status';
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const admin = await models.User.create({
+    email: 'composer-admin@example.test',
+    provider: 'openid',
+    role: 'GOVERNANCE_ADMIN',
+    openidIssuer: 'https://identity.example.test',
+    openidId: 'composer-admin',
+  });
+  const browser = withRuntimeRoutes(admin);
+  const start = `/mcp/${serverName}/reinitialize`;
+  const cancel = `/mcp/oauth/cancel/${serverName}`;
+  const list = '/mcp/connection/status';
+  const expectInspectionDisconnected = async () => {
+    const result = await browser.get(list).expect(200);
+    expect(result.body.connectionStatus[serverName]).toMatchObject({
+      requiresOAuth: true,
+      connectionState: 'disconnected',
+      authorizationComplete: false,
+    });
+    expect(result.body.connectionStatus[serverName]).not.toHaveProperty('oauthAttempt');
+    const individual = await browser.get(`${list}/${serverName}`).expect(200);
+    expect(individual.body).toMatchObject({
+      requiresOAuth: true,
+      connectionStatus: 'disconnected',
+      authorizationComplete: false,
+    });
+  };
+  await expectInspectionDisconnected();
+  const initial = (await browser.post(start).expect(200)).body.oauthAttempt;
+  const started = await browser.post(`${start}?view=runtime`).expect(200);
+  const runtime = started.body.oauthAttempt;
+  const status = `/mcp/oauth/status/${encodeURIComponent(runtime.flowId)}`;
+  expect(runtime.flowId).toBe(initial.flowId);
+  await expectInspectionDisconnected();
+  const inspectionPoll = await browser.get(status).expect(200);
+  expect(inspectionPoll.body).toEqual({
+    status: 'FAILED',
+    completed: false,
+    failed: true,
+    superseded: true,
+    attemptGeneration: runtime.generation,
+  });
+  const runtimeList = await browser.get(`${list}?view=runtime`).expect(200);
+  expect(runtimeList.body.connectionStatus[serverName]).toMatchObject({
+    connectionState: 'connecting',
+    oauthAttempt: runtime,
+  });
+  for (const attemptId of [initial.id, runtime.id]) {
+    await browser.post(cancel).send({ flowId: runtime.flowId, attemptId }).expect(409);
+  }
+  expect((await browser.get(`${status}?view=runtime`).expect(200)).body).toMatchObject({
+    status: 'PENDING',
+    attemptId: runtime.id,
+  });
+  await browser
+    .post(`/mcp/${serverName}/oauth/callback`)
+    .set('Cookie', started.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '))
+    .send({
+      state: new URL(started.body.oauthUrl).searchParams.get('state'),
+      error: 'access_denied',
+    })
+    .expect(302);
+  expect((await browser.get(`${status}?view=runtime`).expect(200)).body).toMatchObject({
+    status: 'FAILED',
+    attemptId: runtime.id,
+  });
+  await expectInspectionDisconnected();
+  const replacement = (await browser.post(start).expect(200)).body.oauthAttempt;
+  const inspectionList = await browser.get(list).expect(200);
+  const displayed = inspectionList.body.connectionStatus[serverName].oauthAttempt;
+  expect(displayed).toMatchObject(replacement);
+  expect((await browser.get(`${list}/${serverName}`).expect(200)).body.connectionStatus).toBe(
+    'connecting',
+  );
+  await browser
+    .post(cancel)
+    .send({ flowId: displayed.flowId, attemptId: displayed.id })
+    .expect(200);
+});
+
+async function governedOAuthViewFixture(serverName, view) {
+  const config = await managedConfig(serverName, {
+    requiresOAuth: true,
+    oauth: {
+      authorization_url: `${remoteUrl}/authorize`,
+      token_url: `${remoteUrl}/token`,
+      client_id: 'fixture-client',
+    },
+  });
+  await storeGrant(caller, serverName, config, 'caller-access', '');
+  await reviewAsCaller(serverName, config);
+  const user =
+    view === 'composer'
+      ? other
+      : await models.User.create({
+          email: `${serverName}@example.test`,
+          provider: 'openid',
+          role: 'GOVERNANCE_ADMIN',
+          openidIssuer: 'https://identity.example.test',
+          openidId: serverName,
+        });
+  const browser = withRuntimeRoutes(user);
+  const query = view === 'composer' ? '?view=runtime' : '';
+  return {
+    browser,
+    start: () => browser.post(`/mcp/${serverName}/reinitialize${query}`).expect(200),
+    cancel: () => browser.post(`/mcp/oauth/cancel/${serverName}${query}`),
+    poll: (flowId) =>
+      browser.get(`/mcp/oauth/status/${encodeURIComponent(flowId)}${query}`).expect(200),
+    list: () => browser.get(`/mcp/connection/status${query}`).expect(200),
+  };
+}
+
+it.each(['composer', 'inspection'])(
+  'requires the exact selected %s attempt even when a stale tab omits its IDs',
+  async (view) => {
+    const { start, cancel, poll } = await governedOAuthViewFixture(`exact_oauth_${view}`, view);
+    const { flowId, id: first } = (await start()).body.oauthAttempt;
+    await cancel().send({ flowId, attemptId: first }).expect(200);
+    const { id: replacement } = (await start()).body.oauthAttempt;
+    expect(replacement).not.toBe(first);
+
+    await cancel().expect(409);
+    await cancel().send({ flowId }).expect(409);
+    await cancel().send({ attemptId: replacement }).expect(409);
+    await cancel().send({ flowId, attemptId: first }).expect(409);
+    const status = await poll(flowId);
+    expect(status.body).toMatchObject({ status: 'PENDING', attemptId: replacement });
+    await cancel().send({ flowId, attemptId: replacement }).expect(200);
+  },
+);
+
+it.each(['composer', 'inspection'])(
+  'retires a cached %s attempt at the OAuth handling deadline',
+  async (view) => {
+    const serverName = `expired_oauth_${view}`;
+    const { browser, start, list, poll, cancel } = await governedOAuthViewFixture(serverName, view);
+    const started = await start();
+    const attempt = started.body.oauthAttempt;
+    const { flowId, id: attemptId } = attempt;
+    const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+    const { createdAt } = await flowManager.getFlowState(flowId, 'mcp_oauth');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(createdAt + PENDING_STALE_MS - 1);
+    try {
+      const { body: pending } = await poll(flowId);
+      expect(pending).toMatchObject({
+        status: 'PENDING',
+        attemptId,
+        attemptGeneration: expect.any(Number),
+      });
+      const { attemptGeneration } = pending;
+      expect((await list()).body.connectionStatus[serverName]).toMatchObject({
+        connectionState: 'connecting',
+        oauthAttempt: attempt,
+      });
+
+      clock.mockReturnValue(createdAt + PENDING_STALE_MS);
+      const expired = await poll(flowId);
+      const cancelled = await cancel().send({ flowId, attemptId });
+      expect({ poll: expired.body, cancellation: cancelled.status }).toMatchObject({
+        poll: { status: 'FAILED', failed: true, completed: false, attemptId, attemptGeneration },
+        cancellation: 409,
+      });
+      const listed = (await list()).body.connectionStatus[serverName];
+      expect(listed.connectionState).not.toBe('connecting');
+      expect(listed).not.toHaveProperty('oauthAttempt');
+      if (view === 'inspection') {
+        const individual = await browser.get(`/mcp/connection/status/${serverName}`).expect(200);
+        expect(individual.body.connectionStatus).not.toBe('connecting');
+      }
+
+      const cookies = started.headers['set-cookie']
+        .map((cookie) => cookie.split(';')[0])
+        .join('; ');
+      await browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send({
+          state: new URL(started.body.oauthUrl).searchParams.get('state'),
+          code: 'late-code',
+        })
+        .expect(302)
+        .expect('Location', /\/oauth\/error/);
+      expect(exchangedCodes).toBe(0);
+
+      const replacement = (await start()).body.oauthAttempt;
+      expect(replacement.id).not.toBe(attemptId);
+      await cancel().send({ flowId, attemptId }).expect(409);
+      const current = (await poll(flowId)).body;
+      expect(current).toMatchObject({ status: 'PENDING', attemptId: replacement.id });
+      expect(current.attemptGeneration).toBeGreaterThan(attemptGeneration);
+      await cancel().send({ flowId: replacement.flowId, attemptId: replacement.id }).expect(200);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+it.each(['provider decline', 'explicit cancellation', 'failed exchange', 'successful exchange'])(
+  'preserves a newer attempt when %s publishes late',
+  async (reason) => {
+    const serverName = reason.replace(' ', '_');
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const start = () => browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    const initial = await start();
+    const reloaded = withRuntimeRoutes(other);
+    const status = await reloaded.get('/mcp/connection/status?view=runtime').expect(200);
+    const { flowId, id, generation } = status.body.connectionStatus[serverName].oauthAttempt;
+    expect({ flowId, id, generation }).toEqual(initial.body.oauthAttempt);
+    expect(generation).toBeGreaterThan(0);
+    await withRuntimeRoutes(caller)
+      .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`)
+      .expect(403);
+    const cancel = () =>
+      reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).send({ flowId, attemptId: id });
+    await withRuntimeRoutes(caller)
+      .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+      .send({ flowId, attemptId: id })
+      .expect(409);
+    const callback = (attempt, body) =>
+      browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set(
+          'Cookie',
+          attempt.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; '),
+        )
+        .send({ state: new URL(attempt.body.oauthUrl).searchParams.get('state'), ...body });
+    const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
+    const publish = flowManager.publishOAuthAttempt.bind(flowManager);
+    let replacement;
+    const publication = jest
+      .spyOn(flowManager, 'publishOAuthAttempt')
+      .mockImplementationOnce(async (...args) => {
+        replacement = await start();
+        await publish(...args);
+      });
+    try {
+      let response;
+      if (reason === 'provider decline') {
+        response = await callback(initial, { error: 'access_denied' }).expect(302);
+      } else if (reason === 'explicit cancellation') {
+        response = await cancel().expect(200);
+      } else {
+        if (reason === 'successful exchange') {
+          onTokenExchange = (res) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ access_token: 'initial-token', token_type: 'Bearer' }));
+          };
+        }
+        response = await callback(initial, { code: 'initial-code' }).expect(302);
+        expect(response.headers.location).toContain(
+          reason === 'successful exchange' ? '/oauth/success' : '/oauth/error',
+        );
+      }
+      expect(response.headers['set-cookie'] ?? []).not.toEqual(
+        expect.arrayContaining([expect.stringMatching(/^governed_mcp_/)]),
+      );
+      const next = replacement.body.oauthAttempt;
+      expect(next).toMatchObject({ flowId });
+      expect(next.id).not.toBe(id);
+      expect(next.generation).toBeGreaterThan(generation);
+      await reloaded.post(`/mcp/oauth/cancel/${serverName}?view=runtime`).expect(409);
+      await cancel().expect(409);
+      await browser
+        .get(`/mcp/oauth/status/${encodeURIComponent(flowId)}?view=runtime`)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({
+            status: 'PENDING',
+            attemptId: next.id,
+            attemptGeneration: next.generation,
+          }),
+        );
+      const initialExchanges = reason.endsWith('exchange') ? 1 : 0;
+      expect(exchangedCodes).toBe(initialExchanges);
+      onTokenExchange = (res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ access_token: 'replacement-token', token_type: 'Bearer' }));
+      };
+      expect(
+        (await callback(replacement, { code: 'replacement-code' })).headers.location,
+      ).toContain('/oauth/success');
+      await callback(replacement, { code: 'replacement-code' }).expect(302);
+      expect(exchangedCodes).toBe(initialExchanges + 1);
+    } finally {
+      publication.mockRestore();
+    }
+  },
+  40000,
+);
+
+it.each(['duplicate callback', 'explicit cancellation', 'provider decline'])(
+  'keeps an in-flight exchange consistent with a concurrent %s',
+  async (action) => {
+    const serverName = `exchange_with_${action.replace(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      requiresOAuth: true,
+      oauth: {
+        authorization_url: `${remoteUrl}/authorize`,
+        token_url: `${remoteUrl}/token`,
+        client_id: 'fixture-client',
+      },
+    });
+    await storeGrant(caller, serverName, config, 'caller-access', '');
+    await reviewAsCaller(serverName, config);
+    const browser = withRuntimeRoutes(other);
+    const start = await browser.post(`/mcp/${serverName}/reinitialize?view=runtime`).expect(200);
+    const cookies = start.headers['set-cookie'].map((cookie) => cookie.split(';')[0]).join('; ');
+    const callback = (outcome = { code: 'fixture-code' }) =>
+      browser
+        .post(`/mcp/${serverName}/oauth/callback`)
+        .set('Cookie', cookies)
+        .send({
+          state: new URL(start.body.oauthUrl).searchParams.get('state'),
+          ...outcome,
+        })
+        .expect(302);
+    let beginExchange;
+    const exchangeStarted = new Promise((resolve) => {
+      beginExchange = resolve;
+    });
+    let finishExchange;
+    const exchangeReleased = new Promise((resolve) => {
+      finishExchange = resolve;
+    });
+    onTokenExchange = async (res) => {
+      beginExchange();
+      await exchangeReleased;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'replacement-token', token_type: 'Bearer' }));
+    };
+    const first = callback().then((response) => response);
+    try {
+      await Promise.race([exchangeStarted, first]);
+      if (action === 'explicit cancellation') {
+        await browser
+          .post(`/mcp/oauth/cancel/${serverName}?view=runtime`)
+          .send({
+            flowId: start.body.oauthAttempt.flowId,
+            attemptId: start.body.oauthAttempt.id,
+          })
+          .expect(200);
+      } else {
+        const outcome = action === 'provider decline' ? { error: 'access_denied' } : undefined;
+        expect((await callback(outcome).timeout(5000)).headers.location).toContain('/oauth/error');
+      }
+    } finally {
+      finishExchange();
+    }
+    const completed = action === 'duplicate callback';
+    expect((await first).headers.location).toContain(completed ? '/oauth/success' : '/oauth/error');
+    expect(exchangedCodes).toBe(1);
+    expect((await direct(other, 'lookup', {}, config.dbId)).status).toBe(completed ? 200 : 403);
+  },
+  30000,
+);
+
+it.each(['credential', 'slash'])(
+  'uses opaque identities for %s provider names in listings, chat and direct calls',
+  async (variant) => {
+    const secret = 'syntheticsecret';
+    const serverName = `opaque_${variant}`;
+    reviewedName = variant === 'credential' ? `lookup-${secret}` : 'records/lookup';
+    const config = await managedConfig(serverName, {
+      apiKey: { source: 'admin', authorization_type: 'bearer', key: await encryptV2(secret) },
+    });
+    modelToolId = await reviewAsCaller(serverName, config, reviewedName);
+    const listing = await withRuntimeRoutes(caller).get('/mcp/tools?view=runtime').expect(200);
+    expect(listing.body.servers[serverName].tools[0].pluginKey).toBe(
+      `mcp:${config.dbId}:${modelToolId}`,
+    );
+    expect(JSON.stringify(listing.body)).not.toContain(secret);
+    expect((await direct(caller, reviewedName, {}, config.dbId)).status).toBe(200);
+    await runGovernedChat(serverName);
+    expect(modelRequests[0].tools[0].function.name).toBe(modelToolId);
+    expect(JSON.stringify(modelRequests)).not.toContain(reviewedName);
+    expect(calls.map(({ name }) => name)).toEqual([reviewedName, reviewedName]);
+  },
+);
+
+it.each([
+  [
+    'instructions',
+    () => {
+      instructions = 'New instructions';
+    },
+    'FINGERPRINT_MISMATCH',
+    'MCP_CONNECTION',
+  ],
+  [
+    'definition',
+    () => {
+      description = 'New description';
+    },
+    'FINGERPRINT_MISMATCH',
+    'MCP_TOOL',
+  ],
+  [
+    'withdrawal',
+    () => {
+      includeLookup = false;
+    },
+    'MISSING',
+    'MCP_TOOL',
+  ],
+  [
+    'policy',
+    () => {
+      currentPolicy.connections = {};
+    },
+    'NOT_IN_POLICY',
+    'MCP_CONNECTION',
+  ],
+  [
+    'outage',
+    () => {
+      outage = true;
+    },
+    'DECISION_UNAVAILABLE',
+    'MCP_CONNECTION',
+  ],
+])(
+  'records the final denial for late %s through direct and chat dispatch',
+  async (variant, change, reason, resource) => {
+    const arm = () => {
+      let lookups = 0;
+      onAccessLookup = () => {
+        const trigger = variant === 'policy' || variant === 'outage' ? 1 : 2;
+        if (++lookups === trigger) change();
+      };
+    };
+    arm();
+    expect((await direct()).status).toBe(variant === 'outage' ? 503 : 403);
+    currentPolicy = structuredClone(originalPolicy);
+    outage = false;
+    includeLookup = true;
+    instructions = 'Use safe records';
+    description = 'Look up a record';
+    onAccessLookup = undefined;
+    onModelRequest = arm;
+    await runGovernedChat();
+    expect(calls).toHaveLength(0);
+    outage = false;
+    await flushGovernanceGroupAudit();
+    expect(deliveries.map(({ action }) => action).sort()).toEqual([
+      'mcp.execution.completed',
+      'mcp.execution.completed',
+      'mcp.policy.decided',
+      'mcp.policy.decided',
+    ]);
+    expect(
+      deliveries.every(
+        ({ execution }) =>
+          execution.decision === 'DENIED' &&
+          execution.denial?.reason === reason &&
+          execution.denial?.resource === resource,
+      ),
+    ).toBe(true);
+  },
+);
+
+it('keeps a tenant mismatch out of the configured audit stream', async () => {
+  const foreign = { ...caller.toObject(), id: caller.id, tenantId: randomUUID() };
+  expect((await direct(foreign)).status).toBe(503);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+it.each([
+  ['MCP_CONNECTION', false],
+  ['MCP_TOOL', false],
+  ['MCP_TOOL', true],
+])('audits the group denial on %s with an eligible sibling: %s', async (type, keepSibling) => {
+  const deny = () => {
+    groupDenial = {
+      resource: { type, id: type === 'MCP_CONNECTION' ? connectionId : lookupId },
+      keepSibling,
+    };
+  };
+  deny();
+  await direct().expect(403);
+  groupDenial = undefined;
+  onModelRequest = deny;
+  await runGovernedChat();
+  expect(calls).toEqual([]);
+
+  await flushGovernanceGroupAudit();
+  const policyDenial = {
+    resource: { id: connectionId },
+    execution: {
+      tool_id: lookupId,
+      policy: originalPolicy.policy,
+      decision: 'DENIED',
+      denial: { reason: 'GROUP_ACCESS_DENIED', resource: type },
+    },
+  };
+  for (const action of ['mcp.policy.decided', 'mcp.execution.completed']) {
+    const events = deliveries.filter((event) => event.action === action);
+    const outcome = action === 'mcp.execution.completed' ? { outcome: 'NOT_EXECUTED' } : {};
+    expect(events).toHaveLength(2);
+    for (const event of events) expect(event).toMatchObject({ ...policyDenial, ...outcome });
+  }
+  expect(deliveries.some(({ action }) => action === 'mcp.execution.attempted')).toBe(false);
+});
+
+it.each(
+  ['direct', 'chat'].flatMap((path) =>
+    [
+      'lost response',
+      'invalid params',
+      'provider timeout code',
+      'tool error',
+      'HTTP 401',
+      'HTTP 403',
+      'HTTP 405',
+      'HTTP 411',
+      'HTTP 412',
+      'HTTP 413',
+      'HTTP 414',
+      'HTTP 415',
+      'HTTP 417',
+      'HTTP 421',
+      'HTTP 425',
+      'HTTP 426',
+      'HTTP 428',
+      'HTTP 431',
+      'HTTP 409',
+      'HTTP 503',
+    ].map((variant) => [path, variant]),
+  ),
+)('reports a %s dispatch with %s exactly once', async (path, variant) => {
+  const httpRefusal = variant.startsWith('HTTP');
+  if (httpRefusal) refusedRequest = { method: 'tools/call', status: Number(variant.slice(5)) };
+  const unknown = [
+    'lost response',
+    'provider timeout code',
+    'tool error',
+    'HTTP 409',
+    'HTTP 503',
+  ].includes(variant);
+  const expected = unknown ? 'OUTCOME_UNKNOWN' : 'FAILED';
+  onToolCall = (res) => {
+    if (variant === 'lost response') {
+      res.destroy();
+      return;
+    }
+    if (variant === 'tool error') {
+      return { isError: true, content: [{ type: 'text', text: 'synthetic-private-error' }] };
+    }
+    throw new McpError(
+      variant === 'invalid params' ? ErrorCode.InvalidParams : ErrorCode.RequestTimeout,
+      'synthetic-private-error',
+    );
+  };
+  if (path === 'direct') {
+    const response = await direct();
+    expect(response.status).toBe(502);
+    expect(response.body).toMatchObject({ status: expected });
+    if (variant === 'tool error') {
+      expect(response.body.message).toContain('Retrying may repeat the operation.');
+    }
+    expect(response.text).not.toContain('synthetic-private-error');
+  } else {
+    await runGovernedChat();
+    expect(lastModelRequest.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'tool',
+          content: expect.stringContaining(`"status":"${expected}"`),
+        }),
+      ]),
+    );
+    expect(JSON.stringify(lastModelRequest.messages)).not.toContain('synthetic-private-error');
+  }
+  expect(calls).toHaveLength(httpRefusal ? 0 : 1);
+  await flushGovernanceGroupAudit();
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+    expect.objectContaining({ outcome: unknown ? 'UNKNOWN' : 'FAILURE' }),
+  ]);
+});
+
+it.each([405, 412, 413, 415, 425, 426])(
+  'correlates SSE tool POST refusal %s through direct and chat dispatch',
+  async (status) => {
+    const serverName = `sse_http_${status}`;
+    const config = await managedConfig(serverName, { type: 'sse', url: `${remoteUrl}/sse` });
+    modelToolId = await reviewAsCaller(serverName, config);
+    refusedRequest = { method: 'tools/call', status };
+    await expectDirectAndChatOutcome(serverName, config.dbId, 'FAILED', 'FAILURE');
+    expect(calls).toHaveLength(0);
+  },
+);
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    [
+      ...[404, 406, 407, 408, 410, 416, 421, 422, 429, 451, 501, 505].map((status) => [
+        status,
+        'FAILED',
+      ]),
+      ...[400, 409, 500, 502, 503, 504].map((status) => [status, 'OUTCOME_UNKNOWN']),
+    ].map(([status, expected]) => [transport, status, expected]),
+  ),
+)(
+  'classifies a correlated %s tool POST returning HTTP %s as %s',
+  async (transport, status, expected) => {
+    const serverName = `http_outcome_${transport}_${status}`;
+    const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    });
+    modelToolId = await reviewAsCaller(serverName, config);
+    const nullId = [400, 404, 406, 422, 429].includes(status);
+    let toolPosts = 0;
+    refusedRequest = {
+      method: 'tools/call',
+      status,
+      ...(nullId && { headers: { 'Content-Type': 'application/json' } }),
+      body: () => {
+        toolPosts++;
+        if (!nullId) return;
+        return JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: status === 400 ? ErrorCode.InternalError : ErrorCode.InvalidParams,
+            message: 'synthetic-private-error',
+          },
+        });
+      },
+    };
+    await expectDirectAndChatOutcome(
+      serverName,
+      config.dbId,
+      expected,
+      expected === 'FAILED' ? 'FAILURE' : 'UNKNOWN',
+    );
+    expect(toolPosts).toBe(2);
+    expect(calls).toHaveLength(0);
+  },
+);
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    [
+      'correlated',
+      'untyped',
+      'null ID',
+      'parse error',
+      'invalid request',
+      'unknown method',
+      'internal error',
+      'mismatched',
+      'oversized',
+      'malformed',
+      'result',
+    ].map((body) => [transport, body]),
+  ),
+)(
+  'uses only verifiable %s JSON-RPC refusal evidence in an HTTP 400 with %s content',
+  async (transport, body) => {
+    const serverName = `rpc_refusal_${transport}_${body.replace(' ', '_')}`;
+    const config = await managedConfig(serverName, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    });
+    modelToolId = await reviewAsCaller(serverName, config);
+    const refusalWithoutId = {
+      'null ID': ErrorCode.InvalidParams,
+      'parse error': ErrorCode.ParseError,
+      'invalid request': ErrorCode.InvalidRequest,
+      'unknown method': ErrorCode.MethodNotFound,
+    }[body];
+    refusedRequest = {
+      method: 'tools/call',
+      status: 400,
+      headers: body === 'untyped' ? {} : { 'Content-Type': 'application/json' },
+      body: ({ id }) => {
+        if (body === 'malformed') return '{"jsonrpc":"2.0",';
+        let replyId = body === 'mismatched' ? 'unrelated' : id;
+        if (refusalWithoutId != null) replyId = body === 'invalid request' ? undefined : null;
+        return JSON.stringify({
+          jsonrpc: '2.0',
+          id: replyId,
+          ...(body === 'result'
+            ? { result: {} }
+            : {
+                error: {
+                  code:
+                    refusalWithoutId ??
+                    (body === 'internal error' ? ErrorCode.InternalError : ErrorCode.InvalidParams),
+                  message: body === 'oversized' ? 'x'.repeat(20_000) : 'synthetic-private-error',
+                },
+              }),
+        });
+      },
+    };
+    const correlated = body === 'correlated' || body === 'untyped' || refusalWithoutId != null;
+    const status = correlated ? 'FAILED' : 'OUTCOME_UNKNOWN';
+    const outcome = correlated ? 'FAILURE' : 'UNKNOWN';
+    await expectDirectAndChatOutcome(serverName, config.dbId, status, outcome);
+    expect(calls).toHaveLength(0);
+  },
+);
+
+it.each(
+  [
+    ['streamable-http', 'application/json'],
+    ['streamable-http', 'text/event-stream'],
+    ['sse', 'application/json'],
+    ['sse', 'text/event-stream'],
+  ].flatMap(([transport, contentType]) =>
+    ['matching ID', 'null ID', 'unrelated ID', 'ambiguous error', 'write then error'].map(
+      (variant) => [transport, contentType, variant],
+    ),
+  ),
+)(
+  'classifies a %s HTTP 200 %s tool response with %s before SDK handling',
+  async (transport, contentType, variant) => {
+    const name = `rpc_success_${transport}_${randomUUID().slice(0, 8)}`;
+    const config = await managedConfig(name, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+      timeout: 750,
+    });
+    modelToolId = await reviewAsCaller(name, config);
+    let toolPosts = 0;
+    const known = variant === 'matching ID' || variant === 'null ID';
+    refusedRequest = {
+      method: 'tools/call',
+      status: 200,
+      headers: { 'Content-Type': contentType },
+      keepOpen: known && transport === 'streamable-http' && contentType === 'text/event-stream',
+      body: ({ id }) => {
+        toolPosts++;
+        let replyId = null;
+        if (variant === 'matching ID' || variant === 'write then error') replyId = id;
+        if (variant === 'unrelated ID') replyId = 'unrelated';
+        if (variant === 'write then error') calls.push({ name: 'lookup' });
+        const response = {
+          jsonrpc: '2.0',
+          id: replyId,
+          error: {
+            code:
+              variant === 'ambiguous error' || variant === 'write then error'
+                ? ErrorCode.InternalError
+                : ErrorCode.InvalidRequest,
+            message: 'synthetic-private-error',
+          },
+        };
+        if (contentType === 'application/json') return JSON.stringify(response);
+        // Streamable HTTP can send progress and keep the stream open for unrelated messages.
+        const preamble = transport === 'streamable-http' ? `: ${'x'.repeat(17_000)}\r\n\r\n` : '';
+        return `${preamble}event: message\r\ndata: ${JSON.stringify(response, null, 2).replace(/\n/g, '\r\ndata: ')}\r\n\r\n`;
+      },
+    };
+    await expectDirectAndChatOutcome(
+      name,
+      config.dbId,
+      known ? 'FAILED' : 'OUTCOME_UNKNOWN',
+      known ? 'FAILURE' : 'UNKNOWN',
+    );
+    expect(toolPosts).toBe(2);
+    expect(calls).toHaveLength(variant === 'write then error' ? 2 : 0);
+  },
+);
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) =>
+    [200, 400].map((httpStatus) => [transport, httpStatus]),
+  ),
+)('recognizes a %s HTTP %s tool refusal after 1,600 keepalives', async (transport, httpStatus) => {
+  const name = `rpc_keepalive_${transport}_${httpStatus}`;
+  const config = await managedConfig(name, {
+    type: transport,
+    url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    timeout: 750,
+  });
+  modelToolId = await reviewAsCaller(name, config);
+  refusedRequest = {
+    method: 'tools/call',
+    status: httpStatus,
+    headers: { 'Content-Type': 'text/event-stream' },
+    body: ({ id }) =>
+      `${': keepalive\r\n\r\n'.repeat(1600)}event: message\r\ndata: ${JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        error: { code: ErrorCode.InvalidParams, message: 'synthetic-private-error' },
+      })}\r\n\r\n`,
+  };
+  await expectDirectAndChatOutcome(name, config.dbId, 'FAILED', 'FAILURE');
+  expect(calls).toHaveLength(0);
+});
+
+it.each(['streamable-http', 'sse'])(
+  'keeps a %s SDK-delivered internal error uncertain after a write',
+  async (transport) => {
+    const name = `rpc_commit_${transport}`;
+    const config = await managedConfig(name, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+    });
+    modelToolId = await reviewAsCaller(name, config);
+    onToolCall = () => {
+      throw new McpError(ErrorCode.InternalError, 'synthetic-private-error');
+    };
+    await expectDirectAndChatOutcome(name, config.dbId, 'OUTCOME_UNKNOWN', 'UNKNOWN');
+    expect(calls).toHaveLength(2);
+  },
+);
+
+const urlElicitation = {
+  mode: 'url',
+  elicitationId: 'synthetic-elicitation',
+  url: 'https://example.test/sign-in',
+  message: 'Sign in before using the tool',
+};
+
+it.each(
+  ['streamable-http', 'sse'].flatMap((transport) => [
+    ...[200, 400].flatMap((status) =>
+      ['application/json', 'text/event-stream'].flatMap((type) =>
+        ['matching', 'unrelated'].map((id) => [transport, status, type, id]),
+      ),
+    ),
+    [transport, 'SDK', 'transport default', 'matching'],
+  ]),
+)(
+  'classifies a %s URL elicitation refusal delivered via %s %s with a %s ID',
+  async (transport, status, contentType, correlation) => {
+    const name = `rpc_unauthorized_${transport}_${randomUUID().slice(0, 8)}`;
+    const config = await managedConfig(name, {
+      type: transport,
+      url: transport === 'sse' ? `${remoteUrl}/sse` : remoteUrl,
+      timeout: 750,
+    });
+    modelToolId = await reviewAsCaller(name, config);
+    const error = new UrlElicitationRequiredError([urlElicitation]);
+    let toolPosts = 0;
+    if (status === 'SDK') {
+      onToolPreflight = () => {
+        toolPosts++;
+        throw error;
+      };
+    } else {
+      refusedRequest = {
+        method: 'tools/call',
+        status,
+        headers: { 'Content-Type': contentType },
+        body: ({ id }) => {
+          toolPosts++;
+          const reply = JSON.stringify({
+            jsonrpc: '2.0',
+            id: correlation === 'matching' ? id : 'unrelated',
+            error: { code: error.code, message: error.message, data: error.data },
+          });
+          return contentType === 'text/event-stream' ? `data: ${reply}\n\n` : reply;
+        },
+      };
+    }
+    const known = correlation === 'matching';
+    await expectDirectAndChatOutcome(
+      name,
+      config.dbId,
+      known ? 'FAILED' : 'OUTCOME_UNKNOWN',
+      known ? 'FAILURE' : 'UNKNOWN',
+    );
+    expect(toolPosts).toBe(2);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(deliveries)).not.toContain(urlElicitation.url);
+  },
+);
+
+it('preserves successful direct and chat results delivered over the legacy SSE stream', async () => {
+  const name = 'legacy_sse_result';
+  const config = await managedConfig(name, { type: 'sse', url: `${remoteUrl}/sse` });
+  modelToolId = await reviewAsCaller(name, config);
+  await direct(caller, 'lookup', {}, config.dbId).expect(200);
+  await runGovernedChat(name);
+  const tool = lastModelRequest.messages.find(({ role }) => role === 'tool');
+  expect(tool.content).toContain('synthetic-tool-result');
+  expect(calls).toHaveLength(2);
+  await flushGovernanceGroupAudit();
+  const completions = deliveries.filter(({ action }) => action === 'mcp.execution.completed');
+  expect(completions.map(({ outcome }) => outcome)).toEqual(['SUCCESS', 'SUCCESS']);
+});
+
+it.each(['MAX_LINE_BYTES', 'MAX_RESPONSE_BYTES'])(
+  'reports an uncertain result when the local Streamable HTTP guard discards it at %s',
+  async (limit) => {
+    const variable = `MCP_STREAMABLE_HTTP_${limit}`;
+    const previous = process.env[variable];
+    process.env[variable] = '8192';
+    try {
+      onToolCall = () => ({ content: [{ type: 'text', text: 'synthetic-result'.repeat(3000) }] });
+      await expectDirectAndChatOutcome('records', connectionId, 'OUTCOME_UNKNOWN', 'UNKNOWN');
+      expect(calls).toHaveLength(2);
+    } finally {
+      if (previous == null) delete process.env[variable];
+      else process.env[variable] = previous;
+    }
+  },
+);
+
+async function expectDirectAndChatOutcome(serverName, id, status, outcome) {
+  const response = await direct(caller, 'lookup', {}, id).expect(502);
+  await runGovernedChat(serverName);
+  const tool = lastModelRequest.messages.find(({ role }) => role === 'tool');
+  await flushGovernanceGroupAudit();
+  const completions = deliveries.filter(({ action }) => action === 'mcp.execution.completed');
+  expect({
+    direct: response.body.status,
+    streamed: tool.content,
+    audit: completions.map((entry) => entry.outcome),
+  }).toEqual({
+    direct: status,
+    streamed: expect.stringContaining(`"status":"${status}"`),
+    audit: [outcome, outcome],
+  });
+  const warning = 'Retrying may repeat the operation.';
+  for (const content of [response.text, tool.content]) {
+    if (status === 'OUTCOME_UNKNOWN') expect(content).toContain(warning);
+    else expect(content).not.toContain(warning);
+    expect(content).not.toContain('synthetic-private-error');
+  }
+  const attempts = deliveries.filter(({ action }) => action === 'mcp.execution.attempted');
+  const callIds = attempts.map(({ execution }) => execution.call_id);
+  expect(new Set(callIds).size).toBe(2);
+  expect(new Set(completions.map(({ execution }) => execution.call_id))).toEqual(new Set(callIds));
+}
+
+it.each(['direct', 'chat'])(
+  'blocks %s dispatch when its audit attempt cannot be persisted',
+  async (path) => {
+    const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
+    const spy = jest
+      .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
+      .mockImplementation(function (operations, options) {
+        if (this.collectionName === 'governance_group_audit_outbox') {
+          return Promise.reject(new Error('Synthetic unavailable outbox'));
+        }
+        return bulkWrite.call(this, operations, options);
+      });
+    try {
+      if (path === 'direct') {
+        await direct().expect(503);
+      } else {
+        await runGovernedChat();
+        expect(lastModelRequest.messages).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              role: 'tool',
+              content: expect.stringContaining('"status":"UNAVAILABLE"'),
+            }),
+          ]),
+        );
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: 'NOT_EXECUTED' }),
+    ]);
+  },
+);
+
+it.each(
+  ['direct', 'chat'].flatMap((path) =>
+    [
+      'instructions',
+      'instructions and policy',
+      'definition',
+      'withdrawal',
+      'connection editing',
+      'policy revocation',
+      'confirmation',
+      'outage',
+      'cancellation',
+    ].map((changed) => [path, changed]),
+  ),
+)('rechecks %s dispatch after %s changes during the audit write', async (path, changed) => {
+  const controller = new AbortController();
+  const changes = {
+    instructions: () => {
+      instructions = 'Changed connection instructions during the audit write';
+    },
+    'instructions and policy': () => {
+      instructions = 'Changed connection instructions during the audit write';
+      currentPolicy.policy.version++;
+    },
+    definition: () => {
+      description = 'Changed during the audit write';
+    },
+    withdrawal: () => {
+      includeLookup = false;
+    },
+    'connection editing': () =>
+      models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { 'config.url': `${remoteUrl}/changed` } },
+      ),
+    'policy revocation': () => {
+      currentPolicy.policy.version++;
+      currentPolicy.connections = {};
+    },
+    confirmation: () => {
+      currentPolicy.policy.version++;
+      currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    },
+    outage: () => {
+      outage = true;
+    },
+    cancellation: () => controller.abort(),
+  };
+  const denials = {
+    instructions: { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_CONNECTION' },
+    'instructions and policy': { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_CONNECTION' },
+    definition: { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_TOOL' },
+    withdrawal: { reason: 'MISSING', resource: 'MCP_TOOL' },
+    'connection editing': { reason: 'FINGERPRINT_MISMATCH', resource: 'MCP_CONNECTION' },
+    'policy revocation': { reason: 'NOT_IN_POLICY', resource: 'MCP_CONNECTION' },
+    outage: { reason: 'DECISION_UNAVAILABLE', resource: 'MCP_CONNECTION' },
+    cancellation: { reason: 'CANCELLED', resource: 'MCP_CONNECTION' },
+  };
+  const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
+  const spy = jest
+    .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
+    .mockImplementation(async function (operations, options) {
+      const writing = bulkWrite.call(this, operations, options);
+      if (
+        this.collectionName === 'governance_group_audit_outbox' &&
+        operations.some(
+          ({ updateOne }) =>
+            updateOne?.update?.$setOnInsert?.payload?.action === 'mcp.execution.attempted',
+        )
+      ) {
+        await changes[changed]();
+      }
+      return writing;
+    });
+  try {
+    if (path === 'chat') {
+      await runGovernedChat('records', controller);
+    } else if (changed === 'cancellation') {
+      await expect(
+        executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, controller.signal),
+      ).rejects.toMatchObject({ detail: denials.cancellation });
+    } else {
+      const status = { confirmation: 409, outage: 503 }[changed] ?? 403;
+      await direct().expect(status);
+    }
+  } finally {
+    spy.mockRestore();
+    if (changed === 'connection editing') {
+      await models.MCPServer.updateOne(
+        { _id: connectionId },
+        { $set: { 'config.url': remoteUrl } },
+      );
+    }
+  }
+  expect(calls).toHaveLength(0);
+  await flushGovernanceGroupAudit();
+  const finalDecision = {
+    policy: outage ? null : currentPolicy.policy,
+    decision: changed === 'confirmation' ? 'CONFIRMATION_REQUIRED' : 'DENIED',
+    ...(denials[changed] && { denial: denials[changed] }),
+  };
+  expect(deliveries.filter(({ action }) => action === 'mcp.policy.decided').at(-1)).toMatchObject({
+    execution: finalDecision,
+  });
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toEqual([
+    expect.objectContaining({ execution: expect.objectContaining({ decision: 'ALLOWED' }) }),
+  ]);
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+    expect.objectContaining({
+      execution: expect.objectContaining(finalDecision),
+      outcome: 'NOT_EXECUTED',
+    }),
+  ]);
+  expect(new Set(deliveries.map(({ execution }) => execution.call_id)).size).toBe(1);
+});
+
+it.each([false, true])(
+  'recovers a terminal enqueue failure without repeating dispatch (failed call: %s)',
+  async (failed) => {
+    const bulkWrite = mongoose.mongo.Collection.prototype.bulkWrite;
+    let rejected = false;
+    const spy = jest
+      .spyOn(mongoose.mongo.Collection.prototype, 'bulkWrite')
+      .mockImplementation(function (operations, options) {
+        if (
+          !rejected &&
+          this.collectionName === 'governance_group_audit_outbox' &&
+          operations.some(
+            ({ updateOne }) =>
+              updateOne?.update?.$setOnInsert?.payload?.action === 'mcp.execution.completed',
+          )
+        ) {
+          rejected = true;
+          return Promise.reject(new Error('Synthetic transient write error'));
+        }
+        return bulkWrite.call(this, operations, options);
+      });
+    if (failed)
+      onToolCall = (res) => {
+        res.destroy();
+      };
+    try {
+      expect((await direct()).status).toBe(failed ? 502 : 200);
+      expect(rejected).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    await flushGovernanceGroupAudit();
+    expect(calls).toHaveLength(1);
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+      expect.objectContaining({ outcome: failed ? 'UNKNOWN' : 'SUCCESS' }),
+    ]);
+  },
+);
+
+it('keeps the retry warning when LibreChat discards a successful result during formatting', async () => {
+  process.env.MCP_IMAGE_DATA_MAX_BYTES = '1';
+  onToolCall = () => ({ content: [{ type: 'image', data: 'YWJj', mimeType: 'image/png' }] });
+  try {
+    await expectDirectAndChatOutcome('records', connectionId, 'OUTCOME_UNKNOWN', 'UNKNOWN');
+    expect(calls).toHaveLength(2);
+  } finally {
+    delete process.env.MCP_IMAGE_DATA_MAX_BYTES;
+  }
+});
+
+it('reports cancellation after provider receipt as an unknown outcome', async () => {
+  const controller = new AbortController();
+  onToolCall = () => {
+    controller.abort();
+    return { content: [{ type: 'text', text: 'response after cancellation' }] };
+  };
+  await expect(
+    executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, controller.signal),
+  ).rejects.toMatchObject({ status: 'OUTCOME_UNKNOWN' });
+  expect(calls).toHaveLength(1);
+  await flushGovernanceGroupAudit();
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
+    expect.objectContaining({ outcome: 'UNKNOWN' }),
+  ]);
+});
+
+it.each(['direct dispatch', 'chat dispatch', 'model discovery'])(
+  'interrupts a pending tools/list during %s',
+  async (path) => {
+    const controller = new AbortController();
+    let releasePage;
+    let startPage;
+    const pageStarted = new Promise((resolve) => {
+      startPage = resolve;
+    });
+    const pageHeld = new Promise((resolve) => {
+      releasePage = resolve;
+    });
+    const holdToolsList = () => {
+      startPage();
+      return pageHeld;
+    };
+    if (path === 'chat dispatch') {
+      onModelRequest = () => {
+        onToolsList = holdToolsList;
+      };
+    } else {
+      onToolsList = holdToolsList;
+    }
+    const pending = (
+      path === 'direct dispatch'
+        ? executeGovernedMCP({ user: caller }, connectionId, lookupId, {}, controller.signal)
+        : runGovernedChat('records', controller)
+    ).then(
+      () => ({ completed: true }),
+      (error) => ({ completed: false, error }),
+    );
+    let timer;
+    try {
+      await pageStarted;
+      controller.abort();
+      const result = await Promise.race([
+        pending,
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Discovery remained pending after abort')),
+            2000,
+          );
+        }),
+      ]);
+      if (path !== 'chat dispatch') expect(result).toMatchObject({ completed: false });
+      if (path === 'direct dispatch') {
+        expect(result.error.detail).toMatchObject({ reason: 'CANCELLED' });
+        await flushGovernanceGroupAudit();
+        expect(deliveries.map(({ action }) => action).sort()).toEqual([
+          'mcp.execution.completed',
+          'mcp.policy.decided',
+        ]);
+      }
+      expect(modelRequests).toHaveLength(path === 'chat dispatch' ? 1 : 0);
+      expect(calls).toHaveLength(0);
+    } finally {
+      clearTimeout(timer);
+      releasePage();
+      await pending;
+    }
+  },
+  8000,
+);
+
+it.each(['direct', 'chat'])(
+  'checks policy again after the final provider observation in %s',
+  async (path) => {
+    const arm = () => {
+      let lookups = 0;
+      onAccessLookup = () => {
+        if (++lookups !== 2) return;
+        onToolsList = () => {
+          currentPolicy.connections = {};
+          onToolsList = undefined;
+        };
+      };
+    };
+    if (path === 'direct') {
+      arm();
+      expect((await direct()).status).toBe(403);
+    } else {
+      onModelRequest = arm;
+      await runGovernedChat();
+    }
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(deliveries.find(({ action }) => action === 'mcp.policy.decided')).toMatchObject({
+      execution: {
+        decision: 'DENIED',
+        denial: { reason: 'NOT_IN_POLICY', resource: 'MCP_CONNECTION' },
+      },
+    });
+  },
+);

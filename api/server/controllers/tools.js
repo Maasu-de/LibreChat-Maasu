@@ -1,6 +1,12 @@
 const { nanoid } = require('nanoid');
 const { logger } = require('@librechat/data-schemas');
-const { checkAccess, loadWebSearchAuth } = require('@librechat/api');
+const {
+  checkAccess,
+  loadWebSearchAuth,
+  isGovernancePilotEnabled,
+  GovernedMCPDenial,
+  GovernedMCPExecutionFailure,
+} = require('@librechat/api');
 const {
   Tools,
   AuthType,
@@ -13,6 +19,7 @@ const { processFileURL, uploadImageBuffer } = require('~/server/services/Files/p
 const { getRetentionExpiry } = require('~/server/services/Files/retention');
 const { processCodeOutput, runPreviewFinalize } = require('~/server/services/Files/Code/process');
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
+const { executeGovernedMCP } = require('~/server/services/MCP');
 const { loadTools } = require('~/app/clients/tools/util');
 
 /**
@@ -90,6 +97,32 @@ const verifyToolAuth = async (req, res) => {
   }
 };
 
+async function callGovernedTool(req, res, connectionId, toolName) {
+  const args = req.body;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return res.status(400).json({ message: 'Tool arguments must be an object' });
+  }
+  const abort = new AbortController();
+  const onClose = () => abort.abort();
+  res.once('close', onClose);
+  try {
+    const [result] = await executeGovernedMCP(req, connectionId, toolName, args, abort.signal);
+    return res.json({ result });
+  } catch (error) {
+    if (error instanceof GovernedMCPDenial) {
+      if (error.approval) return res.status(409).json(error.approval);
+      if (error.decisionUnavailable) return res.status(503).json({ status: 'UNAVAILABLE' });
+      return res.status(403).json({ status: 'DENIED' });
+    }
+    if (error instanceof GovernedMCPExecutionFailure) {
+      return res.status(502).json({ status: error.status, message: error.message });
+    }
+    return res.status(503).json({ status: 'UNAVAILABLE' });
+  } finally {
+    res.removeListener('close', onClose);
+  }
+}
+
 /**
  * @param {ServerRequest} req - The request object, containing information about the HTTP request.
  * @param {ServerResponse} res - The response object, used to send back the desired HTTP response.
@@ -100,6 +133,11 @@ const callTool = async (req, res) => {
   try {
     const appConfig = req.config;
     const { toolId = '' } = req.params;
+    if (isGovernancePilotEnabled()) {
+      const governed = /^mcp:([a-f0-9]{24}):([a-f0-9]{64})$/.exec(toolId);
+      if (governed) return callGovernedTool(req, res, governed[1], governed[2]);
+      return res.sendStatus(403);
+    }
     if (!directCallableTools.has(toolId)) {
       logger.warn(`[${toolId}/call] User ${req.user.id} attempted call to invalid tool`);
       res.status(404).json({ message: 'Tool not found' });

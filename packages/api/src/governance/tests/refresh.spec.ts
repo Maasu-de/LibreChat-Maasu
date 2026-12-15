@@ -36,12 +36,10 @@ let flowManager: FlowStateManager<MCPOAuthTokens | null>;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  let reject!: (reason: Error) => void;
-  const promise = new Promise<T>((onResolve, onReject) => {
+  const promise = new Promise<T>((onResolve) => {
     resolve = onResolve;
-    reject = onReject;
   });
-  return { promise, resolve, reject };
+  return { promise, resolve };
 }
 
 function tokens(accessToken = 'initial-access'): MCPOAuthTokens {
@@ -192,7 +190,7 @@ async function revoke(manager?: Manager, serverConfig = config) {
 }
 
 it.each(['load', 'silent'] as const)(
-  'refreshes an authorized connection through %s and stores encrypted credentials without advancing its generation',
+  'requires a new sign-in instead of renewed credentials through %s',
   async (operation) => {
     await schemas.runAsSystem(async () => {
       await authorize();
@@ -201,58 +199,14 @@ it.each(['load', 'silent'] as const)(
         userId: actor.id,
         identifier: `mcp:${serverName}:${binding}`,
       });
-      const refreshed = tokens('refreshed-access');
-      expect(await factory(async () => refreshed)[operation]()).toEqual(refreshed);
+      const refresh = jest.fn(async () => tokens('unexpected-refresh'));
+
+      expect(await factory(refresh)[operation]()).toBeNull();
+      expect(refresh).not.toHaveBeenCalled();
       expect(await authorization.getGovernanceMCPOAuthGeneration(actor.id, config.dbId)).toBe(
         generation,
       );
-      expect(JSON.stringify(await models.Token.find().lean())).not.toContain('refreshed-access');
-      expect(
-        await storage.getTokens({
-          userId: actor.id,
-          serverName,
-          binding,
-          findToken: methods.findToken,
-        }),
-      ).toMatchObject({ access_token: 'refreshed-access' });
-    });
-  },
-);
-
-it.each([
-  ['load', false],
-  ['silent', false],
-  ['load', true],
-  ['silent', true],
-] as const)(
-  'rejects %s refresh completing after revocation and flow cleanup; reauthorized: %s',
-  async (operation, reauthorize) => {
-    await schemas.runAsSystem(async () => {
-      await authorize();
-      await models.Token.deleteOne({
-        userId: actor.id,
-        identifier: `mcp:${serverName}:${binding}`,
-      });
-      const started = deferred<void>();
-      const remote = deferred<MCPOAuthTokens>();
-      const pending = factory(async () => {
-        started.resolve();
-        return remote.promise;
-      })[operation]();
-      await started.promise;
-      await revoke();
-      expect(await models.Token.countDocuments()).toBe(0);
-      if (reauthorize) await authorize('new-authorization-access');
-      remote.resolve(tokens('stale-refreshed-access'));
-      expect(await pending).toBeNull();
-      expect(await models.Token.countDocuments()).toBe(reauthorize ? 3 : 0);
-      expect(
-        await authorization.isGovernanceMCPOAuthAuthorized(actor.id, config.dbId, binding),
-      ).toBe(reauthorize);
-      if (reauthorize)
-        expect((await factory(async () => tokens()).load())?.access_token).toBe(
-          'new-authorization-access',
-        );
+      expect(await models.Token.countDocuments()).toBe(2);
     });
   },
 );
@@ -271,48 +225,51 @@ it('rejects cached credentials after revocation and never reuses them for a new 
   });
 });
 
-it('rejects a cached result when revocation commits while it is being read', async () => {
-  await schemas.runAsSystem(async () => {
-    await authorize();
-    const connection = factory(async () => tokens('unexpected-refresh'));
-    await connection.load();
-    const read = deferred<void>();
-    const release = deferred<void>();
-    const original = flowManager.createFlowWithHandler.bind(flowManager);
-    jest.spyOn(flowManager, 'createFlowWithHandler').mockImplementationOnce(async (...args) => {
-      const result = await original(...args);
-      read.resolve();
-      await release.promise;
-      return result;
-    });
-    const pending = connection.load();
-    await read.promise;
-    await revoke();
-    release.resolve();
-    expect(await pending).toBeNull();
-  });
-});
+it.each([
+  ['cold', false],
+  ['cached', false],
+  ['cold', true],
+  ['cached', true],
+] as const)(
+  'rejects a %s grant read if revoked during lookup, even after reauthorization=%s',
+  async (lookup, reauthorize) => {
+    await schemas.runAsSystem(async () => {
+      await authorize();
+      const refresh = jest.fn(async () => tokens('unexpected-refresh'));
+      const connection = factory(refresh);
+      if (lookup === 'cached') await connection.load();
+      const read = deferred<void>();
+      const release = deferred<void>();
+      const original = flowManager.createFlowWithHandler.bind(flowManager);
+      jest.spyOn(flowManager, 'createFlowWithHandler').mockImplementationOnce(async (...args) => {
+        const result = await original(...args);
+        read.resolve();
+        await release.promise;
+        return result;
+      });
 
-it('does not let a stale invalid_client response delete a new authorization', async () => {
-  await schemas.runAsSystem(async () => {
-    await authorize();
-    const started = deferred<void>();
-    const remote = deferred<MCPOAuthTokens>();
-    const pending = factory(async () => {
-      started.resolve();
-      return remote.promise;
-    }).silent();
-    await started.promise;
-    await revoke();
-    await authorize('new-authorization-access');
-    remote.reject(new Error('invalid_client'));
-    expect(await pending).toBeNull();
-    expect(await models.Token.countDocuments()).toBe(3);
-    expect((await factory(async () => tokens()).load())?.access_token).toBe(
-      'new-authorization-access',
-    );
-  });
-});
+      const pending = connection.load();
+      await Promise.race([
+        read.promise,
+        pending.then(() => {
+          throw new Error('Credential lookup completed before the fixture paused');
+        }),
+      ]);
+      try {
+        await revoke();
+        if (reauthorize) await authorize('new-authorization-access');
+      } finally {
+        release.resolve();
+      }
+      expect(await pending).toBeNull();
+      expect(await models.Token.countDocuments()).toBe(reauthorize ? 3 : 0);
+      if (reauthorize) {
+        expect((await connection.load())?.access_token).toBe('new-authorization-access');
+      }
+      expect(refresh).not.toHaveBeenCalled();
+    });
+  },
+);
 
 it.each([
   ['same-worker handshake', true, false],

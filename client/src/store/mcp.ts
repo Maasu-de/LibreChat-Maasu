@@ -1,6 +1,7 @@
 import { atom } from 'jotai';
 import { atomFamily, atomWithStorage } from 'jotai/utils';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
+import type { MCPOAuthAttempt } from 'librechat-data-provider';
 import { createTabIsolatedStorage } from './jotai-utils';
 
 /**
@@ -39,6 +40,10 @@ export interface MCPServerInitState {
   isCancellable: boolean;
   oauthUrl: string | null;
   oauthStartTime: number | null;
+  oauthAttempt?: MCPOAuthAttempt;
+  oauthOwnerId?: string;
+  /** Highest generation observed for this owner, retained after the attempt ends. */
+  oauthAttemptGeneration?: number;
 }
 
 const defaultServerInitState: MCPServerInitState = {
@@ -46,6 +51,9 @@ const defaultServerInitState: MCPServerInitState = {
   isCancellable: false,
   oauthUrl: null,
   oauthStartTime: null,
+  oauthAttempt: undefined,
+  oauthOwnerId: undefined,
+  oauthAttemptGeneration: undefined,
 };
 
 /**
@@ -53,6 +61,7 @@ const defaultServerInitState: MCPServerInitState = {
  * Keyed by server name.
  */
 export const mcpServerInitStatesAtom = atom<Record<string, MCPServerInitState>>({});
+export const runtimeMCPServerInitStatesAtom = atom<Record<string, MCPServerInitState>>({});
 
 /**
  * Helper to get or create a server's init state

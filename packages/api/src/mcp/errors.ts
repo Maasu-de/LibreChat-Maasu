@@ -28,6 +28,17 @@ export class MCPToolDiscoveryIncompleteError extends Error {
   }
 }
 
+export class MCPDispatchEvidenceError extends Error {
+  constructor(readonly reason: 'UNAVAILABLE' | 'CREDENTIAL_CONTEXT_CHANGED') {
+    super(
+      reason === 'UNAVAILABLE'
+        ? 'MCP connection is unavailable'
+        : 'MCP dispatch credentials changed',
+    );
+    this.name = 'MCPDispatchEvidenceError';
+  }
+}
+
 export class MCPOAuthDestinationRejectedError extends Error {
   constructor(message: string) {
     super(message);

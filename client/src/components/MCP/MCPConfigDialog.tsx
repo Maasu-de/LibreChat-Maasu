@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { KeyRound, PlugZap, AlertTriangle } from 'lucide-react';
 import {
+  Button,
   Spinner,
   OGDialog,
   OGDialogTitle,
@@ -25,6 +26,7 @@ interface MCPConfigDialogProps {
   serverStatus?: MCPServerStatus;
   conversationId?: string | null;
   storageContextKey?: string;
+  cancelPendingOAuth?: () => void;
 }
 
 export default function MCPConfigDialog({
@@ -38,6 +40,7 @@ export default function MCPConfigDialog({
   serverStatus,
   conversationId,
   storageContextKey,
+  cancelPendingOAuth,
 }: MCPConfigDialogProps) {
   const localize = useLocalize();
 
@@ -156,23 +159,28 @@ export default function MCPConfigDialog({
           </div>
         </OGDialogHeader>
 
-        {/* Custom User Variables Section */}
-        <CustomUserVarsSection
-          serverName={serverName}
-          fields={fieldsSchema}
-          onSave={onSave}
-          onRevoke={onRevoke || (() => {})}
-          isSubmitting={isSubmitting}
-        />
-
-        {/* Server Initialization Section */}
-        <ServerInitializationSection
-          serverName={serverName}
-          conversationId={conversationId}
-          storageContextKey={storageContextKey}
-          requiresOAuth={serverStatus?.requiresOAuth || false}
-          hasCustomUserVars={fieldsSchema && Object.keys(fieldsSchema).length > 0}
-        />
+        {cancelPendingOAuth ? (
+          <Button onClick={cancelPendingOAuth} variant="outline">
+            {localize('com_ui_cancel')}
+          </Button>
+        ) : (
+          <>
+            <CustomUserVarsSection
+              serverName={serverName}
+              fields={fieldsSchema}
+              onSave={onSave}
+              onRevoke={onRevoke || (() => {})}
+              isSubmitting={isSubmitting}
+            />
+            <ServerInitializationSection
+              serverName={serverName}
+              conversationId={conversationId}
+              storageContextKey={storageContextKey}
+              requiresOAuth={serverStatus?.requiresOAuth || false}
+              hasCustomUserVars={fieldsSchema && Object.keys(fieldsSchema).length > 0}
+            />
+          </>
+        )}
       </OGDialogContent>
     </OGDialog>
   );

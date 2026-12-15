@@ -482,7 +482,6 @@ async function authorizeAndRevoke(auditUnavailable: boolean) {
       getServerConfig,
       tokenMethods: fixture.methods,
       handler: MCPOAuthHandler,
-      getGeneration: authorization.getGovernanceMCPOAuthGeneration,
       storeAuthorization: administration.storeGovernanceMCPOAuth,
       withGeneration: authorization.withGovernanceMCPOAuthGeneration,
     });

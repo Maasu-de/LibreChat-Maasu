@@ -1,5 +1,4 @@
 import { logger, getTenantId, tenantStorage } from '@librechat/data-schemas';
-import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { OAuthClientInformation } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { TokenMethods, TenantContext } from '@librechat/data-schemas';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -7,11 +6,22 @@ import type {
   MCPOAuthTokens,
   OAuthMetadata,
   MCPOAuthFlowMetadata,
+  ReviewedOAuthDestination,
   OAuthProtectedResourceMetadata,
 } from '~/mcp/oauth';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { OboTokenResolver, OboTrustChecker } from '~/mcp/oauth/obo';
 import type { FlowStateManager } from '~/flow/manager';
 import type * as t from './types';
+import {
+  GovernanceMCPOAuthStaleError,
+  beginGovernanceMCPOAuthAttempt,
+  getGovernanceMCPOAuthAttemptId,
+  getGovernanceMCPOAuthAuthorizedGrant,
+  isGovernanceMCPOAuthAuthorized,
+  rejectGovernanceMCPOAuthGrant,
+  withGovernanceMCPOAuthGeneration,
+} from '~/governance/oauth';
 import {
   MCPTokenStorage,
   MCPOAuthHandler,
@@ -25,15 +35,9 @@ import {
   isClientRejectionMessage,
   isOAuthServer,
 } from './utils';
-import { isGovernancePilotEnabled } from '~/governance/mode';
 import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import {
-  GovernanceMCPOAuthStaleError,
-  getGovernanceMCPOAuthAuthorizedGeneration,
-  isGovernanceMCPOAuthAuthorized,
-  withGovernanceMCPOAuthGeneration,
-} from '~/governance/oauth';
 import { PENDING_STALE_MS, normalizeExpiresAt } from '~/flow/manager';
+import { isGovernancePilotEnabled } from '~/governance/mode';
 import { preProcessGraphTokens } from '~/utils/graph';
 import { withTimeout } from '~/utils/promise';
 import { MCPConnection } from './connection';
@@ -80,12 +84,15 @@ export class MCPConnectionFactory {
   protected readonly oauthBinding?: string;
   protected readonly oauthConnectionId?: string;
   private oauthGeneration?: number;
-  private readonly tokenGenerations = new WeakMap<MCPOAuthTokens, number>();
+  private rejectOAuthGrant?: () => Promise<void>;
   private static readonly governedConnections = new WeakMap<MCPConnection, MCPConnectionFactory>();
   protected signal?: AbortSignal;
   protected oauthStart?: t.OAuthStartHandler;
   protected oauthEnd?: () => Promise<void>;
   protected returnOnOAuth?: boolean;
+  protected readonly allowInteractiveOAuth: boolean;
+  private readonly forceOAuthAuthorization: boolean;
+  private readonly reviewedOAuthDestination?: ReviewedOAuthDestination;
   protected readonly connectionTimeout?: number;
   protected readonly oboTokenResolver?: OboTokenResolver;
   protected readonly oboTrustChecker?: OboTrustChecker;
@@ -220,12 +227,18 @@ export class MCPConnectionFactory {
       oauthTokens = await this.getOAuthTokens();
     }
     signal?.throwIfAborted();
+    if (governed && !oauthTokens) {
+      return { tools: null, connection: null, oauthRequired: true, oauthUrl };
+    }
     const connection = new MCPConnection({
       serverName: this.serverName,
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
-      ...(governed && { getOAuthGeneration: () => this.oauthGeneration }),
+      ...(governed && {
+        getOAuthGeneration: () => this.oauthGeneration,
+        rejectOAuthGrant: this.rejectOAuthGrant,
+      }),
       useSSRFProtection: this.useSSRFProtection,
       allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
@@ -428,6 +441,13 @@ export class MCPConnectionFactory {
       : `[MCP][${basic.serverName}]`;
 
     this.user = options?.user;
+    this.allowInteractiveOAuth =
+      options == null || !('useOAuth' in options) || options.allowInteractiveOAuth !== false;
+    this.forceOAuthAuthorization = !!(
+      options &&
+      'useOAuth' in options &&
+      options.forceOAuthAuthorization
+    );
 
     if (options != null && 'useOAuth' in options) {
       this.useOAuth = true;
@@ -438,6 +458,7 @@ export class MCPConnectionFactory {
       this.oauthStart = options.oauthStart;
       this.oauthEnd = options.oauthEnd;
       this.returnOnOAuth = options.returnOnOAuth;
+      this.reviewedOAuthDestination = options.reviewedOAuthDestination;
       this.oboTokenResolver = options.oboTokenResolver;
       this.oboTrustChecker = options.oboTrustChecker;
     } else {
@@ -506,7 +527,7 @@ export class MCPConnectionFactory {
       if (!oauthTokens) {
         throw new Error(`OBO token exchange failed for "${this.serverName}".`);
       }
-    } else if (this.useOAuth) {
+    } else if (this.useOAuth && !this.forceOAuthAuthorization) {
       oauthTokens = await this.getOAuthTokens();
     }
 
@@ -519,6 +540,7 @@ export class MCPConnectionFactory {
       ...(governedOAuth && {
         getOAuthGeneration: () => this.oauthGeneration,
         assertOAuthGeneration: (generation: number) => this.assertOAuthGeneration(generation),
+        rejectOAuthGrant: this.rejectOAuthGrant,
       }),
       useSSRFProtection: this.useSSRFProtection,
       allowedDomains: this.allowedDomains,
@@ -544,7 +566,10 @@ export class MCPConnectionFactory {
     }
 
     try {
-      if (this.shouldInitiateOAuthBeforeConnect(oauthTokens)) {
+      if (this.forceOAuthAuthorization || this.shouldInitiateOAuthBeforeConnect(oauthTokens)) {
+        if (!this.allowInteractiveOAuth) {
+          throw new ReauthenticationRequiredError(this.serverName, 'missing');
+        }
         await this.initiateOAuthBeforeConnect(connection);
       }
       await this.attemptToConnect(connection);
@@ -685,17 +710,6 @@ export class MCPConnectionFactory {
     return generation === undefined ? flowId : `${flowId}:generation:${generation}`;
   }
 
-  private async getOAuthGeneration(): Promise<number | undefined> {
-    if (!this.oauthBinding || !this.oauthConnectionId) return;
-    return this.runWithCapturedTenant(() =>
-      getGovernanceMCPOAuthAuthorizedGeneration(
-        this.userId!,
-        this.oauthConnectionId!,
-        this.oauthBinding!,
-      ),
-    );
-  }
-
   private async assertOAuthGeneration(generation?: number): Promise<void> {
     if (generation === undefined) return;
     const authorized = await this.runWithCapturedTenant(() =>
@@ -728,7 +742,14 @@ export class MCPConnectionFactory {
     if (!this.tokenMethods?.findToken) return null;
 
     try {
-      const generation = await this.getOAuthGeneration();
+      const { oauthBinding, oauthConnectionId, userId } = this;
+      const grant =
+        oauthBinding && oauthConnectionId && userId
+          ? await this.runWithCapturedTenant(() =>
+              getGovernanceMCPOAuthAuthorizedGrant(userId, oauthConnectionId, oauthBinding),
+            )
+          : undefined;
+      const generation = grant?.generation;
       const flowId = this.getTokenFlowId(generation);
       const tokens = await this.flowManager!.createFlowWithHandler(
         flowId,
@@ -743,7 +764,7 @@ export class MCPConnectionFactory {
               createToken: this.tokenMethods!.createToken,
               updateToken: this.tokenMethods!.updateToken,
               deleteTokens: this.tokenMethods!.deleteTokens,
-              refreshTokens: this.createRefreshTokensFunction(),
+              refreshTokens: this.oauthBinding ? undefined : this.createRefreshTokensFunction(),
               commitTokens: this.tokenCommit(generation),
             }),
           );
@@ -752,10 +773,26 @@ export class MCPConnectionFactory {
       );
 
       await this.assertOAuthGeneration(generation);
-      if (tokens) this.oauthGeneration = generation;
+      if (tokens) {
+        this.oauthGeneration = generation;
+        if (grant && userId && oauthConnectionId && oauthBinding) {
+          this.rejectOAuthGrant = () =>
+            this.runWithCapturedTenant(() =>
+              rejectGovernanceMCPOAuthGrant(
+                userId,
+                oauthConnectionId,
+                oauthBinding,
+                grant.grantGeneration,
+              ),
+            );
+        }
+      }
       if (tokens) logger.info(`${this.logPrefix} Loaded OAuth tokens`);
       return tokens;
     } catch (error) {
+      if (!this.allowInteractiveOAuth && error instanceof GovernanceMCPOAuthStaleError) {
+        throw error;
+      }
       if (error instanceof ReauthenticationRequiredError) {
         logger.info(
           `${this.logPrefix} ${sanitizeMCPErrorForLogging(error.message)}, will trigger OAuth flow`,
@@ -819,7 +856,7 @@ export class MCPConnectionFactory {
    * fresh redemption.
    */
   protected async attemptSilentTokenRefresh(): Promise<MCPOAuthTokens | null> {
-    if (!this.tokenMethods?.findToken || !this.tokenMethods?.createToken) {
+    if (this.oauthBinding || !this.tokenMethods?.findToken || !this.tokenMethods?.createToken) {
       return null;
     }
 
@@ -827,31 +864,18 @@ export class MCPConnectionFactory {
     // and `serverName` (common with username-based IDs in multi-tenant setups)
     // can never join each other's refresh and have those tokens applied to the
     // wrong connection.
-    let generation: number | undefined;
-    try {
-      generation = await this.getOAuthGeneration();
-    } catch {
-      return null;
-    }
-    const lockKey = this.getTokenFlowId(generation);
+    const lockKey = this.getTokenFlowId();
     const inflight = MCPConnectionFactory.inflightSilentRefreshes.get(lockKey);
     if (inflight) {
       logger.debug(`${this.logPrefix} Joining in-flight silent refresh attempt`);
-      try {
-        const tokens = await inflight;
-        await this.assertOAuthGeneration(generation);
-        if (tokens && generation !== undefined) this.tokenGenerations.set(tokens, generation);
-        return tokens;
-      } catch {
-        return null;
-      }
+      return inflight;
     }
 
     const timeoutMs = this.getSilentRefreshTimeoutMs();
     const abortController = new AbortController();
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let abortGraceTimeoutId: ReturnType<typeof setTimeout> | null = null;
-    const refreshPromise = this.runSilentRefresh(abortController.signal, generation);
+    const refreshPromise = this.runSilentRefresh(abortController.signal);
     const promise = new Promise<MCPOAuthTokens | null>((resolve) => {
       timeoutId = setTimeout(() => {
         abortController.abort();
@@ -888,14 +912,7 @@ export class MCPConnectionFactory {
     }
     MCPConnectionFactory.inflightSilentRefreshes.set(lockKey, promise);
     void refreshPromise.then(releaseLock, releaseLock);
-    try {
-      const tokens = await promise;
-      await this.assertOAuthGeneration(generation);
-      if (tokens && generation !== undefined) this.tokenGenerations.set(tokens, generation);
-      return tokens;
-    } catch {
-      return null;
-    }
+    return promise;
   }
 
   /**
@@ -903,32 +920,26 @@ export class MCPConnectionFactory {
    * persists the new tokens. Called by `attemptSilentTokenRefresh` under the
    * `inflightSilentRefreshes` coalescing lock.
    */
-  private async runSilentRefresh(
-    signal: AbortSignal,
-    generation?: number,
-  ): Promise<MCPOAuthTokens | null> {
+  private async runSilentRefresh(signal: AbortSignal): Promise<MCPOAuthTokens | null> {
     try {
       const tokens = await this.runWithCapturedTenant(async () =>
         MCPTokenStorage.forceRefreshTokens({
           userId: this.userId!,
           serverName: this.serverName,
-          ...(this.oauthBinding && { binding: this.oauthBinding }),
           findToken: this.tokenMethods!.findToken!,
           createToken: this.tokenMethods!.createToken,
           updateToken: this.tokenMethods!.updateToken,
           deleteTokens: this.tokenMethods!.deleteTokens,
           refreshTokens: this.createRefreshTokensFunction(),
           signal,
-          commitTokens: this.tokenCommit(generation),
         }),
       );
 
-      await this.assertOAuthGeneration(generation);
       if (tokens) {
         // Drop any previously cached `mcp_get_tokens` result so the next call
         // to `getOAuthTokens` reads the freshly persisted tokens from the
         // token store rather than the now-stale flow-cached value.
-        await this.invalidateGetTokensFlow(tokens, generation);
+        await this.invalidateGetTokensFlow(tokens);
       }
 
       if (tokens) {
@@ -957,14 +968,11 @@ export class MCPConnectionFactory {
    * entries are deleted; PENDING entries are completed with fresh tokens so
    * concurrent waiters do not fail or later publish server-rejected tokens.
    */
-  protected async invalidateGetTokensFlow(
-    freshTokens?: MCPOAuthTokens,
-    generation?: number,
-  ): Promise<void> {
+  protected async invalidateGetTokensFlow(freshTokens?: MCPOAuthTokens): Promise<void> {
     if (!this.flowManager || !this.userId) {
       return;
     }
-    const flowId = this.getTokenFlowId(generation);
+    const flowId = this.getTokenFlowId();
     try {
       const state = await this.flowManager.getFlowState(flowId, 'mcp_get_tokens');
       if (!state) {
@@ -992,7 +1000,7 @@ export class MCPConnectionFactory {
    * tokens that the resource server just rejected.
    */
   protected async invalidateCompletedOAuthFlow(): Promise<void> {
-    if (!this.flowManager || !this.userId) {
+    if (!this.flowManager || !this.userId || this.oauthBinding) {
       return;
     }
     const flowId = this.getBaseFlowId();
@@ -1102,6 +1110,53 @@ export class MCPConnectionFactory {
     return expiresAt > Date.now() ? expiresAt : undefined;
   }
 
+  private async initializeOAuthAttempt(flowId: string, flow: MCPOAuthFlowMetadata): Promise<void> {
+    const manager = this.flowManager!;
+    const connectionId = this.oauthConnectionId;
+    if (connectionId && this.oauthBinding) {
+      const attemptId = getGovernanceMCPOAuthAttemptId(flow.state);
+      if (!attemptId) throw new Error('MCP OAuth attempt is missing state');
+      await this.runWithCapturedTenant(() =>
+        beginGovernanceMCPOAuthAttempt(
+          flow.userId,
+          connectionId,
+          attemptId,
+          async (generation, attemptGeneration) => {
+            await MCPOAuthHandler.storeStateMapping(flow.state, flowId, manager);
+            if (!(await MCPOAuthHandler.hasStateMapping(flow.state, flowId, manager))) {
+              throw new Error('MCP OAuth callback state could not be stored');
+            }
+            await manager.publishPendingOAuthAttempt(flowId, {
+              ...flow,
+              governedAttempt: { connectionId, generation, attemptGeneration },
+            });
+            if (
+              !(await MCPOAuthHandler.getPendingGovernedAuthorization(
+                flowId,
+                manager,
+                this.forceOAuthAuthorization,
+                flow.authorizationUrl,
+              ))
+            ) {
+              throw new Error('MCP OAuth authorization is unavailable');
+            }
+          },
+        ),
+      );
+      return;
+    }
+    await manager.initFlow(flowId, 'mcp_oauth', flow);
+    await MCPOAuthHandler.storeStateMapping(flow.state, flowId, manager);
+  }
+
+  private waitForOAuthAttempt(flowId: string, state?: string): Promise<MCPOAuthTokens | null> {
+    if (!this.oauthBinding) {
+      return this.flowManager!.createFlow(flowId, 'mcp_oauth', {}, this.signal);
+    }
+    if (!state) throw new Error('MCP OAuth attempt is missing state');
+    return this.flowManager!.waitForOAuthAttempt(flowId, state, this.signal);
+  }
+
   /** Sets up OAuth event handlers for the connection */
   protected handleOAuthEvents(
     connection: MCPConnection,
@@ -1114,10 +1169,17 @@ export class MCPConnectionFactory {
         const refreshedTokens = await this.attemptSilentTokenRefresh();
         if (refreshedTokens) {
           connection.setOAuthTokens(refreshedTokens);
-          if (this.oauthBinding) this.oauthGeneration = this.tokenGenerations.get(refreshedTokens);
           connection.emit('oauthHandled');
           return;
         }
+      }
+
+      if (!this.allowInteractiveOAuth) {
+        connection.emit(
+          'oauthFailed',
+          new ReauthenticationRequiredError(this.serverName, 'rejected'),
+        );
+        return;
       }
 
       // Silent refresh failed and we're about to fall through to interactive
@@ -1147,20 +1209,37 @@ export class MCPConnectionFactory {
           const config = this.serverConfig;
           const flowId = this.getBaseFlowId();
           const existingFlow = await this.flowManager!.getFlowState(flowId, 'mcp_oauth');
+          const flowMeta = existingFlow?.metadata as MCPOAuthFlowMetadata | undefined;
 
           if (
             existingFlow?.status === 'PENDING' &&
-            existingFlow.metadata.binding === this.oauthBinding
+            existingFlow.metadata.binding === this.oauthBinding &&
+            Boolean(existingFlow.metadata.governedRuntime) === this.forceOAuthAuthorization &&
+            (!this.reviewedOAuthDestination ||
+              MCPOAuthHandler.matchesReviewedDestination(
+                this.reviewedOAuthDestination,
+                flowMeta?.metadata,
+                flowMeta?.authorizationServer,
+              ))
           ) {
             const pendingAge = existingFlow.createdAt
               ? Date.now() - existingFlow.createdAt
               : Infinity;
 
-            if (pendingAge < PENDING_STALE_MS) {
+            if (
+              pendingAge < PENDING_STALE_MS &&
+              (!this.oauthBinding ||
+                (flowMeta?.authorizationUrl &&
+                  (await MCPOAuthHandler.getPendingGovernedAuthorization(
+                    flowId,
+                    this.flowManager!,
+                    this.forceOAuthAuthorization,
+                    flowMeta.authorizationUrl,
+                  ))))
+            ) {
               logger.debug(
                 `${this.logPrefix} Recent PENDING OAuth flow exists (${Math.round(pendingAge / 1000)}s old), skipping new initiation`,
               );
-              const flowMeta = existingFlow.metadata as MCPOAuthFlowMetadata | undefined;
               const storedAuthUrl = flowMeta?.authorizationUrl;
               if (storedAuthUrl && typeof this.oauthStart === 'function') {
                 const expiresAt = this.getOAuthReplayExpiresAt(existingFlow.createdAt);
@@ -1182,10 +1261,15 @@ export class MCPConnectionFactory {
             }
 
             logger.debug(
-              `${this.logPrefix} Found stale PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
+              `${this.logPrefix} Cannot replay PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
             );
           }
 
+          const routingArgs: [binding?: string, destination?: ReviewedOAuthDestination] = this
+            .oauthBinding
+            ? [this.oauthBinding]
+            : [];
+          if (this.reviewedOAuthDestination) routingArgs[1] = this.reviewedOAuthDestination;
           const {
             authorizationUrl,
             flowId: newFlowId,
@@ -1202,13 +1286,12 @@ export class MCPConnectionFactory {
               this.tokenMethods?.deleteTokens ? this.tokenMethods.findToken : undefined,
               this.allowedAddresses,
               this.tenantId,
-              ...(this.oauthBinding ? [this.oauthBinding] : []),
+              ...routingArgs,
             ),
           );
 
-          if (existingFlow) {
-            const oldMeta = existingFlow.metadata as MCPOAuthFlowMetadata | undefined;
-            const oldState = oldMeta?.state;
+          if (existingFlow && !this.oauthBinding) {
+            const oldState = flowMeta?.state;
             await this.flowManager!.deleteFlow(flowId, 'mcp_oauth');
             if (oldState) {
               await MCPOAuthHandler.deleteStateMapping(oldState, this.flowManager!);
@@ -1216,21 +1299,22 @@ export class MCPConnectionFactory {
           }
 
           // Store flow state BEFORE redirecting so the callback can find it
-          const metadataWithUrl = { ...flowMetadata, authorizationUrl, tenantId: this.tenantId };
-          await this.flowManager!.initFlow(newFlowId, 'mcp_oauth', metadataWithUrl);
-          await MCPOAuthHandler.storeStateMapping(flowMetadata.state, newFlowId, this.flowManager!);
+          const metadataWithUrl: MCPOAuthFlowMetadata = {
+            ...flowMetadata,
+            authorizationUrl,
+            tenantId: this.tenantId,
+            ...(this.forceOAuthAuthorization && { governedRuntime: true }),
+          };
+          await this.initializeOAuthAttempt(newFlowId, metadataWithUrl);
 
-          // Start monitoring in background — createFlow will find the existing PENDING state
-          // written by initFlow above, so metadata arg is unused (pass {} to make that explicit)
-          this.flowManager!.createFlow(newFlowId, 'mcp_oauth', {}, this.signal).catch(
-            async (error) => {
-              logger.debug(
-                `${this.logPrefix} OAuth flow monitor ended`,
-                sanitizeMCPErrorForLogging(error),
-              );
-              await this.clearStaleClientIfRejected(flowMetadata.reusedStoredClient, error);
-            },
-          );
+          // Monitor the attempt just initialized, even if a retry replaces it.
+          this.waitForOAuthAttempt(newFlowId, flowMetadata.state).catch(async (error) => {
+            logger.debug(
+              `${this.logPrefix} OAuth flow monitor ended`,
+              sanitizeMCPErrorForLogging(error),
+            );
+            await this.clearStaleClientIfRejected(flowMetadata.reusedStoredClient, error);
+          });
 
           if (this.oauthStart) {
             logger.info(`${this.logPrefix} OAuth flow started, issuing authorization URL`);
@@ -1339,7 +1423,10 @@ export class MCPConnectionFactory {
       } catch (error) {
         attempts++;
 
-        if (this.useOAuth && this.isOAuthError(error)) {
+        if (
+          error instanceof ReauthenticationRequiredError ||
+          (this.useOAuth && this.isOAuthError(error))
+        ) {
           logger.info(`${this.logPrefix} OAuth required, stopping connection attempts`);
           throw error;
         }
@@ -1481,7 +1568,17 @@ export class MCPConnectionFactory {
             ? Date.now() - existingFlow.createdAt
             : Infinity;
 
-          if (pendingAge < PENDING_STALE_MS) {
+          if (
+            pendingAge < PENDING_STALE_MS &&
+            (!this.oauthBinding ||
+              (flowMeta?.authorizationUrl &&
+                (await MCPOAuthHandler.getPendingGovernedAuthorization(
+                  flowId,
+                  this.flowManager,
+                  this.forceOAuthAuthorization,
+                  flowMeta.authorizationUrl,
+                ))))
+          ) {
             logger.debug(
               `${this.logPrefix} Found recent PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), joining instead of creating new one`,
             );
@@ -1499,7 +1596,8 @@ export class MCPConnectionFactory {
             }
 
             reusedStoredClient = flowMeta?.reusedStoredClient === true;
-            const tokens = await this.flowManager.createFlow(flowId, 'mcp_oauth', {}, this.signal);
+            const result = await this.waitForOAuthAttempt(flowId, flowMeta?.state);
+            const tokens = this.oauthBinding ? await this.getOAuthTokens() : result;
             if (typeof this.oauthEnd === 'function') {
               await this.oauthEnd();
             }
@@ -1516,7 +1614,7 @@ export class MCPConnectionFactory {
           }
 
           logger.debug(
-            `${this.logPrefix} Found stale PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will delete and start fresh`,
+            `${this.logPrefix} Cannot replay PENDING OAuth flow (${Math.round(pendingAge / 1000)}s old), will replace`,
           );
         }
 
@@ -1529,7 +1627,12 @@ export class MCPConnectionFactory {
             cachedTokens?.expires_at != null &&
             normalizeExpiresAt(cachedTokens.expires_at) < Date.now();
 
-          if (completedAge <= PENDING_STALE_MS && cachedTokens !== undefined && !isTokenExpired) {
+          if (
+            !this.oauthBinding &&
+            completedAge <= PENDING_STALE_MS &&
+            cachedTokens !== undefined &&
+            !isTokenExpired
+          ) {
             logger.debug(
               `${this.logPrefix} Found non-stale COMPLETED OAuth flow, reusing cached tokens`,
             );
@@ -1542,20 +1645,23 @@ export class MCPConnectionFactory {
           }
         }
 
-        logger.debug(
-          `${this.logPrefix} Found existing OAuth flow (status: ${existingFlow.status}), cleaning up to start fresh`,
-        );
-        try {
-          const oldState = flowMeta?.state;
-          await this.flowManager.deleteFlow(flowId, 'mcp_oauth');
-          if (oldState) {
-            await MCPOAuthHandler.deleteStateMapping(oldState, this.flowManager);
-          }
-        } catch (error) {
-          logger.warn(
-            `${this.logPrefix} Failed to clean up existing OAuth flow`,
-            sanitizeMCPErrorForLogging(error),
+        // Bound states expire independently, so an aborted replacement leaves the prior callback usable.
+        if (!this.oauthBinding) {
+          logger.debug(
+            `${this.logPrefix} Found existing OAuth flow (status: ${existingFlow.status}), cleaning up to start fresh`,
           );
+          try {
+            const oldState = flowMeta?.state;
+            await this.flowManager.deleteFlow(flowId, 'mcp_oauth');
+            if (oldState) {
+              await MCPOAuthHandler.deleteStateMapping(oldState, this.flowManager);
+            }
+          } catch (error) {
+            logger.warn(
+              `${this.logPrefix} Failed to clean up existing OAuth flow`,
+              sanitizeMCPErrorForLogging(error),
+            );
+          }
         }
       }
 
@@ -1582,9 +1688,13 @@ export class MCPConnectionFactory {
       reusedStoredClient = flowMetadata.reusedStoredClient === true;
 
       // Store flow state BEFORE redirecting so the callback can find it
-      const metadataWithUrl = { ...flowMetadata, authorizationUrl, tenantId: this.tenantId };
-      await this.flowManager.initFlow(newFlowId, 'mcp_oauth', metadataWithUrl);
-      await MCPOAuthHandler.storeStateMapping(flowMetadata.state, newFlowId, this.flowManager);
+      const metadataWithUrl = {
+        ...flowMetadata,
+        authorizationUrl,
+        tenantId: this.tenantId,
+        ...(this.forceOAuthAuthorization && { governedRuntime: true as const }),
+      };
+      await this.initializeOAuthAttempt(newFlowId, metadataWithUrl);
 
       if (typeof this.oauthStart === 'function') {
         logger.info(`${this.logPrefix} OAuth flow started, issued authorization URL to user`);
@@ -1595,9 +1705,8 @@ export class MCPConnectionFactory {
         );
       }
 
-      // createFlow will find the existing PENDING state written by initFlow above,
-      // so metadata arg is unused (pass {} to make that explicit)
-      const tokens = await this.flowManager.createFlow(newFlowId, 'mcp_oauth', {}, this.signal);
+      const result = await this.waitForOAuthAttempt(newFlowId, flowMetadata.state);
+      const tokens = this.oauthBinding ? await this.getOAuthTokens() : result;
       if (typeof this.oauthEnd === 'function') {
         await this.oauthEnd();
       }

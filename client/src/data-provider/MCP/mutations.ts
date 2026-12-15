@@ -1,8 +1,9 @@
 import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
 import { useMutation, useQueryClient, UseMutationResult } from '@tanstack/react-query';
+import { invalidateMCPTools } from 'librechat-data-provider/react-query';
 import type * as t from 'librechat-data-provider';
-import { saveMCPServer } from './saveError';
 import { mcpServerDefinitionsKey, refreshMCPServerDefinitions } from './queries';
+import { saveMCPServer } from './saveError';
 
 /**
  * Hook for creating a new MCP server
@@ -34,7 +35,7 @@ export const useCreateMCPServerMutation = (options?: {
       }
 
       queryClient.invalidateQueries([QueryKeys.mcpServers]);
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
+      void invalidateMCPTools(queryClient);
       queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
       queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
       queryClient.invalidateQueries([
@@ -104,7 +105,7 @@ export const useUpdateMCPServerMutation = (options?: {
 
         queryClient.setQueryData([QueryKeys.mcpServer, variables.serverName], updatedServer);
         queryClient.invalidateQueries([QueryKeys.mcpServers]);
-        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        void invalidateMCPTools(queryClient);
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
 
@@ -158,7 +159,7 @@ export const useDeleteMCPServerMutation = (options?: {
 
         // Invalidate list query to ensure consistency
         queryClient.invalidateQueries([QueryKeys.mcpServers]);
-        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        void invalidateMCPTools(queryClient);
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
 
@@ -197,7 +198,9 @@ export const useInspectMCPServerMutation = (): UseMutationResult<
   );
 };
 
-export const useRevokeMCPAuthorizationMutation = (): UseMutationResult<
+export const useRevokeMCPAuthorizationMutation = (
+  runtime = false,
+): UseMutationResult<
   t.MCPRevocationResponse,
   Error,
   {
@@ -211,10 +214,20 @@ export const useRevokeMCPAuthorizationMutation = (): UseMutationResult<
       if (pendingProviderRevocation === 'retry') {
         return dataService.retryMCPOAuthRevocation(serverName);
       }
-      return pendingProviderRevocation === 'discard'
-        ? dataService.revokeMCPOAuth(serverName, true)
+      if (pendingProviderRevocation === 'discard') {
+        return dataService.revokeMCPOAuth(serverName, true);
+      }
+      return runtime
+        ? dataService.revokeMCPOAuth(serverName, false, true)
         : dataService.revokeMCPOAuth(serverName);
     },
-    { onSettled: () => queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]) },
+    {
+      onSettled: async (_result, _error, { pendingProviderRevocation }) => {
+        await Promise.all([
+          queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
+          ...(pendingProviderRevocation ? [] : [invalidateMCPTools(queryClient)]),
+        ]);
+      },
+    },
   );
 };

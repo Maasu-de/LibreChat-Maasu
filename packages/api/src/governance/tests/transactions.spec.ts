@@ -1,19 +1,20 @@
-import { createServer } from 'node:http';
 import express from 'express';
 import request from 'supertest';
 import mongoose from 'mongoose';
-import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { createServer } from 'node:http';
 import { Constants } from 'librechat-data-provider';
-import type { ClientSession } from 'mongoose';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { IUser } from '@librechat/data-schemas';
-import type { MCPGovernanceDefinitions } from 'librechat-data-provider';
+import type { ClientSession } from 'mongoose';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import { liveOAuthToolDefinitions, observeMCPDefinitions } from '../definitions';
 
 let mockRegistry: MCPServersRegistry;
+let mockAdminDisconnect: ReturnType<typeof import('~/mcp/disconnect').createMCPOAuthDisconnect>;
 const mockDisconnectUserConnection = jest.fn().mockResolvedValue(undefined);
 const mockDiscover = jest
   .fn()
@@ -119,6 +120,7 @@ beforeAll(async () => {
     getManager: () => ({ disconnectUserConnection: mockDisconnectUserConnection }),
     reinitialize: mockReinitialize,
     getFlowId: async () => 'test-flow',
+    getFlowManager: jest.fn(),
     queueAudit: (await import('../audit')).queueGovernanceMCPAudit,
   });
   app.post('/servers/:serverName/reinitialize', requireGovernanceMCPAdministrator, reinitialize);
@@ -126,9 +128,7 @@ beforeAll(async () => {
     getRegistry: () => mockRegistry,
     getManager: () => ({ disconnectUserConnection: async () => {} }),
     discover: mockDiscover,
-    revoke: async () => {
-      throw new Error('Discard must not contact the provider');
-    },
+    revoke: (...args) => mockAdminDisconnect(...args),
   });
   app.get('/servers/:serverName/inspect', requireGovernanceMCPAdministrator, inspect);
   app.get('/servers/:serverName/definitions', requireGovernanceMCPAdministrator, definitions);
@@ -156,6 +156,9 @@ afterAll(async () => {
   await replica.stop();
 });
 beforeEach(async () => {
+  mockAdminDisconnect = async () => {
+    throw new Error('Unexpected provider revocation');
+  };
   mockDisconnectUserConnection.mockClear();
   mockDiscover.mockClear();
   mockReinitialize.mockClear();
@@ -225,7 +228,7 @@ const oauthConfig = {
 };
 
 type TestOAuthConfig = typeof basicOAuthConfig & {
-  oauth: { revocation_endpoint?: string };
+  oauth: { client_secret?: string; revocation_endpoint?: string };
 };
 
 async function createOAuthConnection(
@@ -268,6 +271,7 @@ async function createOAuthConnection(
     dbId,
     serverName,
     binding,
+    disconnect,
     revokeOAuthToken,
     edit: (update: Partial<TestOAuthConfig>, disconnectOAuthLocallyFor?: string) =>
       request(app)
@@ -1321,6 +1325,92 @@ it.each(['API key', 'OAuth secret'])(
     });
   },
 );
+
+it.each(
+  (['rebind', 'remove OAuth', 'delete'] as const).flatMap((operation) =>
+    (['readable', 'unreadable'] as const).map((secret) => [operation, secret] as const),
+  ),
+)('clears a rejected caller grant on %s with a %s client secret', async (operation, secret) => {
+  const connection = await createOAuthConnection({
+    ...oauthConfig,
+    oauth: { ...oauthConfig.oauth, client_secret: 'fixture-secret' },
+  });
+  const owner = await schemas.runAsSystem(() =>
+    models.User.create({
+      email: 'rejected-owner@example.test',
+      provider: 'openid',
+      role: 'USER',
+      openidIssuer: 'https://identity.example',
+      openidId: 'rejected-owner',
+    }),
+  );
+  await connection.grant(owner);
+  const { getGovernanceMCPOAuthAuthorizedGrant, rejectGovernanceMCPOAuthGrant } = await import(
+    '../oauth'
+  );
+  await schemas.runAsSystem(async () => {
+    const grant = await getGovernanceMCPOAuthAuthorizedGrant(
+      owner.id,
+      connection.dbId,
+      connection.binding,
+    );
+    await rejectGovernanceMCPOAuthGrant(
+      owner.id,
+      connection.dbId,
+      connection.binding,
+      grant.grantGeneration,
+    );
+    expect(await models.Token.countDocuments({ userId: owner.id })).toBe(2);
+    if (secret === 'unreadable') {
+      await models.MCPServer.updateOne(
+        { _id: connection.dbId },
+        { $set: { 'config.oauth.client_secret': '00:00' } },
+      );
+    }
+  });
+
+  if (operation === 'rebind') {
+    await connection.edit({ url: 'https://mcp.example/replacement' }).expect(200);
+  } else if (operation === 'remove OAuth') {
+    await request(app)
+      .patch(`/servers/${connection.serverName}`)
+      .send({ config: { type: 'sse', url: oauthConfig.url, requiresOAuth: false } })
+      .expect(200);
+  } else {
+    await connection.remove().expect(200);
+  }
+
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments({ userId: owner.id }))).toBe(
+    0,
+  );
+  expect(mockDisconnectUserConnection).toHaveBeenCalledWith(owner.id, connection.serverName);
+  expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+});
+
+it('lets the administrator disconnect their own grant with an unreadable client secret', async () => {
+  const connection = await createOAuthConnection({
+    ...oauthConfig,
+    oauth: { ...oauthConfig.oauth, client_secret: 'fixture-secret' },
+  });
+  mockAdminDisconnect = connection.disconnect;
+  await connection.grant(actor);
+  await schemas.runAsSystem(async () => {
+    expect(await models.Token.countDocuments({ userId: actor.id })).toBe(2);
+    await models.MCPServer.updateOne(
+      { _id: connection.dbId },
+      { $set: { 'config.oauth.client_secret': '00:00' } },
+    );
+  });
+  const { body } = await request(app).post(`/servers/${connection.serverName}/revoke`).expect(200);
+  expect(body).toMatchObject({
+    local_disconnection: { outcome: 'success' },
+    provider_revocation: { outcome: 'failure', reason: 'client_metadata_unavailable' },
+  });
+  expect(connection.revokeOAuthToken).not.toHaveBeenCalled();
+  expect(await schemas.runAsSystem(() => models.Token.countDocuments({ userId: actor.id }))).toBe(
+    0,
+  );
+});
 
 it.each(['update', 'delete'] as const)(
   'lets an administrator explicitly clear shared OAuth grants locally during %s',
@@ -3024,6 +3114,8 @@ it.each([
       schemas.tenantStorage.run({ tenantId: 'another-tenant' }, observe),
     ).resolves.toEqual({
       status: 'unavailable',
+      reason: 'UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
     });
 
     const stored = await schemas.runAsSystem(() =>
@@ -3696,7 +3788,11 @@ it('restores the same safe MCP definition after A returns through credential rot
   expect(JSON.stringify([saved.body, exact.body, privateRecords, audit])).not.toContain(retired);
 
   process.env.GOVERNANCE_MCP_COMPARISON_KEY = '7'.repeat(64);
-  await expect(observe()).resolves.toEqual({ status: 'unavailable' });
+  await expect(observe()).resolves.toEqual({
+    status: 'unavailable',
+    reason: 'UNAVAILABLE',
+    resource: 'MCP_CONNECTION',
+  });
 });
 
 it('returns the newer definition when an older inspection finishes late and does not audit a reversal', async () => {

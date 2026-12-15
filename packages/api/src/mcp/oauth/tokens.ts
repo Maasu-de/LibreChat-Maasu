@@ -8,11 +8,10 @@ import { isInvalidClientMessage, sanitizeMCPErrorForLogging } from '~/mcp/utils'
 import { isSystemUserId } from '~/mcp/enum';
 
 export class ReauthenticationRequiredError extends Error {
-  constructor(serverName: string, reason: 'expired' | 'missing' | 'invalid_client') {
-    const detail =
-      reason === 'invalid_client'
-        ? 'stored client registration is no longer valid'
-        : `access token ${reason} and no refresh token available`;
+  constructor(serverName: string, reason: 'expired' | 'missing' | 'invalid_client' | 'rejected') {
+    let detail = `access token ${reason} and no refresh token available`;
+    if (reason === 'invalid_client') detail = 'stored client registration is no longer valid';
+    if (reason === 'rejected') detail = 'the server rejected the available grant';
     super(`Re-authentication required for "${serverName}": ${detail}`);
     this.name = 'ReauthenticationRequiredError';
   }
@@ -89,7 +88,7 @@ function getJwtAccessTokenExpiry(accessToken?: string): number | null {
   return null;
 }
 
-function getTokenIdentifier(serverName: string, binding?: string): string {
+export function getTokenIdentifier(serverName: string, binding?: string): string {
   return binding ? `mcp:${serverName}:${binding}` : `mcp:${serverName}`;
 }
 
@@ -344,6 +343,8 @@ export class MCPTokenStorage {
     existingAccessToken?: IToken | null;
     existingRefreshToken?: IToken | null;
   }): Promise<MCPOAuthTokens | null> {
+    if (binding) return null;
+
     const logPrefix = this.getLogPrefix(userId, serverName);
     const identifier = getTokenIdentifier(serverName, binding);
 
@@ -623,6 +624,9 @@ export class MCPTokenStorage {
 
       if (isMissing || isExpired) {
         logger.info(`${logPrefix} Access token ${isMissing ? 'missing' : 'expired'}`);
+        if (binding) {
+          throw new ReauthenticationRequiredError(serverName, isMissing ? 'missing' : 'expired');
+        }
 
         /** Probe for a refresh token first so we can throw `ReauthenticationRequiredError`
          *  when none exists, matching the prior contract. */

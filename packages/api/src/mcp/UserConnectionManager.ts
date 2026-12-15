@@ -11,15 +11,15 @@ import {
   requiresOAuthMachinery,
   sanitizeMCPErrorForLogging,
 } from './utils';
+import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { detectOAuthRequirement, MCPOAuthHandler } from '~/mcp/oauth';
 import { ConnectionsRepository } from '~/mcp/ConnectionsRepository';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
+import { GovernanceMCPOAuthStaleError } from '~/governance/oauth';
 import { preProcessGraphTokens } from '~/utils/graph';
 import { isMCPDomainAllowed } from '~/auth/domain';
 import { PENDING_STALE_MS } from '~/flow/manager';
-import { getGovernanceMCPOAuthBinding } from '~/governance/authorization';
-import { GovernanceMCPOAuthStaleError } from '~/governance/oauth';
 import { MCPConnection } from './connection';
 import { processMCPEnv } from '~/utils/env';
 import { mcpConfig } from './mcpConfig';
@@ -96,7 +96,9 @@ export abstract class UserConnectionManager {
         `[MCP][User: ${userId}][${serverName}] Request body field(s) required to resolve runtime MCP placeholders: ${missingBodyFields.join(', ')}.`,
       );
     }
-    const ephemeralConnection = config ? requiresEphemeralUserConnection(config) : false;
+    const ephemeralConnection =
+      opts.ephemeralConnection === true ||
+      (config != null && requiresEphemeralUserConnection(config));
     const requestScopedConnections = ephemeralConnection
       ? opts.requestScopedConnections
       : undefined;
@@ -140,7 +142,11 @@ export abstract class UserConnectionManager {
           forceNew: true,
           ephemeralConnection: true,
           serverConfig: config,
-          oauthStart: this.createPendingOAuthStart(serverName, userId, pendingOAuth),
+          oauthStart: this.createPendingOAuthStart(
+            { ...opts, serverConfig: config },
+            userId,
+            pendingOAuth,
+          ),
         },
         userId,
         forceNew === true,
@@ -191,7 +197,11 @@ export abstract class UserConnectionManager {
         forceNew: forceNewConnection,
         ephemeralConnection,
         serverConfig: config,
-        oauthStart: this.createPendingOAuthStart(serverName, userId, pendingOAuth),
+        oauthStart: this.createPendingOAuthStart(
+          { ...opts, serverConfig: config },
+          userId,
+          pendingOAuth,
+        ),
       },
       userId,
       clearCooldown,
@@ -228,10 +238,14 @@ export abstract class UserConnectionManager {
   }
 
   private createPendingOAuthStart(
-    serverName: string,
+    { serverName, serverConfig, flowManager, forceOAuthAuthorization }: t.UserMCPConnectionOptions,
     userId: string,
     pendingOAuth: PendingOAuthState,
   ): t.OAuthStartHandler {
+    const binding = getGovernanceMCPOAuthBinding(serverConfig);
+    const flowId = binding
+      ? MCPOAuthHandler.generateFlowId(userId, serverName, getTenantId(), binding)
+      : undefined;
     return async (authURL, options) => {
       pendingOAuth.lastOAuthStart = { authURL, options };
 
@@ -239,6 +253,18 @@ export abstract class UserConnectionManager {
       const oauthStarts = Array.from(pendingOAuth.oauthStarts);
       for (const oauthStart of oauthStarts) {
         try {
+          if (
+            flowId &&
+            (!flowManager ||
+              !(await MCPOAuthHandler.getPendingGovernedAuthorization(
+                flowId,
+                flowManager,
+                forceOAuthAuthorization === true,
+                authURL,
+              )))
+          ) {
+            throw new Error('MCP OAuth authorization is unavailable');
+          }
           await this.emitPendingOAuthStart(pendingOAuth, oauthStart, authURL, options);
         } catch (error) {
           if (oauthStart === pendingOAuth.primaryOAuthStart) {
@@ -270,7 +296,7 @@ export abstract class UserConnectionManager {
 
     pendingOAuth.oauthStarts.add(oauthStart);
     const lastOAuthStart = pendingOAuth.lastOAuthStart;
-    if (lastOAuthStart) {
+    if (lastOAuthStart && !getGovernanceMCPOAuthBinding(opts.serverConfig)) {
       try {
         const pendingOAuthStart =
           lastOAuthStart.options?.expiresAt == null
@@ -331,11 +357,7 @@ export abstract class UserConnectionManager {
   }
 
   private async getFlowPendingOAuthStart(
-    {
-      flowManager,
-      serverName,
-      serverConfig,
-    }: Pick<t.UserMCPConnectionOptions, 'flowManager' | 'serverName' | 'serverConfig'>,
+    { flowManager, serverName, serverConfig, forceOAuthAuthorization }: t.UserMCPConnectionOptions,
     userId: string,
   ): Promise<PendingOAuthStart | undefined> {
     if (!flowManager) {
@@ -349,24 +371,31 @@ export abstract class UserConnectionManager {
       getTenantId(),
       ...(binding ? [binding] : []),
     );
-    const existingFlow = await flowManager.getFlowState(flowId, 'mcp_oauth');
-    return this.getPendingOAuthStart(existingFlow);
+    if (binding) {
+      const pending = await MCPOAuthHandler.getPendingGovernedAuthorization(
+        flowId,
+        flowManager,
+        forceOAuthAuthorization === true,
+      );
+      return (
+        pending && { authURL: pending.authorizationUrl, options: { expiresAt: pending.expiresAt } }
+      );
+    }
+    return this.getPendingOAuthStart(await flowManager.getFlowState(flowId, 'mcp_oauth'));
   }
 
   private async reissuePendingOAuthStart(
-    { flowManager, oauthStart, serverName, serverConfig }: t.UserMCPConnectionOptions,
+    opts: t.UserMCPConnectionOptions,
     userId: string,
     pendingOAuth?: PendingOAuthState,
   ): Promise<void> {
+    const { flowManager, oauthStart, serverName } = opts;
     if (!flowManager || typeof oauthStart !== 'function') {
       return;
     }
 
     try {
-      const pendingOAuthStart = await this.getFlowPendingOAuthStart(
-        { flowManager, serverName, serverConfig },
-        userId,
-      );
+      const pendingOAuthStart = await this.getFlowPendingOAuthStart(opts, userId);
       if (!pendingOAuthStart) {
         return;
       }
@@ -408,6 +437,9 @@ export abstract class UserConnectionManager {
       oboTrustChecker,
       signal,
       returnOnOAuth = false,
+      allowInteractiveOAuth,
+      forceOAuthAuthorization,
+      reviewedOAuthDestination,
       connectionTimeout,
       graphTokenResolver,
       ephemeralConnection = false,
@@ -499,7 +531,10 @@ export abstract class UserConnectionManager {
       });
       const registry = MCPServersRegistry.getInstance();
       const { allowedDomains, allowedAddresses, useSSRFProtection } =
-        await registry.resolveAllowlists({ userId: user?.id, role: user?.role });
+        await registry.resolveAllowlists(
+          { userId: user?.id, role: user?.role },
+          ...(reviewedOAuthDestination ? [true as const] : []),
+        );
       await this.assertResolvedRuntimeConfigAllowed({
         config: runtimeConfig,
         user,
@@ -543,6 +578,9 @@ export abstract class UserConnectionManager {
           oboTrustChecker: oboTrustChecker,
           graphTokenResolver,
           returnOnOAuth: returnOnOAuth,
+          allowInteractiveOAuth,
+          forceOAuthAuthorization,
+          reviewedOAuthDestination,
           requestBody: requestBody,
           connectionTimeout: connectionTimeout,
         };
@@ -600,7 +638,10 @@ export abstract class UserConnectionManager {
         );
       });
       // Ensure cleanup even if connection attempt fails
-      if (!attempt || this.userConnections.get(userId)?.get(serverName) === connection) {
+      if (
+        !ephemeralConnection &&
+        (!attempt || this.userConnections.get(userId)?.get(serverName) === connection)
+      ) {
         this.removeUserConnection(userId, serverName);
       }
       throw error; // Re-throw the error to the caller

@@ -9,18 +9,18 @@
  */
 
 import { logger } from '@librechat/data-schemas';
+import type { ParsedServerConfig } from '~/mcp/types';
 import {
   connectionDefinition,
   liveOAuthToolDefinitions,
   reconcileMCPDefinitions,
 } from '~/governance/definitions';
 import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
-import { MCPConnection } from '~/mcp/connection';
 import { MCPToolDiscoveryIncompleteError } from '~/mcp/errors';
 import { MCPOAuthHandler } from '~/mcp/oauth/handler';
-import { mcpConfig } from '~/mcp/mcpConfig';
+import { MCPConnection } from '~/mcp/connection';
 import { withTimeout } from '~/utils/promise';
-import type { ParsedServerConfig } from '~/mcp/types';
+import { mcpConfig } from '~/mcp/mcpConfig';
 
 jest.mock('@librechat/data-schemas', () => ({
   logger: {
@@ -558,6 +558,40 @@ describe('observeToolForDispatch', () => {
     await expect(approved.assertSameCredentials(first)).rejects.toThrow('credentials changed');
   });
 
+  it('distinguishes an unavailable session from changed credentials after observation', async () => {
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+    );
+    const observation = await connection.observeToolForDispatch('lookup');
+    if (observation.status !== 'verified') throw new Error('Expected verified observation');
+
+    Object.assign(connection, { connectionState: 'disconnected' });
+
+    await expect(observation.assertSameCredentials(connection)).rejects.toMatchObject({
+      reason: 'UNAVAILABLE',
+    });
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toMatchObject({
+      status: 'unavailable',
+      reason: 'UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
+    });
+  });
+
+  it('withholds an observation marked unverified without field details', async () => {
+    const connection = dispatchConnection(
+      jest.fn().mockResolvedValue({ tools: [makeTool('lookup')] }),
+    );
+    const project = jest.mocked(projectMCPDispatchDefinitions);
+    const implementation = project.getMockImplementation()!;
+    project.mockImplementationOnce(async (...args) => {
+      const evidence = await implementation(...args);
+      return { ...evidence, tool: { ...evidence.tool, hasUnverifiedSchemaReferences: true } };
+    });
+    await expect(connection.observeToolForDispatch('lookup')).resolves.toMatchObject({
+      status: 'unverified',
+    });
+  });
+
   it.each([undefined, '', 'unrelated', 'read', 'read WRITE', 'read write-all'])(
     'withholds dispatch evidence for insufficient configured OAuth scope (%s)',
     async (granted) => {
@@ -568,6 +602,8 @@ describe('observeToolForDispatch', () => {
       });
       await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
         status: 'unavailable',
+        reason: 'INSUFFICIENT_SCOPE',
+        resource: 'MCP_CONNECTION',
       });
       expect(listTools).not.toHaveBeenCalled();
       expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
@@ -603,6 +639,8 @@ describe('observeToolForDispatch', () => {
     const listTools = jest.fn();
     await expect(dispatchConnection(listTools).observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
+      reason: 'UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
     });
     expect(listTools).not.toHaveBeenCalled();
   });
@@ -635,6 +673,8 @@ describe('observeToolForDispatch', () => {
     });
     await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
+      reason: 'UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
     });
   });
 
@@ -650,6 +690,8 @@ describe('observeToolForDispatch', () => {
     );
     await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
+      reason: 'CREDENTIAL_CONTEXT_CHANGED',
+      resource: 'MCP_CONNECTION',
     });
   });
 
@@ -667,6 +709,8 @@ describe('observeToolForDispatch', () => {
     );
     await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
+      reason: 'CREDENTIAL_CONTEXT_CHANGED',
+      resource: 'MCP_CONNECTION',
     });
     expect(projectMCPDispatchDefinitions).toHaveBeenCalled();
   });
@@ -678,6 +722,8 @@ describe('observeToolForDispatch', () => {
     );
     await expect(connection.observeToolForDispatch('lookup')).resolves.toEqual({
       status: 'unavailable',
+      reason: 'UNAVAILABLE',
+      resource: 'MCP_CONNECTION',
     });
     expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
   });
@@ -709,7 +755,11 @@ describe('observeToolForDispatch', () => {
       await withTimeout(started, 1000);
       controller.abort();
       expect(discover).toHaveBeenCalledWith(expect.any(String), undefined, null, controller.signal);
-      await expect(withTimeout(observation, 1000)).resolves.toEqual({ status: 'unavailable' });
+      await expect(withTimeout(observation, 1000)).resolves.toEqual({
+        status: 'unavailable',
+        reason: 'STALE',
+        resource: 'MCP_CONNECTION',
+      });
       expect(projectMCPDispatchDefinitions).not.toHaveBeenCalled();
     } finally {
       release();

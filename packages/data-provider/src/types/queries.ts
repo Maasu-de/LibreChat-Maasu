@@ -198,15 +198,21 @@ export interface MCPServerStatus {
   connectionState: 'disconnected' | 'connecting' | 'connected' | 'error';
   authorizationComplete?: boolean;
   providerRevocationPending?: boolean;
+  oauthAttempt?: MCPOAuthAttempt;
 }
 
 export interface MCPOAuthAttempt {
   flowId: string;
   id: string;
+  /** Monotonic within the authenticated owner and tenant. Older flows may omit it. */
+  generation?: number;
 }
 
 export interface MCPOAuthStatusResponse {
   attemptId?: string;
+  attemptGeneration?: number;
+  /** A newer attempt in another view replaced the runtime attempt. This response omits its ID. */
+  superseded?: true;
   completed: boolean;
   failed: boolean;
 }
