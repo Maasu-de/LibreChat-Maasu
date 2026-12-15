@@ -30,6 +30,7 @@ import {
   selectRegistrationAuthMethod,
   inferClientAuthMethod,
 } from './methods';
+import { advertisedAuthorizationScopes, selectAuthorizationScopes } from './scopes';
 import { isSSRFTarget, resolveHostnameSSRF, isOAuthUrlAllowed } from '~/auth';
 import { probeResourceMetadataHint } from './resourceHint';
 import { createHardenedOAuthFetch } from './hardenedFetch';
@@ -37,9 +38,25 @@ import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from '~/mcp/utils';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { MCPTokenStorage } from './tokens';
 import { getOAuthUrlPort } from './url';
+import { MCPOAuthDestinationRejectedError } from '~/mcp/errors';
+import { isGovernanceMCPRoutingUrl } from '~/governance/routing';
 
 /** Type for the OAuth metadata from the SDK */
 type SDKOAuthMetadata = Parameters<typeof registerClient>[1]['metadata'];
+
+function trackMetadataAbsence(fetchFn: FetchLike) {
+  let requests = 0;
+  let missing = 0;
+  return {
+    fetch: (async (url, init) => {
+      requests++;
+      const response = await fetchFn(url, init);
+      if (response.status === 404) missing++;
+      return response;
+    }) satisfies FetchLike,
+    absent: () => requests > 0 && missing === requests,
+  };
+}
 
 export class MCPOAuthHandler {
   private static readonly FLOW_TYPE = 'mcp_oauth';
@@ -57,6 +74,9 @@ export class MCPOAuthHandler {
     const hardenedFetch = createHardenedOAuthFetch({ allowedDomains, allowedAddresses });
 
     return async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const requestSignal =
+        signal && init?.signal ? AbortSignal.any([signal, init.signal]) : (signal ?? init?.signal);
+      requestSignal?.throwIfAborted();
       const newHeaders = new Headers(init?.headers ?? {});
       for (const [key, value] of Object.entries(headers)) {
         newHeaders.set(key, value);
@@ -123,14 +143,57 @@ export class MCPOAuthHandler {
           ...init,
           body: params.toString(),
           headers: newHeaders,
-          signal: init?.signal ?? signal,
+          signal: requestSignal,
         });
       }
       return hardenedFetch(url, {
         ...init,
         headers: newHeaders,
-        signal: init?.signal ?? signal,
+        signal: requestSignal,
       });
+    };
+  }
+
+  /** Observe the selected OAuth destinations and advertised scopes. */
+  static async discoverAuthorizationDefinition(
+    serverUrl: string,
+    allowedDomains?: string[] | null,
+    allowedAddresses?: string[] | null,
+    signal?: AbortSignal,
+  ): Promise<
+    | { authorizationServer?: string; authorizationScope?: string[]; tokenEndpoint?: string }
+    | undefined
+  > {
+    if (!isGovernanceMCPRoutingUrl(serverUrl)) {
+      throw new MCPOAuthDestinationRejectedError('Observed MCP endpoint has disallowed routing');
+    }
+    const {
+      metadata,
+      resourceMetadata,
+      authServerUrl,
+      discovered,
+      resourceDiscoveryComplete,
+      authorizationMetadataAbsent,
+    } = await this.discoverMetadata(serverUrl, {}, allowedDomains, allowedAddresses, {
+      validateObservedRouting: true,
+      signal,
+    });
+    signal?.throwIfAborted();
+    if (!resourceDiscoveryComplete) return undefined;
+
+    // A failed lookup is not evidence that an advertised scope was removed.
+    const authorizationScope = advertisedAuthorizationScopes(
+      resourceMetadata?.scopes_supported,
+      discovered || authorizationMetadataAbsent ? (metadata.scopes_supported ?? []) : undefined,
+    );
+    // Complete resource discovery establishes the selected server, even when it selects
+    // the MCP URL as a fallback and that server has no separate authorization metadata.
+    const tokenEndpoint =
+      discovered || authorizationMetadataAbsent ? metadata.token_endpoint : undefined;
+    return {
+      authorizationScope,
+      authorizationServer: authServerUrl.href,
+      ...(tokenEndpoint && { tokenEndpoint }),
     };
   }
 
@@ -142,11 +205,22 @@ export class MCPOAuthHandler {
     oauthHeaders: Record<string, string>,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    {
+      validateObservedRouting = false,
+      signal,
+    }: {
+      validateObservedRouting?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{
     metadata: OAuthMetadata;
     resourceMetadata?: OAuthProtectedResourceMetadata;
     authServerUrl: URL;
+    discovered: boolean;
+    resourceDiscoveryComplete: boolean;
+    authorizationMetadataAbsent?: true;
   }> {
+    signal?.throwIfAborted();
     logger.debug(
       `[MCPOAuth] discoverMetadata called with serverUrl: ${sanitizeUrlForLogging(serverUrl)}`,
     );
@@ -159,6 +233,7 @@ export class MCPOAuthHandler {
       undefined,
       allowedDomains,
       allowedAddresses,
+      signal,
     );
 
     /**
@@ -172,7 +247,19 @@ export class MCPOAuthHandler {
      * required to reach the MCP endpoint at all) are attached to the probe — without
      * them, the probe would 401 for the wrong reason and never see the real challenge.
      */
-    const hint = await probeResourceMetadataHint(serverUrl, fetchFn);
+    let challengeProbeFailed = false;
+    const hint = await probeResourceMetadataHint(serverUrl, async (url, init) => {
+      try {
+        const response = await fetchFn(url, init);
+        challengeProbeFailed ||=
+          response.status >= 500 || [403, 408, 429].includes(response.status);
+        return response;
+      } catch (error) {
+        challengeProbeFailed = true;
+        throw error;
+      }
+    });
+    signal?.throwIfAborted();
     /**
      * The hint URL is attacker-controlled (it comes from the MCP server's own 401
      * challenge). Validate it through the same SSRF/allowedDomains gate used for the
@@ -194,6 +281,8 @@ export class MCPOAuthHandler {
           `[MCPOAuth] Using resource_metadata URL from WWW-Authenticate: ${sanitizeUrlForLogging(hintUrl.toString())}`,
         );
       } catch (error) {
+        if (validateObservedRouting && error instanceof MCPOAuthDestinationRejectedError)
+          throw error;
         logger.warn(
           `[MCPOAuth] Rejecting untrusted resource_metadata hint from ${sanitizeUrlForLogging(serverUrl)}; falling back to path-aware discovery`,
           { error: sanitizeMCPErrorForLogging(error) },
@@ -201,6 +290,11 @@ export class MCPOAuthHandler {
       }
     }
 
+    const challengeChecked =
+      hintUrl != null ||
+      (hint != null && hint.resourceMetadataUrl == null && !challengeProbeFailed);
+    const resourceLookup = trackMetadataAbsence(fetchFn);
+    let resourceDiscoveryComplete = challengeChecked;
     try {
       logger.debug(
         `[MCPOAuth] Attempting to discover protected resource metadata from ${sanitizeUrlForLogging(serverUrl)}`,
@@ -208,13 +302,17 @@ export class MCPOAuthHandler {
       resourceMetadata = await discoverOAuthProtectedResourceMetadata(
         serverUrl,
         { resourceMetadataUrl: hintUrl },
-        fetchFn,
+        resourceLookup.fetch,
       );
     } catch (error) {
+      signal?.throwIfAborted();
+      // The SDK throws for an absent document as well as for request failures.
+      resourceDiscoveryComplete = challengeChecked && resourceLookup.absent();
       logger.debug('[MCPOAuth] Resource metadata discovery failed, continuing with server URL', {
         error: sanitizeMCPErrorForLogging(error),
       });
     }
+    signal?.throwIfAborted();
 
     if (resourceMetadata) {
       /**
@@ -227,9 +325,15 @@ export class MCPOAuthHandler {
        * field on it are equally untrustworthy.
        */
       this.assertResourceBoundToServer(serverUrl, resourceMetadata);
+      resourceDiscoveryComplete = true;
 
       if (resourceMetadata.authorization_servers?.length) {
         const discoveredAuthServer = resourceMetadata.authorization_servers[0];
+        if (validateObservedRouting && !isGovernanceMCPRoutingUrl(discoveredAuthServer)) {
+          throw new MCPOAuthDestinationRejectedError(
+            'Observed OAuth issuer has disallowed routing',
+          );
+        }
         await this.validateOAuthUrl(
           discoveredAuthServer,
           'authorization_server',
@@ -249,7 +353,12 @@ export class MCPOAuthHandler {
     logger.debug(
       `[MCPOAuth] Discovering OAuth metadata from ${sanitizeUrlForLogging(authServerUrl)}`,
     );
-    const rawMetadata = await this.discoverWithOriginFallback(authServerUrl, fetchFn);
+    const authorizationLookup = trackMetadataAbsence(fetchFn);
+    const rawMetadata = await this.discoverWithOriginFallback(
+      authServerUrl,
+      authorizationLookup.fetch,
+      signal,
+    );
 
     if (!rawMetadata) {
       /**
@@ -282,6 +391,9 @@ export class MCPOAuthHandler {
         metadata: fallbackMetadata,
         resourceMetadata,
         authServerUrl,
+        discovered: false,
+        resourceDiscoveryComplete,
+        ...(authorizationLookup.absent() && { authorizationMetadataAbsent: true }),
       };
     }
 
@@ -300,6 +412,11 @@ export class MCPOAuthHandler {
       );
     }
     if (metadata.token_endpoint) {
+      if (validateObservedRouting && !isGovernanceMCPRoutingUrl(metadata.token_endpoint)) {
+        throw new MCPOAuthDestinationRejectedError(
+          'Observed OAuth token endpoint has disallowed routing',
+        );
+      }
       endpointChecks.push(
         this.validateOAuthUrl(
           metadata.token_endpoint,
@@ -318,6 +435,8 @@ export class MCPOAuthHandler {
       metadata: metadata as unknown as OAuthMetadata,
       resourceMetadata,
       authServerUrl,
+      discovered: true,
+      resourceDiscoveryComplete,
     };
   }
 
@@ -329,11 +448,13 @@ export class MCPOAuthHandler {
   private static async discoverWithOriginFallback(
     serverUrl: URL,
     fetchFn: FetchLike,
+    signal?: AbortSignal,
   ): ReturnType<typeof discoverAuthorizationServerMetadata> {
     let metadata: Awaited<ReturnType<typeof discoverAuthorizationServerMetadata>>;
     try {
       metadata = await discoverAuthorizationServerMetadata(serverUrl, { fetchFn });
     } catch (err) {
+      signal?.throwIfAborted();
       if (serverUrl.pathname === '/') {
         throw err;
       }
@@ -344,6 +465,7 @@ export class MCPOAuthHandler {
       );
       return discoverAuthorizationServerMetadata(baseUrl, { fetchFn });
     }
+    signal?.throwIfAborted();
     if (!metadata && serverUrl.pathname !== '/') {
       const baseUrl = new URL(serverUrl.origin);
       logger.debug(
@@ -620,6 +742,7 @@ export class MCPOAuthHandler {
           serverUrl,
           state,
           codeVerifier,
+          requestedScope: authorizationUrl.searchParams.get('scope') ?? undefined,
           clientInfo,
           metadata,
           ...(allowedDomains !== undefined && { allowedDomains }),
@@ -725,10 +848,13 @@ export class MCPOAuthHandler {
       }
 
       /** Authorization Scope */
-      const scope =
-        config?.scope ||
-        resourceMetadata?.scopes_supported?.join(' ') ||
-        metadata.scopes_supported?.join(' ');
+      const scope = selectAuthorizationScopes(
+        config?.scope,
+        advertisedAuthorizationScopes(
+          resourceMetadata?.scopes_supported,
+          metadata.scopes_supported,
+        ),
+      )?.join(' ');
 
       logger.debug(`[MCPOAuth] Starting authorization with scope: ${scope}`);
 
@@ -802,6 +928,7 @@ export class MCPOAuthHandler {
         serverUrl,
         state,
         codeVerifier,
+        requestedScope: authorizationUrl.searchParams.get('scope') ?? undefined,
         clientInfo,
         metadata,
         resourceMetadata,
@@ -911,6 +1038,10 @@ export class MCPOAuthHandler {
 
       const mcpTokens: MCPOAuthTokens = {
         ...tokens,
+        ...(tokens.scope == null &&
+          metadata.requestedScope != null && {
+            scope: metadata.requestedScope,
+          }),
         obtained_at: Date.now(),
         expires_at: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined,
       };
@@ -1038,7 +1169,7 @@ export class MCPOAuthHandler {
     resourceMetadata: OAuthProtectedResourceMetadata,
   ): void {
     if (!resourceMetadata.resource) {
-      throw new Error(
+      throw new MCPOAuthDestinationRejectedError(
         `[MCPOAuth] Protected Resource Metadata from ${sanitizeUrlForLogging(serverUrl)} is missing the required 'resource' identifier (RFC 9728 §2). Refusing OAuth flow.`,
       );
     }
@@ -1050,13 +1181,13 @@ export class MCPOAuthHandler {
         configuredResource: resourceMetadata.resource,
       });
     } catch (error) {
-      throw new Error(
+      throw new MCPOAuthDestinationRejectedError(
         `[MCPOAuth] Unable to validate Protected Resource Metadata 'resource' for ${sanitizeUrlForLogging(serverUrl)}: ${error instanceof Error ? error.message : String(error)}.`,
       );
     }
 
     if (!allowed) {
-      throw new Error(
+      throw new MCPOAuthDestinationRejectedError(
         `[MCPOAuth] Protected Resource Metadata 'resource' (${sanitizeUrlForLogging(resourceMetadata.resource)}) does not match server URL (${sanitizeUrlForLogging(serverUrl)}). Refusing OAuth flow (RFC 9728 §3.3).`,
       );
     }
@@ -1076,7 +1207,7 @@ export class MCPOAuthHandler {
    * the only opt-in mechanism for permitting private OAuth endpoints, so it
    * is consulted normally.
    */
-  private static async validateOAuthUrl(
+  static async validateOAuthUrl(
     url: string,
     fieldName: string,
     allowedDomains?: string[] | null,
@@ -1093,18 +1224,22 @@ export class MCPOAuthHandler {
       hostname = parsedUrl.hostname;
       port = getOAuthUrlPort(parsedUrl);
     } catch {
-      throw new Error(`Invalid OAuth ${fieldName}: ${sanitizeUrlForLogging(url)}`);
+      throw new MCPOAuthDestinationRejectedError(
+        `Invalid OAuth ${fieldName}: ${sanitizeUrlForLogging(url)}`,
+      );
     }
 
     const allowedDomainsActive = Array.isArray(allowedDomains) && allowedDomains.length > 0;
     const effectiveAddresses = allowedDomainsActive ? null : allowedAddresses;
 
     if (isSSRFTarget(hostname, effectiveAddresses, port)) {
-      throw new Error(`OAuth ${fieldName} targets a blocked address`);
+      throw new MCPOAuthDestinationRejectedError(`OAuth ${fieldName} targets a blocked address`);
     }
 
     if (await resolveHostnameSSRF(hostname, effectiveAddresses, port)) {
-      throw new Error(`OAuth ${fieldName} resolves to a private IP address`);
+      throw new MCPOAuthDestinationRejectedError(
+        `OAuth ${fieldName} resolves to a private IP address`,
+      );
     }
   }
 

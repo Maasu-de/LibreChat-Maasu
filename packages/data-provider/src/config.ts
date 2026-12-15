@@ -2386,6 +2386,8 @@ export enum ErrorTypes {
    * The AI Governance Gateway does not allow the selected model for the content
    */
   GOVERNANCE_MODEL_NOT_ALLOWED = 'governance_model_not_allowed',
+  /** The selected model is absent from the caller's governed model list. */
+  GOVERNANCE_MODEL_UNAVAILABLE = 'governance_model_unavailable',
 }
 
 /**

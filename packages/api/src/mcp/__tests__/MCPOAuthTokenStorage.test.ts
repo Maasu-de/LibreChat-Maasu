@@ -27,6 +27,65 @@ describe('MCPTokenStorage', () => {
     jest.clearAllMocks();
   });
 
+  it.each([undefined, 'read'])(
+    'round-trips the refreshed OAuth grant scope (%s)',
+    async (scope) => {
+      const options = { userId: 'u1', serverName: 'srv1' };
+      const storage = {
+        createToken: store.createToken,
+        updateToken: store.updateToken,
+        findToken: store.findToken,
+      };
+      await MCPTokenStorage.storeTokens({
+        ...options,
+        ...storage,
+        tokens: {
+          access_token: 'initial-access',
+          refresh_token: 'refresh',
+          token_type: 'Bearer',
+          scope: 'read export',
+        },
+      });
+      await expect(MCPTokenStorage.getTokens({ ...options, ...storage })).resolves.toMatchObject({
+        scope: 'read export',
+      });
+
+      const evictAccess = () =>
+        store.deleteTokens({ userId: 'u1', type: 'mcp_oauth', identifier: 'mcp:srv1' });
+      await evictAccess();
+      const expected = scope ?? 'read export';
+      await expect(
+        MCPTokenStorage.forceRefreshTokens({
+          ...options,
+          ...storage,
+          refreshTokens: async () => ({
+            access_token: 'refreshed-access',
+            token_type: 'Bearer',
+            obtained_at: Date.now(),
+            scope,
+          }),
+        }),
+      ).resolves.toMatchObject({ scope: expected });
+      await expect(MCPTokenStorage.getTokens({ ...options, ...storage })).resolves.toMatchObject({
+        access_token: 'refreshed-access',
+        scope: expected,
+      });
+
+      await evictAccess();
+      await expect(
+        MCPTokenStorage.forceRefreshTokens({
+          ...options,
+          ...storage,
+          refreshTokens: async () => ({
+            access_token: 'next-access',
+            token_type: 'Bearer',
+            obtained_at: Date.now(),
+          }),
+        }),
+      ).resolves.toMatchObject({ scope: expected });
+    },
+  );
+
   describe('storeTokens', () => {
     it('should create new access token with expires_in', async () => {
       await MCPTokenStorage.storeTokens({

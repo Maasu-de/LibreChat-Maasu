@@ -1,4 +1,5 @@
 import { logger, getTenantId, tenantStorage } from '@librechat/data-schemas';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { OAuthClientInformation } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { TokenMethods, TenantContext } from '@librechat/data-schemas';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -41,6 +42,8 @@ import { mcpConfig } from './mcpConfig';
 
 export interface ToolDiscoveryResult {
   tools: Tool[] | null;
+  serverInstructions?: string;
+  governanceObservation?: MCPDefinitionObservation;
   connection: MCPConnection | null;
   oauthRequired: boolean;
   oauthUrl: string | null;
@@ -222,7 +225,9 @@ export class MCPConnectionFactory {
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
+      ...(governed && { getOAuthGeneration: () => this.oauthGeneration }),
       useSSRFProtection: this.useSSRFProtection,
+      allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
       ephemeralConnection: this.ephemeralConnection,
     });
@@ -278,15 +283,22 @@ export class MCPConnectionFactory {
       if (connected) {
         if (governed) {
           const tools = await whileCurrent(connection.fetchTools(throwOnError, assertCurrent));
+          const inspection = throwOnError
+            ? await whileCurrent(connection.governanceInspection(tools))
+            : { tools };
           await dispose();
           await assertCurrent();
-          return { tools, connection: null, oauthRequired: false, oauthUrl: null };
+          return { ...inspection, connection: null, oauthRequired: false, oauthUrl: null };
         }
         const tools = throwOnError
           ? await connection.fetchTools(true)
           : await connection.fetchTools();
         connection.removeListener('oauthRequired', oauthHandler);
-        return { tools, connection, oauthRequired: false, oauthUrl: null };
+        const inspection =
+          throwOnError && isGovernancePilotEnabled()
+            ? await connection.governanceInspection(tools)
+            : { tools };
+        return { ...inspection, connection, oauthRequired: false, oauthUrl: null };
       }
     } catch (error) {
       MCPConnection.decrementCycleCount(this.serverName);
@@ -498,18 +510,23 @@ export class MCPConnectionFactory {
       oauthTokens = await this.getOAuthTokens();
     }
 
+    const governedOAuth = Boolean(this.useOAuth && this.oauthBinding && this.oauthConnectionId);
     const connection = new MCPConnection({
       serverName: this.serverName,
       serverConfig: this.serverConfig,
       userId: this.userId,
       oauthTokens,
+      ...(governedOAuth && {
+        getOAuthGeneration: () => this.oauthGeneration,
+        assertOAuthGeneration: (generation: number) => this.assertOAuthGeneration(generation),
+      }),
       useSSRFProtection: this.useSSRFProtection,
+      allowedDomains: this.allowedDomains,
       allowedAddresses: this.allowedAddresses,
       ephemeralConnection: this.ephemeralConnection,
     });
 
     let cleanupOAuthHandlers: (() => void) | null = null;
-    const governedOAuth = Boolean(this.useOAuth && this.oauthBinding && this.oauthConnectionId);
     if (governedOAuth) MCPConnectionFactory.governedConnections.set(connection, this);
     if (this.useOAuth && !this.usesObo) {
       cleanupOAuthHandlers = this.handleOAuthEvents(connection);

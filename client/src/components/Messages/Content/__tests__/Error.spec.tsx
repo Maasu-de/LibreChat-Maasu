@@ -36,6 +36,15 @@ describe('Error', () => {
     expect(translation).toHaveProperty(key);
   });
 
+  it('shows a model unavailable message for a governed discovery miss', () => {
+    const text = JSON.stringify({ type: 'governance_model_unavailable' });
+    render(<>{Error({ text })}</>);
+
+    const key = 'com_error_governance_model_unavailable';
+    expect(screen.getByText(key)).toBeInTheDocument();
+    expect(translation).toHaveProperty(key);
+  });
+
   it('still shows unknown JSON errors verbatim', () => {
     const text = JSON.stringify({ code: 'SOMETHING_ELSE' });
     render(<>{Error({ text })}</>);

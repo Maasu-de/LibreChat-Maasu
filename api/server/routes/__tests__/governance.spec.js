@@ -5,6 +5,9 @@ const mockCheckFinanceRead = jest.fn();
 const mockGetGovernanceUsage = jest.fn();
 const mockTestGovernanceConnection = jest.fn();
 const mockResolveUsageLabels = jest.fn();
+const mockReadMCPGovernanceDefinitions = jest.fn();
+const mockReadMCPGovernanceSnapshot = jest.fn();
+const mockRecheckMCPAdminObservation = jest.fn();
 let mockUser = { id: 'user-123', role: 'USER' };
 
 jest.mock('@librechat/api', () => ({
@@ -21,6 +24,10 @@ jest.mock('@librechat/api', () => ({
       mockGetGovernanceUsage(...args),
   testGovernanceConnection: (...args) => mockTestGovernanceConnection(...args),
   resolveUsageLabels: (...args) => mockResolveUsageLabels(...args),
+  preAuthTenantMiddleware: (_req, _res, next) => next(),
+  readMCPGovernanceDefinitions: (...args) => mockReadMCPGovernanceDefinitions(...args),
+  readMCPGovernanceSnapshot: (...args) => mockReadMCPGovernanceSnapshot(...args),
+  recheckMCPAdminObservation: (...args) => mockRecheckMCPAdminObservation(...args),
 }));
 
 jest.mock('../governanceGroups', () => {
@@ -160,4 +167,36 @@ describe('GET /api/governance/health', () => {
     expect(response.body).toEqual({ status: 'connected' });
     expect(mockTestGovernanceConnection).toHaveBeenCalledTimes(1);
   });
+});
+
+it.each([
+  ['/mcp-connections', mockReadMCPGovernanceDefinitions],
+  ['/mcp-connections/' + 'a'.repeat(24), mockReadMCPGovernanceDefinitions],
+  [
+    '/mcp-definition-snapshots/MCP_CONNECTION/' + 'a'.repeat(24) + '/sha256:' + 'b'.repeat(64),
+    mockReadMCPGovernanceSnapshot,
+  ],
+])(
+  'requires the Gateway service credential on %s',
+  async (path, handler) => {
+    handler.mockClear().mockImplementation((_req, res) => res.sendStatus(200));
+    await request(app)
+      .get('/api/governance' + path)
+      .expect(401);
+    expect(handler).not.toHaveBeenCalled();
+    await request(app)
+      .get('/api/governance' + path)
+      .set('Authorization', 'Bearer gateway-service-secret')
+      .expect(200);
+    expect(handler).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('requires the Gateway service credential on the MCP definition review check', async () => {
+  mockRecheckMCPAdminObservation.mockImplementation((_req, res) => res.sendStatus(200));
+  const path = '/api/governance/mcp-definition-review';
+  await request(app).post(path).expect(401);
+  expect(mockRecheckMCPAdminObservation).not.toHaveBeenCalled();
+  await request(app).post(path).set('Authorization', 'Bearer gateway-service-secret').expect(200);
+  expect(mockRecheckMCPAdminObservation).toHaveBeenCalledTimes(1);
 });

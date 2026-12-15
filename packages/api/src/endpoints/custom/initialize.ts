@@ -187,6 +187,7 @@ export async function initializeCustom({
   model_parameters,
   db,
   dlpApproval,
+  comparisonSlot,
 }: BaseInitializeParams): Promise<InitializeResultBase> {
   const appConfig = req.config;
   const { key: expiresAt } = req.body;
@@ -367,7 +368,7 @@ export async function initializeCustom({
         fetch:
           (isGovernancePilotEnabled() || req.governanceDlpEligible === true) &&
           isGovernanceDlpEnabled()
-            ? createRequestDlpFetch(req, attributedFetch, dlpApproval)
+            ? createRequestDlpFetch(req, attributedFetch, dlpApproval, comparisonSlot)
             : attributedFetch,
       };
     }

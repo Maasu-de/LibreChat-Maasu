@@ -2,7 +2,6 @@ import { getTenantId, tenantStorage, logger } from '@librechat/data-schemas';
 import { Constants, SystemRoles } from 'librechat-data-provider';
 import mongoose from 'mongoose';
 import type { MCPManager } from '~/mcp/MCPManager';
-import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { AllMethods } from '@librechat/data-schemas';
 import type { createMCPOAuthDisconnect } from '~/mcp/disconnect';
 import type { MCPOAuthTokens } from '~/mcp/oauth';
@@ -17,6 +16,14 @@ import type {
   MCPOptions,
   MCPServerUserInput,
 } from 'librechat-data-provider';
+import { observeMCPDefinitions } from './definitions';
+import {
+  beginMCPDefinitionInspection,
+  createMCPAdminReviewReader,
+  createMCPGovernanceDefinitionsReader,
+  readMCPDefinitionSnapshot,
+  recordMCPDefinitionInspection,
+} from './fingerprints';
 import { isGovernancePilotEnabled } from './mode';
 import {
   isGovernanceMCPAuditConfigured,
@@ -38,57 +45,23 @@ import {
 
 import { requireApiKeyReentryForRebinding, prepareOAuthSecretReuse } from '~/mcp/registry/binding';
 import { isOAuthServer } from '~/mcp/utils';
+import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
+import { isMCPDomainAllowed } from '~/auth/domain';
 import { mcpRevocationStore } from '~/mcp/revocationStore';
+import {
+  isGovernanceMCPRoutingUrl,
+  isGovernanceMCPUrl,
+  isNonSecretRoutingParameter,
+} from './routing';
 
-const routingQueryParameters = new Set(['tenant', 'api-version', 'toolset']);
-
-function isNonSecretRoutingParameter(name: string): boolean {
-  if (!/^[a-z][a-z0-9_.-]*$/i.test(name)) return false;
-  const normalized = name.toLowerCase().replace(/[_.-]/g, '');
-  return (
-    !/auth|token|secret|passw|credential|signature|session|cookie|apikey|bearer/.test(normalized) &&
-    !/^(key|code|sig|pw|pwd)$/.test(normalized)
-  );
-}
-
-function allowedRoutingQueryParameters(): Set<string> {
-  const allowed = new Set(routingQueryParameters);
-  for (const entry of (process.env.GOVERNANCE_MCP_ALLOWED_QUERY_PARAMETERS ?? '').split(',')) {
-    const name = entry.trim();
-    if (isNonSecretRoutingParameter(name)) allowed.add(name);
-  }
-  return allowed;
-}
-
-function isGovernanceMCPUrl(
-  value: string,
-  acceptsQueryParameter?: (name: string) => boolean,
-): boolean {
-  try {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash)
-      return false;
-    if (!url.search) return true;
-    return (
-      acceptsQueryParameter != null &&
-      Array.from(url.searchParams.keys()).every(acceptsQueryParameter)
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function isGovernanceMCPRoutingUrl(value: string): boolean {
-  const allowed = allowedRoutingQueryParameters();
-  return isGovernanceMCPUrl(value, (name) => allowed.has(name));
-}
+export { isGovernanceMCPRoutingUrl } from './routing';
 
 /** The administrative surface cannot expose execution, sharing, or token retrieval. */
 export function isGovernanceMCPApi(method: string, path: string): boolean {
   const normalized = path.replace(/\/+$/, '');
   if (method === 'GET') {
     return (
-      /^\/mcp\/servers(?:\/[^/]+(?:\/inspect)?)?$/.test(normalized) ||
+      /^\/mcp\/servers(?:\/[^/]+(?:\/(?:inspect|definitions))?)?$/.test(normalized) ||
       /^\/mcp\/connection\/status(?:\/[^/]+)?$/.test(normalized) ||
       /^\/mcp\/[^/]+\/oauth\/callback$/.test(normalized) ||
       /^\/mcp\/oauth\/status\/[^/]+$/.test(normalized)
@@ -139,6 +112,35 @@ export function isGovernanceStoredRemoteMCP(
     isGovernanceMCPUrl(value, isNonSecretRoutingParameter),
   );
 }
+
+export const readMCPGovernanceDefinitions: RequestHandler<{ connectionId?: string }> =
+  createMCPGovernanceDefinitionsReader(isGovernanceStoredRemoteMCP);
+
+export const recheckMCPAdminObservation: RequestHandler = createMCPAdminReviewReader(
+  async (config, connection, administrator) => {
+    if (!isGovernanceRemoteMCP(config)) return false;
+    const destinations = [
+      connection.authorizationServer,
+      connection.oauth?.authorization_url,
+      connection.oauth?.token_url,
+      connection.oauth?.revocation_endpoint,
+    ].filter((url): url is string => url != null);
+    if (!destinations.every(isGovernanceMCPRoutingUrl)) return false;
+    const { allowedDomains, allowedAddresses } =
+      await MCPServersRegistry.getInstance().resolveAllowlists(administrator);
+    if (!(await isMCPDomainAllowed(config, allowedDomains, allowedAddresses))) return false;
+    try {
+      await Promise.all(
+        [...new Set(destinations)].map((url) =>
+          MCPOAuthHandler.validateOAuthUrl(url, 'destination', allowedDomains, allowedAddresses),
+        ),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  },
+);
 
 export function preserveGovernanceMCPSecrets(
   config: ParsedServerConfig,
@@ -230,16 +232,22 @@ interface GovernanceMCPDependencies {
     serverConfig: ParsedServerConfig;
   }) => Promise<ToolDiscoveryResult>;
   revoke: ReturnType<typeof createMCPOAuthDisconnect>;
+  beginInspection?: typeof beginMCPDefinitionInspection;
+  recordInspection?: typeof recordMCPDefinitionInspection;
 }
 
 export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
   inspect: RequestHandler<{ serverName: string }>;
+  definitions: RequestHandler<{ serverName: string }>;
   revoke: RequestHandler<{ serverName: string }>;
 } {
+  const beginInspection = deps.beginInspection ?? beginMCPDefinitionInspection;
+  const recordInspection = deps.recordInspection ?? recordMCPDefinitionInspection;
   const inspect: RequestHandler<{ serverName: string }> = async (req, res) => {
     const request = req as ServerRequest;
     const { serverName } = req.params;
     let config: ParsedServerConfig | undefined;
+    let sequence: number | undefined;
     res.set('Cache-Control', 'no-store');
     try {
       config = await deps.getRegistry().getServerConfig(serverName, request.user?.id);
@@ -253,6 +261,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
         res.status(400).json({ success: false, tools: [], message: 'MCP routing is not allowed' });
         return;
       }
+      if (isGovernancePilotEnabled()) sequence = await beginInspection(config);
       const result = await deps.discover({
         user: createSafeUser(request.user),
         serverName,
@@ -260,30 +269,81 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       });
       const tools = result.oauthRequired ? null : result.tools;
       const success = tools != null;
-      await queueGovernanceMCPAudit(
-        request,
-        'mcp.inspected',
-        config.dbId,
-        success ? 'success' : 'failure',
-      );
+      const observation =
+        tools == null || sequence == null
+          ? undefined
+          : (result.governanceObservation ??
+            observeMCPDefinitions(tools, config, result.serverInstructions));
+      const recorded =
+        sequence == null
+          ? undefined
+          : await recordInspection(request, config, sequence, observation, true);
+      if (recorded?.superseded) {
+        res.json({ success: false, superseded: true, tools: [] });
+        return;
+      }
+      const { liveGovernance, adminObservationId } = recorded ?? {};
+      const governance = liveGovernance ?? recorded?.governance;
+      const reportedTools =
+        success && governance
+          ? governance.tools
+              .filter(({ available }) => available)
+              .map(({ definition }) => definition)
+          : (observation?.tools.map(({ definition }) => definition) ?? tools ?? []);
       res.json({
         success,
+        ...(adminObservationId && { adminObservationId }),
         ...(result.oauthRequired && isOAuthServer(config) && { oauthRequired: true }),
-        tools: (tools ?? []).map(({ name, description, inputSchema }) => ({
+        ...(governance && { governance }),
+        ...(liveGovernance && { toolInventoryScope: 'oauth-grant' }),
+        tools: reportedTools.map(({ name, description, inputSchema }) => ({
           name,
           description,
           inputSchema,
         })),
       });
     } catch (error) {
-      await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
-      if (error instanceof MCPToolDiscoveryIncompleteError) {
-        res.json({ success: false, incomplete: true, tools: [] });
+      const recorded =
+        config?.dbId && sequence != null
+          ? await recordInspection(request, config, sequence).catch(() => undefined)
+          : undefined;
+      if (
+        error instanceof MCPToolDiscoveryIncompleteError &&
+        config?.dbId &&
+        (sequence == null || recorded)
+      ) {
+        res.json({
+          success: false,
+          incomplete: true,
+          tools: [],
+          ...(recorded && { governance: recorded.governance }),
+        });
         return;
+      }
+      if (!recorded) {
+        await recordGovernanceMCPFailure(request, 'mcp.inspected', config?.dbId);
       }
       res
         .status(500)
         .json({ success: false, tools: [], message: 'MCP connection inspection failed' });
+    }
+  };
+  const definitions: RequestHandler<{ serverName: string }> = async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const config = await deps
+        .getRegistry()
+        .getServerConfig(req.params.serverName, (req as ServerRequest).user?.id);
+      if (config?.dbId && isGovernanceStoredRemoteMCP(config)) {
+        const current = await readMCPDefinitionSnapshot(config.dbId);
+        if (current) {
+          res.json(current);
+          return;
+        }
+      }
+      res.status(404).json({ message: 'MCP connection not found' });
+    } catch {
+      res.status(503).json({ message: 'MCP governance definitions are unavailable' });
     }
   };
   const revoke: RequestHandler<{ serverName: string }> = async (req, res) => {
@@ -445,7 +505,7 @@ export function createGovernanceMCPHandlers(deps: GovernanceMCPDependencies): {
       });
     }
   };
-  return { inspect, revoke };
+  return { inspect, definitions, revoke };
 }
 
 interface GovernanceMCPOAuthFailureDependencies {

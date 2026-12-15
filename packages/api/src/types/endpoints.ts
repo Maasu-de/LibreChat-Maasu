@@ -1,6 +1,7 @@
 import type { ClientOptions, OpenAIClientOptions } from '@librechat/agents';
 import type { TConfig } from 'librechat-data-provider';
 import type { EndpointTokenConfig, ServerRequest } from '~/types';
+import type { ComparisonSlot } from '~/governance/review';
 
 export type TCustomEndpointsConfig = Partial<{ [key: string]: Omit<TConfig, 'order'> }>;
 
@@ -53,6 +54,7 @@ export interface BaseInitializeParams {
    * as for a title, the gateway masks or blocks the call itself.
    */
   dlpApproval?: boolean;
+  comparisonSlot?: ComparisonSlot;
 }
 
 /**

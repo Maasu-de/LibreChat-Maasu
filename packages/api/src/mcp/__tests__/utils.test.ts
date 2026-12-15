@@ -337,6 +337,33 @@ describe('redactServerSecrets', () => {
     expect(redacted.title).toBe('Test');
   });
 
+  it('does not return legacy unprojected metadata from governed connection settings', () => {
+    const pilot = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      GOVERNANCE_PILOT_ENABLED: 'true',
+    });
+    try {
+      const config: ParsedServerConfig = {
+        type: 'streamable-http',
+        url: 'https://example.com/mcp',
+        title: 'Remote',
+        source: 'user',
+        capabilities: '{"experimental":{"value":"raw-provider-data"}}',
+        tools: 'lookup',
+        toolFunctions: {},
+        serverInstructions: 'raw provider instructions',
+      };
+      expect(redactServerSecrets(config, { canEdit: true })).toEqual({
+        type: config.type,
+        source: config.source,
+        title: config.title,
+        url: config.url,
+      });
+    } finally {
+      pilot.restore();
+    }
+  });
+
   it('should preserve obo config', () => {
     const config: ParsedServerConfig = {
       type: 'sse',

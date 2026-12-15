@@ -245,6 +245,33 @@ describe('DLP intervention text segmentation', () => {
 });
 
 describe('DlpInterventionDialog', () => {
+  it('shows a context warning in the same confirmation as a masked prompt', () => {
+    const { onCancel, onConfirm } = renderDialog({
+      decision: 'MASK',
+      findings: [finding()],
+      maskedRanges: maskedAt(),
+      instructions: [
+        {
+          context: true,
+          text: '',
+          findings: [
+            finding({ category: 'EMAIL_ADDRESS', action: 'WARN', replacement: undefined }),
+          ],
+        },
+      ],
+    });
+
+    const context = screen.getByRole('region', { name: 'com_ui_dlp_additional_messages' });
+    expect(within(context).getByText(EMAIL_WARN)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'com_ui_dlp_send_anyway' }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'com_ui_dlp_send_masked' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_cancel' }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
   it('shows warned agent instructions separately from the clean composer prompt', () => {
     const { onConfirm } = renderDialog(
       {
@@ -624,6 +651,20 @@ describe('DlpInterventionDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_close' }));
     expect(onCancel).toHaveBeenCalledTimes(2);
     expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it('names the single model a comparison confirmation applies to', () => {
+    const { onConfirm } = renderDialog({
+      decision: 'WARN',
+      findings: [finding({ action: 'WARN', replacement: undefined })],
+      reviewedModel: 'internal-model',
+    });
+
+    expect(
+      screen.getByText('com_ui_dlp_comparison_review_model internal-model'),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_dlp_send_anyway' }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 
   it('names the compared models the findings do not allow, with only a close action', () => {

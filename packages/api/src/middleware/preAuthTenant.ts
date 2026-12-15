@@ -33,6 +33,14 @@ import { buildTenantContext, runWithTenantContext } from './tenant';
 const MAX_TENANT_ID_LENGTH = 128;
 const VALID_TENANT_ID = /^[-a-zA-Z0-9_.]+$/;
 
+export function isPreAuthTenantId(tenantId: string): boolean {
+  return (
+    tenantId !== SYSTEM_TENANT_ID &&
+    tenantId.length <= MAX_TENANT_ID_LENGTH &&
+    VALID_TENANT_ID.test(tenantId)
+  );
+}
+
 export function preAuthTenantMiddleware(req: Request, res: Response, next: NextFunction): void {
   const raw = req.headers['x-tenant-id'];
   const requestContext = buildTenantContext({ headers: req.headers });
@@ -60,7 +68,7 @@ export function preAuthTenantMiddleware(req: Request, res: Response, next: NextF
     return;
   }
 
-  if (tenantId.length > MAX_TENANT_ID_LENGTH || !VALID_TENANT_ID.test(tenantId)) {
+  if (!isPreAuthTenantId(tenantId)) {
     runWithTenantContext(requestContext, () => {
       logger.warn('[preAuthTenant] Rejected malformed X-Tenant-Id header', {
         ip: req.ip,

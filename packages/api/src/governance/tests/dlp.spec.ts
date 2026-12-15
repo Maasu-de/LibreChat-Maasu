@@ -1,7 +1,15 @@
 import { randomUUID } from 'crypto';
 import { Providers, initializeModel } from '@librechat/agents';
 import { HumanMessage, SystemMessage } from '@librechat/agents/langchain/messages';
-import { Constants, ContentTypes, GOVERNANCE_DLP_TEXT_LOCATION } from 'librechat-data-provider';
+import {
+  Constants,
+  ContentTypes,
+  ErrorTypes,
+  ViolationTypes,
+  GOVERNANCE_ENDPOINT,
+  GOVERNANCE_DLP_TEXT_LOCATION,
+} from 'librechat-data-provider';
+import type { ValidateAgentModelParams } from '~/agents/validation';
 import type {
   TConversation,
   TEditedContent,
@@ -30,6 +38,7 @@ import {
   prepareGovernanceAgentRun,
 } from '../dlp';
 import { getReviewStore } from '../review';
+import { validateAgentModel } from '~/agents/validation';
 import { getOpenAIConfig } from '~/endpoints/openai/config';
 
 const environmentKeys = [
@@ -624,6 +633,135 @@ describe('governed turn sent state', () => {
     expect(isDlpUnsent(req)).toBe(false);
   });
 
+  it.each([
+    { remaining: ['other-model'], agentId: Constants.EPHEMERAL_AGENT_ID, model: 'governed-model' },
+    { remaining: [], agentId: Constants.EPHEMERAL_AGENT_ID, model: 'governed-model' },
+    { remaining: undefined, agentId: Constants.EPHEMERAL_AGENT_ID, model: 'governed-model' },
+    { remaining: ['other-model'], agentId: 'agent_saved', model: 'governed-model' },
+    { remaining: ['other-model'], agentId: Constants.EPHEMERAL_AGENT_ID, model: 'auto' },
+  ])(
+    'rejects a governed discovery miss without scoring it (%j)',
+    async ({ remaining, agentId, model }) => {
+      process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+      const validation = {
+        req: governedRequest(),
+        res: {} as ValidateAgentModelParams['res'],
+        agent: {
+          id: agentId,
+          provider: GOVERNANCE_ENDPOINT,
+          model,
+        } as ValidateAgentModelParams['agent'],
+        modelsConfig: { [GOVERNANCE_ENDPOINT]: [model] },
+        logViolation: jest.fn(),
+      };
+      expect(await validateAgentModel(validation)).toEqual({ isValid: true });
+      const modelsConfig = remaining ? { [GOVERNANCE_ENDPOINT]: remaining } : {};
+      const type = ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE;
+      expect(await validateAgentModel({ ...validation, modelsConfig })).toEqual({
+        isValid: false,
+        error: { type, message: JSON.stringify({ type }) },
+      });
+      expect(validation.logViolation).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [GOVERNANCE_ENDPOINT, false],
+    ['openai', true],
+    ['openai', false],
+  ])('preserves violation scoring for %s with pilot mode set to %s', async (provider, pilot) => {
+    process.env.GOVERNANCE_PILOT_ENABLED = String(pilot);
+    const model = 'unknown-model';
+    const validation = {
+      req: governedRequest(),
+      res: {} as ValidateAgentModelParams['res'],
+      agent: {
+        id: Constants.EPHEMERAL_AGENT_ID,
+        provider,
+        model,
+      } as ValidateAgentModelParams['agent'],
+      modelsConfig: { [provider]: ['other-model'] },
+      logViolation: jest.fn(),
+    };
+    const type = ViolationTypes.ILLEGAL_MODEL_REQUEST;
+    expect(await validateAgentModel(validation)).toMatchObject({
+      isValid: false,
+      error: { message: expect.stringContaining(type) },
+    });
+    expect(validation.logViolation).toHaveBeenCalledWith(
+      validation.req,
+      validation.res,
+      type,
+      { type, model, endpoint: provider },
+      process.env.ILLEGAL_MODEL_REQ_SCORE ?? 1,
+    );
+  });
+
+  it('continues a bound approval after its model disappears from discovery', async () => {
+    process.env.GOVERNANCE_PILOT_ENABLED = 'true';
+    process.env.GOVERNANCE_DLP_ENABLED = 'true';
+    const req = governedRequest();
+    const reviewId = randomUUID();
+    const reviewedMessages = [{ role: 'user', content: 'Reviewed normal text' }];
+    const review = {
+      userId: req.user?.id ?? '',
+      model: 'governed-model',
+      text: req.body.text ?? '',
+      messages: reviewedMessages,
+      dlpToken: 'original-token',
+      expiresAt: Math.floor(Date.now() / 1000) + 600,
+    };
+    await getReviewStore().set(reviewId, review, 60_000);
+    const agent = {
+      id: Constants.EPHEMERAL_AGENT_ID,
+      provider: GOVERNANCE_ENDPOINT,
+      model: 'governed-model',
+    } as ValidateAgentModelParams['agent'];
+    const validation = {
+      req,
+      res: {} as ValidateAgentModelParams['res'],
+      agent,
+      modelsConfig: { [GOVERNANCE_ENDPOINT]: ['other-model'] },
+      logViolation: jest.fn(),
+      allowDlpContinuation: true,
+    };
+    const unavailable = {
+      isValid: false,
+      error: { type: ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE },
+    };
+    expect(await validateAgentModel(validation)).toMatchObject(unavailable);
+    req.body.dlpReviewId = randomUUID();
+    expect(await validateAgentModel(validation)).toMatchObject(unavailable);
+    req.body.dlpReviewId = reviewId;
+    expect(
+      await validateAgentModel({ ...validation, agent: { ...agent, model: 'unreviewed-model' } }),
+    ).toMatchObject(unavailable);
+    expect(await validateAgentModel({ ...validation, allowDlpContinuation: false })).toMatchObject(
+      unavailable,
+    );
+    for (const invalidReview of [
+      { userId: 'different-user' },
+      { text: 'different text' },
+      { expiresAt: Math.floor(Date.now() / 1000) - 1 },
+    ]) {
+      await getReviewStore().set(reviewId, { ...review, ...invalidReview }, 60_000);
+      expect(await validateAgentModel(validation)).toMatchObject(unavailable);
+    }
+    expect(validation.logViolation).not.toHaveBeenCalled();
+    await getReviewStore().set(reviewId, review, 60_000);
+    expect(await validateAgentModel(validation)).toEqual({ isValid: true });
+
+    const gateway = jest.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => completion(),
+    );
+    expect((await send(createRequestDlpFetch(req, gateway))).ok).toBe(true);
+    expect(JSON.parse(String(gateway.mock.calls[0]?.[1]?.body))).toMatchObject({
+      model: 'governed-model',
+      messages: reviewedMessages,
+      dlp_token: 'original-token',
+    });
+  });
+
   it('sends a call without approval as is, leaving the turn and its review alone', async () => {
     const req = governedRequest();
     req.body.dlpReviewId = 'approved-review';
@@ -682,9 +820,12 @@ describe('two-model comparison', () => {
   const text = 'Please email max@example.com today';
   let reviewCount = 0;
 
-  const comparisonRequest = (body: Record<string, string> = {}): ServerRequest =>
+  const comparisonRequest = (
+    body: Record<string, string> = {},
+    addedModel = 'second-model',
+  ): ServerRequest =>
     ({
-      body: { text, addedConvo: { model: 'second-model' }, ...body },
+      body: { text, addedConvo: { model: addedModel }, ...body },
       user: { id: 'user-123' } as ServerRequest['user'],
     }) as ServerRequest;
 
@@ -695,18 +836,23 @@ describe('two-model comparison', () => {
 
   const completion = (): Response => sse({ choices: [{ delta: { content: 'Hi' } }] });
 
-  const review = (action: 'WARN' | 'MASK' | 'BLOCK'): Response =>
+  const review = (
+    action: 'WARN' | 'MASK' | 'BLOCK',
+    token = 'approval-token',
+    category = 'EMAIL_ADDRESS',
+  ): Response =>
     sse({
       choices: [],
       dlp: {
         review_id: `comparison-review-${++reviewCount}`,
         action,
+        policy_schema: 'governance.policy/v2',
         findings: [
           {
             location: '/messages/0/content',
             start: 13,
             end: 28,
-            category: 'EMAIL_ADDRESS',
+            category,
             action,
             ...(action === 'MASK' ? { replacement: '[EMAIL]' } : {}),
           },
@@ -720,7 +866,7 @@ describe('two-model comparison', () => {
                   content: action === 'MASK' ? 'Please email [EMAIL] today' : text,
                 },
               ],
-              dlp_token: 'approval-token',
+              dlp_token: token,
             }),
       },
     });
@@ -899,47 +1045,67 @@ describe('two-model comparison', () => {
     });
   });
 
-  it('sends the approved text to both models with one approval', async () => {
-    await getReviewStore().set(
-      'approved-review',
-      {
-        userId: 'user-123',
-        model: 'first-model',
-        text,
+  it.each(['second-model', 'first-model'])(
+    'continues only the reviewed slot with its original token and exact messages (peer: %s)',
+    async (addedModel) => {
+      const req = comparisonRequest({}, addedModel);
+      await Promise.all([
+        send(
+          createRequestDlpFetch(req, async () => review('WARN', 'first-token')),
+          undefined,
+          'first-model',
+        ),
+        send(
+          createRequestDlpFetch(
+            req,
+            async () => review('WARN', 'second-token', 'PHONE_NUMBER'),
+            true,
+            'added',
+          ),
+          undefined,
+          addedModel,
+        ),
+      ]);
+
+      const displayed = req.governanceDlpReview;
+      expect(displayed?.decision).toBe('WARN');
+      const model = displayed?.reviewedModel ?? '';
+      const addedReviewed = displayed?.findings[0]?.category === 'PHONE_NUMBER';
+      expect(model).toBe(addedReviewed ? addedModel : 'first-model');
+      const token = addedReviewed ? 'second-token' : 'first-token';
+      const continuation = comparisonRequest(
+        { dlpReviewId: displayed?.reviewId ?? '' },
+        addedModel,
+      );
+      const upstreamFetch = jest.fn(
+        async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
+          JSON.parse(String(init?.body)).dlp_token === token ? completion() : review('BLOCK'),
+      );
+
+      const [primary, added] = await Promise.all([
+        send(createRequestDlpFetch(continuation, upstreamFetch), undefined, 'first-model'),
+        send(
+          createRequestDlpFetch(continuation, upstreamFetch, true, 'added'),
+          undefined,
+          addedModel,
+        ),
+      ]);
+
+      const [continued, other] = addedReviewed ? [added, primary] : [primary, added];
+      expect(await responseText(continued)).toBe('Hi');
+      expect(await responseText(other)).toContain('the confirmation applies to the other model');
+      expect(upstreamFetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(upstreamFetch.mock.calls[0]?.[1]?.body))).toMatchObject({
+        model,
         messages: [{ role: 'user', content: text }],
-        dlpToken: 'earlier-token',
-        masks: [{ start: 13, end: 20, category: 'EMAIL_ADDRESS' }],
-        maskedFileIds: ['file-report'],
-      },
-      60_000,
-    );
-    const req = comparisonRequest({ dlpReviewId: 'approved-review' });
-    const upstreamFetch = jest.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
-        String(init?.body).includes('dlp_token') ? completion() : review('WARN'),
-    );
+        dlp_token: token,
+      });
+      expect(await getReviewStore().get(displayed?.reviewId ?? '')).toBeUndefined();
+      expect(isDlpUnsent(continuation)).toBe(false);
+    },
+  );
 
-    const responses = await Promise.all([
-      send(createRequestDlpFetch(req, upstreamFetch)),
-      send(createRequestDlpFetch(req, upstreamFetch)),
-    ]);
-
-    expect(await Promise.all(responses.map(responseText))).toEqual(['Hi', 'Hi']);
-    const approvals = upstreamFetch.mock.calls
-      .map(([, init]) => JSON.parse(String(init?.body)))
-      .filter((body) => body.dlp_token != null);
-    expect(approvals).toHaveLength(2);
-    expect(approvals.every((body) => body.dlp_token === 'approval-token')).toBe(true);
-    expect(await getReviewStore().get('approved-review')).toBeUndefined();
-    expect(isDlpUnsent(req)).toBe(false);
-    expect(req.governanceDlpReview).toBeUndefined();
-    expect(req.governanceDlpMasked).toEqual({
-      masks: [{ start: 13, end: 20, category: 'EMAIL_ADDRESS' }],
-      maskedFileIds: ['file-report'],
-    });
-  });
-
-  it('keeps the approved masks when both models answer the approved text directly', async () => {
+  it('resumes one slot of a same-model legacy review and keeps the masks before streaming', async () => {
     const masks = [{ start: 13, end: 20, category: 'EMAIL_ADDRESS' }];
     await getReviewStore().set(
       'approved-review',
@@ -954,7 +1120,7 @@ describe('two-model comparison', () => {
       },
       60_000,
     );
-    const req = comparisonRequest({ dlpReviewId: 'approved-review' });
+    const req = comparisonRequest({ dlpReviewId: 'approved-review' }, 'first-model');
     let maskedWhenSent: unknown;
     const upstreamFetch = jest.fn(async (): Promise<Response> => {
       maskedWhenSent ??= req.governanceDlpMasked;
@@ -962,11 +1128,17 @@ describe('two-model comparison', () => {
     });
 
     const responses = await Promise.all([
-      send(createRequestDlpFetch(req, upstreamFetch)),
-      send(createRequestDlpFetch(req, upstreamFetch)),
+      send(createRequestDlpFetch(req, upstreamFetch), undefined, 'first-model'),
+      send(createRequestDlpFetch(req, upstreamFetch, true, 'added'), undefined, 'first-model'),
     ]);
 
-    expect(await Promise.all(responses.map(responseText))).toEqual(['Hi', 'Hi']);
+    expect(await Promise.all(responses.map(responseText))).toEqual(
+      expect.arrayContaining([
+        'Hi',
+        expect.stringContaining('the confirmation applies to the other model'),
+      ]),
+    );
+    expect(upstreamFetch).toHaveBeenCalledTimes(1);
     expect(isDlpUnsent(req)).toBe(false);
     expect(maskedWhenSent).toEqual({ masks, maskedFileIds: [] });
     expect(req.governanceDlpMasked).toEqual({ masks, maskedFileIds: [] });
@@ -987,24 +1159,40 @@ describe('two-model comparison', () => {
     );
     const req = comparisonRequest({ dlpReviewId: 'other-review' });
 
-    await Promise.all([
-      send(createRequestDlpFetch(req, async () => completion())),
-      send(createRequestDlpFetch(req, async () => completion())),
+    const gateway = jest.fn(async () => completion());
+    const responses = await Promise.all([
+      send(createRequestDlpFetch(req, gateway), undefined, 'first-model'),
+      send(createRequestDlpFetch(req, gateway), undefined, 'second-model'),
     ]);
 
+    expect(responses.every((response) => !response.ok)).toBe(true);
+    expect(gateway).not.toHaveBeenCalled();
     expect(req.governanceDlpMasked).toBeUndefined();
   });
 
-  it('asks again when the approval is no longer valid', async () => {
+  it('does not send the approved preview when the review has expired', async () => {
     const req = comparisonRequest({ dlpReviewId: 'expired-review' });
-
+    await getReviewStore().set(
+      'expired-review',
+      {
+        userId: 'user-123',
+        model: 'first-model',
+        text,
+        messages: [{ role: 'user', content: text }],
+        dlpToken: 'expired-token',
+        expiresAt: Math.floor(Date.now() / 1000),
+      },
+      60_000,
+    );
+    const gateway = jest.fn(async () => completion());
     const responses = await Promise.all([
-      send(createRequestDlpFetch(req, async () => review('WARN'))),
-      send(createRequestDlpFetch(req, async () => review('WARN'))),
+      send(createRequestDlpFetch(req, gateway), undefined, 'first-model'),
+      send(createRequestDlpFetch(req, gateway), undefined, 'second-model'),
     ]);
 
     expect(responses.map((response) => response.status)).toEqual([400, 400]);
-    expect(req.governanceDlpReview?.decision).toBe('WARN');
+    expect(gateway).not.toHaveBeenCalled();
+    expect(isDlpUnsent(req)).toBe(true);
   });
 
   it('names a model the findings do not allow, even after the other model asked for a review', async () => {

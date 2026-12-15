@@ -60,6 +60,7 @@ export * from './governance/mode';
 export * from './governance/config';
 export * from './governance/pilot';
 export * from './governance/mcp';
+export { readMCPGovernanceSnapshot } from './governance/snapshots';
 export * from './governance/callback';
 export * from './governance/browser';
 export * from './governance/servers';

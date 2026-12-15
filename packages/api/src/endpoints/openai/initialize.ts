@@ -35,6 +35,7 @@ export async function initializeOpenAI({
   model_parameters,
   db,
   dlpApproval,
+  comparisonSlot,
 }: BaseInitializeParams): Promise<InitializeResultBase> {
   const appConfig = req.config;
   const openAIConfig = appConfig?.endpoints?.[EModelEndpoint.openAI];
@@ -203,7 +204,7 @@ export async function initializeOpenAI({
       ...(options.configOptions ?? {}),
       fetch:
         req.governanceDlpEligible === true && isGovernanceDlpEnabled()
-          ? createRequestDlpFetch(req, attributedFetch, dlpApproval)
+          ? createRequestDlpFetch(req, attributedFetch, dlpApproval, comparisonSlot)
           : attributedFetch,
     };
   }

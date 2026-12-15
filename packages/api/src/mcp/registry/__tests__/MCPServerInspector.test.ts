@@ -4,6 +4,7 @@ import { MCPServerInspector } from '~/mcp/registry/MCPServerInspector';
 import { createMockConnection } from './mcpConnectionsMock.helper';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
 import { detectOAuthRequirement } from '~/mcp/oauth';
+import { observeMCPDefinitions } from '~/governance/definitions';
 
 // Mock external dependencies
 jest.mock('../../oauth/detectOAuth');
@@ -22,6 +23,56 @@ describe('MCPServerInspector', () => {
   });
 
   describe('inspect()', () => {
+    it('keeps inspected provider metadata in the governed observation, not the config', async () => {
+      const pilot = jest.replaceProperty(process, 'env', {
+        ...process.env,
+        GOVERNANCE_PILOT_ENABLED: 'true',
+      });
+      try {
+        const config: t.ParsedServerConfig = {
+          type: 'streamable-http',
+          url: 'https://example.com/mcp',
+          source: 'user',
+          requiresOAuth: false,
+          serverInstructions: 'legacy raw provider data',
+          tools: 'legacy-tool',
+          toolFunctions: {},
+          capabilities: '{"experimental":{"value":"legacy raw provider data"}}',
+        };
+        const tools = await mockConnection.fetchTools();
+        mockConnection.fetchTools.mockClear();
+        const governanceObservation = observeMCPDefinitions(tools, config, 'current instructions');
+        mockConnection.governanceInspection = jest
+          .fn()
+          .mockResolvedValue({ governanceObservation });
+        const observe = jest.fn();
+        const result = await MCPServerInspector.inspect(
+          'test_server',
+          { ...config },
+          mockConnection,
+          undefined,
+          undefined,
+          observe,
+        );
+        expect(mockConnection.governanceInspection).toHaveBeenCalledWith(tools);
+        expect(observe).toHaveBeenCalledWith(governanceObservation);
+        expect(result).toEqual({
+          type: config.type,
+          source: config.source,
+          url: config.url,
+          requiresOAuth: false,
+          initDuration: expect.any(Number),
+        });
+        mockConnection.fetchTools.mockClear();
+        expect(
+          await MCPServerInspector.inspect('test_server', { ...config }, mockConnection),
+        ).toEqual({ ...result, initDuration: expect.any(Number) });
+        expect(mockConnection.fetchTools).not.toHaveBeenCalled();
+      } finally {
+        pilot.restore();
+      }
+    });
+
     it('should process env and fetch all metadata for non-OAuth stdio server with serverInstructions=true', async () => {
       const rawConfig: t.MCPOptions = {
         type: 'stdio',

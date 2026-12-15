@@ -12,7 +12,7 @@ import type { ServerRequest, GetUserKeyValuesFunction, UserKeyValues } from '~/t
 import type { FetchModelsParams } from '~/endpoints/models';
 import { fetchModels as defaultFetchModels } from '~/endpoints/models';
 import { getTokenConfigKey } from '~/endpoints/custom/initialize';
-import { isGovernancePilotEnabled } from '~/governance/mode';
+import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled } from '~/governance/mode';
 import { validateEndpointURL } from '~/auth';
 import { tokenConfigCache } from '~/cache';
 import { isUserProvided } from '~/utils';
@@ -50,6 +50,7 @@ export interface LoadConfigModelsDeps {
     tenantId?: string;
   }) => Promise<AppConfig>;
   getUserKeyValues: GetUserKeyValuesFunction;
+  getGovernanceGroupIds?: (userId: string) => Promise<string[]>;
   fetchModels?: (params: FetchModelsParams) => Promise<string[]>;
 }
 
@@ -178,7 +179,21 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
       apiKeyIsUserProvided,
       baseURLIsUserProvided,
     } of resolved) {
-      const { models, headers: endpointHeaders } = endpoint;
+      const { models } = endpoint;
+      const isGovernedDiscovery =
+        isGovernancePilotEnabled() &&
+        name === GOVERNANCE_ENDPOINT &&
+        BASE_URL === process.env.GOVERNANCE_API_BASE_URL &&
+        API_KEY === process.env.LIBRECHAT_SERVICE_CREDENTIAL;
+      const endpointHeaders =
+        isGovernedDiscovery && req.user?.id && deps.getGovernanceGroupIds
+          ? {
+              ...endpoint.headers,
+              'X-LibreChat-Group-IDs': JSON.stringify(
+                await deps.getGovernanceGroupIds(req.user.id),
+              ),
+            }
+          : endpoint.headers;
       // Include a fingerprint of the configured headers so two admin-trusted
       // endpoints that happen to share the same baseURL+apiKey but configure
       // different (potentially user-bound) headers don't reuse each other's
@@ -209,6 +224,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
             headers: endpointHeaders,
             direct: endpoint.directEndpoint,
             userIdQuery: models.userIdQuery,
+            ...(isGovernedDiscovery ? { skipCache: true } : {}),
             tokenKey,
           });
         }

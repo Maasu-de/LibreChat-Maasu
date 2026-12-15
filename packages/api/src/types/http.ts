@@ -59,8 +59,6 @@ export type ServerRequest = Request<unknown, unknown, RequestBody> & {
   governanceDlpApprovalKept?: boolean;
   /** Where the approved review masks the submitted message, stored with the sent message. */
   governanceDlpMasked?: { masks: GovernanceMask[]; maskedFileIds: string[] };
-  /** Whether this comparison turn claimed the review the user approved, shared by both models. */
-  governanceComparisonApproval?: Promise<boolean>;
   /** Resolves once both compared models' first gateway calls came back. */
   governanceComparisonSettled?: { remaining: number; settled: Promise<void>; settle: () => void };
   /**

@@ -72,6 +72,7 @@ it.each([false, true])(
           serverName,
           dbSourced: true,
           useSSRFProtection: false,
+          allowedDomains: [new URL(remote.url).origin],
           serverConfig: {
             type: 'streamable-http',
             url: remote.url,
@@ -106,89 +107,125 @@ it.each([false, true])(
   },
 );
 
-it.each(['empty list', 'listing failure', 'no tool capability', 'size limit'] as const)(
-  'reports the SDK inspection result for %s',
-  async (scenario) => {
-    const transports = new Set<StreamableHTTPServerTransport>();
-    let toolCalls = 0;
-    const listingAuthorization: (string | undefined)[] = [];
-    const server = http.createServer(async (req, res) => {
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      transports.add(transport);
-      const sdk = new Server(
-        { name: serverName, version: '1.0.0' },
-        { capabilities: scenario === 'no tool capability' ? { resources: {} } : { tools: {} } },
-      );
-      if (scenario !== 'no tool capability') {
-        sdk.setRequestHandler(ListToolsRequestSchema, async () => {
-          listingAuthorization.push(req.headers.authorization);
-          if (scenario === 'listing failure' && req.headers.authorization) {
-            throw new McpError(ErrorCode.InternalError, 'Provider echoed confidential-service-key');
-          }
-          if (scenario === 'size limit') {
-            return { tools: [{ name: 'example', inputSchema: { type: 'object' } }] };
-          }
-          return { tools: [] };
-        });
-        sdk.setRequestHandler(CallToolRequestSchema, async () => {
-          toolCalls++;
-          return { content: [] };
-        });
-      }
-      res.on('close', () => {
-        transports.delete(transport);
-        void sdk.close();
+it.each([
+  'empty list',
+  'listing failure',
+  'no tool capability',
+  'size limit',
+  'definition',
+] as const)('reports the SDK inspection result for %s', async (scenario) => {
+  const transports = new Set<StreamableHTTPServerTransport>();
+  let toolCalls = 0;
+  const listingAuthorization: (string | undefined)[] = [];
+  const server = http.createServer(async (req, res) => {
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    transports.add(transport);
+    const sdk = new Server(
+      { name: serverName, version: '1.0.0' },
+      {
+        capabilities: scenario === 'no tool capability' ? { resources: {} } : { tools: {} },
+        ...(scenario === 'definition' && {
+          instructions: 'Use safe records confidential-service-key',
+        }),
+      },
+    );
+    if (scenario !== 'no tool capability') {
+      sdk.setRequestHandler(ListToolsRequestSchema, async () => {
+        listingAuthorization.push(req.headers.authorization);
+        if (scenario === 'listing failure' && req.headers.authorization) {
+          throw new McpError(ErrorCode.InternalError, 'Provider echoed confidential-service-key');
+        }
+        if (scenario === 'size limit') {
+          return { tools: [{ name: 'example', inputSchema: { type: 'object' } }] };
+        }
+        if (scenario === 'definition') {
+          return {
+            tools: [
+              {
+                name: 'lookup',
+                description: 'Look up records confidential-service-key',
+                inputSchema: { type: 'object' },
+                outputSchema: { type: 'object' },
+                annotations: { readOnlyHint: true },
+              },
+            ],
+          };
+        }
+        return { tools: [] };
       });
-      await sdk.connect(transport);
-      await transport.handleRequest(req, res);
+      sdk.setRequestHandler(CallToolRequestSchema, async () => {
+        toolCalls++;
+        return { content: [] };
+      });
+    }
+    res.on('close', () => {
+      transports.delete(transport);
+      void sdk.close();
     });
-    const closeServer = trackSockets(server);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('MCP fixture has no TCP port');
-    let connection: Awaited<ReturnType<typeof factory.discoverTools>>['connection'] = null;
-    const sizeLimit =
-      scenario === 'size limit'
-        ? jest.replaceProperty(mcpConfig, 'TOOLS_LIST_MAX_BYTES', 1)
-        : undefined;
-    try {
-      const discovery = factory.discoverTools(
-        {
-          serverName,
-          dbSourced: true,
-          useSSRFProtection: false,
-          serverConfig: {
-            type: 'streamable-http',
-            url: `http://127.0.0.1:${address.port}/mcp`,
-            initTimeout: 2000,
-            apiKey: {
-              source: 'admin',
-              authorization_type: 'bearer',
-              key: 'confidential-service-key',
-            },
+    await sdk.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const closeServer = trackSockets(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('MCP fixture has no TCP port');
+  let connection: Awaited<ReturnType<typeof factory.discoverTools>>['connection'] = null;
+  const sizeLimit =
+    scenario === 'size limit'
+      ? jest.replaceProperty(mcpConfig, 'TOOLS_LIST_MAX_BYTES', 1)
+      : undefined;
+  try {
+    const discovery = factory.discoverTools(
+      {
+        serverName,
+        dbSourced: true,
+        useSSRFProtection: false,
+        serverConfig: {
+          type: 'streamable-http',
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          initTimeout: 2000,
+          apiKey: {
+            source: 'admin',
+            authorization_type: 'bearer',
+            key: 'confidential-service-key',
           },
         },
-        { user: administrator },
-        true,
-      );
-      if (scenario === 'listing failure') {
-        await expect(discovery).rejects.toThrow('MCP tool discovery failed');
-      } else if (scenario === 'size limit') {
-        await expect(discovery).rejects.toBeInstanceOf(MCPToolDiscoveryIncompleteError);
+      },
+      { user: administrator },
+      true,
+    );
+    if (scenario === 'listing failure') {
+      await expect(discovery).rejects.toThrow('MCP tool discovery failed');
+    } else if (scenario === 'size limit') {
+      await expect(discovery).rejects.toBeInstanceOf(MCPToolDiscoveryIncompleteError);
+    } else {
+      const result = await discovery;
+      connection = result.connection;
+      if (scenario === 'definition') {
+        expect(result).toMatchObject({
+          serverInstructions: 'Use safe records [redacted]',
+          tools: [
+            {
+              name: 'lookup',
+              description: 'Look up records [redacted]',
+              outputSchema: { type: 'object' },
+              annotations: { readOnlyHint: true },
+            },
+          ],
+          oauthRequired: false,
+        });
       } else {
-        const result = await discovery;
-        connection = result.connection;
         expect(result).toMatchObject({ tools: [], oauthRequired: false, oauthUrl: null });
       }
-      expect(listingAuthorization).toEqual(
-        scenario === 'no tool capability' ? [] : ['Bearer confidential-service-key'],
-      );
-      expect(toolCalls).toBe(0);
-    } finally {
-      sizeLimit?.restore();
-      await connection?.disconnect();
-      await Promise.all([...transports].map((transport) => transport.close()));
-      await closeServer();
     }
-  },
-);
+    expect(listingAuthorization).toEqual(
+      scenario === 'no tool capability' ? [] : ['Bearer confidential-service-key'],
+    );
+    expect(toolCalls).toBe(0);
+  } finally {
+    sizeLimit?.restore();
+    await connection?.disconnect();
+    await Promise.all([...transports].map((transport) => transport.close()));
+    await closeServer();
+  }
+});

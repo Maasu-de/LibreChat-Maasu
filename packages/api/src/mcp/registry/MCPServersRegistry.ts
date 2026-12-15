@@ -1,6 +1,7 @@
 import { Keyv } from 'keyv';
 import { createHash } from 'crypto';
 import { logger } from '@librechat/data-schemas';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { ClientSession } from 'mongoose';
 import type { GovernanceMCPMutation, RecordLocalMCPDisconnect } from '~/governance/audit';
 import type { IServerConfigsRepositoryInterface } from './ServerConfigsRepositoryInterface';
@@ -437,6 +438,10 @@ export class MCPServersRegistry {
     const configForInspection = { ...config, source } as t.ParsedServerConfig;
     const { allowedDomains, allowedAddresses } = await this.resolveAllowlists({ userId });
     let parsedConfig: t.ParsedServerConfig;
+    let observation: MCPDefinitionObservation | undefined;
+    const observe = (result: MCPDefinitionObservation) => {
+      observation = result;
+    };
     try {
       parsedConfig = await MCPServerInspector.inspect(
         serverName,
@@ -444,6 +449,7 @@ export class MCPServersRegistry {
         undefined,
         allowedDomains,
         allowedAddresses,
+        ...(mutation && storageLocation === 'DB' && isGovernancePilotEnabled() ? [observe] : []),
       );
     } catch (error) {
       logger.error(
@@ -466,7 +472,14 @@ export class MCPServersRegistry {
         ? this.dbConfigsRepo.add(serverName, tagged, userId, reservedNames, session)
         : configRepo.add(serverName, tagged, userId);
     const result = mutation
-      ? await mutation(persist, (created) => created.config.dbId!)
+      ? await mutation(
+          persist,
+          (created) => created.config.dbId!,
+          (created) => ({
+            config: created.config,
+            observation,
+          }),
+        )
       : await persist();
     await this.invalidateMutationCaches(result.serverName, userId, mutation);
     if (storageLocation === 'CACHE') {
@@ -563,6 +576,10 @@ export class MCPServersRegistry {
 
     const { allowedDomains, allowedAddresses } = await this.resolveAllowlists({ userId });
     let parsedConfig: t.ParsedServerConfig;
+    let observation: MCPDefinitionObservation | undefined;
+    const observe = (result: MCPDefinitionObservation) => {
+      observation = result;
+    };
     try {
       parsedConfig = await MCPServerInspector.inspect(
         serverName,
@@ -570,6 +587,7 @@ export class MCPServersRegistry {
         undefined,
         allowedDomains,
         allowedAddresses,
+        ...(mutation && storageLocation === 'DB' && isGovernancePilotEnabled() ? [observe] : []),
       );
     } catch (error) {
       logger.error(
@@ -622,7 +640,21 @@ export class MCPServersRegistry {
       if (!updated?.dbId) throw new MCPConnectionNotFoundError();
       return updated;
     };
-    const result = mutation ? await mutation(persist, (updated) => updated.dbId!) : await persist();
+    const result = mutation
+      ? await mutation(
+          persist,
+          (updated) => updated.dbId!,
+          (updated) => ({
+            config: updated,
+            // A concurrent rotation can change the credentials actually saved by this edit.
+            observation:
+              configForInspection.apiKey?.key === updated.apiKey?.key &&
+              configForInspection.oauth?.client_secret === updated.oauth?.client_secret
+                ? observation
+                : undefined,
+          }),
+        )
+      : await persist();
     await this.invalidateMutationCaches(serverName, userId, mutation);
     return result;
   }

@@ -132,6 +132,58 @@ describe('fetchModels', () => {
     },
   );
 
+  it('fetches the governed catalog with current caller groups on every request', async () => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      GOVERNANCE_PILOT_ENABLED: 'true',
+      GOVERNANCE_API_BASE_URL: 'https://gateway.test/v1',
+      LIBRECHAT_SERVICE_CREDENTIAL: 'service-key',
+    });
+    const getGovernanceGroupIds = jest
+      .fn()
+      .mockResolvedValueOnce(['finance'])
+      .mockResolvedValueOnce([]);
+    mockedAxios.get
+      .mockResolvedValueOnce({ data: { data: [{ id: 'finance-only' }] } })
+      .mockResolvedValueOnce({ data: { data: [] } });
+    const loadConfigModels = createLoadConfigModels({
+      getAppConfig: jest.fn().mockResolvedValue({
+        endpoints: {
+          custom: [
+            {
+              name: 'AI Governance Gateway',
+              apiKey: '${LIBRECHAT_SERVICE_CREDENTIAL}',
+              baseURL: '${GOVERNANCE_API_BASE_URL}',
+              models: { fetch: true },
+            },
+          ],
+        },
+      }),
+      getUserKeyValues: jest.fn(),
+      getGovernanceGroupIds,
+    });
+    const request = { user: { id: 'user-1' } } as ServerRequest;
+
+    expect(await loadConfigModels(request)).toEqual({ 'AI Governance Gateway': ['finance-only'] });
+    expect(await loadConfigModels(request)).toEqual({ 'AI Governance Gateway': [] });
+    expect(getGovernanceGroupIds.mock.calls).toEqual([['user-1'], ['user-1']]);
+    expect(mockedAxios.get).toHaveBeenNthCalledWith(
+      1,
+      'https://gateway.test/v1/models',
+      expect.objectContaining({
+        headers: expect.objectContaining({ 'X-LibreChat-Group-IDs': '["finance"]' }),
+      }),
+    );
+    expect(mockedAxios.get).toHaveBeenNthCalledWith(
+      2,
+      'https://gateway.test/v1/models',
+      expect.objectContaining({
+        headers: expect.objectContaining({ 'X-LibreChat-Group-IDs': '[]' }),
+      }),
+    );
+    expect(mockCacheGet).not.toHaveBeenCalled();
+  });
+
   it('preserves governance metadata while returning the existing model identifiers', async () => {
     const data = [
       {

@@ -273,9 +273,14 @@ export function redactServerSecrets(
     iconPath: config.iconPath,
     chatMenu: config.chatMenu,
     requiresOAuth: config.requiresOAuth,
-    capabilities: config.capabilities,
-    tools: config.tools,
-    toolFunctions: config.toolFunctions,
+    // Older records may still contain unprojected instructions and tool schemas.
+    // Governed callers get provider definitions only through the sanitized snapshot.
+    ...(!(isGovernancePilotEnabled() && isUserSourced(config)) && {
+      capabilities: config.capabilities,
+      tools: config.tools,
+      toolFunctions: config.toolFunctions,
+      serverInstructions: config.serverInstructions,
+    }),
     initDuration: config.initDuration,
     updatedAt: config.updatedAt,
     dbId: config.dbId,
@@ -284,7 +289,6 @@ export function redactServerSecrets(
     consumeOnly: config.consumeOnly,
     inspectionFailed: config.inspectionFailed,
     customUserVars: config.customUserVars,
-    serverInstructions: config.serverInstructions,
   };
 
   if (config.apiKey) {

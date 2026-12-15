@@ -3,6 +3,7 @@ import request from 'supertest';
 import mongoose from 'mongoose';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { GOVERNANCE_ENDPOINT, PrincipalType, ResourceType } from 'librechat-data-provider';
@@ -14,6 +15,7 @@ import { deleteGovernanceConversations } from '../deletion';
 import { isGovernancePilotEnabled } from '../mode';
 import { createAdminGroupsHandlers } from '../../admin/groups';
 import {
+  affectedSubjectRef,
   flushGovernanceGroupAudit,
   startGovernanceGroupAuditDelivery,
   replayGovernanceGroupAudit,
@@ -88,6 +90,8 @@ beforeEach(async () => {
     GOVERNANCE_CHAT_DELETION_AUDIT_URL: 'https://gateway.example/internal/chat-deletion-audit',
     GOVERNANCE_AUDIT_URL: 'https://gateway.example/internal/group-audit',
     LIBRECHAT_SERVICE_CREDENTIAL: 'test-credential',
+    PILOT_TENANT_ID: '00000000-0000-0000-0000-000000000001',
+    USAGE_PSEUDONYMIZATION_SECRET: 'audit-test-secret',
   };
   delete process.env.GOVERNANCE_API_BASE_URL;
   await runAsSystem(async () => {
@@ -164,7 +168,7 @@ it.each(['true', 'TRUE', 'True', ' true '])(
       expect(event).not.toHaveProperty('email');
       expect(event).not.toHaveProperty('token');
       if (event.action.startsWith('membership.'))
-        expect(event.resource.affected_user_id).toBe(user._id.toString());
+        expect(event.resource.affected_subject_ref).toBe(affectedSubjectRef(user._id.toString()));
     }
     expect(await outbox().countDocuments()).toBe(0);
   },
@@ -1056,4 +1060,851 @@ it('requires MCP audit configuration, OIDC identity and a database connection ID
     queueGovernanceMCPAudit(req, 'mcp.created', 'https://secret.example'),
   ).rejects.toThrow('Invalid MCP connection identifier');
   expect(await outbox().countDocuments()).toBe(0);
+});
+
+it('preserves historical names and safe update details, suppressing no-op updates', async () => {
+  const created = await request(app).post('/groups').send({ name: 'Engineering' });
+  const id = created.body.group._id;
+  await request(app)
+    .patch(`/groups/${id}`)
+    .send({ name: 'Platform', email: 'group@private.example' });
+  await request(app).patch(`/groups/${id}`).send({ name: 'Platform' });
+  await request(app).delete(`/groups/${id}`);
+  const records = await outbox().find().sort({ createdAt: 1 }).toArray();
+  expect(records.map((record) => record.payload.action)).toEqual([
+    'group.created',
+    'group.updated',
+    'group.deleted',
+  ]);
+  expect(records[0].payload.resource.name).toBe('Engineering');
+  expect(records[1].payload).toMatchObject({
+    before: { name: 'Engineering', has_email: false },
+    after: { name: 'Platform', has_email: true },
+    changed_fields: ['name', 'email'],
+  });
+  expect(records[2].payload.resource.name).toBe('Platform');
+  expect(JSON.stringify(records)).not.toContain('group@private.example');
+});
+
+it('uses the native request actor pseudonym for external members through every mutation', async () => {
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'member@private.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'external-member',
+    }),
+  );
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'History',
+      memberIds: [user._id.toString(), 'external-member'],
+    });
+  const id = created.body.group._id;
+  expect(created.status).toBe(201);
+  await request(app).post(`/groups/${id}/members`).send({ userId: user._id.toString() });
+  await request(app).delete(`/groups/${id}/members/${user._id}`);
+  await request(app).delete(`/groups/${id}/members/${user._id}`);
+  await request(app).post(`/groups/${id}/members`).send({ userId: user._id.toString() });
+  await request(app).delete(`/groups/${id}`);
+  const records = await outbox().find().sort({ createdAt: 1 }).toArray();
+  const memberships = records
+    .map((record) => record.payload)
+    .filter((event) => event.action.startsWith('membership.'));
+  expect(memberships.map((event) => [event.action, event.cause])).toEqual([
+    ['membership.added', undefined],
+    ['membership.removed', 'member_removed'],
+    ['membership.added', undefined],
+    ['membership.removed', 'group_deleted'],
+  ]);
+  for (const event of memberships) {
+    expect(event.resource.affected_subject_ref).toBe(affectedSubjectRef(user._id.toString()));
+    expect(event.resource.affected_subject_ref_kind).toBe('user');
+    expect(event.resource).not.toHaveProperty('affected_user_id');
+  }
+  expect(records.filter((record) => record.payload.action === 'group.deleted')).toHaveLength(1);
+  expect(JSON.stringify(records)).not.toContain('external-member');
+  expect(JSON.stringify(records)).not.toContain(user._id.toString());
+});
+
+it.each(['member_removed', 'group_deleted'] as const)(
+  'marks pre-provisioning references and preserves them through retries before %s',
+  async (cause) => {
+    const externalId = 'not-provisioned-yet';
+    const created = await request(app)
+      .post('/groups')
+      .send({ name: 'Future account', memberIds: [externalId] });
+    expect(created.status).toBe(201);
+    const id = created.body.group._id;
+    expect(created.body.group.memberIds).toEqual([externalId]);
+    const addition = await outbox().findOne({ 'payload.action': 'membership.added' });
+    expect(addition?.payload.resource).toMatchObject({
+      affected_subject_ref: affectedSubjectRef(externalId),
+      affected_subject_ref_kind: 'unresolved_member',
+    });
+
+    const user = await runAsSystem(() =>
+      models.User.create({
+        email: 'provisioned@test.example',
+        provider: 'openid',
+        role: 'USER',
+        idOnTheSource: externalId,
+      }),
+    );
+    const groups = await runAsSystem(() => methods.findGroupsByMemberId(user._id));
+    expect(groups.map((group) => group._id.toString())).toContain(id);
+    expect(
+      (await request(app).patch(`/groups/${id}`).send({ description: 'After login' })).status,
+    ).toBe(200);
+    expect(await outbox().countDocuments({ 'payload.action': 'membership.added' })).toBe(1);
+    expect(await outbox().countDocuments({ 'payload.action': 'membership.removed' })).toBe(0);
+    const removed = await request(app).delete(
+      cause === 'group_deleted' ? `/groups/${id}` : `/groups/${id}/members/${user._id}`,
+    );
+    expect(removed.status).toBe(200);
+    expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(0);
+    const removal = await outbox().findOne({ 'payload.action': 'membership.removed' });
+    expect(removal?.payload).toMatchObject({
+      cause,
+      resource: {
+        affected_subject_ref: affectedSubjectRef(user._id.toString()),
+        affected_subject_ref_kind: 'user',
+      },
+    });
+    expect(removal?.payload.resource.affected_subject_ref).not.toBe(
+      addition?.payload.resource.affected_subject_ref,
+    );
+    expect((await outbox().findOne({ _id: addition!._id }))?.payload).toEqual(addition?.payload);
+    const records = await outbox().find().toArray();
+    expect(JSON.stringify(records)).not.toContain(externalId);
+    expect(JSON.stringify(records)).not.toContain(user._id.toString());
+    const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 503 }));
+    await flushGovernanceGroupAudit();
+    expect(await outbox().countDocuments()).toBe(records.length);
+    await outbox().updateMany({}, { $set: { nextAttemptAt: new Date(0) } });
+    sink.mockResolvedValue(new Response(null, { status: 204 }));
+    await flushGovernanceGroupAudit();
+    expect(await outbox().countDocuments()).toBe(0);
+    const delivered = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+    for (const record of records) {
+      expect(delivered.filter((event) => event.mutation_id === record._id)).toEqual([
+        record.payload,
+        record.payload,
+      ]);
+    }
+  },
+);
+
+it('records one removal per former member on group deletion, including unresolved external IDs', async () => {
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'External',
+      memberIds: ['external-one', 'external-two', 'external-one'],
+    });
+  expect(created.status).toBe(201);
+  await outbox().deleteMany({});
+  await request(app).delete(`/groups/${created.body.group._id}`);
+  const records = await outbox().find().toArray();
+  expect(records).toHaveLength(3);
+  expect(records.filter((record) => record.payload.action === 'membership.removed')).toHaveLength(
+    2,
+  );
+  for (const record of records.filter((record) => record.payload.action === 'membership.removed')) {
+    expect(record.payload.cause).toBe('group_deleted');
+    expect(record.payload.resource.affected_subject_ref).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(record.payload.resource.affected_subject_ref_kind).toBe('unresolved_member');
+  }
+});
+
+it('scopes pseudonyms to the tenant and matches the Gateway HMAC contract', () => {
+  expect(affectedSubjectRef('member')).toBe(
+    'sha256:72959ee6469da7bba8061983cef89d0aa6c049f5de5b2cefb143290cfa78fd80',
+  );
+  const first = affectedSubjectRef('member');
+  process.env.PILOT_TENANT_ID = '00000000-0000-0000-0000-000000000002';
+  expect(affectedSubjectRef('member')).not.toBe(first);
+});
+
+it('rolls back a populated deletion when its removal deliveries cannot be persisted', async () => {
+  const created = await request(app)
+    .post('/groups')
+    .send({ name: 'Keep me', memberIds: ['external'] });
+  const id = created.body.group._id;
+  await outbox().deleteMany({});
+  await mongoose.connection.db!.command({
+    collMod: 'governance_group_audit_outbox',
+    validator: { $expr: { $literal: false } },
+  });
+  try {
+    expect((await request(app).delete(`/groups/${id}`)).status).toBe(500);
+    const retained = await runAsSystem(() => methods.findGroupById(id));
+    expect(retained?.memberIds).toEqual(['external']);
+    expect(await outbox().countDocuments()).toBe(0);
+  } finally {
+    await mongoose.connection.db!.command({
+      collMod: 'governance_group_audit_outbox',
+      validator: {},
+    });
+  }
+});
+
+it('audits effective source-alias removal even when a native alias remains', async () => {
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'alias@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'alias-external',
+    }),
+  );
+  const group = await runAsSystem(() =>
+    methods.createGroup({
+      name: 'Aliases',
+      source: 'local',
+      memberIds: [user._id.toString(), 'alias-external'],
+    }),
+  );
+  expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(1);
+  expect((await request(app).delete(`/groups/${group._id}/members/alias-external`)).status).toBe(
+    200,
+  );
+  expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(0);
+  const removal = await outbox().findOne();
+  expect(removal?.payload).toMatchObject({ action: 'membership.removed', cause: 'member_removed' });
+  expect(await outbox().countDocuments()).toBe(1);
+  await request(app).delete(`/groups/${group._id}`);
+  const records = await outbox().find().toArray();
+  const removals = records.filter((record) => record.payload.action === 'membership.removed');
+  expect(removals).toHaveLength(1);
+  expect(removals[0].payload.resource.affected_subject_ref).toBe(
+    affectedSubjectRef(user._id.toString()),
+  );
+});
+
+it('audits adding the effective source alias when only a native alias was stored', async () => {
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'source-alias@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'effective-source',
+    }),
+  );
+  const group = await runAsSystem(() =>
+    methods.createGroup({
+      name: 'Native alias',
+      source: 'local',
+      memberIds: [user._id.toString()],
+    }),
+  );
+  expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(0);
+  expect(
+    (await request(app).post(`/groups/${group._id}/members`).send({ userId: user._id.toString() }))
+      .status,
+  ).toBe(200);
+  expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(1);
+  expect(
+    (await request(app).post(`/groups/${group._id}/members`).send({ userId: user._id.toString() }))
+      .status,
+  ).toBe(200);
+  const records = await outbox().find().toArray();
+  expect(records).toHaveLength(1);
+  expect(records[0].payload).toMatchObject({
+    action: 'membership.added',
+    resource: {
+      affected_subject_ref: affectedSubjectRef(user._id.toString()),
+    },
+  });
+});
+
+it('emits one removal for a deleted effective member with multiple stored aliases', async () => {
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'deleted-alias@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'deleted-source',
+    }),
+  );
+  const group = await runAsSystem(() =>
+    methods.createGroup({
+      name: 'Deleted aliases',
+      source: 'local',
+      memberIds: [user._id.toString(), 'deleted-source'],
+    }),
+  );
+  expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(1);
+  expect((await request(app).delete(`/groups/${group._id}`)).status).toBe(200);
+  const records = await outbox().find().toArray();
+  expect(records).toHaveLength(2);
+  const removal = records.find((record) => record.payload.action === 'membership.removed');
+  expect(removal?.payload).toMatchObject({
+    cause: 'group_deleted',
+    resource: {
+      affected_subject_ref: affectedSubjectRef(user._id.toString()),
+    },
+  });
+});
+
+it.each(['PILOT_TENANT_ID', 'USAGE_PSEUDONYMIZATION_SECRET'])(
+  'rejects pilot group writes when %s is missing',
+  async (setting) => {
+    delete process.env[setting];
+    expect((await request(app).post('/groups').send({ name: 'Must not persist' })).status).toBe(
+      503,
+    );
+    expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+    expect(await outbox().countDocuments()).toBe(0);
+  },
+);
+
+it('canonicalizes uppercase tenant UUIDs like the Gateway', () => {
+  process.env.PILOT_TENANT_ID = 'ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF';
+  expect(affectedSubjectRef('member')).toBe(
+    'sha256:5a50950938c9fb4dcb20daf972388944bb49cffd082ce37a6977d5ed4e88dd58',
+  );
+});
+
+it('rejects group names with a NUL character before writing a group or audit delivery', async () => {
+  const name = 'North\u0000Team';
+  const created = await request(app).post('/groups').send({ name });
+  expect(created.status).toBe(400);
+  expect(created.body.error).toBe('name must not contain NUL characters');
+  expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+
+  const valid = await request(app).post('/groups').send({ name: 'North Team' });
+  const id = valid.body.group._id;
+  await outbox().deleteMany({});
+  const renamed = await request(app).patch(`/groups/${id}`).send({ name });
+  expect(renamed.status).toBe(400);
+  expect(renamed.body.error).toBe('name must not contain NUL characters');
+  expect((await runAsSystem(() => methods.findGroupById(id)))?.name).toBe('North Team');
+  expect(await outbox().countDocuments()).toBe(0);
+});
+
+describe('member-ID rules remain specific to the deployment mode', () => {
+  const cases = [
+    { label: 'an empty string', id: '', status: 201, stored: '' },
+    { label: 'a whitespace-only string', id: ' \t\n', status: 201, stored: ' \t\n' },
+    {
+      label: 'a long external identifier',
+      id: 'x'.repeat(257),
+      status: 201,
+      stored: 'x'.repeat(257),
+    },
+    { label: 'a number', id: 42, status: 201, stored: '42' },
+    { label: 'a boolean', id: false, status: 201, stored: 'false' },
+    { label: 'null', id: null, status: 201, stored: null },
+    { label: 'an object', id: { member: 'external' }, status: 400, stored: null },
+    { label: 'an array', id: ['external'], status: 400, stored: null },
+  ];
+  it.each(cases)(
+    'preserves non-pilot creation/casting of $label',
+    async ({ id, status, stored }) => {
+      process.env.GOVERNANCE_PILOT_ENABLED = 'false';
+      const response = await request(app)
+        .post('/groups')
+        .send({
+          name: 'Existing non-pilot rules',
+          memberIds: [actor._id.toString(), id],
+        });
+      expect(response.status).toBe(status);
+      if (status === 201) {
+        const group = await runAsSystem(() => methods.findGroupById(response.body.group._id));
+        expect(group?.memberIds).toEqual([actor._id.toString(), stored]);
+      } else {
+        expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+      }
+      expect(await outbox().countDocuments()).toBe(0);
+    },
+  );
+  it.each(cases)('preserves pilot rejection of $label before any write', async ({ id }) => {
+    const response = await request(app)
+      .post('/groups')
+      .send({
+        name: 'Existing pilot rules',
+        memberIds: [actor._id.toString(), id],
+      });
+    expect(response.status).toBe(500);
+    expect(response.body.error).toBe('Failed to create group');
+    expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+    expect(await outbox().countDocuments()).toBe(0);
+  });
+  it.each(['true', 'false'])(
+    'preserves invalid-ID removal rules with pilot mode %s',
+    async (enabled) => {
+      process.env.GOVERNANCE_PILOT_ENABLED = enabled;
+      for (const memberId of ['x'.repeat(257), ' \t\n']) {
+        const group = await runAsSystem(() =>
+          methods.createGroup({
+            name: 'Legacy member',
+            source: 'local',
+            memberIds: [memberId],
+          }),
+        );
+        const response = await request(app).delete(
+          `/groups/${group._id}/members/${encodeURIComponent(memberId)}`,
+        );
+        expect(response.status).toBe(enabled === 'true' ? 500 : 200);
+        const current = await runAsSystem(() => methods.findGroupById(group._id));
+        expect(current?.memberIds).toEqual(enabled === 'true' ? [memberId] : []);
+        expect(await outbox().countDocuments()).toBe(0);
+      }
+    },
+  );
+});
+
+it('accepts external member identifiers at the 1- and 256-character boundaries', async () => {
+  const memberIds = ['a', 'x'.repeat(256)];
+  const response = await request(app).post('/groups').send({ name: 'Valid boundaries', memberIds });
+  expect(response.status).toBe(201);
+  const group = await runAsSystem(() => methods.findGroupById(response.body.group._id));
+  expect(group?.memberIds).toEqual(memberIds);
+  const records = await outbox().find().toArray();
+  expect(records.filter((record) => record.payload.action === 'membership.added')).toHaveLength(2);
+});
+
+it.each([
+  {
+    scope: 'issuers',
+    issuers: ['https://issuer-one.example', 'https://issuer-two.example'],
+    tenants: ['tenant-a', 'tenant-a'],
+  },
+  {
+    scope: 'tenants',
+    issuers: ['https://issuer.example', 'https://issuer.example'],
+    tenants: ['tenant-a', 'tenant-b'],
+  },
+])(
+  'audits every effective member sharing a source alias across $scope',
+  async ({ issuers, tenants }) => {
+    const sharedAlias = 'review-shared-source';
+    const users = await runAsSystem(() =>
+      models.User.create(
+        issuers.map((issuer, index) => ({
+          email: `shared-${index}@test.example`,
+          provider: 'openid',
+          role: 'USER',
+          openidId: 'shared-subject',
+          openidIssuer: issuer,
+          tenantId: tenants[index],
+          idOnTheSource: sharedAlias,
+        })),
+      ),
+    );
+    const references = users.map((user) => affectedSubjectRef(user._id.toString())).sort();
+    expect(new Set(references).size).toBe(2);
+    const created = await request(app)
+      .post('/groups')
+      .send({ name: 'Shared members', memberIds: [sharedAlias] });
+    expect(created.status).toBe(201);
+    const id = created.body.group._id;
+    expect(created.body.group.memberIds).toEqual([sharedAlias]);
+    for (const user of users) {
+      const groups = await runAsSystem(() => methods.findGroupsByMemberId(user._id));
+      expect(groups.map((group) => group._id.toString())).toContain(id);
+    }
+    let records = await outbox().find().toArray();
+    expect(records).toHaveLength(3);
+    expect(
+      records
+        .filter((record) => record.payload.action === 'membership.added')
+        .map((record) => record.payload.resource.affected_subject_ref)
+        .sort(),
+    ).toEqual(references);
+
+    expect(
+      (await request(app).post(`/groups/${id}/members`).send({ userId: users[0]._id.toString() }))
+        .status,
+    ).toBe(200);
+    expect(await outbox().countDocuments()).toBe(3);
+    expect((await request(app).delete(`/groups/${id}/members/${sharedAlias}`)).status).toBe(200);
+    for (const user of users) {
+      expect(await runAsSystem(() => methods.findGroupsByMemberId(user._id))).toHaveLength(0);
+    }
+    records = await outbox().find().toArray();
+    expect(records).toHaveLength(5);
+    const individualRemovals = records.filter(
+      (record) => record.payload.action === 'membership.removed',
+    );
+    expect(individualRemovals.map((record) => record.payload.cause)).toEqual([
+      'member_removed',
+      'member_removed',
+    ]);
+    expect(
+      individualRemovals.map((record) => record.payload.resource.affected_subject_ref).sort(),
+    ).toEqual(references);
+    expect((await request(app).delete(`/groups/${id}/members/${sharedAlias}`)).status).toBe(200);
+    expect(await outbox().countDocuments()).toBe(5);
+
+    expect(
+      (await request(app).post(`/groups/${id}/members`).send({ userId: users[0]._id.toString() }))
+        .status,
+    ).toBe(200);
+    expect(await outbox().countDocuments()).toBe(7);
+    expect(
+      (await request(app).post(`/groups/${id}/members`).send({ userId: users[1]._id.toString() }))
+        .status,
+    ).toBe(200);
+    expect(await outbox().countDocuments()).toBe(7);
+    for (const user of users) {
+      const groups = await runAsSystem(() => methods.findGroupsByMemberId(user._id));
+      expect(groups.map((group) => group._id.toString())).toContain(id);
+    }
+    expect((await request(app).delete(`/groups/${id}`)).status).toBe(200);
+    records = await outbox().find().toArray();
+    expect(records).toHaveLength(10);
+    expect(records.filter((record) => record.payload.action === 'group.deleted')).toHaveLength(1);
+    const deletionRemovals = records.filter((record) => record.payload.cause === 'group_deleted');
+    expect(
+      deletionRemovals.map((record) => record.payload.resource.affected_subject_ref).sort(),
+    ).toEqual(references);
+    for (const user of users) expect(JSON.stringify(records)).not.toContain(user._id.toString());
+    expect(JSON.stringify(records)).not.toContain(sharedAlias);
+  },
+);
+
+it('drains legacy deliveries before cutover without rewriting their audit payloads', async () => {
+  const createdAt = new Date('2026-10-22T09:00:00Z');
+  const actions = [
+    'group.created',
+    'group.updated',
+    'group.deleted',
+    'membership.added',
+    'membership.removed',
+  ];
+  const records = actions.map((action, index) => {
+    const id = randomUUID();
+    return {
+      _id: id,
+      createdAt,
+      status: index === 0 ? 'quarantined' : 'pending',
+      retryCount: 0,
+      nextAttemptAt: createdAt,
+      payload: {
+        mutation_id: id,
+        action,
+        outcome: 'success',
+        actor: { issuer: 'https://identity.example', user_id: 'stable-subject' },
+        resource: {
+          type: 'group',
+          id: 'a'.repeat(24),
+          ...(action.startsWith('membership.') ? { affected_user_id: 'legacy-member' } : {}),
+        },
+      },
+    };
+  });
+  await mongoose.connection
+    .db!.collection<(typeof records)[number]>('governance_group_audit_outbox')
+    .insertMany(records);
+  const groupBacklog = { 'payload.resource.type': 'group' };
+  expect(await outbox().countDocuments(groupBacklog)).toBe(5);
+  const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+  await flushGovernanceGroupAudit();
+  expect(await outbox().countDocuments(groupBacklog)).toBe(1);
+  expect(await replayGovernanceGroupAudit([records[0]._id])).toBe(1);
+  await flushGovernanceGroupAudit();
+  expect(await outbox().countDocuments(groupBacklog)).toBe(0);
+  const delivered = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+  for (const record of records) {
+    expect(delivered.find((event) => event.mutation_id === record._id)).toEqual({
+      ...record.payload,
+      occurred_at: createdAt.toISOString(),
+    });
+  }
+});
+
+it('captures actual producer deliveries for the Gateway ingestion and CSV contract', async () => {
+  const first = await runAsSystem(() =>
+    models.User.create({
+      email: 'contract-first@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'contract-source',
+    }),
+  );
+  const second = await runAsSystem(() =>
+    models.User.create({
+      email: 'contract-second@test.example',
+      provider: 'openid',
+      role: 'USER',
+    }),
+  );
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'Producer contract',
+      memberIds: ['contract-source', 'not-provisioned'],
+    });
+  expect(created.status).toBe(201);
+  const id = created.body.group._id;
+  expect(
+    (await request(app).post(`/groups/${id}/members`).send({ userId: second._id.toString() }))
+      .status,
+  ).toBe(200);
+  expect(
+    (await request(app).patch(`/groups/${id}`).send({ name: 'Renamed contract' })).status,
+  ).toBe(200);
+  expect((await request(app).delete(`/groups/${id}/members/${first._id}`)).status).toBe(200);
+  expect((await request(app).delete(`/groups/${id}`)).status).toBe(200);
+  const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+  await flushGovernanceGroupAudit();
+  const deliveries = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+  expect(deliveries).toHaveLength(9);
+  const memberships = deliveries.filter((event) => event.action.startsWith('membership.'));
+  expect(memberships).toHaveLength(6);
+  expect(
+    memberships.filter((event) => event.resource.affected_subject_ref_kind === 'user'),
+  ).toHaveLength(4);
+  expect(
+    memberships.filter((event) => event.resource.affected_subject_ref_kind === 'unresolved_member'),
+  ).toHaveLength(2);
+  expect(memberships.filter((event) => event.cause === 'member_removed')).toHaveLength(1);
+  expect(memberships.filter((event) => event.cause === 'group_deleted')).toHaveLength(2);
+  expect(JSON.stringify(deliveries)).not.toContain('not-provisioned');
+  expect(JSON.stringify(deliveries)).not.toContain(first._id.toString());
+  expect(JSON.stringify(deliveries)).not.toContain(second._id.toString());
+  const fixturePath = process.env.GOVERNANCE_GROUP_AUDIT_FIXTURE_PATH;
+  if (fixturePath) {
+    const producerRef = process.env.GOVERNANCE_GROUP_AUDIT_PRODUCER_REF;
+    if (!producerRef) throw new Error('A producer commit is required for contract fixture capture');
+    await writeFile(
+      fixturePath,
+      JSON.stringify({ producer_ref: producerRef, deliveries }, null, 2) + '\n',
+    );
+  }
+});
+
+it.each([false, true])(
+  'preserves existing long group names in deliveries (rename: %s)',
+  async (rename) => {
+    const name = 'Directory team ' + 'x'.repeat(501);
+    const user = await runAsSystem(() =>
+      models.User.create({
+        email: 'long-name@test.example',
+        provider: 'openid',
+        role: 'USER',
+      }),
+    );
+    const group = await runAsSystem(() => methods.createGroup({ name, source: 'local' }));
+    expect(
+      (
+        await request(app)
+          .post(`/groups/${group._id}/members`)
+          .send({ userId: user._id.toString() })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await request(app)
+          .patch(`/groups/${group._id}`)
+          .send(rename ? { name: 'Short name' } : { description: 'Set' })
+      ).status,
+    ).toBe(200);
+    expect((await request(app).delete(`/groups/${group._id}/members/${user._id}`)).status).toBe(
+      200,
+    );
+    expect(
+      (
+        await request(app)
+          .post(`/groups/${group._id}/members`)
+          .send({ userId: user._id.toString() })
+      ).status,
+    ).toBe(200);
+    expect((await request(app).delete(`/groups/${group._id}`)).status).toBe(200);
+    const sink = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+    await flushGovernanceGroupAudit();
+    const deliveries = sink.mock.calls.map((call) => JSON.parse(call[1]?.body as string));
+    const update = deliveries.find((event) => event.action === 'group.updated');
+    expect(update.before.name).toBe(name);
+    expect(update.after.name).toBe(rename ? 'Short name' : name);
+    const deletion = deliveries.find((event) => event.action === 'group.deleted');
+    expect(deletion.resource.name).toBe(rename ? 'Short name' : name);
+    expect(deliveries.filter((event) => event.action === 'membership.removed')).toHaveLength(2);
+    for (const event of deliveries.filter((event) => event.cause === 'group_deleted')) {
+      expect(event.resource.name).toBe(deletion.resource.name);
+    }
+  },
+);
+
+it.each([
+  'ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF',
+  'ABCDEFAB1234456789ABABCDEFABCDEF',
+  '{ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF}',
+  'urn:uuid:ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF',
+])(
+  'uses the canonical Gateway reference for every membership path with tenant %s',
+  async (tenant) => {
+    process.env.PILOT_TENANT_ID = tenant;
+    const user = await runAsSystem(() =>
+      models.User.create({
+        _id: new mongoose.Types.ObjectId('665f1c2e9b1e8a0012345678'),
+        email: 'uuid-member@test.example',
+        provider: 'openid',
+        role: 'USER',
+        idOnTheSource: 'uuid-source',
+      }),
+    );
+    const created = await request(app)
+      .post('/groups')
+      .send({ name: 'Canonical tenant', memberIds: ['uuid-source'] });
+    expect(created.status).toBe(201);
+    const id = created.body.group._id;
+    expect((await request(app).delete(`/groups/${id}/members/${user._id}`)).status).toBe(200);
+    expect(
+      (await request(app).post(`/groups/${id}/members`).send({ userId: user._id.toString() }))
+        .status,
+    ).toBe(200);
+    expect((await request(app).delete(`/groups/${id}`)).status).toBe(200);
+    const records = await outbox().find().toArray();
+    const memberships = records.filter((record) => record.payload.action.startsWith('membership.'));
+    expect(memberships).toHaveLength(4);
+    for (const record of memberships) {
+      expect(record.payload.resource.affected_subject_ref).toBe(
+        'sha256:1a68672a35f70a17cf00e015c6217b14cf5105075809159e30c1d6fe0b7adcd7',
+      );
+      expect(record.payload.resource.affected_subject_ref_kind).toBe('user');
+    }
+  },
+);
+
+it.each(['not-a-uuid', '{abcdefab-1234-4567-89ab-abcdefabcdef'])(
+  'rejects invalid tenant configuration %s before group writes',
+  async (tenant) => {
+    process.env.PILOT_TENANT_ID = tenant;
+    expect((await request(app).post('/groups').send({ name: 'Must not persist' })).status).toBe(
+      503,
+    );
+    expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+    expect(await outbox().countDocuments()).toBe(0);
+  },
+);
+
+it.each(['delete', 'individual', 'provision-after-create'] as const)(
+  'keeps case-distinct external member histories independent (%s)',
+  async (scenario) => {
+    const lower = 'abcdef1234567890abcdef12';
+    const upper = lower.toUpperCase();
+    const createUser = () =>
+      runAsSystem(() =>
+        models.User.create({
+          email: 'case-source@test.example',
+          provider: 'openid',
+          role: 'USER',
+          idOnTheSource: lower,
+        }),
+      );
+    const initialUser = scenario === 'provision-after-create' ? undefined : await createUser();
+    const created = await request(app)
+      .post('/groups')
+      .send({
+        name: 'Case-sensitive members',
+        memberIds: scenario === 'provision-after-create' ? [upper] : [upper, lower],
+      });
+    expect(created.status).toBe(201);
+    const id = created.body.group._id;
+    const user = initialUser ?? (await createUser());
+    if (!initialUser) {
+      expect(
+        (await request(app).post(`/groups/${id}/members`).send({ userId: user._id.toString() }))
+          .status,
+      ).toBe(200);
+    }
+    expect(
+      (await runAsSystem(() => methods.findGroupsByMemberId(user._id))).map((group) =>
+        group._id.toString(),
+      ),
+    ).toContain(id);
+    if (scenario === 'individual') {
+      expect((await request(app).delete(`/groups/${id}/members/${upper}`)).status).toBe(200);
+      const remaining = await runAsSystem(() => methods.findGroupById(id));
+      expect(remaining?.memberIds).toEqual([lower]);
+      expect(
+        (await runAsSystem(() => methods.findGroupsByMemberId(user._id))).map((group) =>
+          group._id.toString(),
+        ),
+      ).toContain(id);
+    }
+    expect((await request(app).delete(`/groups/${id}`)).status).toBe(200);
+    const records = await outbox().find().toArray();
+    const additions = records.filter((record) => record.payload.action === 'membership.added');
+    const removals = records.filter((record) => record.payload.action === 'membership.removed');
+    const expected = [affectedSubjectRef(upper), affectedSubjectRef(user._id.toString())].sort();
+    expect(additions.map((record) => record.payload.resource.affected_subject_ref).sort()).toEqual(
+      expected,
+    );
+    expect(removals.map((record) => record.payload.resource.affected_subject_ref).sort()).toEqual(
+      expected,
+    );
+    const upperRemoval = removals.find(
+      (record) => record.payload.resource.affected_subject_ref === affectedSubjectRef(upper),
+    );
+    expect(upperRemoval?.payload.resource.affected_subject_ref_kind).toBe('unresolved_member');
+    expect(upperRemoval?.payload.cause).toBe(
+      scenario === 'individual' ? 'member_removed' : 'group_deleted',
+    );
+  },
+);
+
+it('still recognizes uppercase case variants of actual native ObjectIds as ineffective aliases', async () => {
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'native-case@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: 'native-case-source',
+    }),
+  );
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'Known native alias',
+      memberIds: [user._id.toString().toUpperCase(), 'native-case-source'],
+    });
+  expect(created.status).toBe(201);
+  expect((await request(app).delete(`/groups/${created.body.group._id}`)).status).toBe(200);
+  const records = await outbox().find().toArray();
+  const memberships = records.filter((record) => record.payload.action.startsWith('membership.'));
+  expect(memberships).toHaveLength(2);
+  for (const record of memberships)
+    expect(record.payload.resource.affected_subject_ref).toBe(
+      affectedSubjectRef(user._id.toString()),
+    );
+});
+
+it('validates the raw native ID independently of its longer resolved source alias', async () => {
+  const externalId = 'x'.repeat(257);
+  const user = await runAsSystem(() =>
+    models.User.create({
+      email: 'long-resolved-source@test.example',
+      provider: 'openid',
+      role: 'USER',
+      idOnTheSource: externalId,
+    }),
+  );
+  const created = await request(app)
+    .post('/groups')
+    .send({
+      name: 'Long resolved alias',
+      memberIds: [user._id.toString()],
+    });
+  expect(created.status).toBe(201);
+  expect(created.body.group.memberIds).toEqual([externalId]);
+  const id = created.body.group._id;
+  expect((await request(app).delete(`/groups/${id}/members/${externalId}`)).status).toBe(500);
+  expect((await runAsSystem(() => methods.findGroupById(id)))?.memberIds).toEqual([externalId]);
+  expect((await request(app).delete(`/groups/${id}/members/${user._id}`)).status).toBe(200);
+  expect((await runAsSystem(() => methods.findGroupById(id)))?.memberIds).toEqual([]);
+  const records = await outbox().find().toArray();
+  const memberships = records.filter((record) => record.payload.action.startsWith('membership.'));
+  expect(memberships).toHaveLength(2);
+  for (const record of memberships) {
+    expect(record.payload.resource.affected_subject_ref).toBe(
+      affectedSubjectRef(user._id.toString()),
+    );
+    expect(record.payload.resource.affected_subject_ref_kind).toBe('user');
+  }
+  expect(JSON.stringify(records)).not.toContain(externalId);
 });

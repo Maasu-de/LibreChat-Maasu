@@ -6,8 +6,9 @@ const {
   resolveAgentScopedSkillIds,
   resolveModelSpecSkillIds,
   loadAddedAgent: loadAddedAgentFn,
+  loadReviewedAddedAgent: loadReviewedAddedAgentFn,
 } = require('@librechat/api');
-const { isEphemeralAgentId } = require('librechat-data-provider');
+const { ErrorTypes, isEphemeralAgentId } = require('librechat-data-provider');
 const { filterFilesByAgentAccess } = require('~/server/services/Files/permissions');
 const { getMCPServerTools } = require('~/server/services/Config');
 const { canAuthorSkillFiles } = require('./skillDeps');
@@ -15,6 +16,8 @@ const db = require('~/models');
 
 const loadAddedAgent = (params) =>
   loadAddedAgentFn(params, { getAgent: db.getAgent, getMCPServerTools });
+const loadReviewedAddedAgent = (params) =>
+  loadReviewedAddedAgentFn(params, { getAgent: db.getAgent, getMCPServerTools });
 
 /**
  * Process addedConvo for parallel agent execution.
@@ -54,7 +57,7 @@ const loadAddedAgent = (params) =>
  * @param {boolean} [params.codeEnvAvailable] - `execute_code` capability flag;
  *   forwarded verbatim to the added agent's `initializeAgent`. @see
  *   InitializeAgentParams.codeEnvAvailable for full semantics.
- * @returns {Promise<{userMCPAuthMap: Object|undefined}>} The updated userMCPAuthMap
+ * @returns {Promise<{userMCPAuthMap: Object|undefined, error?: string}>}
  */
 const processAddedConvo = async ({
   req,
@@ -103,9 +106,13 @@ const processAddedConvo = async ({
       modelsConfig,
       logViolation,
       agent: addedAgent,
+      allowDlpContinuation: true,
     });
 
     if (!addedValidation.isValid) {
+      if (addedValidation.error?.type === ErrorTypes.GOVERNANCE_MODEL_UNAVAILABLE) {
+        return { userMCPAuthMap, error: addedValidation.error.message };
+      }
       logger.warn(
         `[processAddedConvo] Added agent validation failed: ${addedValidation.error?.message}`,
       );
@@ -162,6 +169,7 @@ const processAddedConvo = async ({
         conversationId,
         parentMessageId,
         agent: addedAgent,
+        comparisonSlot: 'added',
         endpointOption,
         allowedProviders,
         accessibleSkillIds: scopedSkillIds,
@@ -219,6 +227,7 @@ const processAddedConvo = async ({
 };
 
 module.exports = {
+  loadReviewedAddedAgent,
   processAddedConvo,
   ADDED_AGENT_ID,
 };

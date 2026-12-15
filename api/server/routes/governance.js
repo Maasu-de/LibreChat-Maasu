@@ -5,6 +5,10 @@ const {
   createGetGovernanceUsage,
   resolveUsageLabels,
   testGovernanceConnection,
+  readMCPGovernanceDefinitions,
+  readMCPGovernanceSnapshot,
+  recheckMCPAdminObservation,
+  preAuthTenantMiddleware,
 } = require('@librechat/api');
 const { Permissions, PermissionTypes } = require('librechat-data-provider');
 const { requireJwtAuth } = require('~/server/middleware');
@@ -16,6 +20,24 @@ const router = express.Router();
 
 // The Governance Gateway uses a dedicated server credential, not a LibreChat session.
 router.use('/groups', governanceGroups);
+router.get(
+  ['/mcp-connections', '/mcp-connections/:connectionId'],
+  governanceGroups.requireGovernanceGatewayService,
+  preAuthTenantMiddleware,
+  readMCPGovernanceDefinitions,
+);
+router.get(
+  '/mcp-definition-snapshots/:kind/:resourceId/:fingerprint',
+  governanceGroups.requireGovernanceGatewayService,
+  preAuthTenantMiddleware,
+  readMCPGovernanceSnapshot,
+);
+router.post(
+  '/mcp-definition-review',
+  governanceGroups.requireGovernanceGatewayService,
+  preAuthTenantMiddleware,
+  recheckMCPAdminObservation,
+);
 
 router.post('/usage-labels', governanceGroups.requireGovernanceGatewayService, async (req, res) => {
   const byUser = req.body?.by_user;

@@ -28,6 +28,13 @@ export class MCPToolDiscoveryIncompleteError extends Error {
   }
 }
 
+export class MCPOAuthDestinationRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MCPOAuthDestinationRejectedError';
+  }
+}
+
 export class MCPOAuthRevocationRequiredError extends Error {
   public readonly code: 'MCP_OAUTH_REVOCATION_REQUIRED' = MCPErrorCodes.OAUTH_REVOCATION_REQUIRED;
   public readonly statusCode = 409;

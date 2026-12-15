@@ -82,10 +82,12 @@ export async function isGovernanceMCPOAuthAuthorized(
   connectionId: string,
   binding?: string,
   generation?: number,
+  session?: ClientSession,
 ): Promise<boolean> {
-  const authorization = await authorizations().findOne({
-    _id: governanceMCPOAuthScope(userId, connectionId),
-  });
+  const authorization = await authorizations().findOne(
+    { _id: governanceMCPOAuthScope(userId, connectionId) },
+    { session },
+  );
   return (
     authorization?.authorized === true &&
     authorization.binding === binding &&

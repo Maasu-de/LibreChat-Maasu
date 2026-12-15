@@ -32,6 +32,7 @@ import type {
 import type { LCAvailableTools, RequestScopedMCPConnectionStore } from '../mcp/types';
 import type { ResolvedManualSkill, ResolvedAlwaysApplySkill } from './skills';
 import type { TFilterFilesByAgentAccess } from './resources';
+import type { ComparisonSlot } from '~/governance/review';
 import {
   injectSkillCatalog,
   resolveManualSkills,
@@ -341,6 +342,7 @@ export interface InitializeAgentParams {
   res: ServerResponse;
   /** Agent to initialize */
   agent: Agent;
+  comparisonSlot?: ComparisonSlot;
   /** Conversation ID (optional) */
   conversationId?: string | null;
   /** Parent message ID for determining the current thread (optional) */
@@ -572,6 +574,7 @@ export async function initializeAgent(
     parentMessageId,
     allowedProviders,
     isInitialAgent = false,
+    comparisonSlot,
   } = params;
   assertGovernanceAgent(agent);
   const requestFileOwnerId = req.user?.id;
@@ -998,6 +1001,7 @@ export async function initializeAgent(
     req,
     endpoint: provider,
     model_parameters: finalModelOptions,
+    comparisonSlot,
     db,
   });
 
