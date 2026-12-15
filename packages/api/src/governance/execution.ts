@@ -196,7 +196,11 @@ export async function callGovernedMCPTool(
     };
     const payload = JSON.stringify(call.toolArguments ?? {});
     const argumentsForDispatch = call.toolArguments == null ? undefined : JSON.parse(payload);
-    let approvedPolicy: GovernedMCPAccess['policy'] = null;
+    let approval: {
+      policy: NonNullable<GovernedMCPAccess['policy']>;
+      id: string;
+      expiresAt: number;
+    } | null = null;
     const requiresConfirmation = (access: GovernedMCPAccess) =>
       access.connections[connectionId].tools[toolId].require_confirmation;
     const unsupported = (): MCPUnsupportedApproval => ({
@@ -234,7 +238,7 @@ export async function callGovernedMCPTool(
         findings: [],
         confirmation: unsupported().confirmation,
       };
-      const resolution = await awaitMCPApproval({
+      const { resolution, expiresAt } = await awaitMCPApproval({
         user,
         path: call.approvalPath,
         callId: execution.call_id,
@@ -251,17 +255,27 @@ export async function callGovernedMCPTool(
         if (resolution.status !== 'UNSUPPORTED') execution.approval_status = resolution.status;
         throw new GovernedMCPDenial(undefined, resolution);
       }
-      approvedPolicy = initial.policy;
+      if (expiresAt == null) throw connectionDenial('DECISION_UNAVAILABLE');
+      approval = { policy: initial.policy, id: resolution.approval_id, expiresAt };
     }
 
     const assertConfirmation = (access: GovernedMCPAccess) => {
-      if (approvedPolicy) {
+      if (approval) {
         if (
-          access.policy?.id !== approvedPolicy.id ||
-          access.policy.version !== approvedPolicy.version ||
+          access.policy?.id !== approval.policy.id ||
+          access.policy.version !== approval.policy.version ||
           !requiresConfirmation(access)
         )
           throw connectionDenial('STALE');
+        if (approval.expiresAt <= Date.now()) {
+          execution.decision = 'CONFIRMATION_REQUIRED';
+          execution.approval_status = 'EXPIRED';
+          throw new GovernedMCPDenial(undefined, {
+            status: 'EXPIRED',
+            approval_id: approval.id,
+            stage: 'MCP_ARGUMENTS',
+          });
+        }
       } else if (requiresConfirmation(access)) {
         execution.decision = 'CONFIRMATION_REQUIRED';
         throw new GovernedMCPDenial(undefined, unsupported());
@@ -269,7 +283,7 @@ export async function callGovernedMCPTool(
     };
 
     signal?.throwIfAborted();
-    const afterApproval = approvedPolicy ? await readPolicy() : initial;
+    const afterApproval = approval ? await readPolicy() : initial;
     assertConfirmation(afterApproval);
     await assertCurrentConfig();
     connection = await open();

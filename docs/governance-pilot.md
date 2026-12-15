@@ -282,7 +282,8 @@ When a tool needs confirmation, its inline card shows the connection, tool,
 and expandable JSON for the full governed payload. Approve and run releases
 that call in the active agent turn after the server verifies current policy
 and definitions. Reject completes the call as rejected. Stop cancels the
-run and closes its pending calls. Each card covers one call and one delivery
+run and closes its pending calls. Dispatch also stops if the approval expires
+during verification. Each card covers one call and one delivery
 stage. Result approval covers sending an already obtained result to the
 named model and tier. Data Protection supplies Warn decisions to the approval
 lifecycle separately.

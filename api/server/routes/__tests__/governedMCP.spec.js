@@ -824,6 +824,27 @@ it('keeps multiple tool calls in one agent run independently approvable', async 
   expect(dispatchedArguments).toEqual([{ index: 1 }]);
 });
 
+it('stops dispatch when an accepted approval expires during definition verification', async () => {
+  approvalSeconds = 4;
+  const { location, run } = await startApproval();
+  const card = await waitForApproval(location);
+  const gate = Promise.withResolvers();
+  onToolsList = () => gate.promise;
+  try {
+    await decide(card, 'APPROVE').expect(200);
+    const remaining = card.expires_at * 1000 - Date.now();
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, remaining) + 25));
+  } finally {
+    onToolsList = undefined;
+    gate.resolve();
+  }
+  await run;
+  expect(lastModelRequest.messages.find(({ role }) => role === 'tool').content).toContain(
+    'EXPIRED',
+  );
+  expect(calls).toHaveLength(0);
+}, 10000);
+
 it('continues a supported direct request without resubmitting its arguments', async () => {
   currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
   const args = { query: 'original direct arguments' };

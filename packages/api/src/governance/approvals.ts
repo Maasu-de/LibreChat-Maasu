@@ -282,13 +282,18 @@ export async function awaitMCPApproval({
   identity,
   signal,
   groupIds,
-}: ApprovalOperation): Promise<MCPApprovalResolution | MCPUnsupportedApproval> {
+}: ApprovalOperation): Promise<{
+  resolution: MCPApprovalResolution | MCPUnsupportedApproval;
+  expiresAt?: number;
+}> {
   const { target, confirmation } = evaluation;
-  if (!path) return { status: 'UNSUPPORTED', stage: target.stage, confirmation };
+  if (!path) {
+    return { resolution: { status: 'UNSUPPORTED', stage: target.stage, confirmation } };
+  }
   signal?.throwIfAborted();
   const key = path.location ? locationKey(user, path.location) : undefined;
   if (active.size >= maxWaiting || (key && byLocation.has(key))) {
-    return invalid(callId);
+    return { resolution: invalid(callId) };
   }
   const binding: ApprovalBinding = {
     actor: { tenant_id: approvalTenant(user), user_id: user.id },
@@ -312,7 +317,7 @@ export async function awaitMCPApproval({
     pending.confirmation.reasons.length !== confirmation.reasons.length ||
     !confirmation.reasons.every((reason) => pending.confirmation.reasons.includes(reason))
   ) {
-    return invalid(callId);
+    return { resolution: invalid(callId) };
   }
   const view: MCPApprovalView = {
     ...pending,
@@ -350,17 +355,17 @@ export async function awaitMCPApproval({
   try {
     if (signal?.aborted || (key && byLocation.has(key)) || active.size >= maxWaiting) {
       onAbort();
-      return await promise;
+      return { resolution: await promise };
     }
     if (remaining <= 0) {
       end('EXPIRED');
-      return await promise;
+      return { resolution: await promise };
     }
     active.set(pending.approval_id, entry);
     if (key) byLocation.set(key, entry);
     signal?.addEventListener('abort', onAbort, { once: true });
     path.onPending?.(view);
-    return await promise;
+    return { resolution: await promise, expiresAt: pending.expires_at * 1000 };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
