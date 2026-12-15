@@ -502,7 +502,7 @@ export async function resolveMCPApproval(
             })
           ).groupIds
         : entry.groupIds;
-    if (!(await isAvailable(entry.path, entry.signal))) {
+    if (!(await isAvailable(entry.path, entry.signal)) || entry.signal?.aborted) {
       entry.cancel();
       return terminal();
     }
