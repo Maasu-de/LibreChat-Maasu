@@ -581,93 +581,102 @@ describe('ContentParts integration: governed MCP history labels', () => {
   });
 
   describe.each([false, true])('with cached runtime data = %s', (hasCachedData) => {
-    it.each(['OAuth revocation', 'server reinitialization', 'focus', 'reconnect', 'another group'])(
-      'discards an unfinished listing after %s',
-      async (trigger) => {
-        const queryClient = new QueryClient();
-        if (hasCachedData) queryClient.setQueryData(runtimeToolsKey, eligible);
+    it.each([
+      'runtime OAuth revocation',
+      'administrator OAuth revocation',
+      'server reinitialization',
+      'focus',
+      'reconnect',
+      'another group',
+    ])('discards an unfinished listing after %s', async (trigger) => {
+      const queryClient = new QueryClient();
+      if (hasCachedData) queryClient.setQueryData(runtimeToolsKey, eligible);
 
-        let completeOldRead!: (data: MCPServersResponse) => void;
-        let completeNewRead!: (data: MCPServersResponse) => void;
-        const get = jest
-          .spyOn(request, 'get')
-          .mockImplementationOnce(
-            () =>
-              new Promise((resolve) => {
-                completeOldRead = resolve;
-              }),
-          )
-          .mockImplementationOnce(
-            () =>
-              new Promise((resolve) => {
-                completeNewRead = resolve;
-              }),
-          );
-        const post = jest.spyOn(axios, 'post').mockResolvedValue({ data: { success: true } });
-        const { result } = renderHook(
-          () => ({
-            revoke: useRevokeMCPAuthorizationMutation(true),
-            reinitialize: useReinitializeMCPServerMutation(true),
-          }),
-          {
-            wrapper: ({ children }) => (
-              <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-            ),
-          },
+      let completeOldRead!: (data: MCPServersResponse) => void;
+      let completeNewRead!: (data: MCPServersResponse) => void;
+      const get = jest
+        .spyOn(request, 'get')
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              completeOldRead = resolve;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              completeNewRead = resolve;
+            }),
         );
+      const post = jest.spyOn(axios, 'post').mockResolvedValue({ data: { success: true } });
+      const { result } = renderHook(
+        () => ({
+          revokeRuntime: useRevokeMCPAuthorizationMutation(true),
+          revokeFromAdmin: useRevokeMCPAuthorizationMutation(),
+          reinitialize: useReinitializeMCPServerMutation(true),
+        }),
+        {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+          ),
+        },
+      );
 
-        const view = (extraGroup = false) => (
-          <>
-            {history}
-            {extraGroup && (
-              <ContentParts
-                {...baseProps}
-                messageId="extra"
-                content={[toolCall('three'), toolCall('four')]}
-              />
-            )}
-          </>
+      const view = (extraGroup = false) => (
+        <>
+          {history}
+          {extraGroup && (
+            <ContentParts
+              {...baseProps}
+              messageId="extra"
+              content={[toolCall('three'), toolCall('four')]}
+            />
+          )}
+        </>
+      );
+      const { rerender } = renderHistory(view(), queryClient);
+      await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+
+      if (trigger === 'runtime OAuth revocation' || trigger === 'administrator OAuth revocation') {
+        const isRuntime = trigger === 'runtime OAuth revocation';
+        const revoke = isRuntime ? result.current.revokeRuntime : result.current.revokeFromAdmin;
+        act(() => revoke.mutate({ serverName: 'inventory' }));
+        await waitFor(() =>
+          expect(post).toHaveBeenCalledWith(
+            isRuntime
+              ? '/api/mcp/inventory/oauth/revoke?view=runtime'
+              : '/api/mcp/inventory/oauth/revoke',
+            undefined,
+            expect.any(Object),
+          ),
         );
-        const { rerender } = renderHistory(view(), queryClient);
-        await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+      } else if (trigger === 'server reinitialization') {
+        act(() => result.current.reinitialize.mutate('inventory'));
+        await waitFor(() => expect(result.current.reinitialize.isSuccess).toBe(true));
+      } else if (trigger === 'another group') {
+        rerender(view(true));
+      } else {
+        const setActive =
+          trigger === 'focus'
+            ? (active: boolean) => focusManager.setFocused(active)
+            : (active: boolean) => onlineManager.setOnline(active);
+        act(() => setActive(false));
+        act(() => setActive(true));
+      }
 
-        if (trigger === 'OAuth revocation') {
-          act(() => result.current.revoke.mutate({ serverName: 'inventory' }));
-          await waitFor(() =>
-            expect(post).toHaveBeenCalledWith(
-              '/api/mcp/inventory/oauth/revoke?view=runtime',
-              undefined,
-              expect.any(Object),
-            ),
-          );
-        } else if (trigger === 'server reinitialization') {
-          act(() => result.current.reinitialize.mutate('inventory'));
-          await waitFor(() => expect(result.current.reinitialize.isSuccess).toBe(true));
-        } else if (trigger === 'another group') {
-          rerender(view(true));
-        } else {
-          const setActive =
-            trigger === 'focus'
-              ? (active: boolean) => focusManager.setFocused(active)
-              : (active: boolean) => onlineManager.setOnline(active);
-          act(() => setActive(false));
-          act(() => setActive(true));
-        }
+      await act(async () => completeOldRead(eligible));
+      expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
+      expect(get.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
+      for (const summary of screen.getAllByRole('button', { name: 'Used 2 tools' })) {
+        expect(summary).toHaveTextContent('MCP tool');
+      }
 
-        await act(async () => completeOldRead(eligible));
-        expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
-        expect(get.mock.calls[0][1]?.signal?.aborted).toBe(true);
-        expect(get).toHaveBeenCalledTimes(2);
-        expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
-        for (const summary of screen.getAllByRole('button', { name: 'Used 2 tools' })) {
-          expect(summary).toHaveTextContent('MCP tool');
-        }
-
-        await act(async () => completeNewRead(withdrawn));
-        expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn);
-        expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
-      },
-    );
+      await act(async () => completeNewRead(withdrawn));
+      expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn);
+      expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
+    });
   });
 
   it('keeps names hidden after two overlapping refreshes and a failed latest lookup', async () => {

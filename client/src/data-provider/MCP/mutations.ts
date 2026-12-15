@@ -222,10 +222,10 @@ export const useRevokeMCPAuthorizationMutation = (
         : dataService.revokeMCPOAuth(serverName);
     },
     {
-      onSettled: async () => {
+      onSettled: async (_result, _error, { pendingProviderRevocation }) => {
         await Promise.all([
           queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
-          ...(runtime ? [invalidateMCPTools(queryClient)] : []),
+          ...(pendingProviderRevocation ? [] : [invalidateMCPTools(queryClient)]),
         ]);
       },
     },
