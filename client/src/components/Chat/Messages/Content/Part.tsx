@@ -284,6 +284,7 @@ const Part = memo(function Part({
         <ToolCall
           args={toolCall.args ?? ''}
           toolCallId={toolCall.id}
+          governedMCPOutcome={toolCall.governedMCPOutcome}
           name={toolCall.name || ''}
           output={toolCall.output ?? ''}
           initialProgress={toolCall.progress ?? 0.1}

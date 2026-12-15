@@ -456,6 +456,9 @@ export default function useStepHandler({
       if (finalUpdate) {
         newToolCall.progress = 1;
         newToolCall.output = contentPart.tool_call.output;
+        if (contentPart.tool_call.governedMCPOutcome != null) {
+          newToolCall.governedMCPOutcome = contentPart.tool_call.governedMCPOutcome;
+        }
       }
 
       updatedContent[index] = {

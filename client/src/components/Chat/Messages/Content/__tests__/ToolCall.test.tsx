@@ -4,6 +4,7 @@ import { Tools, Constants } from 'librechat-data-provider';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { useGetStartupConfig, useMCPToolsQuery } from '~/data-provider';
 import ToolCall from '../ToolCall';
+import translations from '~/locales/en/translation.json';
 
 // Mock dependencies
 jest.mock('~/hooks', () => ({
@@ -169,6 +170,65 @@ describe('ToolCall', () => {
 
       expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
       expect(screen.queryByText(new RegExp(toolId))).toBeNull();
+    });
+
+    it.each([
+      ['REJECTED', 'com_ui_mcp_tool_rejected'],
+      ['EXPIRED', 'com_ui_mcp_tool_expired'],
+      ['INVALID', 'com_ui_mcp_tool_invalid'],
+      ['CANCELLED', 'com_ui_mcp_tool_cancelled'],
+      ['UNSUPPORTED', 'com_ui_mcp_tool_unsupported'],
+      ['DENIED', 'com_ui_mcp_tool_denied'],
+      ['UNAVAILABLE', 'com_ui_mcp_tool_unavailable'],
+      ['NOT_EXECUTED', 'com_ui_mcp_tool_not_executed'],
+      ['FAILED', 'com_ui_mcp_tool_failed'],
+      ['OUTCOME_UNKNOWN', 'com_ui_mcp_tool_outcome_unknown'],
+    ] as const)('reports %s in live and saved tool details', (status, label) => {
+      enableGovernedMCP();
+      const output = JSON.stringify({ status });
+      const { rerender } = renderWithRecoil(
+        <ToolCall
+          {...mockProps}
+          name={toolId}
+          output={output}
+          initialProgress={0.3}
+          isSubmitting
+        />,
+      );
+      expect(translations[label]).toContain('{{0}}');
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
+      expect(screen.getByText(label, { selector: '[aria-live]' })).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('progress-text'));
+      expect(screen.getByTestId('tool-call-info')).toHaveTextContent(status);
+      rerender(
+        <RecoilRoot>
+          <ToolCall {...mockProps} name={toolId} output={output} />
+        </RecoilRoot>,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
+    });
+
+    it('shows a withheld model result and keeps status-shaped provider content as execution output', () => {
+      enableGovernedMCP();
+      const { rerender } = renderWithRecoil(
+        <ToolCall
+          {...mockProps}
+          name={toolId}
+          output='{"status":"REJECTED","stage":"MCP_RESULT"}'
+        />,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('com_ui_mcp_result_withheld');
+      rerender(
+        <RecoilRoot>
+          <ToolCall
+            {...mockProps}
+            name={toolId}
+            output='{"status":"DENIED"}'
+            governedMCPOutcome={false}
+          />
+        </RecoilRoot>,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
     });
   });
 

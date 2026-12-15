@@ -12,6 +12,10 @@ jest.mock('~/hooks', () => ({
     if (key === 'com_ui_used_n_tools') {
       return `Used ${values?.[0]} tools`;
     }
+    if (key === 'com_ui_mcp_tool_group_incomplete') {
+      return `${values?.[0]} tool calls · ${values?.[1]} did not complete`;
+    }
+    if (key === 'com_ui_mcp_tool_group_pending') return `${values?.[0]} tool calls`;
     if (key === 'com_ui_via_server') {
       return `via ${values?.[0]}`;
     }
@@ -129,6 +133,28 @@ describe('ToolCallGroup image hoisting', () => {
 
   beforeEach(() => {
     mockScheduleMessageContentLayoutReconcile.mockClear();
+  });
+
+  it('summarizes pending and rejected calls without counting them as executions', () => {
+    const name = 'a'.repeat(64);
+    const pending = { part: makePart('pending', '', name), idx: 0 };
+    const completed = { part: makePart('done', 'records', name), idx: 1 };
+    const { rerender } = renderGroup({
+      ...baseProps,
+      parts: [pending, completed],
+      isSubmitting: true,
+    });
+    expect(screen.getByRole('button', { name: '2 tool calls' })).toBeInTheDocument();
+    const rejected = { part: makePart('pending', '{"status":"REJECTED"}', name), idx: 0 };
+    rerender(
+      <RecoilRoot>
+        <ToolCallGroup {...baseProps} parts={[rejected, completed]} />
+      </RecoilRoot>,
+    );
+    const summary = screen.getByRole('button', { name: '2 tool calls · 1 did not complete' });
+    fireEvent.click(summary);
+    expect(screen.getByTestId('inner-0')).toBeInTheDocument();
+    expect(screen.getByTestId('inner-1')).toBeInTheDocument();
   });
 
   it('shows names or fallback labels for governed MCP tools in a collapsed group', () => {

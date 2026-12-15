@@ -17,11 +17,13 @@ import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
 import store from '~/store';
 import { isBashProgrammaticToolCall } from './routing';
+import { getMCPOutcomeLabel } from './mcpOutcome';
 
 interface ToolMeta {
   name: string;
   iconName: string;
   hasOutput: boolean;
+  governedOutcome?: boolean;
 }
 
 function getToolMeta(part: TMessageContentParts): ToolMeta | null {
@@ -44,7 +46,12 @@ function getToolMeta(part: TMessageContentParts): ToolMeta | null {
     const completed = !!tc.output || tc.progress === 1;
     const name = tc.name ?? '';
     const iconName = isBashProgrammaticToolCall(name, tc.args) ? Tools.bash_tool : name;
-    return { name, iconName, hasOutput: completed };
+    return {
+      name,
+      iconName,
+      hasOutput: completed,
+      governedOutcome: !!getMCPOutcomeLabel(name, tc.output, tc.governedMCPOutcome),
+    };
   }
 
   if (toolCall.type === ToolCallTypes.CODE_INTERPRETER) {
@@ -66,7 +73,12 @@ function getToolMeta(part: TMessageContentParts): ToolMeta | null {
 
   if (toolCall.type === ToolCallTypes.FUNCTION && ToolCallTypes.FUNCTION in toolCall) {
     const fn = (toolCall as FunctionToolCall).function;
-    return { name: fn.name, iconName: fn.name, hasOutput: !!fn.output };
+    return {
+      name: fn.name,
+      iconName: fn.name,
+      hasOutput: !!fn.output,
+      governedOutcome: !!getMCPOutcomeLabel(fn.name, fn.output),
+    };
   }
 
   return null;
@@ -223,9 +235,23 @@ export default function ToolCallGroup({
     subagentsDone
       ? localize('com_ui_ran_n_agents', { 0: String(count) })
       : localize('com_ui_running_n_agents', { 0: String(count) });
-  const groupLabel = allSubagents
-    ? getSubagentLabel()
-    : localize('com_ui_used_n_tools', { 0: String(count) });
+  const incompleteCount = toolMetadata.filter(
+    (meta) =>
+      meta &&
+      (meta.governedOutcome ||
+        (!isSubmitting && !meta.hasOutput && isGovernedMCPToolId(meta.name))),
+  ).length;
+  let groupLabel = localize('com_ui_used_n_tools', { 0: String(count) });
+  if (allSubagents) {
+    groupLabel = getSubagentLabel();
+  } else if (incompleteCount > 0) {
+    groupLabel = localize('com_ui_mcp_tool_group_incomplete', {
+      0: String(count),
+      1: String(incompleteCount),
+    });
+  } else if (!allCompleted && toolNames.some(isGovernedMCPToolId)) {
+    groupLabel = localize('com_ui_mcp_tool_group_pending', { 0: String(count) });
+  }
 
   const hasActiveToolCall = useMemo(
     () => isSubmitting && toolMetadata.some((m) => m && !m.hasOutput),

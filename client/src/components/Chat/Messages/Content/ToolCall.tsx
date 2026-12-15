@@ -15,6 +15,7 @@ import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
 import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
 import MCPApproval from './MCPApproval';
+import { getMCPOutcomeLabel } from './mcpOutcome';
 import ToolCallInfo from './ToolCallInfo';
 import ProgressText from './ProgressText';
 import { logger } from '~/utils';
@@ -26,6 +27,7 @@ export default function ToolCall({
   isSubmitting,
   name,
   toolCallId,
+  governedMCPOutcome,
   args: _args = '',
   output,
   attachments,
@@ -38,6 +40,7 @@ export default function ToolCall({
   isSubmitting: boolean;
   name: string;
   toolCallId?: string;
+  governedMCPOutcome?: boolean;
   args: string | Record<string, unknown>;
   output?: string | null;
   attachments?: TAttachment[];
@@ -176,8 +179,13 @@ export default function ToolCall({
     return parsedAuthUrl?.hostname ?? '';
   }, [parsedAuthUrl]);
 
-  const progress = useProgress(initialProgress);
-  const showCancelled = cancelled || (errorState && !output);
+  const outcomeLabel = useMemo(
+    () => getMCPOutcomeLabel(name, output, governedMCPOutcome),
+    [name, output, governedMCPOutcome],
+  );
+  const animatedProgress = useProgress(initialProgress);
+  const progress = outcomeLabel ? 1 : animatedProgress;
+  const showCancelled = outcomeLabel != null || cancelled || (errorState && !output);
 
   const handleToggleInfo = useCallback(() => {
     setShowInfo((prev) => {
@@ -200,6 +208,9 @@ export default function ToolCall({
   }, [isMCPToolCall, mcpServerName, domain, localize]);
 
   const getFinishedText = () => {
+    if (outcomeLabel) {
+      return localize(outcomeLabel, { 0: function_name });
+    }
     if (cancelled) {
       return localize('com_ui_cancelled');
     }
@@ -242,7 +253,9 @@ export default function ToolCall({
           }
           finishedText={getFinishedText()}
           subtitle={subtitle}
-          errorSuffix={errorState && !cancelled ? localize('com_ui_tool_failed') : undefined}
+          errorSuffix={
+            errorState && !cancelled && !outcomeLabel ? localize('com_ui_tool_failed') : undefined
+          }
           icon={
             <ToolIcon
               type={toolIconType}
@@ -287,6 +300,6 @@ export default function ToolCall({
       )}
     </>
   );
-  if (!toolCallId || !isSubmitting || governedMCPName == null) return display;
+  if (!toolCallId || !isSubmitting || governedMCPName == null || outcomeLabel) return display;
   return <MCPApproval toolCallId={toolCallId}>{display}</MCPApproval>;
 }
