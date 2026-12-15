@@ -12,17 +12,14 @@ export default function useGovernedMCPToolLabels(hasToolId: boolean) {
   const isGoverned = startupConfig?.governancePilotEnabled;
   const enabled =
     hasToolId && isGoverned === true && startupConfig?.governanceMCPExecutionEnabled === true;
-  const { data, fetchStatus, isFetchedAfterMount, isSuccess } = useMCPToolsQuery({
+  const { data, fetchStatus, isFetchedAfterMount, isStale, isSuccess } = useMCPToolsQuery({
     runtime: enabled,
     enabled,
-    staleTime: 0,
-    refetchOnMount: true,
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
-    retry: false,
   });
   const currentListing =
-    enabled && isFetchedAfterMount && isSuccess && fetchStatus === 'idle' ? data : undefined;
+    enabled && isFetchedAfterMount && isSuccess && !isStale && fetchStatus === 'idle'
+      ? data
+      : undefined;
   const labels = useMemo(() => {
     const byId = new Map<string, string>();
     if (!currentListing?.servers) return byId;

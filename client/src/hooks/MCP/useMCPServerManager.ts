@@ -13,6 +13,7 @@ import {
   dataService,
 } from 'librechat-data-provider';
 import {
+  invalidateMCPTools,
   useCancelMCPOAuthMutation,
   useUpdateUserPluginsMutation,
   useReinitializeMCPServerMutation,
@@ -192,7 +193,7 @@ export function useMCPServerManager({
 
       await Promise.all([
         queryClient.invalidateQueries([QueryKeys.mcpServers]),
-        queryClient.invalidateQueries([QueryKeys.mcpTools]),
+        invalidateMCPTools(queryClient),
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
       ]);
@@ -433,7 +434,7 @@ export function useMCPServerManager({
                 if (!finishesThisPoll) {
                   if (attemptStatus.completed) {
                     void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-                    void queryClient.invalidateQueries([QueryKeys.mcpTools]);
+                    void invalidateMCPTools(queryClient);
                   }
                   return;
                 }
@@ -473,7 +474,7 @@ export function useMCPServerManager({
           if (recovered && completed) {
             cleanupServerState(serverName, oauthAttempt);
             void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-            void queryClient.invalidateQueries([QueryKeys.mcpTools]);
+            void invalidateMCPTools(queryClient);
             return;
           }
           if (completed) {
@@ -511,7 +512,7 @@ export function useMCPServerManager({
               setMCPValues([...currentValues, serverName]);
             }
 
-            await queryClient.invalidateQueries([QueryKeys.mcpTools]);
+            await invalidateMCPTools(queryClient);
 
             // This delay is to ensure UI has updated with new connection status before cleanup
             // Otherwise servers will show as disconnected for a second after OAuth flow completes
@@ -699,7 +700,7 @@ export function useMCPServerManager({
         } else {
           await Promise.all([
             queryClient.invalidateQueries([QueryKeys.mcpServers]),
-            queryClient.invalidateQueries([QueryKeys.mcpTools]),
+            invalidateMCPTools(queryClient),
             queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
             queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
             ...(administration ? [refreshMCPServerDefinitions(queryClient, serverName)] : []),
@@ -734,7 +735,7 @@ export function useMCPServerManager({
         });
         if (unavailable) {
           void queryClient.invalidateQueries([QueryKeys.mcpServers]);
-          void queryClient.invalidateQueries([QueryKeys.mcpTools]);
+          void invalidateMCPTools(queryClient);
           void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
         }
         if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
@@ -773,7 +774,7 @@ export function useMCPServerManager({
           cleanupServerState(serverName, attempt);
           Promise.all([
             queryClient.invalidateQueries([QueryKeys.mcpServers]),
-            queryClient.invalidateQueries([QueryKeys.mcpTools]),
+            invalidateMCPTools(queryClient),
             queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
             queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
           ]);

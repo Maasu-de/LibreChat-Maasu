@@ -1,7 +1,20 @@
 import React from 'react';
+import axios from 'axios';
 import { RecoilRoot } from 'recoil';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { ContentTypes, ToolCallTypes, QueryKeys, request } from 'librechat-data-provider';
+import {
+  invalidateMCPTools,
+  useReinitializeMCPServerMutation,
+} from 'librechat-data-provider/react-query';
 import {
   QueryClient,
   QueryClientProvider,
@@ -14,6 +27,7 @@ import type {
   TMessageContentParts,
   TStartupConfig,
 } from 'librechat-data-provider';
+import { useRevokeMCPAuthorizationMutation } from '~/data-provider/MCP/mutations';
 import ContentParts from '../ContentParts';
 
 let mockStartupConfig:
@@ -418,7 +432,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
       firstVisit.unmount();
 
       if (state === 'invalidated') {
-        await queryClient.invalidateQueries(runtimeToolsKey);
+        await invalidateMCPTools(queryClient);
       }
       if (state === 'failed') {
         get.mockRejectedValueOnce(new Error('Policy unavailable'));
@@ -463,12 +477,12 @@ describe('ContentParts integration: governed MCP history labels', () => {
       </>,
       queryClient,
     );
-    expect(get).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
     rerender(<>{legacy}</>);
     expect(get.mock.calls[0][1]?.signal?.aborted).toBe(true);
 
     rerender(history);
-    expect(get).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn));
     await act(async () => completeFirstRead(eligible));
     expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn);
@@ -482,12 +496,12 @@ describe('ContentParts integration: governed MCP history labels', () => {
     await waitFor(() => expectLabels('lookup stock'));
     get.mockRejectedValueOnce(new Error('Policy unavailable'));
 
-    await act(async () => queryClient.invalidateQueries(runtimeToolsKey));
+    await act(async () => invalidateMCPTools(queryClient));
     expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(eligible);
     await waitFor(() => expectLabels('MCP tool'));
 
     get.mockResolvedValueOnce(eligible);
-    await act(async () => queryClient.invalidateQueries(runtimeToolsKey));
+    await act(async () => invalidateMCPTools(queryClient));
     await waitFor(() => expectLabels('lookup stock'));
   });
 
@@ -504,6 +518,18 @@ describe('ContentParts integration: governed MCP history labels', () => {
 
     act(() => onlineManager.setOnline(true));
     await waitFor(() => expectLabels('lookup stock'));
+  });
+
+  it('revalidates cached history when effects remount in StrictMode', async () => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(runtimeToolsKey, eligible);
+    const get = jest.spyOn(request, 'get');
+    renderHistory(<React.StrictMode>{history}</React.StrictMode>, queryClient);
+
+    expectLabels('MCP tool');
+    await waitFor(() => expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn));
+    expect(get).toHaveBeenCalledTimes(1);
+    expectLabels('MCP tool');
   });
 
   it.each([undefined, {}, { governancePilotEnabled: true }])(
@@ -552,5 +578,125 @@ describe('ContentParts integration: governed MCP history labels', () => {
     act(() => setActive(true));
     await waitFor(() => expectLabels('MCP tool'));
     expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  describe.each([false, true])('with cached runtime data = %s', (hasCachedData) => {
+    it.each(['OAuth revocation', 'server reinitialization', 'focus', 'reconnect', 'another group'])(
+      'discards an unfinished listing after %s',
+      async (trigger) => {
+        const queryClient = new QueryClient();
+        if (hasCachedData) queryClient.setQueryData(runtimeToolsKey, eligible);
+
+        let completeOldRead!: (data: MCPServersResponse) => void;
+        let completeNewRead!: (data: MCPServersResponse) => void;
+        const get = jest
+          .spyOn(request, 'get')
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                completeOldRead = resolve;
+              }),
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                completeNewRead = resolve;
+              }),
+          );
+        const post = jest.spyOn(axios, 'post').mockResolvedValue({ data: { success: true } });
+        const { result } = renderHook(
+          () => ({
+            revoke: useRevokeMCPAuthorizationMutation(true),
+            reinitialize: useReinitializeMCPServerMutation(true),
+          }),
+          {
+            wrapper: ({ children }) => (
+              <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+            ),
+          },
+        );
+
+        const view = (extraGroup = false) => (
+          <>
+            {history}
+            {extraGroup && (
+              <ContentParts
+                {...baseProps}
+                messageId="extra"
+                content={[toolCall('three'), toolCall('four')]}
+              />
+            )}
+          </>
+        );
+        const { rerender } = renderHistory(view(), queryClient);
+        await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+
+        if (trigger === 'OAuth revocation') {
+          act(() => result.current.revoke.mutate({ serverName: 'inventory' }));
+          await waitFor(() =>
+            expect(post).toHaveBeenCalledWith(
+              '/api/mcp/inventory/oauth/revoke?view=runtime',
+              undefined,
+              expect.any(Object),
+            ),
+          );
+        } else if (trigger === 'server reinitialization') {
+          act(() => result.current.reinitialize.mutate('inventory'));
+          await waitFor(() => expect(result.current.reinitialize.isSuccess).toBe(true));
+        } else if (trigger === 'another group') {
+          rerender(view(true));
+        } else {
+          const setActive =
+            trigger === 'focus'
+              ? (active: boolean) => focusManager.setFocused(active)
+              : (active: boolean) => onlineManager.setOnline(active);
+          act(() => setActive(false));
+          act(() => setActive(true));
+        }
+
+        await act(async () => completeOldRead(eligible));
+        expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
+        expect(get.mock.calls[0][1]?.signal?.aborted).toBe(true);
+        expect(get).toHaveBeenCalledTimes(2);
+        expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
+        for (const summary of screen.getAllByRole('button', { name: 'Used 2 tools' })) {
+          expect(summary).toHaveTextContent('MCP tool');
+        }
+
+        await act(async () => completeNewRead(withdrawn));
+        expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn);
+        expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
+      },
+    );
+  });
+
+  it('keeps names hidden after two overlapping refreshes and a failed latest lookup', async () => {
+    const queryClient = new QueryClient({ logger: { ...console, error: jest.fn() } });
+    const get = jest.spyOn(request, 'get').mockResolvedValueOnce(eligible);
+    renderHistory(history, queryClient);
+    await waitFor(() => expectLabels('lookup stock'));
+
+    const outdated: Array<(data: MCPServersResponse) => void> = [];
+    get
+      .mockImplementationOnce(() => new Promise((resolve) => outdated.push(resolve)))
+      .mockImplementationOnce(() => new Promise((resolve) => outdated.push(resolve)))
+      .mockRejectedValueOnce(new Error('Policy unavailable'));
+    act(() => {
+      void invalidateMCPTools(queryClient);
+    });
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    act(() => {
+      void invalidateMCPTools(queryClient);
+    });
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(3));
+    await act(async () => invalidateMCPTools(queryClient));
+    await waitFor(() => expectLabels('MCP tool'));
+
+    await act(async () => outdated.forEach((resolve) => resolve(eligible)));
+    expect(get.mock.calls[1][1]?.signal?.aborted).toBe(true);
+    expect(get.mock.calls[2][1]?.signal?.aborted).toBe(true);
+    expect(queryClient.getQueryState(runtimeToolsKey)?.status).toBe('error');
+    expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(eligible);
+    expectLabels('MCP tool');
   });
 });

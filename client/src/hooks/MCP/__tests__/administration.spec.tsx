@@ -78,6 +78,7 @@ jest.mock('~/data-provider', () => ({
 
 jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: mockShowToast }) }));
 jest.mock('librechat-data-provider/react-query', () => ({
+  invalidateMCPTools: jest.requireActual('librechat-data-provider/react-query').invalidateMCPTools,
   useCancelMCPOAuthMutation: () => ({ mutate: mockCancelOAuth }),
   useUpdateUserPluginsMutation: () => ({}),
   useReinitializeMCPServerMutation: () => ({ mutateAsync: mockReinitialize }),

@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import type {
+  QueryClient,
   UseQueryOptions,
   UseMutationResult,
   QueryObserverResult,
@@ -19,6 +20,14 @@ import * as s from '../schemas';
 import * as t from '../types';
 
 export { hasPermissions } from '../accessPermissions';
+
+export const runtimeMCPToolsKey = [QueryKeys.mcpTools, 'runtime'] as const;
+
+/** Discard older runtime reads before asking React Query to refetch. */
+export function invalidateMCPTools(queryClient: QueryClient) {
+  void queryClient.cancelQueries(runtimeMCPToolsKey, { exact: true });
+  return queryClient.invalidateQueries([QueryKeys.mcpTools]);
+}
 
 export const useGetSharedMessages = (
   shareId: string,
@@ -152,7 +161,7 @@ export const useRevokeUserKeyMutation = (name: string): UseMutationResult<unknow
         queryClient.invalidateQueries([QueryKeys.assistantDocs]);
         queryClient.invalidateQueries([QueryKeys.assistants]);
         queryClient.invalidateQueries([QueryKeys.assistant]);
-        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        void invalidateMCPTools(queryClient);
         queryClient.invalidateQueries([QueryKeys.actions]);
         queryClient.invalidateQueries([QueryKeys.tools]);
       }
@@ -179,7 +188,7 @@ export const useRevokeAllUserKeysMutation = (): UseMutationResult<unknown> => {
       queryClient.invalidateQueries([QueryKeys.assistantDocs]);
       queryClient.invalidateQueries([QueryKeys.assistants]);
       queryClient.invalidateQueries([QueryKeys.assistant]);
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
+      void invalidateMCPTools(queryClient);
       queryClient.invalidateQueries([QueryKeys.actions]);
       queryClient.invalidateQueries([QueryKeys.tools]);
       queryClient.invalidateQueries([QueryKeys.models]);
@@ -381,7 +390,7 @@ export const useReinitializeMCPServerMutation = (
     (serverName: string) => dataService.reinitializeMCPServer(serverName, runtime),
     {
       onSuccess: () => {
-        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        void invalidateMCPTools(queryClient);
       },
     },
   );

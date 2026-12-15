@@ -1,5 +1,6 @@
 import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
 import { useMutation, useQueryClient, UseMutationResult } from '@tanstack/react-query';
+import { invalidateMCPTools } from 'librechat-data-provider/react-query';
 import type * as t from 'librechat-data-provider';
 import { mcpServerDefinitionsKey, refreshMCPServerDefinitions } from './queries';
 import { saveMCPServer } from './saveError';
@@ -34,7 +35,7 @@ export const useCreateMCPServerMutation = (options?: {
       }
 
       queryClient.invalidateQueries([QueryKeys.mcpServers]);
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
+      void invalidateMCPTools(queryClient);
       queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
       queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
       queryClient.invalidateQueries([
@@ -104,7 +105,7 @@ export const useUpdateMCPServerMutation = (options?: {
 
         queryClient.setQueryData([QueryKeys.mcpServer, variables.serverName], updatedServer);
         queryClient.invalidateQueries([QueryKeys.mcpServers]);
-        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        void invalidateMCPTools(queryClient);
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
 
@@ -158,7 +159,7 @@ export const useDeleteMCPServerMutation = (options?: {
 
         // Invalidate list query to ensure consistency
         queryClient.invalidateQueries([QueryKeys.mcpServers]);
-        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        void invalidateMCPTools(queryClient);
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);
         queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
 
@@ -222,10 +223,10 @@ export const useRevokeMCPAuthorizationMutation = (
     },
     {
       onSettled: async () => {
-        await queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-        if (runtime) {
-          await queryClient.invalidateQueries([QueryKeys.mcpTools]);
-        }
+        await Promise.all([
+          queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
+          ...(runtime ? [invalidateMCPTools(queryClient)] : []),
+        ]);
       },
     },
   );
