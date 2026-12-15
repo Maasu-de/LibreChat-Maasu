@@ -1,4 +1,4 @@
-import type { Model } from 'mongoose';
+import type { FilterQuery, Model, Types } from 'mongoose';
 
 interface IToolCallData {
   messageId?: string;
@@ -28,6 +28,7 @@ export function createToolCallMethods(mongoose: typeof import('mongoose')): {
   deleteToolCalls: (
     userId: string,
     conversationId?: string,
+    options?: { recordIds?: Types.ObjectId[] },
   ) => Promise<import('mongodb').DeleteResult>;
   getToolCallById: (id: string) => Promise<
     | (import('mongoose').FlattenMaps<{
@@ -194,13 +195,15 @@ export function createToolCallMethods(mongoose: typeof import('mongoose')): {
   async function deleteToolCalls(
     userId: string,
     conversationId?: string,
+    options?: { recordIds?: Types.ObjectId[] },
   ): Promise<import('mongodb').DeleteResult> {
     try {
       const ToolCall = mongoose.models.ToolCall as Model<IToolCallData>;
-      const query: Record<string, string> = { user: userId };
+      const query: FilterQuery<IToolCallData> = { user: userId };
       if (conversationId) {
         query.conversationId = conversationId;
       }
+      if (options?.recordIds) query._id = { $in: options.recordIds };
       return await ToolCall.deleteMany(query);
     } catch (error) {
       throw new Error(`Error deleting tool call: ${(error as Error).message}`);
