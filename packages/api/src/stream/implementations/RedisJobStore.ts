@@ -1,14 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
-import { createContentAggregator } from '@librechat/agents';
 import type { StandardGraph } from '@librechat/agents';
 import type { Agents } from 'librechat-data-provider';
 import type { Redis, Cluster } from 'ioredis';
 import type {
+  CreatedJobData,
   SerializableJobData,
   UsageMetadata,
   IJobStore,
   JobStatus,
 } from '~/stream/interfaces/IJobStore';
+import { createStreamContentAggregator } from '~/stream/content';
 
 /**
  * Key prefixes for Redis storage.
@@ -147,25 +149,44 @@ export class RedisJobStore implements IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
-  ): Promise<SerializableJobData> {
+  ): Promise<CreatedJobData> {
     const job: SerializableJobData = {
       streamId,
       userId,
       ...(tenantId && { tenantId }),
       status: 'running',
       createdAt: Date.now(),
+      generationId: randomUUID(),
+      stopping: false,
       conversationId,
       syncSent: false,
     };
 
     const key = KEYS.job(streamId);
     const userJobsKey = KEYS.userJobs(userId, tenantId);
+    const [created, replacedGenerationId] = (await this.redis.eval(
+      `local owner = redis.call("HGET", KEYS[1], "userId")
+        local tenant = redis.call("HGET", KEYS[1], "tenantId")
+        if (owner and owner ~= ARGV[1]) or (tenant and tenant ~= ARGV[2]) then return {0, ""} end
+        local generation = ""
+        if redis.call("HGET", KEYS[1], "status") == "running" then
+          generation = redis.call("HGET", KEYS[1], "generationId") or ""
+        end
+        redis.call("HSET", KEYS[1], unpack(ARGV, 4))
+        redis.call("EXPIRE", KEYS[1], ARGV[3])
+        return {1, generation}`,
+      1,
+      key,
+      userId,
+      tenantId ?? '',
+      this.ttl.running,
+      ...Object.entries(this.serializeJob(job)).flat(),
+    )) as [number, string];
+    if (created !== 1) throw new Error('Generation job owner mismatch');
 
     // For cluster mode, we can't pipeline keys on different slots
     // The job key uses hash tag {streamId}, runningJobs and userJobs are on different slots
     if (this.isCluster) {
-      await this.redis.hset(key, this.serializeJob(job));
-      await this.redis.expire(key, this.ttl.running);
       await this.redis.sadd(KEYS.runningJobs, streamId);
       await this.redis.sadd(userJobsKey, streamId);
       if (this.ttl.userJobsSet > 0) {
@@ -173,8 +194,6 @@ export class RedisJobStore implements IJobStore {
       }
     } else {
       const pipeline = this.redis.pipeline();
-      pipeline.hset(key, this.serializeJob(job));
-      pipeline.expire(key, this.ttl.running);
       pipeline.sadd(KEYS.runningJobs, streamId);
       pipeline.sadd(userJobsKey, streamId);
       if (this.ttl.userJobsSet > 0) {
@@ -184,7 +203,7 @@ export class RedisJobStore implements IJobStore {
     }
 
     logger.debug(`[RedisJobStore] Created job: ${streamId}`);
-    return job;
+    return { ...job, ...(replacedGenerationId && { replacedGenerationId }) };
   }
 
   async getJob(streamId: string): Promise<SerializableJobData | null> {
@@ -263,6 +282,20 @@ export class RedisJobStore implements IJobStore {
         await pipeline.exec();
       }
     }
+  }
+
+  async markStopping(streamId: string, generationId: string): Promise<boolean> {
+    const stopped = await this.redis.eval(
+      `if redis.call("HGET", KEYS[1], "generationId") ~= ARGV[1]
+          or redis.call("HGET", KEYS[1], "status") ~= "running"
+          or redis.call("HGET", KEYS[1], "stopping") == "1" then return 0 end
+        redis.call("HSET", KEYS[1], "stopping", "1")
+        return 1`,
+      1,
+      KEYS.job(streamId),
+      generationId,
+    );
+    return stopped === 1;
   }
 
   async deleteJob(streamId: string): Promise<void> {
@@ -538,7 +571,7 @@ export class RedisJobStore implements IJobStore {
     }
 
     // Use the same content aggregator as live streaming
-    const { contentParts, aggregateContent } = createContentAggregator();
+    const { contentParts, aggregateContent } = createStreamContentAggregator();
 
     // Valid event types for content aggregation
     const validEvents = new Set([
@@ -908,6 +941,8 @@ export class RedisJobStore implements IJobStore {
       tenantId: data.tenantId || undefined,
       status: data.status as JobStatus,
       createdAt: parseInt(data.createdAt, 10),
+      generationId: data.generationId || undefined,
+      stopping: data.stopping === '1',
       completedAt: data.completedAt ? parseInt(data.completedAt, 10) : undefined,
       conversationId: data.conversationId || undefined,
       error: data.error || undefined,

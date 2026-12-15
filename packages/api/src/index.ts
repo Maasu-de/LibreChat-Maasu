@@ -90,7 +90,10 @@ export {
   getGovernanceMCPOAuthBinding,
   getGovernanceMCPPermissions,
 } from './governance/authorization';
-export { deleteGovernanceConversations } from './governance/deletion';
+export {
+  deleteGovernanceConversations,
+  isGovernanceConversationDeleted,
+} from './governance/deletion';
 export {
   flushGovernanceGroupAudit,
   startGovernanceGroupAuditDelivery,

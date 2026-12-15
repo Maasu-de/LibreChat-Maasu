@@ -75,6 +75,7 @@ export interface MCPApprovalPath {
   location?: MCPApprovalLocation;
   onPending?: (approval: MCPApprovalView) => void;
   directResult?: Promise<FormattedToolResponse>;
+  isCurrent?: () => Promise<boolean>;
 }
 
 interface ApprovalOperation {
@@ -97,12 +98,57 @@ interface WaitingApproval {
   user: IUser;
   groupIds: string[];
   settle: (resolution: MCPApprovalResolution) => void;
+  cancel: () => void;
   resolving: boolean;
 }
 
+type ApprovalOwner = Pick<IUser, 'id' | 'openidId' | 'openidIssuer'> & { tenantId: string };
+type CancelledApproval = {
+  owner: ApprovalOwner;
+  tokenHash: Buffer;
+  stage: MCPApprovalView['stage'];
+  expiresAt: number;
+};
+
 const active = new Map<string, WaitingApproval>();
 const byLocation = new Map<string, WaitingApproval>();
+const cancelled = new Map<string, CancelledApproval>();
 const maxWaiting = 1000;
+
+function tokenHash(token: string): Buffer {
+  return createHash('sha256').update(token).digest();
+}
+
+function matchesOwner(owner: ApprovalOwner, user: IUser): boolean {
+  return (
+    owner.id === user.id &&
+    owner.tenantId === approvalTenant(user) &&
+    owner.openidId === user.openidId &&
+    owner.openidIssuer === user.openidIssuer
+  );
+}
+
+function takeCancellation(
+  user: IUser,
+  request: MCPApprovalResolutionRequest,
+): MCPApprovalResolution | undefined {
+  const entry = cancelled.get(request.approval_id);
+  if (
+    !entry ||
+    entry.expiresAt <= Date.now() ||
+    !matchesOwner(entry.owner, user) ||
+    !timingSafeEqual(entry.tokenHash, tokenHash(request.token))
+  )
+    return;
+  cancelled.delete(request.approval_id);
+  return { status: 'CANCELLED', stage: entry.stage, approval_id: request.approval_id };
+}
+
+async function isAvailable(path: MCPApprovalPath, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
+  const current = path.isCurrent ? await path.isCurrent().catch(() => false) : true;
+  return current && !signal?.aborted;
+}
 
 const id = z.string().uuid();
 const stage = z.enum(['MCP_ARGUMENTS', 'MCP_RESULT']);
@@ -326,6 +372,7 @@ export async function awaitMCPApproval({
     payload,
   };
   const { promise, resolve } = Promise.withResolvers<MCPApprovalResolution>();
+  let settled = false;
   const entry: WaitingApproval = {
     user,
     binding,
@@ -333,10 +380,31 @@ export async function awaitMCPApproval({
     view,
     signal,
     groupIds,
-    settle: resolve,
+    settle: (resolution) => {
+      settled = true;
+      resolve(resolution);
+    },
+    cancel: () => end('CANCELLED'),
     resolving: false,
   };
   const end = (status: 'EXPIRED' | 'CANCELLED') => {
+    if (settled) return;
+    if (status === 'CANCELLED') {
+      const oldest = cancelled.keys().next().value;
+      if (cancelled.size >= maxWaiting && oldest) cancelled.delete(oldest);
+      const expiresAt = pending.expires_at * 1000;
+      cancelled.set(pending.approval_id, {
+        owner: {
+          id: user.id,
+          tenantId: binding.actor.tenant_id,
+          openidId: user.openidId,
+          openidIssuer: user.openidIssuer,
+        },
+        tokenHash: tokenHash(pending.token),
+        stage: pending.stage,
+        expiresAt,
+      });
+    }
     entry.settle({ approval_id: pending.approval_id, stage: target.stage, status });
     void sendResolution(
       entry,
@@ -349,11 +417,16 @@ export async function awaitMCPApproval({
       groupIds,
     ).catch(() => {});
   };
-  const onAbort = () => end('CANCELLED');
+  const onAbort = entry.cancel;
   const remaining = pending.expires_at * 1000 - Date.now();
   const timer = setTimeout(() => end('EXPIRED'), Math.max(0, remaining));
   try {
-    if (signal?.aborted || (key && byLocation.has(key)) || active.size >= maxWaiting) {
+    if (
+      !(await isAvailable(path, signal)) ||
+      signal?.aborted ||
+      (key && byLocation.has(key)) ||
+      active.size >= maxWaiting
+    ) {
       onAbort();
       return { resolution: await promise };
     }
@@ -374,15 +447,19 @@ export async function awaitMCPApproval({
   }
 }
 
-export function getPendingMCPApproval(
+export async function getPendingMCPApproval(
   user: IUser,
   location: MCPApprovalLocation,
-): MCPApprovalView | undefined {
+): Promise<MCPApprovalView | undefined> {
   const entry = byLocation.get(locationKey(user, location));
   if (!entry || entry.signal?.aborted || entry.view.expires_at * 1000 <= Date.now()) return;
   if (entry.user.openidId !== user.openidId || entry.user.openidIssuer !== user.openidIssuer)
     return;
-  return entry.view;
+  if (!(await isAvailable(entry.path, entry.signal))) {
+    entry.cancel();
+    return;
+  }
+  if (!entry.signal?.aborted && active.get(entry.view.approval_id) === entry) return entry.view;
 }
 
 /** Only the live continuation can consume the verified decision and resume execution. */
@@ -391,24 +468,30 @@ export async function resolveMCPApproval(
   request: MCPApprovalResolutionRequest,
 ): Promise<{ resolution: MCPApprovalResolution; result?: Promise<FormattedToolResponse> }> {
   const entry = active.get(request.approval_id);
-  const reject = { resolution: invalid(request.approval_id) };
+  const terminal = () => ({
+    resolution: takeCancellation(user, request) ?? invalid(request.approval_id),
+  });
   if (
     !entry ||
     entry.resolving ||
-    entry.signal?.aborted ||
     entry.binding.actor.user_id !== user.id ||
     entry.binding.actor.tenant_id !== approvalTenant(user) ||
     entry.user.openidId !== user.openidId ||
     entry.user.openidIssuer !== user.openidIssuer
   ) {
-    return reject;
+    return terminal();
   }
   const expected = Buffer.from(entry.view.token);
   const submitted = Buffer.from(request.token);
-  if (expected.length !== submitted.length || !timingSafeEqual(expected, submitted)) return reject;
+  if (expected.length !== submitted.length || !timingSafeEqual(expected, submitted))
+    return terminal();
   entry.resolving = true;
   let resolution: MCPApprovalResolution;
   try {
+    if (!(await isAvailable(entry.path, entry.signal))) {
+      entry.cancel();
+      return terminal();
+    }
     const tool = getTool(entry.binding.target);
     const groupIds =
       request.decision === 'APPROVE'
@@ -419,11 +502,22 @@ export async function resolveMCPApproval(
             })
           ).groupIds
         : entry.groupIds;
+    if (!(await isAvailable(entry.path, entry.signal))) {
+      entry.cancel();
+      return terminal();
+    }
+    if (active.get(request.approval_id) !== entry) return terminal();
     resolution = await sendResolution(entry, user, request, groupIds);
   } catch {
     resolution = invalid(request.approval_id);
   }
-  if (entry.signal?.aborted || active.get(request.approval_id) !== entry) return reject;
+  if (!(await isAvailable(entry.path, entry.signal)) || entry.signal?.aborted) {
+    entry.cancel();
+    return terminal();
+  }
+  if (active.get(request.approval_id) !== entry) {
+    return terminal();
+  }
   entry.settle(resolution);
   return {
     resolution,

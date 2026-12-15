@@ -287,6 +287,7 @@ function feedSubagentAggregator(aggregator, event) {
  *   used to persist the breakdown only when the final call emitted usage.
  * @param {Array<TTokenUsageEvent>} [options.usageEmitSink] - Array collecting each emitted
  *   `on_token_usage` payload (incl. cost) so the response's usage rollup can be persisted.
+ * @param {Map<string, boolean>} [options.governedMCPOutcomes] - Runtime outcome flags by tool call ID.
  * @returns {Record<string, t.EventHandler>} The default handlers.
  * @throws {Error} If the request is not found.
  */
@@ -303,6 +304,7 @@ function getDefaultHandlers({
   usageCost = null,
   contextUsageSink = null,
   usageEmitSink = null,
+  governedMCPOutcomes = null,
 }) {
   if (!res || !aggregateContent) {
     throw new Error(
@@ -403,6 +405,12 @@ function getDefaultHandlers({
        * @param {GraphRunnableConfig['configurable']} [metadata] The runnable metadata.
        */
       handle: async (event, data, metadata) => {
+        const call = data?.result?.tool_call;
+        const outcome = governedMCPOutcomes?.get(call?.id);
+        if (outcome != null) {
+          call.governedMCPOutcome = outcome;
+          governedMCPOutcomes.delete(call.id);
+        }
         aggregateContent({ event, data });
         if (data?.result != null) {
           await emitEvent(res, streamId, { event, data });

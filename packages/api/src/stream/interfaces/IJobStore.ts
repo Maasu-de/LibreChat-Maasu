@@ -15,6 +15,8 @@ export interface SerializableJobData {
   tenantId?: string;
   status: JobStatus;
   createdAt: number;
+  generationId?: string;
+  stopping?: boolean;
   completedAt?: number;
   conversationId?: string;
   error?: string;
@@ -62,6 +64,10 @@ export interface SerializableJobData {
   iconURL?: string;
   model?: string;
   promptTokens?: number;
+}
+
+export interface CreatedJobData extends SerializableJobData {
+  replacedGenerationId?: string;
 }
 
 /**
@@ -196,13 +202,16 @@ export interface IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
-  ): Promise<SerializableJobData>;
+  ): Promise<CreatedJobData>;
 
   /** Get a job by streamId (streamId === conversationId) */
   getJob(streamId: string): Promise<SerializableJobData | null>;
 
   /** Update job data */
   updateJob(streamId: string, updates: Partial<SerializableJobData>): Promise<void>;
+
+  /** Stop authorizing work for this generation before delivering the abort signal. */
+  markStopping(streamId: string, generationId: string): Promise<boolean>;
 
   /** Delete a job */
   deleteJob(streamId: string): Promise<void>;
@@ -376,14 +385,14 @@ export interface IEventTransport {
    * generating Replica A receives signal and stops.
    * Optional - only implemented in Redis transport.
    */
-  emitAbort?(streamId: string): void;
+  emitAbort?(streamId: string, generationId?: string): void;
 
   /**
    * Register callback for abort signals from any replica (Redis mode).
    * Called when abort is triggered from any replica.
    * Optional - only implemented in Redis transport.
    */
-  onAbort?(streamId: string, callback: () => void): void;
+  onAbort?(streamId: string, callback: (generationId?: string) => void): void;
 
   /** Get subscriber count for a stream */
   getSubscriberCount(streamId: string): number;

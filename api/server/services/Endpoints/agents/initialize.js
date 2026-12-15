@@ -1,6 +1,5 @@
 const { randomUUID } = require('node:crypto');
 const { logger } = require('@librechat/data-schemas');
-const { createContentAggregator } = require('@librechat/agents');
 const {
   loadSkillStates,
   isGovernancePilotEnabled,
@@ -11,6 +10,7 @@ const {
   validateAgentModel,
   extractManualSkills,
   GenerationJobManager,
+  createStreamContentAggregator,
   getCustomEndpointConfig,
   discoverConnectedAgents,
   resolveAgentTokenConfig,
@@ -147,7 +147,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
   const collectedThoughtSignatures = {};
   /** @type {ArtifactPromises} */
   const artifactPromises = [];
-  const { contentParts, aggregateContent } = createContentAggregator();
+  const { contentParts, aggregateContent } = createStreamContentAggregator();
   const toolEndCallback = createToolEndCallback({ req, res, artifactPromises, streamId });
 
   /** Query accessible skill IDs once per run (shared across all agents).
@@ -207,7 +207,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
    */
   const agentToolContexts = new Map();
 
-  const governedMCPRun = { dispatchPaused: false, calls: new Set() };
+  const governedMCPRun = { dispatch: new AbortController(), calls: new Set(), outcomes: new Map() };
   const toolExecuteOptions = {
     loadTools: async (toolNames, agentId) => {
       if (req.governanceMCPTools) {
@@ -298,6 +298,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     usageCost,
     contextUsageSink,
     usageEmitSink,
+    governedMCPOutcomes: governedMCPRun.outcomes,
   });
 
   if (!endpointOption.agent) {

@@ -59,7 +59,8 @@ interface GovernedMCPCall extends Pick<UserMCPConnectionOptions, 'flowManager' |
   conversationId?: string;
   runId?: string;
   approvalPath?: MCPApprovalPath;
-  assertRunDispatch?: () => void;
+  isRunDispatchAvailable?: () => Promise<boolean>;
+  onUnknownOutcome?: () => void;
 }
 
 export async function callGovernedMCPTool(
@@ -80,6 +81,12 @@ export async function callGovernedMCPTool(
     new GovernedMCPDenial({ reason, resource: 'MCP_CONNECTION', id: connectionId });
   const toolDenial = (reason: MCPDispatchDenial['reason']) =>
     new GovernedMCPDenial({ reason, resource: 'MCP_TOOL', id: toolId });
+  const assertRunDispatch = async () => {
+    signal?.throwIfAborted();
+    if (call.isRunDispatchAvailable && !(await call.isRunDispatchAvailable())) {
+      throw connectionDenial('CANCELLED');
+    }
+  };
   let audit: ReturnType<typeof createGovernanceMCPExecutionAudit>;
   try {
     audit = createGovernanceMCPExecutionAudit(user, connectionId, execution.call_id);
@@ -103,7 +110,7 @@ export async function callGovernedMCPTool(
     return current;
   };
   try {
-    signal?.throwIfAborted();
+    await assertRunDispatch();
     const initial = await readPolicy();
     const readConfig = async () => {
       const result = (
@@ -209,6 +216,7 @@ export async function callGovernedMCPTool(
       confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
     });
     if (initial.policy && requiresConfirmation(initial)) {
+      await assertRunDispatch();
       const reviewed = initial.connections[connectionId];
       if (
         call.expected &&
@@ -282,7 +290,7 @@ export async function callGovernedMCPTool(
       }
     };
 
-    signal?.throwIfAborted();
+    await assertRunDispatch();
     const afterApproval = approval ? await readPolicy() : initial;
     assertConfirmation(afterApproval);
     await assertCurrentConfig();
@@ -305,6 +313,8 @@ export async function callGovernedMCPTool(
     const denial = evaluateGovernedTool(latest, connectionId, toolId, reviewed.evidence);
     if (denial) throw new GovernedMCPDenial(denial);
     await verifyContext(connection, reviewed);
+    await assertRunDispatch();
+    signal?.throwIfAborted();
     assertConfirmation(latest);
 
     execution.decision = 'ALLOWED';
@@ -324,15 +334,15 @@ export async function callGovernedMCPTool(
       throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
     });
     await verifyContext(connection, dispatch);
-    assertConfirmation(dispatch.access);
     if (
       dispatch.access.policy?.id !== latest.policy?.id ||
       dispatch.access.policy?.version !== latest.policy?.version
     ) {
       throw connectionDenial('STALE');
     }
+    await assertRunDispatch();
     signal?.throwIfAborted();
-    call.assertRunDispatch?.();
+    assertConfirmation(dispatch.access);
     dispatched = true;
     const delivery = await connection.requestGovernedTool(
       dispatch.name,
@@ -355,11 +365,14 @@ export async function callGovernedMCPTool(
           ? error
           : new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
       outcome = failure.status === 'FAILED' ? 'FAILURE' : 'UNKNOWN';
+      if (outcome === 'UNKNOWN') call.onUnknownOutcome?.();
       throw failure;
     }
     let failure =
       error instanceof GovernedMCPDenial ? error : connectionDenial('DECISION_UNAVAILABLE');
-    if (signal?.aborted) failure = connectionDenial('CANCELLED');
+    if (signal?.aborted && failure.approval?.status !== 'CANCELLED') {
+      failure = connectionDenial('CANCELLED');
+    }
     if (failure.detail) {
       const { reason, resource } = failure.detail;
       execution.decision = 'DENIED';

@@ -80,6 +80,8 @@ export namespace Agents {
     id?: string;
     /** If provided, the output of the tool call */
     output?: string;
+    /** Whether a governed MCP tool output describes a runtime outcome instead of returned content. */
+    governedMCPOutcome?: boolean;
     /** Auth URL */
     auth?: string;
     /** Expiration time */

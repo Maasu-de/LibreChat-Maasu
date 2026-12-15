@@ -151,6 +151,7 @@ export interface GenerationJobManagerOptions {
  */
 interface RuntimeJobState {
   abortController: AbortController;
+  generationId?: string;
   readyPromise: Promise<void>;
   resolveReady: () => void;
   finalEvent?: t.ServerSentEvent;
@@ -345,12 +346,25 @@ class GenerationJobManagerClass {
 
     const runtime: RuntimeJobState = {
       abortController: new AbortController(),
+      generationId: jobData.generationId,
       readyPromise,
       resolveReady: resolveReady!,
       syncSent: false,
       earlyEventBuffer: [],
       hasSubscriber: false,
     };
+    if (jobData.replacedGenerationId) {
+      this.eventTransport.emitAbort?.(streamId, jobData.replacedGenerationId);
+    }
+    if (this._isRedis && jobData.generationId) {
+      const current = await this.jobStore.getJob(streamId);
+      if (current?.generationId !== jobData.generationId || current.stopping) {
+        runtime.abortController.abort();
+        resolveReady!();
+        return this.buildJobFacade(streamId, jobData, runtime);
+      }
+    }
+    this.runtimeState.get(streamId)?.abortController.abort();
     this.runtimeState.set(streamId, runtime);
     this.runningJobs.add(streamId);
     this.syncRunningJobMetrics();
@@ -403,15 +417,7 @@ class GenerationJobManagerClass {
      * When abort is triggered on ANY replica, this replica receives the signal
      * and aborts its local AbortController (if it's the one running generation).
      */
-    if (this.eventTransport.onAbort) {
-      this.eventTransport.onAbort(streamId, () => {
-        const currentRuntime = this.runtimeState.get(streamId);
-        if (currentRuntime && !currentRuntime.abortController.signal.aborted) {
-          logger.debug(`[GenerationJobManager] Received cross-replica abort for ${streamId}`);
-          currentRuntime.abortController.abort();
-        }
-      });
-    }
+    this.listenForAbort(streamId);
 
     logger.debug(`[GenerationJobManager] Created job: ${streamId}`);
 
@@ -481,6 +487,19 @@ class GenerationJobManagerClass {
       emitter: emitterProxy as unknown as t.GenerationJob['emitter'],
       status: jobData.status as t.GenerationJobStatus,
       createdAt: jobData.createdAt,
+      generationId: jobData.generationId,
+      isCurrent: async () => {
+        const isLocal = () =>
+          this.runtimeState.get(streamId) === runtime && !runtime.abortController.signal.aborted;
+        if (!isLocal() || !jobData.generationId) return false;
+        const current = await this.jobStore.getJob(streamId);
+        return (
+          isLocal() &&
+          current?.status === 'running' &&
+          !current.stopping &&
+          current.generationId === jobData.generationId
+        );
+      },
       completedAt: jobData.completedAt,
       abortController: runtime.abortController,
       error: jobData.error,
@@ -556,6 +575,7 @@ class GenerationJobManagerClass {
 
     const runtime: RuntimeJobState = {
       abortController: new AbortController(),
+      generationId: jobData.generationId,
       readyPromise,
       resolveReady: resolveReady!,
       syncSent: jobData.syncSent ?? false,
@@ -603,19 +623,17 @@ class GenerationJobManagerClass {
 
     // Set up cross-replica abort listener (Redis mode only)
     // This ensures lazily-initialized jobs can receive abort signals
-    if (this.eventTransport.onAbort) {
-      this.eventTransport.onAbort(streamId, () => {
-        const currentRuntime = this.runtimeState.get(streamId);
-        if (currentRuntime && !currentRuntime.abortController.signal.aborted) {
-          logger.debug(
-            `[GenerationJobManager] Received cross-replica abort for lazily-init job ${streamId}`,
-          );
-          currentRuntime.abortController.abort();
-        }
-      });
-    }
-
+    this.listenForAbort(streamId);
     return runtime;
+  }
+
+  private listenForAbort(streamId: string): void {
+    this.eventTransport.onAbort?.(streamId, (generationId) => {
+      const runtime = this.runtimeState.get(streamId);
+      if (runtime && (!generationId || generationId === runtime.generationId)) {
+        runtime.abortController.abort();
+      }
+    });
   }
 
   /**
@@ -659,8 +677,14 @@ class GenerationJobManagerClass {
    * fully transmitted. It will be cleaned up when subscribers disconnect or
    * by the periodic cleanup job.
    */
-  async completeJob(streamId: string, error?: string): Promise<void> {
+  async completeJob(streamId: string, error?: string, generationId?: string): Promise<void> {
     const runtime = this.runtimeState.get(streamId);
+    if (generationId) {
+      const current = await this.jobStore.getJob(streamId);
+      if (current?.generationId !== generationId || this.runtimeState.get(streamId) !== runtime) {
+        return;
+      }
+    }
 
     // Abort the controller to signal all pending operations (e.g., OAuth flow monitors)
     // that the job is done and they should clean up
@@ -727,13 +751,25 @@ class GenerationJobManagerClass {
    * - Emits abort signal via Redis pub/sub
    * - The replica running generation receives signal and aborts its AbortController
    */
-  async abortJob(streamId: string): Promise<AbortResult> {
+  async abortJob(
+    streamId: string,
+    owner?: { userId: string; tenantId?: string },
+  ): Promise<AbortResult> {
     const jobData = await this.jobStore.getJob(streamId);
-    const runtime = this.runtimeState.get(streamId);
-
-    if (!jobData) {
-      logger.warn(`[GenerationJobManager] Cannot abort - job not found: ${streamId}`);
-      recordGenerationJob(this.storeLabel, 'abort_failed');
+    if (
+      !jobData ||
+      (owner &&
+        (jobData.status !== 'running' ||
+          jobData.userId !== owner.userId ||
+          (jobData.tenantId != null && jobData.tenantId !== owner.tenantId))) ||
+      (jobData.status === 'running' &&
+        jobData.generationId &&
+        !(await this.jobStore.markStopping(streamId, jobData.generationId)))
+    ) {
+      if (!owner) {
+        logger.warn(`[GenerationJobManager] Cannot abort - job not found: ${streamId}`);
+        recordGenerationJob(this.storeLabel, 'abort_failed');
+      }
       return {
         text: '',
         content: [],
@@ -743,15 +779,16 @@ class GenerationJobManagerClass {
         collectedUsage: [],
       };
     }
+    const runtime = this.runtimeState.get(streamId);
 
     // Emit abort signal for cross-replica support (Redis mode)
     // This ensures the generating replica receives the abort signal
     if (this.eventTransport.emitAbort) {
-      this.eventTransport.emitAbort(streamId);
+      this.eventTransport.emitAbort(streamId, jobData.generationId);
     }
 
     // Also abort local controller if we have it (same-replica abort)
-    if (runtime) {
+    if (runtime && (!jobData.generationId || runtime.generationId === jobData.generationId)) {
       runtime.abortController.abort();
     }
 
@@ -816,6 +853,20 @@ class GenerationJobManagerClass {
     }
 
     await this.eventTransport.emitDone(streamId, abortFinalEvent);
+    const current = await this.jobStore.getJob(streamId);
+    if (
+      current?.generationId !== jobData.generationId ||
+      this.runtimeState.get(streamId) !== runtime
+    ) {
+      return {
+        success: true,
+        jobData,
+        content: abortContent,
+        finalEvent: abortFinalEvent,
+        text,
+        collectedUsage,
+      };
+    }
     this.jobStore.clearContentState(streamId);
     this.runStepBuffers?.delete(streamId);
     this.replayEventWriteQueues.delete(streamId);

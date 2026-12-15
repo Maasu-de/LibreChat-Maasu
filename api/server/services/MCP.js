@@ -6,6 +6,7 @@ const {
   isGovernancePilotEnabled,
   loadGovernedMCPConnections,
   GovernedMCPDenial,
+  isGovernanceConversationDeleted,
   GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
@@ -1133,7 +1134,8 @@ function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, ch
       expectedGovernedTool: chat.tool,
       governanceCorrelation: chat.correlation,
       governanceApprovalPath: chat.approvalPath,
-      assertRunDispatch: chat.assertRunDispatch,
+      isRunDispatchAvailable: chat.isRunDispatchAvailable,
+      onUnknownOutcome: chat.onUnknownOutcome,
     }),
   });
 }
@@ -1144,7 +1146,11 @@ function createGovernedMCPTool(req, entry, signal, run) {
   return tool(
     async (args, config) => {
       const toolCallId = config?.toolCall?.id;
-      if (run.dispatchPaused || (toolCallId && run.calls.has(toolCallId))) {
+      const markOutcome = (outcome) => {
+        if (toolCallId) run.outcomes.set(toolCallId, outcome);
+      };
+      if (run.dispatch.signal.aborted || (toolCallId && run.calls.has(toolCallId))) {
+        markOutcome(true);
         return [
           JSON.stringify({
             status: 'NOT_EXECUTED',
@@ -1156,14 +1162,18 @@ function createGovernedMCPTool(req, entry, signal, run) {
       }
       if (toolCallId) run.calls.add(toolCallId);
       try {
-        const callSignal =
-          signal && config?.signal
-            ? AbortSignal.any([signal, config.signal])
-            : (signal ?? config?.signal);
+        const callSignal = AbortSignal.any(
+          [run.dispatch.signal, signal, config?.signal].filter(Boolean),
+        );
         const conversationId = config?.configurable?.thread_id;
         const messageId = config?.configurable?.requestBody?.messageId;
         const runId = req.governanceMCPRunId;
-        return await executeGovernedMCP(req, connectionId, name, args, callSignal, {
+        const isCurrent = req.isGovernanceGenerationCurrent
+          ? async () =>
+              !(await isGovernanceConversationDeleted(req.user.id, conversationId)) &&
+              (await req.isGovernanceGenerationCurrent())
+          : undefined;
+        const result = await executeGovernedMCP(req, connectionId, name, args, callSignal, {
           tool: entry,
           correlation: { conversationId, runId },
           approvalPath:
@@ -1172,25 +1182,27 @@ function createGovernedMCPTool(req, entry, signal, run) {
             conversationId &&
             messageId &&
             runId
-              ? { conversationId, runId, location: { conversationId, messageId, toolCallId } }
+              ? {
+                  conversationId,
+                  runId,
+                  location: { conversationId, messageId, toolCallId },
+                  isCurrent,
+                }
               : undefined,
-          assertRunDispatch: () => {
-            if (run.dispatchPaused) throw new GovernedMCPDenial();
-          },
+          isRunDispatchAvailable: isCurrent,
+          onUnknownOutcome: () => run.dispatch.abort(),
         });
+        markOutcome(false);
+        return result;
       } catch (error) {
         if (error instanceof GovernedMCPDenial) {
-          return [
-            JSON.stringify(
-              error.approval ?? {
-                status: error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED',
-              },
-            ),
-            undefined,
-          ];
+          markOutcome(true);
+          const denial = error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED';
+          const status = error.detail?.reason === 'CANCELLED' ? 'CANCELLED' : denial;
+          return [JSON.stringify(error.approval ?? { status }), undefined];
         }
         if (error instanceof GovernedMCPExecutionFailure) {
-          if (error.status === 'OUTCOME_UNKNOWN') run.dispatchPaused = true;
+          markOutcome(true);
           return [JSON.stringify({ status: error.status, message: error.message }), undefined];
         }
         throw error;

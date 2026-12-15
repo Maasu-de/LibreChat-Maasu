@@ -29,6 +29,8 @@ export interface GenerationJob {
   emitter: EventEmitter;
   status: GenerationJobStatus;
   createdAt: number;
+  generationId?: string;
+  isCurrent: () => Promise<boolean>;
   completedAt?: number;
   abortController: AbortController;
   error?: string;

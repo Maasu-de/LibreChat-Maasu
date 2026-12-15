@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { StandardGraph } from '@librechat/agents';
 import type { Agents } from 'librechat-data-provider';
 import type {
+  CreatedJobData,
   SerializableJobData,
   UsageMetadata,
   IJobStore,
@@ -90,17 +92,25 @@ export class InMemoryJobStore implements IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
-  ): Promise<SerializableJobData> {
-    if (this.jobs.size >= this.maxJobs) {
+  ): Promise<CreatedJobData> {
+    if (!this.jobs.has(streamId) && this.jobs.size >= this.maxJobs) {
       await this.evictOldest();
     }
 
+    const previous = this.jobs.get(streamId);
+    if (
+      previous &&
+      (previous.userId !== userId || (previous.tenantId && previous.tenantId !== tenantId))
+    ) {
+      throw new Error('Generation job owner mismatch');
+    }
     const job: SerializableJobData = {
       streamId,
       userId,
       ...(tenantId && { tenantId }),
       status: 'running',
       createdAt: Date.now(),
+      generationId: randomUUID(),
       conversationId,
       syncSent: false,
     };
@@ -135,6 +145,15 @@ export class InMemoryJobStore implements IJobStore {
       return;
     }
     Object.assign(job, updates);
+  }
+
+  async markStopping(streamId: string, generationId: string): Promise<boolean> {
+    const job = this.jobs.get(streamId);
+    if (job?.generationId !== generationId || job.status !== 'running' || job.stopping) {
+      return false;
+    }
+    job.stopping = true;
+    return true;
   }
 
   async deleteJob(streamId: string): Promise<void> {

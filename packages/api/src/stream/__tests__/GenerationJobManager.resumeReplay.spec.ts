@@ -49,6 +49,31 @@ describe('GenerationJobManager resume replay events', () => {
     manager = undefined;
   });
 
+  test('keeps same-timestamp replacement separate from stale completion and Stop', async () => {
+    manager = createInMemoryManager();
+    const timestamp = jest.spyOn(Date, 'now').mockReturnValue(42);
+    try {
+      const first = await manager.createJob('conversation', 'owner', 'conversation');
+      await expect(manager.createJob('conversation', 'other', 'conversation')).rejects.toThrow(
+        'Generation job owner mismatch',
+      );
+      expect(await first.isCurrent()).toBe(true);
+      const second = await manager.createJob('conversation', 'owner', 'conversation');
+      expect(second.createdAt).toBe(first.createdAt);
+      expect(first.abortController.signal.aborted).toBe(true);
+      expect(await first.isCurrent()).toBe(false);
+      await manager.completeJob('conversation', undefined, first.generationId);
+      expect(await second.isCurrent()).toBe(true);
+      expect((await manager.abortJob('conversation', { userId: 'other' })).success).toBe(false);
+      expect(await second.isCurrent()).toBe(true);
+      expect((await manager.abortJob('conversation', { userId: 'owner' })).success).toBe(true);
+      expect(second.abortController.signal.aborted).toBe(true);
+      expect(await second.isCurrent()).toBe(false);
+    } finally {
+      timestamp.mockRestore();
+    }
+  });
+
   test('includes OAuth run step and delta replay events in resume state', async () => {
     manager = createInMemoryManager();
     const streamId = `oauth-delta-resume-${Date.now()}`;

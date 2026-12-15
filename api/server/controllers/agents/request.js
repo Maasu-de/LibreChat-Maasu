@@ -225,6 +225,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
   req.body.conversationId = conversationId;
 
   let client = null;
+  let job;
 
   try {
     logger.debug(`[ResumableAgentController] Creating job`, {
@@ -234,8 +235,8 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
       userId,
     });
 
-    const job = await GenerationJobManager.createJob(streamId, userId, conversationId);
-    const jobCreatedAt = job.createdAt; // Capture creation time to detect job replacement
+    job = await GenerationJobManager.createJob(streamId, userId, conversationId);
+    req.isGovernanceGenerationCurrent = job.isCurrent;
     req._resumableStreamId = streamId;
     getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
 
@@ -344,7 +345,11 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     });
 
     if (job.abortController.signal.aborted) {
-      GenerationJobManager.completeJob(streamId, 'Request aborted during initialization');
+      GenerationJobManager.completeJob(
+        streamId,
+        'Request aborted during initialization',
+        job.generationId,
+      );
       await finishResumableRequest(req, userId);
       return;
     }
@@ -427,7 +432,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
             return;
           }
           const currentJob = await GenerationJobManager.getJob(streamId);
-          if (!currentJob || currentJob.createdAt !== jobCreatedAt) {
+          if (!currentJob || currentJob.generationId !== job.generationId) {
             return;
           }
           if (titleAbortController.signal.aborted) {
@@ -572,12 +577,12 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
         // Check if our job was replaced by a new request before emitting
         // This prevents stale requests from emitting events to newer jobs
         const currentJob = await GenerationJobManager.getJob(streamId);
-        const jobWasReplaced = !currentJob || currentJob.createdAt !== jobCreatedAt;
+        const jobWasReplaced = !currentJob || currentJob.generationId !== job.generationId;
 
         if (jobWasReplaced) {
           logger.debug(`[ResumableAgentController] Skipping FINAL emit - job was replaced`, {
             streamId,
-            originalCreatedAt: jobCreatedAt,
+            originalCreatedAt: job.createdAt,
             currentCreatedAt: currentJob?.createdAt,
           });
           // Discard the stale title from this replaced stream: cancel it and
@@ -638,7 +643,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           });
 
           await GenerationJobManager.emitDone(streamId, finalEvent);
-          GenerationJobManager.completeJob(streamId);
+          GenerationJobManager.completeJob(streamId, undefined, job.generationId);
           await finishResumableRequest(req, userId);
         } else {
           const finalEvent = {
@@ -658,7 +663,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           });
 
           await GenerationJobManager.emitDone(streamId, finalEvent);
-          GenerationJobManager.completeJob(streamId, 'Request aborted');
+          GenerationJobManager.completeJob(streamId, 'Request aborted', job.generationId);
           await finishResumableRequest(req, userId);
         }
 
@@ -714,7 +719,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
             streamId,
             createReviewEvent(req.governanceDlpReview, userMessage),
           );
-          GenerationJobManager.completeJob(streamId);
+          GenerationJobManager.completeJob(streamId, undefined, job.generationId);
         } else if (wasAborted) {
           logger.debug(`[ResumableAgentController] Generation aborted for ${streamId}`);
           // abortJob already handled emitDone and completeJob
@@ -727,12 +732,12 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
             streamId,
             createApprovalRetryEvent(retryReviewId, userMessage),
           );
-          GenerationJobManager.completeJob(streamId);
+          GenerationJobManager.completeJob(streamId, undefined, job.generationId);
         } else {
           logger.error(`[ResumableAgentController] Generation error for ${streamId}:`, error);
           const message = getBudgetErrorMessage(error) ?? error.message;
           await GenerationJobManager.emitError(streamId, message || 'Generation failed');
-          GenerationJobManager.completeJob(streamId, message);
+          GenerationJobManager.completeJob(streamId, message, job.generationId);
         }
 
         await finishResumableRequest(req, userId);
@@ -758,7 +763,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
       logger.error(
         `[ResumableAgentController] Unhandled error in background generation: ${err.message}`,
       );
-      GenerationJobManager.completeJob(streamId, err.message);
+      GenerationJobManager.completeJob(streamId, err.message, job.generationId);
       await finishResumableRequest(req, userId);
     });
   } catch (error) {
@@ -766,11 +771,11 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     const message = getBudgetErrorMessage(error) ?? error.message;
     if (!res.headersSent) {
       res.status(500).json({ error: message || 'Failed to start generation' });
-    } else {
+    } else if (await job?.isCurrent?.()) {
       // JSON already sent, emit error to stream so client can receive it
       await GenerationJobManager.emitError(streamId, message || 'Failed to start generation');
     }
-    GenerationJobManager.completeJob(streamId, message);
+    if (job) GenerationJobManager.completeJob(streamId, message, job.generationId);
     await finishResumableRequest(req, userId);
     if (client) {
       disposeClient(client);
@@ -814,6 +819,7 @@ const _LegacyAgentController = async (req, res, next, initializeClient, addTitle
   let userMessageId;
   let responseMessageId;
   let client = null;
+  let job;
   let cleanupHandlers = [];
 
   // Match the same logic used for conversationId generation above
@@ -866,9 +872,9 @@ const _LegacyAgentController = async (req, res, next, initializeClient, addTitle
     }
 
     // Complete the job in GenerationJobManager
-    if (streamId) {
+    if (job) {
       logger.debug('[AgentController] Completing job in GenerationJobManager');
-      await GenerationJobManager.completeJob(streamId);
+      await GenerationJobManager.completeJob(streamId, undefined, job.generationId);
     }
 
     // Dispose client properly
@@ -931,7 +937,8 @@ const _LegacyAgentController = async (req, res, next, initializeClient, addTitle
 
     // Create job in GenerationJobManager for abort handling
     // streamId === conversationId (pre-generated above)
-    const job = await GenerationJobManager.createJob(streamId, userId, conversationId);
+    job = await GenerationJobManager.createJob(streamId, userId, conversationId);
+    req.isGovernanceGenerationCurrent = job.isCurrent;
 
     // Store endpoint metadata for abort handling
     GenerationJobManager.updateMetadata(streamId, {

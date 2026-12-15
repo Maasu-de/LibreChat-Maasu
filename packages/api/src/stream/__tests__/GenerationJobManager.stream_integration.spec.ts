@@ -112,6 +112,45 @@ describe('GenerationJobManager Integration Tests', () => {
     return manager;
   }
 
+  testRedis('fences replaced and stopping generations across Redis replicas', async () => {
+    const firstReplica = createRedisManager();
+    const secondReplica = createRedisManager();
+    const streamId = 'approval-generation-replacement';
+    try {
+      const first = await firstReplica.createJob(streamId, 'user-1', streamId);
+      await expect(secondReplica.createJob(streamId, 'user-2', streamId)).rejects.toThrow(
+        'Generation job owner mismatch',
+      );
+      expect(await first.isCurrent()).toBe(true);
+      const closed = Promise.withResolvers<void>();
+      first.abortController.signal.addEventListener('abort', () => closed.resolve(), {
+        once: true,
+      });
+      const subscription = await firstReplica.subscribe(streamId, () => {});
+      try {
+        const replacement = await secondReplica.createJob(streamId, 'user-1', streamId);
+        expect(replacement.generationId).not.toBe(first.generationId);
+        await closed.promise;
+        expect(await first.isCurrent()).toBe(false);
+        expect(await replacement.isCurrent()).toBe(true);
+        await firstReplica.completeJob(streamId, undefined, first.generationId);
+        expect(await replacement.isCurrent()).toBe(true);
+        expect(await firstReplica.getJobStore().markStopping(streamId, first.generationId!)).toBe(
+          false,
+        );
+        expect(
+          await firstReplica.getJobStore().markStopping(streamId, replacement.generationId!),
+        ).toBe(true);
+        expect(await replacement.isCurrent()).toBe(false);
+      } finally {
+        subscription?.unsubscribe();
+      }
+    } finally {
+      await firstReplica.destroy();
+      await secondReplica.destroy();
+    }
+  });
+
   async function setupDisconnectedStream(
     manager: GenerationJobManagerClass,
     streamId: string,

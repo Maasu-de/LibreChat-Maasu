@@ -396,7 +396,8 @@ Please follow these instructions when using tools from the respective MCP server
     expectedGovernedTool,
     governanceCorrelation,
     governanceApprovalPath,
-    assertRunDispatch,
+    isRunDispatchAvailable,
+    onUnknownOutcome,
   }: {
     user?: IUser;
     serverName: string;
@@ -423,7 +424,8 @@ Please follow these instructions when using tools from the respective MCP server
     >;
     governanceCorrelation?: { conversationId?: string; runId?: string };
     governanceApprovalPath?: MCPApprovalPath;
-    assertRunDispatch?: () => void;
+    isRunDispatchAvailable?: () => Promise<boolean>;
+    onUnknownOutcome?: () => void;
   }): Promise<t.FormattedToolResponse> {
     if (isGovernancePilotEnabled()) {
       if (
@@ -448,7 +450,8 @@ Please follow these instructions when using tools from the respective MCP server
           flowManager,
           ...governanceCorrelation,
           approvalPath: governanceApprovalPath,
-          assertRunDispatch,
+          isRunDispatchAvailable,
+          onUnknownOutcome,
         },
         (params) => this.getUserConnection(params),
       );

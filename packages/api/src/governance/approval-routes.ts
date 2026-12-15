@@ -88,7 +88,7 @@ export function createDirectMCPHandler(
   };
 }
 
-export const readMCPApproval: RequestHandler = (request, res) => {
+export const readMCPApproval: RequestHandler = async (request, res) => {
   if (!isGovernancePilotEnabled() || !isGovernanceMCPExecutionEnabled()) {
     res.sendStatus(404);
     return;
@@ -105,7 +105,7 @@ export const readMCPApproval: RequestHandler = (request, res) => {
     return;
   }
   try {
-    res.json({ approval: getPendingMCPApproval(user, parsed.data) ?? null });
+    res.json({ approval: (await getPendingMCPApproval(user, parsed.data)) ?? null });
   } catch {
     res.json({ approval: null });
   }

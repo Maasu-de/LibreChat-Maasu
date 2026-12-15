@@ -315,8 +315,13 @@ When a tool needs confirmation, its inline card shows the connection, tool,
 and expandable JSON for the full governed payload. Approve and run releases
 that call in the active agent turn after the server verifies current policy
 and definitions. Reject completes the call as rejected. Stop cancels the
-run and closes its pending calls. Dispatch also stops if the approval expires
-during verification. Each card covers one call and one delivery
+run and closes its pending calls. Starting a replacement turn in the same
+conversation also cancels approvals owned by the replaced generation.
+Deleting a conversation or using Delete all stops the active generations
+for the conversations deleted by that transaction. An unknown provider
+outcome stops further dispatch for that turn and cancels any waiting sibling
+approvals. Dispatch also stops if the approval expires during verification.
+Each card covers one call and one delivery
 stage. Result approval covers sending an already obtained result to the
 named model and tier. Data Protection supplies Warn decisions to the approval
 lifecycle separately.
@@ -330,7 +335,10 @@ approval with the exact inspectable JSON payload and its expiry. Send the
 decision for that ID and token to `POST /api/agents/tools/mcp-approvals/resolve`.
 A successful direct approval returns the tool result in that response.
 Other decisions return `REJECTED`, `CANCELLED`, or `EXPIRED`. Unknown,
-mismatched, and consumed approvals return HTTP 409 with `INVALID`. If the
+mismatched, and consumed approvals return HTTP 409 with `INVALID`.
+After a run cancels a pending approval, the original caller may receive
+`CANCELLED` once using its original token before expiry. A cancellation
+response has no tool result. If the
 current policy or provider definition precludes dispatch, the direct call
 returns the existing governed denial outcome. An uncertain provider outcome
 returns the existing retry warning.
@@ -345,6 +353,9 @@ on the approval service. An ambiguous network error when starting a chat
 with governed MCP tools does not cause the browser to submit it again.
 Check the conversation before starting a new operation. An interrupted
 provider call can have an unknown outcome.
+
+Tool details show the terminal outcome in the live conversation and saved
+history. Group headers account for calls that did not complete.
 
 The test-only execution gate stays in place while argument and result
 protection is integrated.
