@@ -1,6 +1,11 @@
 import type { AxiosResponse } from 'axios';
 import type { TContextProjectionRequest, TContextUsageEvent } from './types/runs';
-import type { GovernanceModelsConfig } from './types/governance';
+import type {
+  GovernanceModelsConfig,
+  MCPApprovalResolution,
+  MCPApprovalResolutionRequest,
+  MCPApprovalView,
+} from './types/governance';
 import type { TFileConfig } from './file-config';
 import type * as t from './types';
 import * as permissions from './accessPermissions';
@@ -19,6 +24,18 @@ import * as r from './roles';
 
 export function testGovernanceConnection(): Promise<q.GovernanceConnectionResponse> {
   return request.get(endpoints.governanceHealth());
+}
+
+export function getPendingMCPApproval(
+  location: Parameters<typeof endpoints.pendingMCPApproval>[0],
+): Promise<{ approval: MCPApprovalView | null }> {
+  return request.get(endpoints.pendingMCPApproval(location));
+}
+
+export function resolveMCPApproval(
+  resolution: MCPApprovalResolutionRequest,
+): Promise<MCPApprovalResolution> {
+  return request.post(endpoints.decideMCPApproval(), resolution);
 }
 
 export function getGovernanceUsage(

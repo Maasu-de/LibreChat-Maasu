@@ -13,6 +13,7 @@ import {
   GOVERNANCE_ENDPOINT,
   UsageEvents,
   createPayload,
+  MCP_APPROVAL_HEADER,
   ViolationTypes,
   removeNullishValues,
 } from 'librechat-data-provider';
@@ -1219,7 +1220,11 @@ export default function useResumableSSE(
         requestAttempts += 1;
         try {
           // Use request.post which handles auth token refresh via axios interceptors
-          const data = (await request.post(url, payload)) as { streamId: string };
+          const started =
+            payload.endpoint === GOVERNANCE_ENDPOINT && payload.ephemeralAgent?.mcp?.length
+              ? request.post(url, payload, { headers: { [MCP_APPROVAL_HEADER]: 'v1' } })
+              : request.post(url, payload);
+          const data = (await started) as { streamId: string };
           if (signal?.aborted) {
             return null;
           }

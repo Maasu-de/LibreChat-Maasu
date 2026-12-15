@@ -275,3 +275,40 @@ An unresolved source identifier is not a verified person: one alias can grant
 membership to multiple accounts under different issuers. Its marker deliberately
 does not claim a link to one future account. Strict correlation across account
 provisioning requires a separately agreed issuer-scoped identity-binding contract.
+
+### Inline MCP approval
+
+When a tool needs confirmation, its inline card shows the connection, tool,
+and expandable JSON for the full governed payload. Approve and run releases
+that call in the active agent turn after the server verifies current policy
+and definitions. Reject completes the call as rejected. Stop cancels the
+run and closes its pending calls. Each card covers one call and one delivery
+stage. Result approval covers sending an already obtained result to the
+named model and tier. Data Protection supplies Warn decisions to the approval
+lifecycle separately.
+
+Clients advertise support with `X-LibreChat-MCP-Approval: v1` when starting
+a chat or a direct tool call. The header opts into the protocol. A client
+that omits it receives a structured `UNSUPPORTED` outcome with the stage and
+reasons if approval is required. Direct tool calls return that outcome with
+HTTP 409. A supported direct tool call returns HTTP 409 and a `PENDING`
+approval with the exact inspectable JSON payload and its expiry. Send the
+decision for that ID and token to `POST /api/agents/tools/mcp-approvals/resolve`.
+A successful direct approval returns the tool result in that response.
+Other decisions return `REJECTED`, `CANCELLED`, or `EXPIRED`. Unknown,
+mismatched, and consumed approvals return HTTP 409 with `INVALID`. If the
+current policy or provider definition precludes dispatch, the direct call
+returns the existing governed denial outcome. An uncertain provider outcome
+returns the existing retry warning.
+
+Chat renders the card against the streamed tool call ID and reads its
+approval with the conversation and assistant message IDs. Tokens are
+available only through the authenticated, non-cacheable approval endpoint.
+A reconnect or reload can recover a pending card while the original job and
+executing server process are alive. A server interruption ends the in-process
+continuation and remaining approvals expire on the approval service. The
+client must start a new user-initiated operation to try again. An interrupted
+provider call can have an unknown outcome.
+
+The test-only execution gate stays in place while argument and result
+protection is integrated.

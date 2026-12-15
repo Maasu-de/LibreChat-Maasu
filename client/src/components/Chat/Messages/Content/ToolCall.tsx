@@ -14,6 +14,7 @@ import { ToolIcon, getToolIconType, isError } from './ToolOutput';
 import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
 import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
+import MCPApproval from './MCPApproval';
 import ToolCallInfo from './ToolCallInfo';
 import ProgressText from './ProgressText';
 import { logger } from '~/utils';
@@ -24,6 +25,7 @@ export default function ToolCall({
   isLast = false,
   isSubmitting,
   name,
+  toolCallId,
   args: _args = '',
   output,
   attachments,
@@ -35,6 +37,7 @@ export default function ToolCall({
   isLast?: boolean;
   isSubmitting: boolean;
   name: string;
+  toolCallId?: string;
   args: string | Record<string, unknown>;
   output?: string | null;
   attachments?: TAttachment[];
@@ -213,7 +216,7 @@ export default function ToolCall({
     return null;
   }
 
-  return (
+  const display = (
     <>
       <span className="sr-only" aria-live="polite" aria-atomic="true">
         {(() => {
@@ -284,4 +287,6 @@ export default function ToolCall({
       )}
     </>
   );
+  if (!toolCallId || !isSubmitting || governedMCPName == null) return display;
+  return <MCPApproval toolCallId={toolCallId}>{display}</MCPApproval>;
 }
