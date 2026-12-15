@@ -334,15 +334,15 @@ export async function callGovernedMCPTool(
       throw connectionDenial('CREDENTIAL_CONTEXT_CHANGED');
     });
     await verifyContext(connection, dispatch);
+    await assertRunDispatch();
+    signal?.throwIfAborted();
+    assertConfirmation(dispatch.access);
     if (
       dispatch.access.policy?.id !== latest.policy?.id ||
       dispatch.access.policy?.version !== latest.policy?.version
     ) {
       throw connectionDenial('STALE');
     }
-    await assertRunDispatch();
-    signal?.throwIfAborted();
-    assertConfirmation(dispatch.access);
     dispatched = true;
     const delivery = await connection.requestGovernedTool(
       dispatch.name,
