@@ -74,15 +74,17 @@ export function useApplyAgentTemplate() {
       ephemeralAgent,
       specName,
       startupConfig,
+      preserveMCPSelection,
     }: {
       targetId: string;
       sourceId?: TSubmission['conversation']['conversationId'] | null;
       ephemeralAgent: TSubmission['ephemeralAgent'];
       specName?: string | null;
       startupConfig?: TStartupConfig;
+      preserveMCPSelection?: boolean;
     }) => {
       if (!specName) {
-        applyAgentTemplate(targetId, sourceId, ephemeralAgent);
+        applyAgentTemplate(targetId, sourceId, ephemeralAgent, preserveMCPSelection);
         return;
       }
 
@@ -92,7 +94,7 @@ export function useApplyAgentTemplate() {
       });
 
       if (!modelSpec) {
-        applyAgentTemplate(targetId, sourceId, ephemeralAgent);
+        applyAgentTemplate(targetId, sourceId, ephemeralAgent, preserveMCPSelection);
         return;
       }
 
@@ -109,7 +111,7 @@ export function useApplyAgentTemplate() {
 
       mergedAgent.mcp = [...new Set(mergedAgent.mcp)];
 
-      applyAgentTemplate(targetId, sourceId, mergedAgent);
+      applyAgentTemplate(targetId, sourceId, mergedAgent, preserveMCPSelection);
     },
     [applyAgentTemplate],
   );

@@ -1,7 +1,7 @@
 import React from 'react';
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { Button, Spinner } from '@librechat/client';
-import { useLocalize, useMCPServerManager, useMCPConnectionStatus } from '~/hooks';
+import { useLocalize, useMCPServerManager } from '~/hooks';
 
 interface ServerInitializationSectionProps {
   sidePanel?: boolean;
@@ -28,20 +28,18 @@ export default function ServerInitializationSection({
     isInitializing,
     cancelOAuthFlow,
     initializeServer,
-    availableMCPServers,
+    connectionStatus,
     revokeOAuthForServer,
+    governedRuntime,
   } = useMCPServerManager({ conversationId, storageContextKey });
-
-  const { connectionStatus } = useMCPConnectionStatus({
-    enabled: !!availableMCPServers && availableMCPServers.length > 0,
-  });
 
   const serverStatus = connectionStatus?.[serverName];
   const isConnected = serverStatus?.connectionState === 'connected';
   const hasPendingOAuth =
     requiresOAuth &&
-    serverStatus?.requiresOAuth === true &&
-    serverStatus.connectionState === 'connecting';
+    (governedRuntime
+      ? isCancellable(serverName)
+      : serverStatus?.requiresOAuth === true && serverStatus.connectionState === 'connecting');
   const canCancel = isCancellable(serverName) || hasPendingOAuth;
   const isServerInitializing = isInitializing(serverName);
   const serverOAuthUrl = getOAuthUrl(serverName);
@@ -49,11 +47,7 @@ export default function ServerInitializationSection({
   const shouldShowReinit = isConnected && (requiresOAuth || hasCustomUserVars);
   const shouldShowInit = !isConnected && !serverOAuthUrl && !hasPendingOAuth;
 
-  if (!shouldShowReinit && !shouldShowInit && !serverOAuthUrl) {
-    if (!hasPendingOAuth) {
-      return null;
-    }
-
+  if (hasPendingOAuth && !serverOAuthUrl) {
     return (
       <Button
         onClick={() => cancelOAuthFlow(serverName)}
@@ -90,6 +84,8 @@ export default function ServerInitializationSection({
       </>
     );
   }
+
+  if (!shouldShowReinit && !shouldShowInit) return null;
 
   // Unified button rendering
   const isReinit = shouldShowReinit;

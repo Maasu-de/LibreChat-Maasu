@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Request, Response } from 'express';
-import { setOAuthCsrfCookie, validateOAuthCsrf } from '~/oauth/csrf';
+import { matchesOAuthCsrfCookie, setOAuthCsrfCookie } from '~/oauth/csrf';
 
 const cookiePath = '/api/mcp';
 
@@ -20,15 +20,11 @@ export function bindGovernanceMCPOAuthBrowser(req: Request, res: Response, flowI
   setOAuthCsrfCookie(res, binding, cookiePath, getGovernanceMCPOAuthCookieName(flowId));
 }
 
-export function validateGovernanceMCPOAuthBrowser(
-  req: Request,
-  res: Response,
-  flowId: string,
-): boolean {
+export function validateGovernanceMCPOAuthBrowser(req: Request, flowId: string): boolean {
   const binding = sessionBinding(req, flowId);
+  // Retries share this session-bound cookie. The durable OAuth attempt enforces single use.
   return (
-    binding != null &&
-    validateOAuthCsrf(req, res, binding, cookiePath, getGovernanceMCPOAuthCookieName(flowId))
+    binding != null && matchesOAuthCsrfCookie(req, binding, getGovernanceMCPOAuthCookieName(flowId))
   );
 }
 

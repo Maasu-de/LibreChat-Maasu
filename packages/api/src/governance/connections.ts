@@ -1,5 +1,5 @@
 import { getTenantId } from '@librechat/data-schemas';
-import type { MCPServerStatus } from 'librechat-data-provider';
+import type { MCPOAuthAttempt, MCPServerStatus } from 'librechat-data-provider';
 import type { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import type { ParsedServerConfig } from '~/mcp/types';
 import { mcpRevocationStore } from '~/mcp/revocationStore';
@@ -27,11 +27,12 @@ interface GovernanceMCPStatusDependencies {
   checkFlowStatus: (
     userId: string,
     serverName: string,
-    tenantId?: string,
-    binding?: string,
+    tenantId: string | undefined,
+    binding: string,
   ) => Promise<{
     hasActiveFlow: boolean;
     hasFailedFlow: boolean;
+    oauthAttempt?: MCPOAuthAttempt;
   }>;
 }
 
@@ -51,11 +52,12 @@ export async function getGovernanceMCPConnectionStatus(
   deps: GovernanceMCPStatusDependencies,
 ): Promise<MCPServerStatus> {
   const binding = getGovernanceMCPOAuthBinding(config);
-  const [authorizationComplete, providerRevocationPending] =
+  const [authorizationComplete, providerRevocationPending, flowStatus] =
     requiresOAuth && config.dbId
       ? await Promise.all([
           deps.isAuthorized(userId, config.dbId, binding),
           deps.hasPendingProviderRevocation(userId, config.dbId),
+          binding ? deps.checkFlowStatus(userId, serverName, getTenantId(), binding) : undefined,
         ])
       : [];
   let connectionState: MCPServerStatus['connectionState'] = 'error';
@@ -68,21 +70,14 @@ export async function getGovernanceMCPConnectionStatus(
   if (connectionState === 'disconnected' && requiresOAuth && !authorizationComplete) {
     if (deps.isReconnecting(userId, serverName)) {
       connectionState = 'connecting';
-    } else {
-      const { hasActiveFlow, hasFailedFlow } = await deps.checkFlowStatus(
-        userId,
-        serverName,
-        getTenantId(),
-        binding,
-      );
-      if (hasFailedFlow) connectionState = 'error';
-      else if (hasActiveFlow) connectionState = 'connecting';
-    }
+    } else if (flowStatus?.hasFailedFlow) connectionState = 'error';
+    else if (flowStatus?.hasActiveFlow) connectionState = 'connecting';
   }
   return {
     requiresOAuth,
     connectionState,
     ...(authorizationComplete != null ? { authorizationComplete } : {}),
     ...(providerRevocationPending && { providerRevocationPending }),
+    ...(flowStatus?.oauthAttempt && { oauthAttempt: flowStatus.oauthAttempt }),
   };
 }

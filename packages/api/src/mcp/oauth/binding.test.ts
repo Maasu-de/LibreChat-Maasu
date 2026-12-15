@@ -88,7 +88,7 @@ it('isolates bound access and client records from legacy grants, other targets, 
   expect(persisted).not.toContain('client-secret-');
 });
 
-it('refreshes expired tokens with the bound registration and persists only into that binding', async () => {
+it('requires reauthentication for an expired bound grant despite a stored refresh token', async () => {
   await store(current);
   await models.Token.updateOne(
     { userId, identifier: `mcp:${serverName}:${current}` },
@@ -101,35 +101,33 @@ it('refreshes expired tokens with the bound registration and persists only into 
     obtained_at: Date.now(),
     expires_at: Date.now() + 3600000,
   }));
-  const refreshed = await storage.getTokens({
-    userId,
-    serverName,
-    binding: current,
-    findToken: methods.findToken,
-    createToken: methods.createToken,
-    updateToken: methods.updateToken,
-    refreshTokens: refresh,
-  });
-  expect(refresh).toHaveBeenCalledWith(
-    `refresh-secret-${current}`,
-    expect.objectContaining({
-      identifier: `mcp:${serverName}:${current}`,
-      clientInfo: { client_id: current, client_secret: `client-secret-${current}` },
+  await expect(
+    storage.getTokens({
+      userId,
+      serverName,
+      binding: current,
+      findToken: methods.findToken,
+      createToken: methods.createToken,
+      updateToken: methods.updateToken,
+      refreshTokens: refresh,
     }),
-    undefined,
-  );
-  expect(refreshed?.access_token).toBe('refreshed-access');
-  expect(await read(current)).toMatchObject({
-    access_token: 'refreshed-access',
-    refresh_token: 'rotated-refresh',
-  });
-  expect((await read(previous))?.access_token).toBe(`access-secret-${previous}`);
+  ).rejects.toThrow('Re-authentication required');
+  expect(refresh).not.toHaveBeenCalled();
+  expect(
+    await methods.findToken({
+      userId,
+      identifier: `mcp:${serverName}:${current}:refresh`,
+    }),
+  ).not.toBeNull();
+  expect(await read(previous)).toMatchObject({ access_token: `access-secret-${previous}` });
   expect((await read())?.access_token).toBe('access-secret-legacy');
-  expect(await models.Token.countDocuments()).toBe(9);
 });
 
-it('clears only the bound client and refresh records after invalid_client', async () => {
+it('refuses forced renewal and retains the bound client and refresh records', async () => {
   await store(current);
+  const refresh = jest.fn(async () => {
+    throw new Error('Unexpected refresh request');
+  });
   await expect(
     storage.forceRefreshTokens({
       userId,
@@ -139,11 +137,10 @@ it('clears only the bound client and refresh records after invalid_client', asyn
       createToken: methods.createToken,
       updateToken: methods.updateToken,
       deleteTokens: methods.deleteTokens,
-      refreshTokens: async () => {
-        throw new Error('invalid_client');
-      },
+      refreshTokens: refresh,
     }),
-  ).rejects.toThrow('stored client registration is no longer valid');
+  ).resolves.toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
   expect(
     await storage.getClientInfoAndMetadata({
       userId,
@@ -151,16 +148,11 @@ it('clears only the bound client and refresh records after invalid_client', asyn
       binding: current,
       findToken: methods.findToken,
     }),
-  ).toBeNull();
-  expect(
-    await methods.findToken({
-      userId,
-      identifier: `mcp:${serverName}:${current}:refresh`,
-    }),
-  ).toBeNull();
+  ).toMatchObject({ clientInfo: { client_id: current } });
+  expect((await read(current))?.refresh_token).toBe(`refresh-secret-${current}`);
   expect((await read(previous))?.refresh_token).toBe(`refresh-secret-${previous}`);
   expect((await read())?.refresh_token).toBe('refresh-secret-legacy');
-  expect(await models.Token.countDocuments()).toBe(7);
+  expect(await models.Token.countDocuments()).toBe(9);
 });
 
 it('deletes only the selected user and binding during revocation', async () => {

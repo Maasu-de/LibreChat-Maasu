@@ -3,30 +3,36 @@ import type { IUser } from '@librechat/data-schemas';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { MCPOAuthTokens } from './types';
 import type { FlowStateManager } from '~/flow/manager';
-import { InMemoryTokenStore, createOAuthMCPServer } from '../__tests__/helpers/oauthTestServer';
+import { createOAuthTestFixture } from '~/governance/tests/oauth.helper';
+import { createOAuthMCPServer } from '../__tests__/helpers/oauthTestServer';
 
 let Factory: typeof import('../MCPConnectionFactory').MCPConnectionFactory;
 let OAuth: typeof import('./handler').MCPOAuthHandler;
 let FlowManager: typeof import('~/flow/manager').FlowStateManager;
 let bindingFor: typeof import('~/governance/authorization').getGovernanceMCPOAuthBinding;
+let storeAuthorization: typeof import('~/governance/mcp').storeGovernanceMCPOAuth;
+let attemptIdFor: typeof import('~/governance/oauth').getGovernanceMCPOAuthAttemptId;
+let fixture: Awaited<ReturnType<typeof createOAuthTestFixture>>;
 const environment = process.env;
-const user = { id: 'administrator', role: 'GOVERNANCE_ADMIN' } as IUser;
+let user: IUser;
 const serverName = 'managed-remote';
 
 beforeAll(async () => {
-  process.env.CREDS_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-  process.env.CREDS_IV = '0123456789abcdef0123456789abcdef';
+  fixture = await createOAuthTestFixture();
   Factory = (await import('../MCPConnectionFactory')).MCPConnectionFactory;
   OAuth = (await import('./handler')).MCPOAuthHandler;
   FlowManager = (await import('~/flow/manager')).FlowStateManager;
   bindingFor = (await import('~/governance/authorization')).getGovernanceMCPOAuthBinding;
+  storeAuthorization = (await import('~/governance/mcp')).storeGovernanceMCPOAuth;
+  attemptIdFor = (await import('~/governance/oauth')).getGovernanceMCPOAuthAttemptId;
+}, 60000);
+
+beforeEach(async () => {
+  user = await fixture.reset();
 });
 
-beforeEach(() => {
-  process.env = { ...process.env, GOVERNANCE_PILOT_ENABLED: 'true' };
-});
-
-afterAll(() => {
+afterAll(async () => {
+  await fixture?.close();
   process.env = environment;
 });
 
@@ -35,7 +41,6 @@ function createFactory(
   manager: FlowStateManager<MCPOAuthTokens | null>,
   oauthStart: (url: string) => Promise<void>,
 ) {
-  const store = new InMemoryTokenStore();
   return new (class extends Factory {
     public constructor() {
       super(
@@ -45,7 +50,7 @@ function createFactory(
           dbSourced: true,
           allowedDomains: [config.url!],
         },
-        { user, useOAuth: true, flowManager: manager, tokenMethods: store, oauthStart },
+        { user, useOAuth: true, flowManager: manager, tokenMethods: fixture.methods, oauthStart },
       );
     }
 
@@ -134,12 +139,28 @@ it.each([
   const authorizationUrls: string[] = [];
   const factory = createFactory(config, manager, async (url) => {
     authorizationUrls.push(url);
-    await manager.completeFlow(boundId, 'mcp_oauth', freshTokens);
+    const state = new URL(url).searchParams.get('state');
+    const attemptId = attemptIdFor(state)!;
+    const flow = await manager.getFlowState(boundId, 'mcp_oauth');
+    const { generation } = flow!.metadata.governedAttempt as { generation: number };
+    await storeAuthorization(
+      { user } as Parameters<typeof storeAuthorization>[0],
+      config.dbId!,
+      { ...fixture.methods, userId: user.id, serverName, binding, tokens: freshTokens },
+      generation,
+      attemptId,
+      true,
+    );
+    await manager.publishOAuthAttempt(boundId, attemptId, {
+      status: 'COMPLETED',
+      result: null,
+      completedAt: Date.now(),
+    });
   });
   try {
     expect(await factory.loadTokens()).toBeNull();
     const result = await factory.authorize();
-    expect(result?.tokens).toEqual(freshTokens);
+    expect(result?.tokens?.access_token).toBe(freshTokens.access_token);
     expect(authorizationUrls).toHaveLength(1);
     expect(authorizationUrls[0]).toContain(remote.url);
     expect(await manager.getFlowState(boundId, 'mcp_oauth')).toMatchObject({

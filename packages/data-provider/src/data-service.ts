@@ -216,12 +216,22 @@ export const updateUserPlugins = (payload: t.TUpdateUserPlugins) => {
   return request.post(endpoints.userPlugins(), payload);
 };
 
-export const reinitializeMCPServer = (serverName: string): Promise<q.MCPReinitializeResponse> => {
-  return request.post(endpoints.mcpReinitialize(serverName));
+function mcpRuntimeView(url: string, runtime: boolean): string {
+  return runtime ? `${url}?view=runtime` : url;
+}
+
+export const reinitializeMCPServer = (
+  serverName: string,
+  runtime = false,
+): Promise<q.MCPReinitializeResponse> => {
+  return request.post(mcpRuntimeView(endpoints.mcpReinitialize(serverName), runtime));
 };
 
-export const getMCPOAuthStatus = (flowId: string): Promise<q.MCPOAuthStatusResponse> =>
-  request.get(endpoints.mcpOAuthStatus(flowId));
+export const getMCPOAuthStatus = (
+  flowId: string,
+  runtime = false,
+): Promise<q.MCPOAuthStatusResponse> =>
+  request.get(mcpRuntimeView(endpoints.mcpOAuthStatus(flowId), runtime));
 
 export const bindMCPOAuth = (serverName: string): Promise<{ success: boolean }> => {
   return request.post(endpoints.mcpOAuthBind(serverName));
@@ -231,8 +241,8 @@ export const bindActionOAuth = (actionId: string): Promise<{ success: boolean }>
   return request.post(endpoints.actionOAuthBind(actionId));
 };
 
-export const getMCPConnectionStatus = (): Promise<q.MCPConnectionStatusResponse> => {
-  return request.get(endpoints.mcpConnectionStatus());
+export const getMCPConnectionStatus = (runtime = false): Promise<q.MCPConnectionStatusResponse> => {
+  return request.get(mcpRuntimeView(endpoints.mcpConnectionStatus(), runtime));
 };
 
 export const getMCPServerConnectionStatus = (
@@ -245,8 +255,15 @@ export const getMCPAuthValues = (serverName: string): Promise<q.MCPAuthValuesRes
   return request.get(endpoints.mcpAuthValues(serverName));
 };
 
-export function cancelMCPOAuth(serverName: string): Promise<m.CancelMCPOAuthResponse> {
-  return request.post(endpoints.cancelMCPOAuth(serverName), {});
+export function cancelMCPOAuth(
+  serverName: string,
+  runtime = false,
+  attempt?: q.MCPOAuthAttempt,
+): Promise<m.CancelMCPOAuthResponse> {
+  return request.post(
+    mcpRuntimeView(endpoints.cancelMCPOAuth(serverName), runtime),
+    attempt ? { flowId: attempt.flowId, attemptId: attempt.id } : {},
+  );
 }
 
 /* Config */
@@ -404,8 +421,12 @@ export const getAvailableTools = (
 
 /* MCP Tools - Decoupled from regular tools */
 
-export const getMCPTools = (): Promise<q.MCPServersResponse> => {
-  return request.get(endpoints.mcp.tools);
+export const getMCPTools = (
+  runtime = false,
+  signal?: AbortSignal,
+): Promise<q.MCPServersResponse> => {
+  const url = mcpRuntimeView(endpoints.mcp.tools, runtime);
+  return signal ? request.get(url, { signal }) : request.get(url);
 };
 
 export const getVerifyAgentToolAuth = (
@@ -669,8 +690,8 @@ export const deleteAgentAction = async ({
  *
  * Ensure and List loaded mcp server configs from the cache Enriched with effective permissions.
  */
-export const getMCPServers = async (): Promise<mcp.MCPServersListResponse> => {
-  return request.get(endpoints.mcp.servers);
+export const getMCPServers = async (runtime = false): Promise<mcp.MCPServersListResponse> => {
+  return request.get(mcpRuntimeView(endpoints.mcp.servers, runtime));
 };
 
 /**
@@ -1417,9 +1438,10 @@ export const getMCPServerDefinitions = (
 export const revokeMCPOAuth = (
   serverName: string,
   discardPendingProviderRevocation = false,
+  runtime = false,
 ): Promise<q.MCPRevocationResponse> =>
   request.post(
-    endpoints.mcpOAuthRevoke(serverName),
+    mcpRuntimeView(endpoints.mcpOAuthRevoke(serverName), runtime),
     discardPendingProviderRevocation ? { discardPendingProviderRevocation: true } : undefined,
   );
 

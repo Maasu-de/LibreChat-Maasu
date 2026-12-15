@@ -2,8 +2,14 @@ import { Keyv } from 'keyv';
 import { logger } from '@librechat/data-schemas';
 import type { StoredDataNoRaw } from 'keyv';
 import type { FlowState, FlowMetadata, FlowManagerOptions } from './types';
+import type { MCPOAuthFlowMetadata } from '~/mcp/oauth/types';
 import { registerShutdownTask } from '../app/shutdown';
 import { FlowStateStorage } from './storage';
+import {
+  GovernanceMCPOAuthStaleError,
+  getGovernanceMCPOAuthAttemptId,
+  readGovernanceMCPOAuthAttemptStatus,
+} from '~/governance/oauth';
 import { math } from '~/utils/math';
 
 /**
@@ -16,7 +22,16 @@ export const PENDING_STALE_MS: number = math(
   process.env.MCP_OAUTH_HANDLING_TIMEOUT ?? 10 * 60 * 1000,
 );
 
+export function isWithinOAuthHandlingWindow(createdAt: number): boolean {
+  const age = Date.now() - createdAt;
+  return age >= 0 && age < PENDING_STALE_MS;
+}
+
 const SECONDS_THRESHOLD = 1e10;
+
+type OAuthAttemptOutcome<T> =
+  | { status: 'COMPLETED'; completedAt: number; result: T }
+  | { status: 'FAILED'; failedAt: number; error: string };
 
 /**
  * Normalizes an expiration timestamp to milliseconds.
@@ -31,6 +46,7 @@ export class FlowStateManager<T = unknown> {
   private storage: FlowStateStorage<T>;
   private ttl: number;
   private intervals: Set<NodeJS.Timeout>;
+  private readonly pendingOAuthPublications = new Map<string, Promise<void>>();
 
   constructor(store: Keyv, options?: FlowManagerOptions) {
     if (!options) {
@@ -71,6 +87,95 @@ export class FlowStateManager<T = unknown> {
    */
   private getFlowKey(flowId: string, type: string): string {
     return `${type}:${flowId}`;
+  }
+
+  private async readFlow(key: string): Promise<FlowState<T> | undefined> {
+    const flow = await this.storage.get(key);
+    if (flow?.status !== 'PENDING' || !key.startsWith('mcp_oauth:bound:')) return flow;
+    const attemptId = getGovernanceMCPOAuthAttemptId(flow.metadata.state);
+    if (attemptId) {
+      const terminal = await this.keyv.get<OAuthAttemptOutcome<T>>(`${key}:outcome:${attemptId}`);
+      if (terminal) return { ...flow, ...terminal };
+    }
+    const { governedAttempt, userId, tenantId } = flow.metadata as MCPOAuthFlowMetadata;
+    const status =
+      governedAttempt && attemptId
+        ? await readGovernanceMCPOAuthAttemptStatus(
+            userId,
+            governedAttempt.connectionId,
+            tenantId,
+            governedAttempt.generation,
+            attemptId,
+          )
+        : 'PENDING';
+    if (status === 'PENDING' && isWithinOAuthHandlingWindow(flow.createdAt)) return flow;
+    if (status === 'COMPLETED') {
+      return { ...flow, status, result: null as T, completedAt: Date.now() };
+    }
+    return {
+      ...flow,
+      status: 'FAILED',
+      error: status === 'PENDING' ? 'OAuth authorization expired' : 'OAuth authorization failed',
+      failedAt: Date.now(),
+    };
+  }
+
+  /** Serialize the generation check and cache write for one flow in the pilot process. */
+  async publishPendingOAuthAttempt(
+    flowId: string,
+    metadata: MCPOAuthFlowMetadata & { governedAttempt: { attemptGeneration: number } },
+  ): Promise<void> {
+    const { governedAttempt, userId, tenantId } = metadata;
+    const attemptId = getGovernanceMCPOAuthAttemptId(metadata.state);
+    if (!attemptId) throw new Error('MCP OAuth attempt is missing state');
+    const key = this.getFlowKey(flowId, 'mcp_oauth');
+    const write = (this.pendingOAuthPublications.get(key) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        const cached = (await this.storage.get(key))?.metadata as MCPOAuthFlowMetadata | undefined;
+        const cachedGeneration = cached?.governedAttempt?.attemptGeneration;
+        if (
+          cachedGeneration !== undefined &&
+          cachedGeneration >= governedAttempt.attemptGeneration
+        ) {
+          throw new GovernanceMCPOAuthStaleError();
+        }
+        // The durable attempt also fences delayed writes after cache expiry or revocation.
+        const status = await readGovernanceMCPOAuthAttemptStatus(
+          userId,
+          governedAttempt.connectionId,
+          tenantId,
+          governedAttempt.generation,
+          attemptId,
+        );
+        if (status !== 'PENDING') throw new GovernanceMCPOAuthStaleError();
+        await this.initFlow(flowId, 'mcp_oauth', metadata);
+        const published = await this.readFlow(key);
+        if (published?.status !== 'PENDING' || published.metadata.state !== metadata.state) {
+          throw new GovernanceMCPOAuthStaleError();
+        }
+      });
+    this.pendingOAuthPublications.set(key, write);
+    try {
+      await write;
+    } finally {
+      if (this.pendingOAuthPublications.get(key) === write) {
+        this.pendingOAuthPublications.delete(key);
+      }
+    }
+  }
+
+  /** Publish a committed outcome under its own attempt key, independent of a retry's cache writes. */
+  async publishOAuthAttempt(
+    flowId: string,
+    attemptId: string,
+    outcome: OAuthAttemptOutcome<null>,
+  ): Promise<void> {
+    await this.keyv.set(`mcp_oauth:${flowId}:outcome:${attemptId}`, outcome, this.ttl);
+  }
+
+  waitForOAuthAttempt(flowId: string, state: string, signal?: AbortSignal): Promise<T> {
+    return this.monitorFlow(this.getFlowKey(flowId, 'mcp_oauth'), 'mcp_oauth', signal, state);
   }
 
   private isTokenExpired(flowState: FlowState<T> | undefined): boolean {
@@ -146,7 +251,16 @@ export class FlowStateManager<T = unknown> {
     return this.monitorFlow(flowKey, type, signal);
   }
 
-  private monitorFlow(flowKey: string, type: string, signal?: AbortSignal): Promise<T> {
+  private monitorFlow(
+    flowKey: string,
+    type: string,
+    signal?: AbortSignal,
+    state?: unknown,
+  ): Promise<T> {
+    const boundOAuth = flowKey.startsWith('mcp_oauth:bound:');
+    const deleteUnboundFlow = async () => {
+      if (!boundOAuth) await this.keyv.delete(flowKey);
+    };
     return new Promise<T>((resolve, reject) => {
       const checkInterval = 2000;
       let elapsedTime = 0;
@@ -174,7 +288,7 @@ export class FlowStateManager<T = unknown> {
         logger.warn(`[${flowKey}] Flow aborted (immediate)`);
         const message = `${type} flow aborted`;
         try {
-          await this.keyv.delete(flowKey);
+          await deleteUnboundFlow();
         } catch {
           // Ignore delete errors during abort
         }
@@ -196,7 +310,7 @@ export class FlowStateManager<T = unknown> {
         if (isCleanedUp || isRetrying) return;
 
         try {
-          let flowState = await this.storage.get(flowKey);
+          let flowState = await this.readFlow(flowKey);
 
           if (!flowState) {
             if (!missingStateRetried) {
@@ -206,7 +320,7 @@ export class FlowStateManager<T = unknown> {
                 `[${flowKey}] Flow state not found, retrying once after 500ms (race recovery)`,
               );
               await new Promise((r) => setTimeout(r, 500));
-              flowState = await this.storage.get(flowKey);
+              flowState = await this.readFlow(flowKey);
               isRetrying = false;
             }
 
@@ -218,11 +332,17 @@ export class FlowStateManager<T = unknown> {
             }
           }
 
+          if (boundOAuth && state !== undefined && flowState.metadata.state !== state) {
+            cleanup();
+            reject(new Error(`${type} flow replaced`));
+            return;
+          }
+
           if (signal?.aborted) {
             cleanup();
             logger.warn(`[${flowKey}] Flow aborted`);
             const message = `${type} flow aborted`;
-            await this.keyv.delete(flowKey);
+            await deleteUnboundFlow();
             reject(new Error(message));
             return;
           }
@@ -234,7 +354,7 @@ export class FlowStateManager<T = unknown> {
             if (flowState.status === 'COMPLETED' && flowState.result !== undefined) {
               resolve(flowState.result);
             } else if (flowState.status === 'FAILED') {
-              await this.keyv.delete(flowKey);
+              await deleteUnboundFlow();
               reject(new Error(flowState.error ?? `${type} flow failed`));
             }
             return;
@@ -246,7 +366,7 @@ export class FlowStateManager<T = unknown> {
             logger.error(
               `[${flowKey}] Flow timed out | Elapsed time: ${elapsedTime} | TTL: ${this.ttl}`,
             );
-            await this.keyv.delete(flowKey);
+            await deleteUnboundFlow();
             reject(new Error(`${type} flow timed out`));
           }
           logger.debug(`[${flowKey}] Flow state elapsed time: ${elapsedTime}, checking again...`);
@@ -385,7 +505,7 @@ export class FlowStateManager<T = unknown> {
    */
   async getFlowState(flowId: string, type: string): Promise<StoredDataNoRaw<FlowState<T>> | null> {
     const flowKey = this.getFlowKey(flowId, type);
-    return this.storage.get(flowKey);
+    return this.readFlow(flowKey);
   }
 
   /**

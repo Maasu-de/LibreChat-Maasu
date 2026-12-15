@@ -41,7 +41,11 @@ jest.mock('@librechat/api', () => {
 });
 
 const { logger } = require('@librechat/data-schemas');
-const { MCPOAuthHandler, getGovernanceMCPOAuthBinding } = require('@librechat/api');
+const {
+  MCPOAuthHandler,
+  getGovernanceMCPOAuthAttemptId,
+  getGovernanceMCPOAuthBinding,
+} = require('@librechat/api');
 const { CacheKeys, Constants, Permissions, PermissionTypes } = require('librechat-data-provider');
 const D = Constants.mcp_delimiter;
 const {
@@ -344,6 +348,45 @@ describe('tests for the new helper functions used by the MCP connection status e
   });
 
   describe('checkOAuthFlowStatus', () => {
+    it.each([
+      [true, 'PENDING', false],
+      [true, 'PENDING', true],
+      [true, 'FAILED', false],
+      [false, 'PENDING', false],
+      [false, 'PENDING', true],
+      [false, 'FAILED', false],
+    ])(
+      'scopes runtime=%s, status=%s, expired=%s to the owning view',
+      async (runtime, status, expired) => {
+        const binding = 'current-binding';
+        const state = 'attempt-state';
+        mockGetFlowStateManager.mockReturnValue({
+          getFlowState: jest.fn().mockResolvedValue({
+            status,
+            createdAt: Date.now() - (expired ? 10_000 : 0),
+            ttl: 5000,
+            metadata: {
+              binding,
+              userId: mockUserId,
+              state,
+              ...(runtime && { governedRuntime: true }),
+            },
+          }),
+        });
+        const terminal = status === 'FAILED' || expired;
+        const read = (view) =>
+          checkOAuthFlowStatus(mockUserId, mockServerName, undefined, binding, view);
+        expect(await read(runtime)).toEqual({
+          hasActiveFlow: !terminal,
+          hasFailedFlow: terminal,
+          ...(!terminal && {
+            oauthAttempt: expect.objectContaining({ id: getGovernanceMCPOAuthAttemptId(state) }),
+          }),
+        });
+        expect(await read(!runtime)).toEqual({ hasActiveFlow: false, hasFailedFlow: false });
+      },
+    );
+
     const mockUserId = 'user-123';
     const mockServerName = 'test-server';
     const mockFlowId = 'flow-123';
@@ -518,12 +561,6 @@ describe('tests for the new helper functions used by the MCP connection status e
         process.env.GOVERNANCE_PILOT_ENABLED = 'true';
         const { isGovernanceMCPOAuthAuthorized } = require('@librechat/api');
         isGovernanceMCPOAuthAuthorized.mockResolvedValue(authorized);
-        const getFlowState = jest
-          .fn()
-          .mockResolvedValue(
-            flowStatus ? { status: flowStatus, createdAt: Date.now(), ttl: 180000 } : null,
-          );
-        mockGetFlowStateManager.mockReturnValue({ getFlowState });
         mockGetOAuthReconnectionManager.mockReturnValue({ isReconnecting: () => reconnecting });
         const config = {
           ...mockConfig,
@@ -531,6 +568,21 @@ describe('tests for the new helper functions used by the MCP connection status e
           url: 'https://mcp.example/server',
           dbId: '507f1f77bcf86cd799439011',
         };
+        const getFlowState = jest.fn().mockResolvedValue(
+          flowStatus
+            ? {
+                status: flowStatus,
+                createdAt: Date.now(),
+                ttl: 180000,
+                metadata: {
+                  binding: getGovernanceMCPOAuthBinding(config),
+                  userId: mockUserId,
+                  state: 'attempt-state',
+                },
+              }
+            : null,
+        );
+        mockGetFlowStateManager.mockReturnValue({ getFlowState });
         const userConnections = new Map([
           [mockServerName, { connectionState: 'connected', isStale: () => false }],
         ]);
@@ -548,13 +600,24 @@ describe('tests for the new helper functions used by the MCP connection status e
             requiresOAuth: true,
             connectionState: expected,
             authorizationComplete: authorized,
+            ...(flowStatus && {
+              oauthAttempt: {
+                id: getGovernanceMCPOAuthAttemptId('attempt-state'),
+                flowId: MCPOAuthHandler.generateFlowId(
+                  mockUserId,
+                  mockServerName,
+                  undefined,
+                  getGovernanceMCPOAuthBinding(config),
+                ),
+              },
+            }),
           });
           expect(isGovernanceMCPOAuthAuthorized).toHaveBeenCalledWith(
             mockUserId,
             config.dbId,
             getGovernanceMCPOAuthBinding(config),
           );
-          expect(getFlowState).toHaveBeenCalledTimes(authorized || reconnecting ? 0 : 1);
+          expect(getFlowState).toHaveBeenCalledTimes(1);
 
           const withoutOAuth = await getServerConnectionStatus(
             mockUserId,
@@ -579,11 +642,6 @@ describe('tests for the new helper functions used by the MCP connection status e
         const previous = process.env.GOVERNANCE_PILOT_ENABLED;
         process.env.GOVERNANCE_PILOT_ENABLED = 'true';
         const { isGovernanceMCPOAuthAuthorized } = require('@librechat/api');
-        const getFlowState = jest.fn().mockResolvedValue({
-          status: 'FAILED',
-          createdAt: Date.now() - 1200000,
-        });
-        mockGetFlowStateManager.mockReturnValue({ getFlowState });
         mockGetOAuthReconnectionManager.mockReturnValue({ isReconnecting: () => false });
         const config = {
           ...mockConfig,
@@ -592,6 +650,12 @@ describe('tests for the new helper functions used by the MCP connection status e
           dbId: '507f1f77bcf86cd799439011',
         };
         const binding = getGovernanceMCPOAuthBinding(config);
+        const getFlowState = jest.fn().mockResolvedValue({
+          status: 'FAILED',
+          createdAt: Date.now() - 1200000,
+          metadata: { binding, userId: mockUserId },
+        });
+        mockGetFlowStateManager.mockReturnValue({ getFlowState });
         isGovernanceMCPOAuthAuthorized.mockImplementation(
           async (_userId, _connectionId, currentBinding) =>
             authorized && currentBinding === binding,
@@ -610,7 +674,7 @@ describe('tests for the new helper functions used by the MCP connection status e
             connectionState: authorized ? 'disconnected' : 'error',
             authorizationComplete: authorized,
           });
-          expect(getFlowState).toHaveBeenCalledTimes(authorized ? 0 : 1);
+          expect(getFlowState).toHaveBeenCalledTimes(1);
           expect(isGovernanceMCPOAuthAuthorized).toHaveBeenCalledWith(
             mockUserId,
             config.dbId,
@@ -666,7 +730,13 @@ describe('tests for the new helper functions used by the MCP connection status e
         );
         const flowManager = {
           getFlowState: jest.fn(async (id) =>
-            id === flowId ? { status, createdAt: Date.now() } : null,
+            id === flowId
+              ? {
+                  status,
+                  createdAt: Date.now(),
+                  metadata: { binding, userId: mockUserId, state: 'attempt-state' },
+                }
+              : null,
           ),
         };
         mockGetFlowStateManager.mockReturnValue(flowManager);

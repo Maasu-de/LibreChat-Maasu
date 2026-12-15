@@ -1,6 +1,7 @@
 import { renderHook, act, waitFor } from '@testing-library/react';
 import {
   Constants,
+  GOVERNANCE_ENDPOINT,
   LocalStorageKeys,
   QueryKeys,
   StepEvents,
@@ -67,6 +68,7 @@ const mockSetSubmission = jest.fn();
 const mockSetShowStopButton = jest.fn();
 const mockSetDlpReview = jest.fn();
 const mockSetSubmittedFiles = jest.fn();
+const mockApplyAgentTemplate = jest.fn();
 const mockUseSetRecoilStateMock = jest.fn((atom: unknown) => {
   if (atom === mockActiveRunAtom) {
     return mockSetActiveRun;
@@ -119,10 +121,15 @@ jest.mock('~/hooks/AuthContext', () => ({
 }));
 
 jest.mock('~/data-provider', () => ({
+  startupConfigKey: () => ['startupConfig'],
   useGetStartupConfig: () => ({ data: { balance: { enabled: false } } }),
   useGetUserBalance: () => ({ refetch: jest.fn() }),
   queueTitleGeneration: jest.fn(),
   streamStatusQueryKey: (conversationId: string) => ['streamStatus', conversationId],
+}));
+
+jest.mock('~/hooks/Agents/useApplyModelSpecAgents', () => ({
+  useApplyAgentTemplate: () => mockApplyAgentTemplate,
 }));
 
 const mockErrorHandler = jest.fn();
@@ -179,7 +186,8 @@ import useResumableSSE from '~/hooks/SSE/useResumableSSE';
 const CONV_ID = 'conv-abc-123';
 
 type PartialSubmission = {
-  conversation: { conversationId?: string };
+  conversation: { conversationId?: string; endpoint?: string };
+  ephemeralAgent: TSubmission['ephemeralAgent'];
   userMessage: Record<string, unknown>;
   messages: TMessage[];
   isTemporary: boolean;
@@ -270,6 +278,7 @@ describe('useResumableSSE - 404 error path', () => {
     mockSetAbortScroll.mockClear();
     mockSetSubmission.mockClear();
     mockSetShowStopButton.mockClear();
+    mockApplyAgentTemplate.mockClear();
     (request.post as jest.Mock).mockReset();
     (request.post as jest.Mock).mockResolvedValue({ streamId: 'stream-123' });
   });
@@ -282,6 +291,24 @@ describe('useResumableSSE - 404 error path', () => {
     localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}${conversationId}`, 'draft text');
     localStorage.setItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`, '[]');
   };
+
+  it('uses the original governed composer when assigning its optimistic conversation', async () => {
+    mockGetQueryData.mockImplementationOnce(() => ({ governanceMCPExecutionEnabled: true }));
+    const submission = buildSubmission({
+      conversation: { conversationId: String(Constants.NEW_CONVO), endpoint: GOVERNANCE_ENDPOINT },
+      ephemeralAgent: { mcp: ['records'] },
+    });
+    renderHook(() => useResumableSSE(submission, buildChatHelpers()));
+    await waitFor(() =>
+      expect(mockApplyAgentTemplate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sourceId: Constants.NEW_CONVO,
+          targetId: 'stream-123',
+          preserveMCPSelection: true,
+        }),
+      ),
+    );
+  });
 
   const render404Scenario = async (conversationId = CONV_ID) => {
     const submission = buildSubmission({ conversation: { conversationId } });

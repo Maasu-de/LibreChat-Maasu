@@ -41,20 +41,26 @@ export const useGetToolCalls = <TData = t.ToolCallResults>(
   );
 };
 
+export function mcpConnectionStatusKey(runtime = false, userId?: string) {
+  return runtime
+    ? [QueryKeys.mcpConnectionStatus, 'runtime', userId]
+    : [QueryKeys.mcpConnectionStatus];
+}
+
 export const useMCPConnectionStatusQuery = (
   config?: UseQueryOptions<t.MCPConnectionStatusResponse>,
+  runtime = false,
+  userId?: string,
 ): QueryObserverResult<t.MCPConnectionStatusResponse> => {
-  return useQuery<t.MCPConnectionStatusResponse>(
-    [QueryKeys.mcpConnectionStatus],
-    () => dataService.getMCPConnectionStatus(),
-    {
-      refetchOnWindowFocus: false,
-      refetchOnReconnect: false,
-      refetchOnMount: false,
-      staleTime: 10000, // 10 seconds
-      ...config,
-    },
-  );
+  return useQuery<t.MCPConnectionStatusResponse>({
+    queryFn: () => dataService.getMCPConnectionStatus(runtime),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: false,
+    staleTime: 10000, // 10 seconds
+    ...config,
+    queryKey: mcpConnectionStatusKey(runtime, userId),
+  });
 };
 
 export const useMCPAuthValuesQuery = (

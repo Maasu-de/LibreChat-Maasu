@@ -4,8 +4,12 @@ const { Providers, Constants: AgentConstants } = require('@librechat/agents');
 const {
   sendEvent,
   isGovernancePilotEnabled,
+  loadGovernedMCPConnections,
+  GovernedMCPDenial,
+  GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
+  getGovernanceMCPOAuthAttemptId,
   hasPendingMCPProviderRevocation,
   isGovernanceMCPOAuthAuthorized,
   PENDING_STALE_MS,
@@ -962,16 +966,30 @@ async function getMCPSetupData(userId, options = {}) {
  * @param {string} serverName - The server name
  * @param {string} [tenantId] - The tenant ID for the current request.
  * @param {string} [binding] - The current governed connection's authorization binding.
- * @returns {Object} Object containing hasActiveFlow and hasFailedFlow flags
+ * @param {boolean} [runtime] - Read the composer view of a governed flow.
+ * @returns {Object} Flow status and, for a pending governed flow, its exact attempt.
  */
-async function checkOAuthFlowStatus(userId, serverName, tenantId = getTenantId(), binding) {
+async function checkOAuthFlowStatus(
+  userId,
+  serverName,
+  tenantId = getTenantId(),
+  binding,
+  runtime = false,
+) {
   const flowsCache = getLogStores(CacheKeys.FLOWS);
   const flowManager = getFlowStateManager(flowsCache);
   const flowId = getOAuthFlowId(userId, serverName, tenantId, binding);
 
   try {
     const flowState = await flowManager.getFlowState(flowId, 'mcp_oauth');
-    if (!flowState) {
+    const metadata = flowState?.metadata;
+    if (
+      !flowState ||
+      (binding &&
+        (metadata?.binding !== binding ||
+          metadata.userId !== userId ||
+          !MCPOAuthHandler.matchesGovernedView(metadata, runtime)))
+    ) {
       return { hasActiveFlow: false, hasFailedFlow: false };
     }
 
@@ -1005,12 +1023,24 @@ async function checkOAuthFlowStatus(userId, serverName, tenantId = getTenantId()
     }
 
     if (flowState.status === 'PENDING') {
+      const id = binding ? getGovernanceMCPOAuthAttemptId(metadata.state) : undefined;
+      if (binding && !id) return { hasActiveFlow: false, hasFailedFlow: false };
       logger.debug(`[MCP Connection Status] Found active OAuth flow for ${serverName}`, {
         flowId,
         flowAge,
         flowTTL,
       });
-      return { hasActiveFlow: true, hasFailedFlow: false };
+      return {
+        hasActiveFlow: true,
+        hasFailedFlow: false,
+        ...(id && {
+          oauthAttempt: {
+            id,
+            flowId,
+            generation: metadata.governedAttempt?.attemptGeneration,
+          },
+        }),
+      };
     }
 
     return { hasActiveFlow: false, hasFailedFlow: false };
@@ -1028,6 +1058,7 @@ async function checkOAuthFlowStatus(userId, serverName, tenantId = getTenantId()
  * @param {Map<string, import('@librechat/api').MCPConnection>} appConnections - App-level connections
  * @param {Map<string, import('@librechat/api').MCPConnection>} userConnections - User-level connections
  * @param {Set} oauthServers - Set of OAuth servers
+ * @param {boolean} [runtime] - Read the composer view of a governed flow.
  * @returns {Object} Object containing requiresOAuth and connectionState
  */
 async function getServerConnectionStatus(
@@ -1037,6 +1068,7 @@ async function getServerConnectionStatus(
   appConnections,
   userConnections,
   oauthServers,
+  runtime = false,
 ) {
   const connection = appConnections.get(serverName) || userConnections.get(serverName);
   const isStaleOrDoNotExist = connection ? connection?.isStale(config.updatedAt) : true;
@@ -1051,7 +1083,8 @@ async function getServerConnectionStatus(
         isAuthorized: isGovernanceMCPOAuthAuthorized,
         hasPendingProviderRevocation: hasPendingMCPProviderRevocation,
         isReconnecting: (...args) => getOAuthReconnectionManager().isReconnecting(...args),
-        checkFlowStatus: checkOAuthFlowStatus,
+        checkFlowStatus: (owner, name, tenantId, binding) =>
+          checkOAuthFlowStatus(owner, name, tenantId, binding, runtime),
       },
     );
   }
@@ -1076,7 +1109,90 @@ async function getServerConnectionStatus(
   };
 }
 
+const governedMCPRuntime = (req) => ({
+  user: req.user,
+  flowManager: getFlowStateManager(getLogStores(CacheKeys.FLOWS)),
+  tokenMethods: { findToken, createToken, updateToken, deleteTokens },
+});
+
+function listGovernedMCP(req, serverNames, signal) {
+  return loadGovernedMCPConnections({ ...governedMCPRuntime(req), serverNames, signal });
+}
+
+function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, chat) {
+  return getMCPManager().callTool({
+    ...governedMCPRuntime(req),
+    serverName: '',
+    governedConnectionId: connectionId,
+    toolName: toolId,
+    toolArguments,
+    provider: Providers.OPENAI,
+    options: { signal },
+    ...(chat && {
+      expectedGovernedTool: chat.tool,
+      governanceCorrelation: chat.correlation,
+    }),
+  });
+}
+
+function createGovernedMCPTool(req, entry, signal, run) {
+  const { definition, name, connectionId } = entry;
+  const schema = normalizeJsonSchema(resolveJsonSchemaRefs(definition.inputSchema));
+  return tool(
+    async (args, config) => {
+      if (run.dispatchPaused) {
+        return [
+          JSON.stringify({
+            status: 'NOT_EXECUTED',
+            message:
+              'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
+          }),
+          undefined,
+        ];
+      }
+      try {
+        const callSignal =
+          signal && config?.signal
+            ? AbortSignal.any([signal, config.signal])
+            : (signal ?? config?.signal);
+        return await executeGovernedMCP(req, connectionId, name, args, callSignal, {
+          tool: entry,
+          correlation: {
+            conversationId: config?.configurable?.thread_id,
+            runId: req.governanceMCPRunId,
+          },
+        });
+      } catch (error) {
+        if (error instanceof GovernedMCPDenial) {
+          return [
+            JSON.stringify(
+              error.approval ?? {
+                status: error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED',
+              },
+            ),
+            undefined,
+          ];
+        }
+        if (error instanceof GovernedMCPExecutionFailure) {
+          if (error.status === 'OUTCOME_UNKNOWN') run.dispatchPaused = true;
+          return [JSON.stringify({ status: error.status, message: error.message }), undefined];
+        }
+        throw error;
+      }
+    },
+    {
+      name,
+      description: definition.description ?? '',
+      schema,
+      responseFormat: AgentConstants.CONTENT_AND_ARTIFACT,
+    },
+  );
+}
+
 module.exports = {
+  listGovernedMCP,
+  executeGovernedMCP,
+  createGovernedMCPTool,
   createMCPTool,
   createMCPTools,
   createMCPPermissionContext,

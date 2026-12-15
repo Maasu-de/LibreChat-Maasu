@@ -1,8 +1,8 @@
 import { memo, useCallback } from 'react';
 import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
-import { Spinner } from '@librechat/client';
 import { useParams } from 'react-router-dom';
+import { Spinner, useToastContext } from '@librechat/client';
 import { Constants, buildTree } from 'librechat-data-provider';
 import type { TChatProject, TMessage } from 'librechat-data-provider';
 import type { ChatFormValues } from '~/common';
@@ -39,6 +39,7 @@ function LoadingSpinner() {
 function ChatView({ index = 0, project }: { index?: number; project?: TChatProject }) {
   const { conversationId } = useParams();
   const localize = useLocalize();
+  const { showToast } = useToastContext();
   const rootSubmission = useRecoilValue(store.submissionByIndex(index));
   const isSubmitting = useRecoilValue(store.isSubmittingFamily(index));
   const centerFormOnLanding = useRecoilValue(store.centerFormOnLanding);
@@ -67,7 +68,21 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
   const chatHelpers = useChatHelpers(index, conversationId);
   const addedChatHelpers = useAddedResponse();
 
-  useAdaptiveSSE(rootSubmission, chatHelpers, false, index);
+  const restoreGovernedMCPDraft = useCallback(
+    (reason: 'history' | 'comparison', text: string) => {
+      if (!methods.getValues('text')) methods.setValue('text', text);
+      showToast({
+        message: localize(
+          reason === 'history'
+            ? 'com_ui_mcp_history_unavailable'
+            : 'com_ui_mcp_comparison_deselect',
+        ),
+        status: 'warning',
+      });
+    },
+    [localize, methods, showToast],
+  );
+  useAdaptiveSSE(rootSubmission, chatHelpers, false, index, restoreGovernedMCPDraft);
 
   // Auto-resume if navigating back to conversation with active job
   // Wait for messages to load before resuming to avoid race condition

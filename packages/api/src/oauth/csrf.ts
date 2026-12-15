@@ -84,8 +84,13 @@ export function validateOAuthCsrf(
   cookiePath: string,
   cookieName: string = OAUTH_CSRF_COOKIE,
 ): boolean {
-  const cookie = (req.cookies as Record<string, string> | undefined)?.[cookieName];
   res.clearCookie(cookieName, { path: `${getBasePath()}${cookiePath}` });
+  return matchesOAuthCsrfCookie(req, flowId, cookieName);
+}
+
+/** Verify a flow binding without changing its cookie. */
+export function matchesOAuthCsrfCookie(req: Request, flowId: string, cookieName: string): boolean {
+  const cookie = (req.cookies as Record<string, string> | undefined)?.[cookieName];
   if (!cookie) {
     return false;
   }

@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import type {
+  QueryClient,
   UseQueryOptions,
   UseMutationResult,
   QueryObserverResult,
@@ -19,6 +20,14 @@ import * as s from '../schemas';
 import * as t from '../types';
 
 export { hasPermissions } from '../accessPermissions';
+
+export const runtimeMCPToolsKey = [QueryKeys.mcpTools, 'runtime'] as const;
+
+/** Discard older runtime reads before asking React Query to refetch. */
+export function invalidateMCPTools(queryClient: QueryClient) {
+  void queryClient.cancelQueries(runtimeMCPToolsKey, { exact: true });
+  return queryClient.invalidateQueries([QueryKeys.mcpTools]);
+}
 
 export const useGetSharedMessages = (
   shareId: string,
@@ -153,7 +162,7 @@ export const useRevokeUserKeyMutation = (name: string): UseMutationResult<unknow
         queryClient.invalidateQueries([QueryKeys.assistantDocs]);
         queryClient.invalidateQueries([QueryKeys.assistants]);
         queryClient.invalidateQueries([QueryKeys.assistant]);
-        queryClient.invalidateQueries([QueryKeys.mcpTools]);
+        void invalidateMCPTools(queryClient);
         queryClient.invalidateQueries([QueryKeys.actions]);
         queryClient.invalidateQueries([QueryKeys.tools]);
       }
@@ -180,7 +189,7 @@ export const useRevokeAllUserKeysMutation = (): UseMutationResult<unknown> => {
       queryClient.invalidateQueries([QueryKeys.assistantDocs]);
       queryClient.invalidateQueries([QueryKeys.assistants]);
       queryClient.invalidateQueries([QueryKeys.assistant]);
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
+      void invalidateMCPTools(queryClient);
       queryClient.invalidateQueries([QueryKeys.actions]);
       queryClient.invalidateQueries([QueryKeys.tools]);
       queryClient.invalidateQueries([QueryKeys.models]);
@@ -374,32 +383,40 @@ export const useUpdateUserPluginsMutation = (
   });
 };
 
-export const useReinitializeMCPServerMutation = (): UseMutationResult<
-  q.MCPReinitializeResponse,
-  unknown,
-  string,
-  unknown
-> => {
+export const useReinitializeMCPServerMutation = (
+  runtime = false,
+): UseMutationResult<q.MCPReinitializeResponse, unknown, string, unknown> => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.reinitializeMCPServer(serverName), {
-    onSuccess: () => {
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
+  return useMutation(
+    (serverName: string) => dataService.reinitializeMCPServer(serverName, runtime),
+    {
+      onSuccess: () => {
+        void invalidateMCPTools(queryClient);
+      },
     },
-  });
+  );
 };
 
-export const useCancelMCPOAuthMutation = (): UseMutationResult<
+export const useCancelMCPOAuthMutation = (
+  runtime = false,
+): UseMutationResult<
   m.CancelMCPOAuthResponse,
   unknown,
-  string,
+  string | { serverName: string; attempt: q.MCPOAuthAttempt },
   unknown
 > => {
   const queryClient = useQueryClient();
-  return useMutation((serverName: string) => dataService.cancelMCPOAuth(serverName), {
-    onSuccess: () => {
-      queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+  return useMutation(
+    (target) =>
+      typeof target === 'string'
+        ? dataService.cancelMCPOAuth(target, runtime)
+        : dataService.cancelMCPOAuth(target.serverName, runtime, target.attempt),
+    {
+      onSuccess: () => {
+        queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+      },
     },
-  });
+  );
 };
 
 export const useGetCustomConfigSpeechQuery = (

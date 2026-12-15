@@ -1,45 +1,64 @@
 import { isIP } from 'node:net';
-import { isDeepStrictEqual } from 'node:util';
 import { EventEmitter } from 'events';
+import { isDeepStrictEqual } from 'node:util';
 import { logger } from '@librechat/data-schemas';
 import { fetch as undiciFetch, Agent, ProxyAgent } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
-import { ResourceListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  ErrorCode,
+  CallToolResultSchema,
+  JSONRPCErrorResponseSchema,
+  JSONRPCResultResponseSchema,
+  ResourceListChangedNotificationSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   StdioClientTransport,
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
-import type { MCPDefinitionObservation } from '~/governance/definitions';
-import type { MCPGovernanceDefinitions, MCPGovernanceTool } from 'librechat-data-provider';
 import type {
   RequestInit as UndiciRequestInit,
   RequestInfo as UndiciRequestInfo,
   Response as UndiciResponse,
   Dispatcher,
 } from 'undici';
+import type { MCPGovernanceDefinitions, MCPGovernanceTool } from 'librechat-data-provider';
+import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type { CallToolResult, RequestId } from '@modelcontextprotocol/sdk/types.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { MCPDefinitionObservation } from '~/governance/definitions';
 import type { MCPOAuthTokens } from './oauth/types';
 import type * as t from './types';
-import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
-import { runOutsideTracing } from '~/utils/tracing';
-import { observeMCPDefinitions } from '~/governance/definitions';
-import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
-import { selectAuthorizationScopes } from './oauth/scopes';
-import { MCPOAuthHandler } from './oauth/handler';
-import { isGovernancePilotEnabled } from '~/governance/mode';
-import { isAddressAllowed } from '~/auth/domain';
 import { isOAuthServer, sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from './utils';
+import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
+import { projectMCPDispatchDefinitions } from '~/governance/fingerprints';
+import { observeMCPDefinitions } from '~/governance/definitions';
+import { isGovernancePilotEnabled } from '~/governance/mode';
+import { hasInvalidBearerChallenge } from './oauth/challenges';
+import { selectAuthorizationScopes } from './oauth/scopes';
+import { ReauthenticationRequiredError } from './oauth/tokens';
+import { MCPDispatchEvidenceError, MCPToolDiscoveryIncompleteError } from './errors';
 import { withAbort, withTimeout } from '~/utils/promise';
-import { MCPToolDiscoveryIncompleteError } from './errors';
+import { runOutsideTracing } from '~/utils/tracing';
+import { normalizeExpiresAt } from '~/flow/manager';
+import { MCPOAuthHandler } from './oauth/handler';
+import { isAddressAllowed } from '~/auth/domain';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 type ManagedDispatcher = Agent | ProxyAgent;
 type ParsedIP = { version: 4 | 6; bits: 32 | 128; value: bigint };
 type MCPTool = MCPListToolsResult['tools'][number];
+
+interface GovernedToolRequest {
+  id?: RequestId;
+  signal?: AbortSignal;
+  providerRejected: boolean;
+  reportStreamRefusal: () => void;
+  responseBlocked?: boolean;
+}
 
 const BIGINT_ZERO = BigInt(0);
 const BIGINT_ONE = BigInt(1);
@@ -125,6 +144,24 @@ function isStreamableHTTPOptions(options: t.MCPOptions): options is t.Streamable
 
 const FIVE_MINUTES = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT = 60000;
+/** Refusals of the tool POST itself, including a missing MCP endpoint or session.
+ * Generic errors such as 400, 409 and gateway failures need correlated JSON-RPC evidence.
+ */
+const MCP_HTTP_REFUSALS = new Set([
+  401, 403, 404, 405, 406, 407, 408, 410, 411, 412, 413, 414, 415, 416, 417, 421, 422, 425, 426,
+  428, 429, 431, 451, 501, 505,
+]);
+const MCP_RPC_REQUEST_REFUSALS = new Set([
+  ErrorCode.ParseError,
+  ErrorCode.InvalidRequest,
+  ErrorCode.MethodNotFound,
+  ErrorCode.InvalidParams,
+  ErrorCode.UrlElicitationRequired,
+]);
+const MCPHttpErrorSchema = JSONRPCErrorResponseSchema.extend({
+  id: JSONRPCErrorResponseSchema.shape.id.nullable(),
+});
+const MAX_MCP_HTTP_ERROR_BYTES = 16 * 1024;
 /** SSE connections through proxies may need longer initial handshake time */
 const SSE_CONNECT_TIMEOUT = 120000;
 const DEFAULT_INIT_TIMEOUT = 30000;
@@ -132,6 +169,22 @@ const DEFAULT_INIT_TIMEOUT = 30000;
 const MAX_REDIRECTS = 5;
 const DEFAULT_MCP_STREAMABLE_HTTP_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MCP_STREAMABLE_HTTP_MAX_LINE_BYTES = 5 * 1024 * 1024;
+
+function governedToolDispatcher(dispatcher: Dispatcher, request: GovernedToolRequest): Dispatcher {
+  return dispatcher.compose((dispatch) => (options, handler) => {
+    const onResponseStart = handler.onResponseStart;
+    handler.onResponseStart = (controller, status, headers, message) => {
+      // Fetch hides 407 as a network error and can resend the POST on 421.
+      if (status === 407 || status === 421) {
+        request.providerRejected = !controller.aborted && !request.signal?.aborted;
+        controller.abort(new Error('MCP tool POST refused'));
+        return;
+      }
+      onResponseStart?.call(handler, controller, status, headers, message);
+    };
+    return dispatch(options, handler);
+  });
+}
 
 function getNonNegativeIntegerEnv(name: string, defaultValue: number): number {
   const raw = process.env[name];
@@ -298,6 +351,199 @@ function getMCPStreamableHTTPResponseLimits(): {
   };
 }
 
+type MCPRpcClassification = 'refusal' | 'settled';
+
+function isMCPRpcRefusal(
+  id: RequestId | null | undefined,
+  code: number,
+  requestId: RequestId,
+  onlyRequest: boolean,
+): boolean {
+  const correlated = id === requestId || (onlyRequest && id == null);
+  return correlated && MCP_RPC_REQUEST_REFUSALS.has(code);
+}
+
+function classifyMCPRpcResponse(
+  data: string,
+  requestId: RequestId,
+  onlyRequest: boolean,
+): MCPRpcClassification | undefined {
+  try {
+    const message: unknown = JSON.parse(data);
+    const parsed = MCPHttpErrorSchema.safeParse(message);
+    if (parsed.success) {
+      const { id, error } = parsed.data;
+      if (isMCPRpcRefusal(id, error.code, requestId, onlyRequest)) return 'refusal';
+      // A matching internal error can follow a side effect. It still ends this response.
+      return id === requestId ? 'settled' : undefined;
+    }
+    const result = JSONRPCResultResponseSchema.safeParse(message);
+    if (result.success && result.data.id === requestId) return 'settled';
+  } catch {
+    // The SDK handles malformed messages independently of outcome classification.
+  }
+}
+
+/** Inspect complete SSE messages with a bounded buffer, including after large progress events. */
+function createMCPEventObserver(
+  requestId: RequestId,
+  onlyRequest: boolean,
+  limit = MAX_MCP_HTTP_ERROR_BYTES,
+): (bytes: Uint8Array) => MCPRpcClassification | undefined {
+  const event = new Uint8Array(limit);
+  let size = 0;
+  let hasLineData = false;
+  let comment = false;
+  let previousCR = false;
+  let settled = false;
+
+  return (bytes) => {
+    if (settled) return;
+    for (const byte of bytes) {
+      const skipLF = byte === 10 && previousCR;
+      previousCR = byte === 13;
+      if (skipLF) continue;
+      if (byte !== 10 && byte !== 13) {
+        if (!hasLineData) comment = byte === 58; // SSE comment (including keepalives)
+        hasLineData = true;
+        if (comment) continue;
+        if (size < event.length) event[size] = byte;
+        size = Math.min(size + 1, event.length + 1);
+        continue;
+      }
+      if (hasLineData) {
+        hasLineData = false;
+        if (comment) continue;
+        if (size < event.length) event[size] = 10;
+        size = Math.min(size + 1, event.length + 1);
+        continue;
+      }
+      if (size > 0 && size <= event.length) {
+        const lines = textDecoder.decode(event.subarray(0, size)).split('\n');
+        const data: string[] = [];
+        let eventType = '';
+        for (const line of lines) {
+          const separator = line.indexOf(':');
+          const field = separator === -1 ? line : line.slice(0, separator);
+          const value = separator === -1 ? '' : line.slice(separator + 1).replace(/^ /, '');
+          if (field === 'data') data.push(value);
+          else if (field === 'event') eventType = value;
+        }
+        if (data.length && (!eventType || eventType === 'message')) {
+          const classification = classifyMCPRpcResponse(data.join('\n'), requestId, onlyRequest);
+          if (classification) {
+            settled = true;
+            return classification;
+          }
+        }
+      }
+      size = 0;
+    }
+  };
+}
+
+function isMCPEventStream(response: UndiciResponse): boolean {
+  return response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') === true;
+}
+
+function withoutMCPResponseBody(response: UndiciResponse): UndiciResponse {
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers as unknown as HeadersInit,
+  }) as unknown as UndiciResponse;
+}
+
+async function isCorrelatedMCPHttpError(
+  response: UndiciResponse,
+  requestId: RequestId,
+  onlyRequest: boolean,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!response.body) return false;
+  const { maxResponseBytes } = getMCPStreamableHTTPResponseLimits();
+  const limit = Math.min(maxResponseBytes || MAX_MCP_HTTP_ERROR_BYTES, MAX_MCP_HTTP_ERROR_BYTES);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  const observeEvent = isMCPEventStream(response)
+    ? createMCPEventObserver(requestId, onlyRequest, limit)
+    : undefined;
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await withAbort(() => reader.read(), signal);
+      if (done) break;
+      if (observeEvent) {
+        const classification = observeEvent(value);
+        if (classification) return classification === 'refusal';
+        continue;
+      }
+      size += value.byteLength;
+      if (size > limit) return false;
+      chunks.push(value);
+    }
+    return (
+      !observeEvent &&
+      classifyMCPRpcResponse(textDecoder.decode(concatBytes(chunks)), requestId, onlyRequest) ===
+        'refusal'
+    );
+  } catch {
+    return false;
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+}
+
+async function observeMCPToolPost(
+  response: UndiciResponse,
+  request: GovernedToolRequest,
+  id: RequestId,
+  onlyRequest: boolean,
+  streamable: boolean,
+  timeout: number,
+): Promise<UndiciResponse> {
+  if (!response.ok || !response.body) return response;
+  if (streamable && response.status !== 202 && isMCPEventStream(response)) {
+    const observeEvent = createMCPEventObserver(id, onlyRequest);
+    const body = (response.body as unknown as ReadableStream<unknown>).pipeThrough(
+      new TransformStream<unknown, Uint8Array>({
+        transform(chunk, controller) {
+          const bytes = getChunkBytes(chunk);
+          if (
+            observeEvent(bytes) === 'refusal' &&
+            !request.signal?.aborted &&
+            !request.responseBlocked
+          ) {
+            request.providerRejected = true;
+            request.reportStreamRefusal();
+          }
+          controller.enqueue(bytes);
+        },
+      }),
+    );
+    return new Response(body as unknown as BodyInit, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers as unknown as HeadersInit,
+    }) as unknown as UndiciResponse;
+  }
+
+  // The SDK discards legacy SSE POST bodies and accepted Streamable HTTP responses.
+  // Read those directly so a long stream cannot build up in an unread clone branch.
+  const sdkReadsBody = streamable && response.status !== 202;
+  const deadline = AbortSignal.timeout(timeout);
+  const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
+  const evidence = sdkReadsBody ? response.clone() : response;
+  if (await isCorrelatedMCPHttpError(evidence, id, onlyRequest, signal)) {
+    if (!signal.aborted) {
+      request.providerRejected = true;
+      if (sdkReadsBody) void response.body.cancel().catch(() => undefined);
+      throw new Error('MCP tool POST refused');
+    }
+  }
+  return sdkReadsBody ? response : withoutMCPResponseBody(response);
+}
+
 async function guardMCPStreamableHTTPResponse(
   response: UndiciResponse,
   context: {
@@ -305,6 +551,7 @@ async function guardMCPStreamableHTTPResponse(
     method: string;
     url: string;
     requestIds?: JSONRPCRequestId[];
+    onBlockedResponse?: (requestIds: JSONRPCRequestId[]) => void;
   },
 ): Promise<UndiciResponse> {
   if (context.method === 'GET' || !response.body) {
@@ -312,7 +559,7 @@ async function guardMCPStreamableHTTPResponse(
   }
 
   const contentType = response.headers.get('content-type') ?? '';
-  const isEventStream = contentType.toLowerCase().includes('text/event-stream');
+  const isEventStream = isMCPEventStream(response);
   const { maxResponseBytes, maxLineBytes } = getMCPStreamableHTTPResponseLimits();
   const canEmitFallbackSSEError = isEventStream && maxLineBytes > 0;
   if (!isEventStream && maxResponseBytes === 0) {
@@ -406,6 +653,7 @@ async function guardMCPStreamableHTTPResponse(
     const error = buildAndLogBlockedError(reason, details);
     const fallbackRequestIds = [...unresolvedRequestIds];
     if (canEmitFallbackSSEError && fallbackRequestIds.length > 0) {
+      context.onBlockedResponse?.(fallbackRequestIds);
       controller.enqueue(buildBlockedMCPResponseSSE(fallbackRequestIds, error.message));
       controller.terminate();
       return;
@@ -1125,6 +1373,7 @@ interface MCPConnectionParams {
   oauthTokens?: MCPOAuthTokens | null;
   getOAuthGeneration?: () => number | undefined;
   assertOAuthGeneration?: (generation: number) => Promise<void>;
+  rejectOAuthGrant?: () => Promise<void>;
   useSSRFProtection?: boolean;
   allowedDomains?: string[] | null;
   allowedAddresses?: string[] | null;
@@ -1140,14 +1389,23 @@ export type MCPToolDispatchObservation =
       connection: MCPGovernanceDefinitions['connection'];
       tool: MCPGovernanceTool;
       assertSameCredentials: (connection: MCPConnection) => Promise<void>;
+      assertCurrentGrant?: () => Promise<void>;
     }
   | { status: 'unverified'; tool: MCPGovernanceTool }
-  | { status: 'missing' | 'unavailable' };
+  | { status: 'missing' }
+  | {
+      status: 'unavailable';
+      reason: 'UNAVAILABLE' | 'STALE' | 'INSUFFICIENT_SCOPE' | 'CREDENTIAL_CONTEXT_CHANGED';
+      resource: 'MCP_CONNECTION' | 'MCP_TOOL';
+    };
+
+type MCPDispatchUnavailable = Extract<MCPToolDispatchObservation, { status: 'unavailable' }>;
 
 export class MCPConnection extends EventEmitter {
   public client: Client;
   private options: t.MCPOptions;
   private transport: Transport | null = null; // Make this nullable
+  private governedToolRequest?: GovernedToolRequest;
   private connectionState: t.ConnectionState = 'disconnected';
   private connectPromise: Promise<void> | null = null;
   private readonly MAX_RECONNECT_ATTEMPTS = 3;
@@ -1164,6 +1422,7 @@ export class MCPConnection extends EventEmitter {
   private oauthTokens?: MCPOAuthTokens | null;
   private readonly getOAuthGeneration?: () => number | undefined;
   private readonly assertOAuthGeneration?: (generation: number) => Promise<void>;
+  private readonly rejectOAuthGrant?: () => Promise<void>;
   private requestHeaders?: Record<string, string> | null;
   private oauthRequired = false;
   private oauthRecovery = false;
@@ -1287,6 +1546,7 @@ export class MCPConnection extends EventEmitter {
     this.userId = params.userId;
     this.getOAuthGeneration = params.getOAuthGeneration;
     this.assertOAuthGeneration = params.assertOAuthGeneration;
+    this.rejectOAuthGrant = params.rejectOAuthGrant;
     this.useSSRFProtection = params.useSSRFProtection === true;
     this.allowedDomains = params.allowedDomains;
     this.allowedAddresses = params.allowedAddresses ?? null;
@@ -1319,6 +1579,29 @@ export class MCPConnection extends EventEmitter {
     return `[MCP]${userPart}[${this.serverName}]`;
   }
 
+  private async observeBearerRefusal(
+    response: UndiciResponse,
+    requestInit: UndiciRequestInit,
+  ): Promise<void> {
+    const token = this.oauthTokens?.access_token;
+    if (!this.rejectOAuthGrant || !token) return;
+    const challenge = response.headers.get('www-authenticate');
+    if (
+      response.status !== 401 &&
+      (response.status !== 403 || !challenge || !hasInvalidBearerChallenge(challenge))
+    ) {
+      return;
+    }
+    const authorization = new Headers(normalizeInitHeaders(requestInit)).get('authorization');
+    if (authorization !== `Bearer ${token}`) return;
+    this.shouldStopReconnecting = true;
+    try {
+      await this.rejectOAuthGrant();
+    } catch {
+      logger.warn('[MCP] Could not persist rejected OAuth credential');
+    }
+  }
+
   /**
    * Factory function to create fetch functions without capturing the entire `this` context.
    * This helps prevent memory leaks by only passing necessary dependencies.
@@ -1335,6 +1618,7 @@ export class MCPConnection extends EventEmitter {
     baseUrl?: string,
     guardStreamableHTTPResponses = false,
   ): (input: UndiciRequestInfo, init?: UndiciRequestInit) => Promise<UndiciResponse> {
+    const allowMethodPreservingRedirect = !(this.ephemeralConnection && isGovernancePilotEnabled());
     const proxyConfig = this.proxyConfig;
     const useSSRFProtection = this.useSSRFProtection;
     const allowedAddresses = this.allowedAddresses;
@@ -1344,6 +1628,8 @@ export class MCPConnection extends EventEmitter {
     const effectiveTimeout = timeout || DEFAULT_TIMEOUT;
     const requestDispatchers = new Map<string, ManagedDispatcher>();
     const ssrfConnects = new Map<string, ReturnType<typeof createSSRFSafeUndiciConnect>>();
+    const getToolRequest = () => this.governedToolRequest;
+    const observeBearerRefusal = this.observeBearerRefusal.bind(this);
 
     const getSSRFConnect = (
       targetPort: string,
@@ -1455,19 +1741,78 @@ export class MCPConnection extends EventEmitter {
           useSSRFProtection,
           currentAllowedAddresses,
         );
-        const response = await undiciFetch(currentUrlString, currentInit);
-        const isMethodPreservingRedirect = response.status === 307 || response.status === 308;
+        const toolRequest = getToolRequest();
         const responseContext = {
           logPrefix,
           method: (currentInit?.method ?? 'GET').toUpperCase(),
           url: currentUrlString,
           requestIds: getJSONRPCRequestIds(currentInit?.body),
         };
+        const correlatedRequest =
+          responseContext.method === 'POST' &&
+          toolRequest?.id != null &&
+          responseContext.requestIds.includes(toolRequest.id)
+            ? { request: toolRequest, id: toolRequest.id }
+            : undefined;
+        const response = await undiciFetch(
+          currentUrlString,
+          correlatedRequest && currentInit.dispatcher
+            ? {
+                ...currentInit,
+                dispatcher: governedToolDispatcher(
+                  currentInit.dispatcher,
+                  correlatedRequest.request,
+                ),
+              }
+            : currentInit,
+        );
+        const isMethodPreservingRedirect = response.status === 307 || response.status === 308;
+        if (correlatedRequest && response.status >= 400) {
+          const { request, id } = correlatedRequest;
+          const deadline = AbortSignal.timeout(effectiveTimeout);
+          const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
+          request.providerRejected =
+            !signal.aborted &&
+            (MCP_HTTP_REFUSALS.has(response.status) ||
+              (await isCorrelatedMCPHttpError(
+                response,
+                id,
+                responseContext.requestIds.length === 1,
+                signal,
+              )));
+          await observeBearerRefusal(response, currentInit);
+          if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
+          return withoutMCPResponseBody(response);
+        }
+        await observeBearerRefusal(response, currentInit);
 
-        if (!isMethodPreservingRedirect || redirects >= MAX_REDIRECTS) {
-          return guardStreamableHTTPResponses
-            ? guardMCPStreamableHTTPResponse(response, responseContext)
+        if (
+          !isMethodPreservingRedirect ||
+          !allowMethodPreservingRedirect ||
+          redirects >= MAX_REDIRECTS
+        ) {
+          const guarded = guardStreamableHTTPResponses
+            ? await guardMCPStreamableHTTPResponse(response, {
+                ...responseContext,
+                onBlockedResponse: correlatedRequest
+                  ? (ids) => {
+                      if (ids.includes(correlatedRequest.id)) {
+                        correlatedRequest.request.responseBlocked = true;
+                      }
+                    }
+                  : undefined,
+              })
             : response;
+          return correlatedRequest
+            ? observeMCPToolPost(
+                guarded,
+                correlatedRequest.request,
+                correlatedRequest.id,
+                responseContext.requestIds.length === 1,
+                guardStreamableHTTPResponses,
+                effectiveTimeout,
+              )
+            : guarded;
         }
 
         const location = response.headers.get('location');
@@ -1694,12 +2039,15 @@ export class MCPConnection extends EventEmitter {
                   resolvedInit?.headers,
                   headers,
                 );
-                return undiciFetch(urlString, {
+                const requestInit = {
                   ...resolvedInit,
-                  redirect: 'manual',
+                  redirect: 'manual' as const,
                   dispatcher: getSSEDispatcher(urlString),
                   headers: fetchHeaders,
-                });
+                };
+                const response = await undiciFetch(urlString, requestInit);
+                await this.observeBearerRefusal(response, requestInit);
+                return response;
               },
             },
             fetch: this.createFetchFunction(
@@ -2047,8 +2395,7 @@ export class MCPConnection extends EventEmitter {
               `${this.getLogPrefix()} OAuth handling failed:`,
               sanitizeMCPErrorForLogging(oauthError),
             );
-            // Re-throw the original authentication error
-            throw error;
+            throw oauthError instanceof ReauthenticationRequiredError ? oauthError : error;
           }
         }
 
@@ -2064,13 +2411,51 @@ export class MCPConnection extends EventEmitter {
     return this.connectPromise;
   }
 
+  /** The SDK also uses MCP errors for local timeouts and connection loss. Match a reply on the wire. */
+  public async requestGovernedTool(
+    name: string,
+    args: NonNullable<Parameters<Client['callTool']>[0]>['arguments'],
+    options?: RequestOptions,
+  ): Promise<{ result: CallToolResult } | { status: 'FAILED' | 'OUTCOME_UNKNOWN' }> {
+    let reportStreamRefusal!: () => void;
+    const refusal = new Promise<{ status: 'FAILED' }>((resolve) => {
+      reportStreamRefusal = () => resolve({ status: 'FAILED' });
+    });
+    const request: GovernedToolRequest = {
+      signal: options?.signal,
+      providerRejected: false,
+      reportStreamRefusal,
+    };
+    this.governedToolRequest = request;
+    try {
+      return await Promise.race([
+        this.client
+          .request(
+            { method: 'tools/call', params: { name, arguments: args } },
+            CallToolResultSchema,
+            {
+              timeout: this.timeout,
+              resetTimeoutOnProgress: true,
+              ...options,
+            },
+          )
+          .then((result) => ({ result })),
+        refusal,
+      ]);
+    } catch {
+      return { status: request.providerRejected ? 'FAILED' : 'OUTCOME_UNKNOWN' };
+    } finally {
+      this.governedToolRequest = undefined;
+    }
+  }
+
   private patchTransportSend(): void {
     if (!this.transport) {
       return;
     }
 
     const originalSend = this.transport.send.bind(this.transport);
-    this.transport.send = async (msg) => {
+    this.transport.send = async (msg, options) => {
       if ('result' in msg && !('method' in msg) && Object.keys(msg.result ?? {}).length === 0) {
         if (Date.now() - this.lastPingTime < FIVE_MINUTES) {
           throw new Error('Empty result');
@@ -2079,10 +2464,13 @@ export class MCPConnection extends EventEmitter {
       }
       const method = 'method' in msg ? msg.method : undefined;
       const id = 'id' in msg ? (msg as { id: string | number | null }).id : undefined;
+      if (this.governedToolRequest && method === 'tools/call' && id != null) {
+        this.governedToolRequest.id = id;
+      }
       logger.debug(
         `${this.getLogPrefix()} Transport sending: method=${method ?? 'response'} id=${id ?? 'none'}`,
       );
-      return originalSend(msg);
+      return originalSend(msg, options);
     };
   }
 
@@ -2092,13 +2480,24 @@ export class MCPConnection extends EventEmitter {
     }
 
     const sdkHandler = this.transport.onmessage;
-    this.transport.onmessage = (msg) => {
+    this.transport.onmessage = (msg, extra) => {
       const method = 'method' in msg ? msg.method : undefined;
       const id = 'id' in msg ? (msg as { id: string | number | null }).id : undefined;
+      const request = this.governedToolRequest;
+      if (
+        request &&
+        request.id != null &&
+        'error' in msg &&
+        isMCPRpcRefusal(id, msg.error.code, request.id, false) &&
+        !request.responseBlocked &&
+        !request.signal?.aborted
+      ) {
+        request.providerRejected = true;
+      }
       logger.debug(
         `${this.getLogPrefix()} Transport received: method=${method ?? 'response'} id=${id ?? 'none'}`,
       );
-      sdkHandler(msg);
+      sdkHandler(msg, extra);
     };
   }
 
@@ -2361,6 +2760,19 @@ export class MCPConnection extends EventEmitter {
     name: string,
     signal?: AbortSignal,
   ): Promise<MCPToolDispatchObservation> {
+    const observed = await this.observeToolsForDispatch((toolName) => toolName === name, signal);
+    if (!(observed instanceof Map)) return observed;
+    return observed.get(name) ?? { status: 'missing' };
+  }
+
+  /** Use one live, credential-bound discovery for the selected tool definitions. */
+  public async observeToolsForDispatch(
+    includes: (name: string) => boolean,
+    signal?: AbortSignal,
+  ): Promise<Map<string, MCPToolDispatchObservation> | MCPDispatchUnavailable> {
+    const unavailable = (
+      reason: MCPDispatchUnavailable['reason'] = 'UNAVAILABLE',
+    ): MCPDispatchUnavailable => ({ status: 'unavailable', reason, resource: 'MCP_CONNECTION' });
     const config = this.options as t.ParsedServerConfig;
     const connectionId = config.dbId;
     const transport = this.transport;
@@ -2370,7 +2782,7 @@ export class MCPConnection extends EventEmitter {
       !transport ||
       this.connectionState !== 'connected'
     ) {
-      return { status: 'unavailable' };
+      return unavailable();
     }
     const client = this.client;
     const tokens = this.oauthTokens;
@@ -2379,56 +2791,105 @@ export class MCPConnection extends EventEmitter {
     const scope = tokens?.scope;
     const oauth = !this.options.apiKey && isOAuthServer(this.options);
     if (oauth && (!accessToken || generation === undefined || !this.assertOAuthGeneration)) {
-      return { status: 'unavailable' };
+      return unavailable('CREDENTIAL_CONTEXT_CHANGED');
     }
+    const grantExpired = () =>
+      oauth && tokens?.expires_at != null && normalizeExpiresAt(tokens.expires_at) <= Date.now();
+    if (grantExpired()) return unavailable('STALE');
     const headers = { ...this.requestHeaders };
-    const bindingUnchanged = () =>
-      this.connectionState === 'connected' &&
-      this.transport === transport &&
-      this.client === client &&
-      this.getOAuthGeneration?.() === generation &&
-      this.oauthTokens === tokens &&
-      this.oauthTokens?.access_token === accessToken &&
-      this.oauthTokens?.scope === scope &&
-      isDeepStrictEqual(this.requestHeaders ?? {}, headers);
+    const assertBinding = () => {
+      if (
+        this.connectionState !== 'connected' ||
+        this.transport !== transport ||
+        this.client !== client
+      ) {
+        throw new MCPDispatchEvidenceError('UNAVAILABLE');
+      }
+      if (
+        this.getOAuthGeneration?.() !== generation ||
+        grantExpired() ||
+        this.oauthTokens !== tokens ||
+        this.oauthTokens?.access_token !== accessToken ||
+        this.oauthTokens?.scope !== scope ||
+        !isDeepStrictEqual(this.requestHeaders ?? {}, headers)
+      ) {
+        throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+      }
+    };
+    const assertCurrentGrant = async () => {
+      try {
+        if (generation !== undefined) await this.assertOAuthGeneration?.(generation);
+      } catch {
+        throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+      }
+      if (grantExpired()) throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+    };
     const assertSameCredentials = async (connection: MCPConnection) => {
       signal?.throwIfAborted();
-      if (connection !== this || !bindingUnchanged()) {
-        throw new Error('MCP dispatch credentials changed');
-      }
-      if (generation !== undefined) await this.assertOAuthGeneration?.(generation);
+      if (connection !== this) throw new MCPDispatchEvidenceError('CREDENTIAL_CONTEXT_CHANGED');
+      assertBinding();
+      await assertCurrentGrant();
       signal?.throwIfAborted();
-      if (!bindingUnchanged()) throw new Error('MCP dispatch credentials changed');
+      assertBinding();
     };
 
     try {
       await assertSameCredentials(this);
       const inspection = await this.prepareGovernanceInspection(signal);
       if (oauth) {
+        if (!inspection.requiredScopes) return unavailable();
         const granted = new Set(scope?.split(/\s+/));
-        if (!inspection.requiredScopes?.every((entry) => granted.has(entry))) {
-          return { status: 'unavailable' };
+        if (!inspection.requiredScopes.every((entry) => granted.has(entry))) {
+          return unavailable('INSUFFICIENT_SCOPE');
         }
       }
-      const tools = await this.fetchTools(true, () => assertSameCredentials(this));
-      await assertSameCredentials(this);
-      const matches = tools.filter((tool) => tool.name === name);
-      if (matches.length === 0) return { status: 'missing' };
-      if (matches.length !== 1) return { status: 'unavailable' };
-      const governanceObservation = inspection.observe(matches);
-      if (governanceObservation.unverifiedOAuthDestination) return { status: 'unavailable' };
-      await assertSameCredentials(this);
-      const { connection, tool } = await projectMCPDispatchDefinitions(
-        connectionId,
-        config,
-        governanceObservation,
+      const tools = await this.fetchTools(
+        true,
+        () => assertSameCredentials(this),
+        undefined,
+        signal,
       );
       await assertSameCredentials(this);
-      return tool.unverifiedSchemaFields?.length
-        ? { status: 'unverified', tool }
-        : { status: 'verified', connection, tool, assertSameCredentials };
-    } catch {
-      return { status: 'unavailable' };
+      const matches = new Map<string, MCPTool | null>();
+      for (const tool of tools) {
+        if (includes(tool.name)) matches.set(tool.name, matches.has(tool.name) ? null : tool);
+      }
+      const observed = new Map<string, MCPToolDispatchObservation>();
+      for (const [name, match] of matches) {
+        if (!match) {
+          observed.set(name, {
+            status: 'unavailable',
+            reason: 'UNAVAILABLE',
+            resource: 'MCP_TOOL',
+          });
+          continue;
+        }
+        const governanceObservation = inspection.observe([match]);
+        if (governanceObservation.unverifiedOAuthDestination) return unavailable();
+        await assertSameCredentials(this);
+        const { connection, tool } = await projectMCPDispatchDefinitions(
+          connectionId,
+          config,
+          governanceObservation,
+        );
+        observed.set(
+          name,
+          tool.hasUnverifiedSchemaReferences || tool.unverifiedSchemaFields?.length
+            ? { status: 'unverified', tool }
+            : {
+                status: 'verified',
+                connection,
+                tool,
+                assertSameCredentials,
+                ...(oauth && { assertCurrentGrant }),
+              },
+        );
+      }
+      await assertSameCredentials(this);
+      return observed;
+    } catch (error) {
+      if (signal?.aborted) return unavailable('STALE');
+      return unavailable(error instanceof MCPDispatchEvidenceError ? error.reason : 'UNAVAILABLE');
     }
   }
 
@@ -2447,6 +2908,7 @@ export class MCPConnection extends EventEmitter {
     strict = false,
     beforePage?: () => Promise<void>,
     onIncomplete?: () => void,
+    signal?: AbortSignal,
   ): Promise<MCPListToolsResult['tools']> {
     const capabilities = strict ? this.client.getServerCapabilities() : undefined;
     if (capabilities != null && capabilities.tools == null) return [];
@@ -2483,7 +2945,7 @@ export class MCPConnection extends EventEmitter {
       }
 
       if (beforePage) await beforePage();
-      const result = await this.listToolsPage(cursor, remainingMs);
+      const result = await this.listToolsPage(cursor, remainingMs, signal);
       if (result == null) {
         if (strict) throw new Error('MCP tool discovery failed');
         /** Request failed mid-pagination: return the pages already fetched instead of discarding them. */
@@ -2546,13 +3008,16 @@ export class MCPConnection extends EventEmitter {
   private async listToolsPage(
     cursor: string | undefined,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<MCPListToolsResult | null> {
     try {
       return await this.client.listTools(cursor != null ? { cursor } : undefined, {
         timeout: timeoutMs,
         maxTotalTimeout: timeoutMs,
+        signal,
       });
     } catch (error) {
+      signal?.throwIfAborted();
       this.emitError(error, 'Failed to fetch tools');
       return null;
     }

@@ -22,6 +22,7 @@ import type {
   MCPOAuthFlowMetadata,
   MCPOAuthTokens,
   OAuthMetadata,
+  ReviewedOAuthDestination,
 } from './types';
 import type { FlowStateManager } from '~/flow/manager';
 import {
@@ -35,11 +36,13 @@ import { isSSRFTarget, resolveHostnameSSRF, isOAuthUrlAllowed } from '~/auth';
 import { probeResourceMetadataHint } from './resourceHint';
 import { createHardenedOAuthFetch } from './hardenedFetch';
 import { sanitizeUrlForLogging, sanitizeMCPErrorForLogging } from '~/mcp/utils';
+import { PENDING_STALE_MS } from '~/flow/manager';
 import { isGovernancePilotEnabled } from '~/governance/mode';
 import { MCPTokenStorage } from './tokens';
 import { getOAuthUrlPort } from './url';
 import { MCPOAuthDestinationRejectedError } from '~/mcp/errors';
 import { isGovernanceMCPRoutingUrl } from '~/governance/routing';
+import { isActionDomainAllowed } from '~/auth/domain';
 
 /** Type for the OAuth metadata from the SDK */
 type SDKOAuthMetadata = Parameters<typeof registerClient>[1]['metadata'];
@@ -60,6 +63,51 @@ function trackMetadataAbsence(fetchFn: FetchLike) {
 
 export class MCPOAuthHandler {
   private static readonly FLOW_TYPE = 'mcp_oauth';
+
+  static matchesGovernedView(
+    metadata: Pick<MCPOAuthFlowMetadata, 'governedRuntime'> | undefined,
+    runtime: boolean,
+  ): boolean {
+    return Boolean(metadata?.governedRuntime) === runtime;
+  }
+
+  static matchesReviewedDestination(
+    expected: ReviewedOAuthDestination,
+    metadata?: Pick<OAuthMetadata, 'authorization_endpoint' | 'token_endpoint'>,
+    authorizationServer?: string,
+  ): boolean {
+    if (!metadata?.authorization_endpoint || !metadata.token_endpoint) return false;
+    return (
+      new URL(metadata.authorization_endpoint).href === expected.authorizationEndpoint &&
+      new URL(metadata.token_endpoint).href === expected.tokenEndpoint &&
+      authorizationServer === expected.authorizationServer
+    );
+  }
+
+  static async isGovernedOAuthRouteAllowed(
+    url: string,
+    allowedDomains?: string[] | null,
+    allowedAddresses?: string[] | null,
+  ): Promise<boolean> {
+    return (
+      isGovernanceMCPRoutingUrl(url) && isActionDomainAllowed(url, allowedDomains, allowedAddresses)
+    );
+  }
+
+  static async isReviewedOAuthDestinationAllowed(
+    destination: ReviewedOAuthDestination,
+    allowedDomains?: string[] | null,
+    allowedAddresses?: string[] | null,
+  ): Promise<boolean> {
+    const urls = new Set([destination.authorizationEndpoint, destination.tokenEndpoint]);
+    if (destination.authorizationServer) urls.add(destination.authorizationServer);
+    const permitted = await Promise.all(
+      Array.from(urls, (url) =>
+        this.isGovernedOAuthRouteAllowed(url, allowedDomains, allowedAddresses),
+      ),
+    );
+    return permitted.every(Boolean);
+  }
 
   /**
    * Creates a fetch function with custom headers injected
@@ -161,7 +209,14 @@ export class MCPOAuthHandler {
     allowedAddresses?: string[] | null,
     signal?: AbortSignal,
   ): Promise<
-    | { authorizationServer?: string; authorizationScope?: string[]; tokenEndpoint?: string }
+    | {
+        authorizationServer?: string;
+        authorizationScope?: string[];
+        tokenEndpoint?: string;
+        authorizationEndpoint?: string;
+        registrationEndpoint?: string;
+        issuer?: string;
+      }
     | undefined
   > {
     if (!isGovernanceMCPRoutingUrl(serverUrl)) {
@@ -194,6 +249,13 @@ export class MCPOAuthHandler {
       authorizationScope,
       authorizationServer: authServerUrl.href,
       ...(tokenEndpoint && { tokenEndpoint }),
+      ...((discovered || authorizationMetadataAbsent) && {
+        authorizationEndpoint: metadata.authorization_endpoint,
+        ...(metadata.registration_endpoint && {
+          registrationEndpoint: metadata.registration_endpoint,
+        }),
+        ...(metadata.issuer && { issuer: metadata.issuer }),
+      }),
     };
   }
 
@@ -401,7 +463,7 @@ export class MCPOAuthHandler {
     const metadata = await OAuthMetadataSchema.parseAsync(rawMetadata);
 
     const endpointChecks: Promise<void>[] = [];
-    if (metadata.registration_endpoint) {
+    if (metadata.registration_endpoint && !validateObservedRouting) {
       endpointChecks.push(
         this.validateOAuthUrl(
           metadata.registration_endpoint,
@@ -530,6 +592,7 @@ export class MCPOAuthHandler {
     tokenExchangeMethod?: TokenExchangeMethodEnum,
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
+    governed = false,
   ): Promise<OAuthClientInformation> {
     logger.debug(
       `[MCPOAuth] Starting client registration for ${sanitizeUrlForLogging(serverUrl)}, server metadata:`,
@@ -588,10 +651,18 @@ export class MCPOAuthHandler {
       clientMetadata,
     );
 
+    const fetchRegistration = this.createOAuthFetch(
+      oauthHeaders,
+      undefined,
+      allowedDomains,
+      allowedAddresses,
+    );
     const clientInfo = await registerClient(serverUrl, {
       metadata: metadata as unknown as SDKOAuthMetadata,
       clientMetadata,
-      fetchFn: this.createOAuthFetch(oauthHeaders, undefined, allowedDomains, allowedAddresses),
+      fetchFn: governed
+        ? (url, init) => fetchRegistration(url, { ...init, redirect: 'error' })
+        : fetchRegistration,
     });
 
     const forcedAuthMethod = getForcedTokenEndpointAuthMethod(tokenExchangeMethod);
@@ -614,6 +685,38 @@ export class MCPOAuthHandler {
     return clientInfo;
   }
 
+  static async getReusableOAuthClient(
+    userId: string,
+    serverName: string,
+    issuer: string,
+    findToken: TokenMethods['findToken'],
+    binding?: string,
+  ): Promise<OAuthClientInformation | undefined> {
+    try {
+      const existing = await MCPTokenStorage.getClientInfoAndMetadata({
+        userId,
+        serverName,
+        findToken,
+        ...(binding && { binding }),
+      });
+      const storedIssuer = existing?.clientMetadata?.issuer;
+      const clientInfo = existing?.clientInfo as OAuthClientInformation | undefined;
+      if (
+        clientInfo?.client_id &&
+        clientInfo.redirect_uris?.[0] === this.getDefaultRedirectUri(serverName) &&
+        typeof storedIssuer === 'string' &&
+        storedIssuer.replace(/\/+$/, '') === issuer.replace(/\/+$/, '')
+      ) {
+        return clientInfo;
+      }
+    } catch (error) {
+      logger.warn(
+        '[MCPOAuth] Failed to look up existing client registration, falling back to new registration',
+        { error: sanitizeMCPErrorForLogging(error), serverName, userId },
+      );
+    }
+  }
+
   /**
    * Initiates the OAuth flow for an MCP server
    */
@@ -628,6 +731,7 @@ export class MCPOAuthHandler {
     allowedAddresses?: string[] | null,
     tenantId?: string,
     binding?: string,
+    reviewedDestination?: ReviewedOAuthDestination,
   ): Promise<{ authorizationUrl: string; flowId: string; flowMetadata: MCPOAuthFlowMetadata }> {
     logger.debug(
       `[MCPOAuth] initiateOAuthFlow called for ${serverName} with URL: ${sanitizeUrlForLogging(serverUrl)}`,
@@ -640,8 +744,34 @@ export class MCPOAuthHandler {
 
     try {
       this.assertNoUnpinnedClientSecret(config);
+      if (
+        reviewedDestination &&
+        (!(await this.isGovernedOAuthRouteAllowed(serverUrl, allowedDomains, allowedAddresses)) ||
+          !(await this.isReviewedOAuthDestinationAllowed(
+            reviewedDestination,
+            allowedDomains,
+            allowedAddresses,
+          )))
+      ) {
+        throw new MCPOAuthDestinationRejectedError('OAuth destination is no longer allowed');
+      }
+      const assertReviewedDestination = (
+        metadata: Pick<OAuthMetadata, 'authorization_endpoint' | 'token_endpoint'>,
+        authorizationServer?: string,
+      ) => {
+        if (
+          reviewedDestination &&
+          !this.matchesReviewedDestination(reviewedDestination, metadata, authorizationServer)
+        ) {
+          throw new MCPOAuthDestinationRejectedError('OAuth destination has changed');
+        }
+      };
 
       if (config?.authorization_url && config?.token_url && config?.client_id) {
+        assertReviewedDestination({
+          authorization_endpoint: config.authorization_url,
+          token_endpoint: config.token_url,
+        });
         logger.debug(`[MCPOAuth] Using pre-configured OAuth settings for ${serverName}`);
 
         await Promise.all([
@@ -770,7 +900,9 @@ export class MCPOAuthHandler {
         oauthHeaders,
         allowedDomains,
         allowedAddresses,
+        reviewedDestination ? { validateObservedRouting: true } : undefined,
       );
+      assertReviewedDestination(metadata, authServerUrl.href);
 
       logger.debug(
         `[MCPOAuth] OAuth metadata discovered, auth server URL: ${sanitizeUrlForLogging(authServerUrl)}`,
@@ -792,47 +924,28 @@ export class MCPOAuthHandler {
         };
         logger.debug(`[MCPOAuth] Using predefined client with ID: ${clientInfo.client_id}`);
       } else if (findToken) {
-        try {
-          const existing = await MCPTokenStorage.getClientInfoAndMetadata({
-            userId,
-            serverName,
-            findToken,
-            ...(binding && { binding }),
-          });
-          if (existing?.clientInfo?.client_id) {
-            const storedRedirectUri = (existing.clientInfo as OAuthClientInformation)
-              .redirect_uris?.[0];
-            const storedIssuer =
-              typeof existing.clientMetadata?.issuer === 'string'
-                ? existing.clientMetadata.issuer.replace(/\/+$/, '')
-                : null;
-            const currentIssuer = (metadata.issuer ?? authServerUrl.toString()).replace(/\/+$/, '');
-
-            if (!storedRedirectUri || storedRedirectUri !== redirectUri) {
-              logger.debug(
-                `[MCPOAuth] Stored redirect_uri "${storedRedirectUri}" differs from current "${redirectUri}", will re-register`,
-              );
-            } else if (!storedIssuer || storedIssuer !== currentIssuer) {
-              logger.debug(
-                `[MCPOAuth] Issuer mismatch (stored: ${storedIssuer ?? 'none'}, current: ${currentIssuer}), will re-register`,
-              );
-            } else {
-              logger.debug(
-                `[MCPOAuth] Reusing existing client registration: ${existing.clientInfo.client_id}`,
-              );
-              clientInfo = existing.clientInfo;
-              reusedStoredClient = true;
-            }
-          }
-        } catch (error) {
-          logger.warn(
-            `[MCPOAuth] Failed to look up existing client registration, falling back to new registration`,
-            { error: sanitizeMCPErrorForLogging(error), serverName, userId },
-          );
-        }
+        clientInfo = await this.getReusableOAuthClient(
+          userId,
+          serverName,
+          metadata.issuer ?? authServerUrl.href,
+          findToken,
+          binding,
+        );
+        reusedStoredClient = clientInfo != null;
       }
 
       if (!clientInfo) {
+        if (
+          reviewedDestination &&
+          (!metadata.registration_endpoint ||
+            !(await this.isGovernedOAuthRouteAllowed(
+              metadata.registration_endpoint,
+              allowedDomains,
+              allowedAddresses,
+            )))
+        ) {
+          throw new MCPOAuthDestinationRejectedError('OAuth registration route is not allowed');
+        }
         logger.debug(`[MCPOAuth] Registering OAuth client with redirect URI: ${redirectUri}`);
         clientInfo = await this.registerOAuthClient(
           authServerUrl.toString(),
@@ -843,6 +956,7 @@ export class MCPOAuthHandler {
           config?.token_exchange_method,
           allowedDomains,
           allowedAddresses,
+          Boolean(reviewedDestination),
         );
         logger.debug(`[MCPOAuth] Client registered with ID: ${clientInfo.client_id}`);
       }
@@ -932,6 +1046,7 @@ export class MCPOAuthHandler {
         clientInfo,
         metadata,
         resourceMetadata,
+        authorizationServer: authServerUrl.href,
         ...(allowedDomains !== undefined && { allowedDomains }),
         ...(allowedAddresses !== undefined && { allowedAddresses }),
         ...(Object.keys(oauthHeaders).length > 0 && { oauthHeaders }),
@@ -968,9 +1083,8 @@ export class MCPOAuthHandler {
   /**
    * Completes the OAuth flow by exchanging the authorization code for tokens.
    *
-   * The token exchange reuses the SSRF policy captured during
-   * {@link initiateOAuthFlow} and enforces it again at connect time. This closes
-   * DNS rebinding gaps between the preflight validation and the callback request.
+   * Governed runtime exchanges supply current routing constraints and the
+   * verified attempt. Other callers use the routing policy captured at initiation.
    */
   static async completeOAuthFlow(
     flowId: string,
@@ -978,6 +1092,14 @@ export class MCPOAuthHandler {
     flowManager: FlowStateManager<MCPOAuthTokens | null>,
     oauthHeaders: Record<string, string>,
     completeFlow = true,
+    attempt?: {
+      state: string;
+      routing?: {
+        tokenEndpoint: string;
+        allowedDomains?: string[] | null;
+        allowedAddresses?: string[] | null;
+      };
+    },
   ): Promise<MCPOAuthTokens> {
     try {
       /** Flow state which contains our metadata */
@@ -994,6 +1116,16 @@ export class MCPOAuthHandler {
       const metadata = flowMetadata;
       if (!metadata.metadata || !metadata.clientInfo || !metadata.codeVerifier) {
         throw new Error('Invalid flow metadata');
+      }
+      const currentRouting = attempt?.routing;
+      if (
+        attempt &&
+        (flowState.status !== 'PENDING' ||
+          metadata.state !== attempt.state ||
+          (currentRouting &&
+            new URL(metadata.metadata.token_endpoint).href !== currentRouting.tokenEndpoint))
+      ) {
+        throw new Error('OAuth attempt is no longer current');
       }
 
       let resource: URL | undefined;
@@ -1012,6 +1144,12 @@ export class MCPOAuthHandler {
         }
       }
 
+      const fetchOAuth = this.createOAuthFetch(
+        oauthHeaders,
+        metadata.clientInfo,
+        currentRouting ? currentRouting.allowedDomains : metadata.allowedDomains,
+        currentRouting ? currentRouting.allowedAddresses : metadata.allowedAddresses,
+      );
       const tokens = await exchangeAuthorization(metadata.serverUrl, {
         redirectUri: metadata.clientInfo.redirect_uris?.[0] || this.getDefaultRedirectUri(),
         metadata: metadata.metadata as unknown as SDKOAuthMetadata,
@@ -1019,12 +1157,14 @@ export class MCPOAuthHandler {
         codeVerifier: metadata.codeVerifier,
         authorizationCode,
         resource,
-        fetchFn: this.createOAuthFetch(
-          oauthHeaders,
-          metadata.clientInfo,
-          metadata.allowedDomains,
-          metadata.allowedAddresses,
-        ),
+        fetchFn: currentRouting
+          ? async (url, init) => {
+              if (new URL(url).href !== currentRouting.tokenEndpoint) {
+                throw new MCPOAuthDestinationRejectedError('OAuth token endpoint changed');
+              }
+              return fetchOAuth(url, { ...init, redirect: 'error' });
+            }
+          : fetchOAuth,
       });
 
       logger.debug('[MCPOAuth] Token exchange successful', {
@@ -1268,6 +1408,45 @@ export class MCPOAuthHandler {
   ): Promise<string | null> {
     const mapping = await flowManager.getFlowState(state, this.STATE_MAP_TYPE);
     return (mapping?.metadata?.flowId as string) ?? null;
+  }
+
+  static async hasStateMapping(
+    state: unknown,
+    flowId: string,
+    flowManager: FlowStateManager<MCPOAuthTokens | null>,
+  ): Promise<boolean> {
+    return (
+      typeof state === 'string' && (await this.resolveStateToFlowId(state, flowManager)) === flowId
+    );
+  }
+
+  /** Read the current, callback-resolvable attempt for the view issuing the URL. */
+  static async getPendingGovernedAuthorization(
+    flowId: string,
+    flowManager: FlowStateManager<MCPOAuthTokens | null>,
+    runtime: boolean,
+    expectedUrl?: string,
+  ): Promise<
+    { metadata: MCPOAuthFlowMetadata; authorizationUrl: string; expiresAt: number } | undefined
+  > {
+    const flow = await flowManager.getFlowState(flowId, 'mcp_oauth');
+    if (flow?.status !== 'PENDING') return;
+    const metadata = flow.metadata as MCPOAuthFlowMetadata;
+    const { authorizationUrl, state } = metadata;
+    const expiresAt = flow.createdAt + PENDING_STALE_MS;
+    if (
+      !authorizationUrl ||
+      (expectedUrl != null && expectedUrl !== authorizationUrl) ||
+      !this.matchesGovernedView(metadata, runtime) ||
+      !Number.isFinite(expiresAt) ||
+      !URL.canParse(authorizationUrl) ||
+      new URL(authorizationUrl).searchParams.get('state') !== state ||
+      !(await this.hasStateMapping(state, flowId, flowManager)) ||
+      expiresAt <= Date.now()
+    ) {
+      return;
+    }
+    return { metadata, authorizationUrl, expiresAt };
   }
 
   /**

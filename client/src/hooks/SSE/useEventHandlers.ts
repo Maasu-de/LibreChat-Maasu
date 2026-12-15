@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { v4 } from 'uuid';
 import { useQueryClient } from '@tanstack/react-query';
+import { invalidateMCPTools } from 'librechat-data-provider/react-query';
 import { useSetRecoilState, useRecoilCallback } from 'recoil';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import {
@@ -12,6 +13,7 @@ import {
   tMessageSchema,
   tConvoUpdateSchema,
   isAssistantsEndpoint,
+  GOVERNANCE_ENDPOINT,
 } from 'librechat-data-provider';
 import type {
   TMessage,
@@ -510,7 +512,7 @@ export default function useEventHandlers({
   const createdHandler = useCallback(
     (data: TResData, submission: EventSubmission) => {
       queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-      queryClient.invalidateQueries([QueryKeys.mcpTools]);
+      void invalidateMCPTools(queryClient);
       const { messages, userMessage, isRegenerate = false, isTemporary = false } = submission;
       /**
        * The spread carries `manualSkills` through from
@@ -581,12 +583,16 @@ export default function useEventHandlers({
       }
 
       if (conversationId) {
+        const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
         applyAgentTemplate({
           targetId: conversationId,
           sourceId: submission.conversation?.conversationId,
           ephemeralAgent: submission.ephemeralAgent,
           specName: submission.conversation?.spec,
-          startupConfig: queryClient.getQueryData<TStartupConfig>(startupConfigKey(true)),
+          startupConfig,
+          preserveMCPSelection:
+            startupConfig?.governanceMCPExecutionEnabled &&
+            submission.conversation?.endpoint === GOVERNANCE_ENDPOINT,
         });
       }
 
@@ -844,13 +850,18 @@ export default function useEventHandlers({
             return update;
           });
 
-          if (conversation.conversationId && submission.ephemeralAgent) {
+          const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
+          const preserveMCPSelection =
+            startupConfig?.governanceMCPExecutionEnabled &&
+            submissionConvo.endpoint === GOVERNANCE_ENDPOINT;
+          if (conversation.conversationId && (submission.ephemeralAgent || preserveMCPSelection)) {
             applyAgentTemplate({
               targetId: conversation.conversationId,
               sourceId: submissionConvo.conversationId,
               ephemeralAgent: submission.ephemeralAgent,
               specName: submission.conversation?.spec,
-              startupConfig: queryClient.getQueryData<TStartupConfig>(startupConfigKey(true)),
+              startupConfig,
+              preserveMCPSelection,
             });
           }
 

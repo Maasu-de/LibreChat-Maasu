@@ -12,6 +12,7 @@ import type { PartWithIndex } from './ParallelContent';
 import { useLocalize, useExpandCollapse, scheduleMessageContentLayoutReconcile } from '~/hooks';
 import { cn, getToolDisplayLabel } from '~/utils';
 import { StackedToolIcons } from './ToolOutput';
+import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
 import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
 import store from '~/store';
@@ -114,6 +115,7 @@ export default function ToolCallGroup({
     [toolMetadata],
   );
   const toolNames = useMemo(() => toolMetadata.map((m) => m?.name ?? ''), [toolMetadata]);
+  const getGovernedMCPLabel = useGovernedMCPToolLabels(toolNames.some(isGovernedMCPToolId));
   const iconToolNames = useMemo(() => toolMetadata.map((m) => m?.iconName ?? ''), [toolMetadata]);
 
   /** Subagent tool calls get their own label verb ("Running/Ran N agents")
@@ -138,7 +140,7 @@ export default function ToolCallGroup({
     const labels: string[] = [];
     for (const rawName of toolNames) {
       if (!rawName) continue;
-      const label = getToolDisplayLabel(rawName, localize);
+      const label = getGovernedMCPLabel(rawName) ?? getToolDisplayLabel(rawName, localize);
       if (!seen.has(label)) {
         seen.add(label);
         labels.push(label);
@@ -148,7 +150,7 @@ export default function ToolCallGroup({
       return labels.join(', ');
     }
     return `${labels.slice(0, 3).join(', ')}, +${labels.length - 3}`;
-  }, [toolNames, localize]);
+  }, [getGovernedMCPLabel, toolNames, localize]);
 
   const autoExpand = useRecoilValue(store.autoExpandTools);
   const autoCollapse = !autoExpand && count >= 2 && allCompleted;

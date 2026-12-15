@@ -2,7 +2,12 @@ import { memo, useRef, useMemo, useEffect, useState, useCallback } from 'react';
 import { useWatch } from 'react-hook-form';
 import { useRecoilState, useRecoilValue } from 'recoil';
 import { TextareaAutosize, useToastContext } from '@librechat/client';
-import { Constants, isAssistantsEndpoint, isAgentsEndpoint } from 'librechat-data-provider';
+import {
+  Constants,
+  GOVERNANCE_ENDPOINT,
+  isAssistantsEndpoint,
+  isAgentsEndpoint,
+} from 'librechat-data-provider';
 import type { TConversation } from 'librechat-data-provider';
 import type { ExtendedFile, FileSetter, ConvoGenerator, TPendingDlpReview } from '~/common';
 import {
@@ -19,6 +24,7 @@ import {
   useChatContext,
   useChatFormContext,
   useAddedChatContext,
+  BadgeRowProvider,
   useAssistantsMapContext,
 } from '~/Providers';
 import { cn, getModelSpec, isUnsentDlpText, removeFocusRings } from '~/utils';
@@ -39,6 +45,7 @@ import TokenUsage from './TokenUsage';
 import StopButton from './StopButton';
 import SendButton from './SendButton';
 import EditBadges from './EditBadges';
+import MCPSelect from './MCPSelect';
 import BadgeRow from './BadgeRow';
 import Mention from './Mention';
 import store from '~/store';
@@ -456,6 +463,17 @@ const ChatForm = memo(function ChatForm({
                   }
                 />
               )}
+              {governancePilot &&
+                startupConfig?.governanceMCPExecutionEnabled === true &&
+                conversation?.endpoint === GOVERNANCE_ENDPOINT && (
+                  <BadgeRowProvider
+                    conversationId={conversationId}
+                    specName={conversation.spec}
+                    isSubmitting={isSubmitting}
+                  >
+                    <MCPSelect />
+                  </BadgeRowProvider>
+                )}
               <div className="mx-auto flex" />
               <TokenUsage index={index} conversation={conversation} isSubmitting={isSubmitting} />
               {!governancePilot && SpeechToText && (
