@@ -722,6 +722,23 @@ it('canonicalizes uppercase tenant UUIDs like the Gateway', () => {
   );
 });
 
+it('rejects group names with a NUL character before writing a group or audit delivery', async () => {
+  const name = 'North\u0000Team';
+  const created = await request(app).post('/groups').send({ name });
+  expect(created.status).toBe(400);
+  expect(created.body.error).toBe('name must not contain NUL characters');
+  expect(await runAsSystem(() => models.Group.countDocuments())).toBe(0);
+
+  const valid = await request(app).post('/groups').send({ name: 'North Team' });
+  const id = valid.body.group._id;
+  await outbox().deleteMany({});
+  const renamed = await request(app).patch(`/groups/${id}`).send({ name });
+  expect(renamed.status).toBe(400);
+  expect(renamed.body.error).toBe('name must not contain NUL characters');
+  expect((await runAsSystem(() => methods.findGroupById(id)))?.name).toBe('North Team');
+  expect(await outbox().countDocuments()).toBe(0);
+});
+
 describe('member-ID rules remain specific to the deployment mode', () => {
   const cases = [
     { label: 'an empty string', id: '', status: 201, stored: '' },
