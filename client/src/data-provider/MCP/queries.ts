@@ -51,17 +51,18 @@ export const useMCPServersQuery = <TData = t.MCPServersListResponse>(
  * @returns MCP servers with their tools
  */
 export const useMCPToolsQuery = <TData = t.MCPServersResponse>(
-  config?: UseQueryOptions<t.MCPServersResponse, unknown, TData>,
+  config?: UseQueryOptions<t.MCPServersResponse, unknown, TData> & { runtime?: boolean },
 ): QueryObserverResult<TData> => {
+  const { runtime = false, ...options } = config ?? {};
   return useQuery<t.MCPServersResponse, unknown, TData>(
-    [QueryKeys.mcpTools],
-    () => dataService.getMCPTools(),
+    runtime ? [QueryKeys.mcpTools, 'runtime'] : [QueryKeys.mcpTools],
+    () => dataService.getMCPTools(runtime),
     {
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
       refetchOnMount: false,
       staleTime: 5 * 60 * 1000, // 5 minutes
-      ...config,
+      ...options,
     },
   );
 };

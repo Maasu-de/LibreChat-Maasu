@@ -20,6 +20,11 @@ jest.mock('~/hooks', () => ({
   scheduleMessageContentLayoutReconcile: jest.fn(() => jest.fn()),
 }));
 
+jest.mock('~/data-provider', () => ({
+  useGetStartupConfig: () => ({ data: {} }),
+  useMCPToolsQuery: () => ({}),
+}));
+
 jest.mock('~/hooks/MCP', () => ({
   useMCPIconMap: () => new Map(),
 }));

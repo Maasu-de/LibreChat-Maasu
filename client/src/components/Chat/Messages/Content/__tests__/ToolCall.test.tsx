@@ -2,6 +2,7 @@ import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { Tools, Constants } from 'librechat-data-provider';
 import { render, screen, fireEvent } from '@testing-library/react';
+import { useGetStartupConfig, useMCPToolsQuery } from '~/data-provider';
 import ToolCall from '../ToolCall';
 
 // Mock dependencies
@@ -19,6 +20,7 @@ jest.mock('~/hooks', () => ({
       com_assistants_allow_sites_you_trust: 'Only allow sites you trust',
       com_ui_via_server: `via ${values?.[0]}`,
       com_ui_tool_failed: 'failed',
+      com_ui_tool_name_mcp: 'MCP tool',
     };
     return translations[key] || key;
   },
@@ -35,6 +37,11 @@ jest.mock('~/hooks', () => ({
 
 jest.mock('~/hooks/MCP', () => ({
   useMCPIconMap: () => new Map(),
+}));
+
+jest.mock('~/data-provider', () => ({
+  useGetStartupConfig: jest.fn(),
+  useMCPToolsQuery: jest.fn(),
 }));
 
 jest.mock('~/components/Chat/Messages/Content/MessageContent', () => ({
@@ -113,6 +120,48 @@ describe('ToolCall', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    (useGetStartupConfig as jest.Mock).mockReturnValue({ data: {} });
+    (useMCPToolsQuery as jest.Mock).mockReturnValue({});
+  });
+
+  describe('governed MCP tool labels', () => {
+    const toolId = 'a'.repeat(64);
+    const enableGovernedMCP = () => {
+      (useGetStartupConfig as jest.Mock).mockReturnValue({
+        data: { governancePilotEnabled: true, governanceMCPExecutionEnabled: true },
+      });
+    };
+
+    it('renders the tool name from the current runtime listing', () => {
+      enableGovernedMCP();
+      (useMCPToolsQuery as jest.Mock).mockReturnValue({
+        data: {
+          servers: {
+            inventory: {
+              tools: [{ name: 'lookup_stock', pluginKey: `mcp:${'b'.repeat(24)}:${toolId}` }],
+            },
+          },
+        },
+      });
+
+      renderWithRecoil(<ToolCall {...mockProps} name={toolId} />);
+
+      expect(useMCPToolsQuery).toHaveBeenCalledWith(
+        expect.objectContaining({ runtime: true, enabled: true }),
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed lookup stock');
+      expect(screen.queryByText(new RegExp(toolId))).toBeNull();
+    });
+
+    it('uses a generic label when the tool is absent from the runtime listing', () => {
+      enableGovernedMCP();
+      (useMCPToolsQuery as jest.Mock).mockReturnValue({ data: { servers: {} } });
+
+      renderWithRecoil(<ToolCall {...mockProps} name={toolId} />);
+
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
+      expect(screen.queryByText(new RegExp(toolId))).toBeNull();
+    });
   });
 
   describe('attachments prop passing', () => {

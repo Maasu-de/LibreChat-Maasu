@@ -13,6 +13,7 @@ import { useLocalize, useProgress, useExpandCollapse } from '~/hooks';
 import { ToolIcon, getToolIconType, isError } from './ToolOutput';
 import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
+import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
 import ToolCallInfo from './ToolCallInfo';
 import ProgressText from './ProgressText';
 import { logger } from '~/utils';
@@ -42,6 +43,8 @@ export default function ToolCall({
   onExpand?: () => void;
 }) {
   const localize = useLocalize();
+  const getGovernedMCPLabel = useGovernedMCPToolLabels(isGovernedMCPToolId(name));
+  const governedMCPName = getGovernedMCPLabel(name);
   const autoExpand = useRecoilValue(store.autoExpandTools);
   const hasOutput = (output?.length ?? 0) > 0;
   const [showInfo, setShowInfo] = useState(() => autoExpand && hasOutput);
@@ -67,6 +70,14 @@ export default function ToolCall({
   const { function_name, domain, isMCPToolCall, mcpServerName } = useMemo(() => {
     if (typeof name !== 'string') {
       return { function_name: '', domain: null, isMCPToolCall: false, mcpServerName: '' };
+    }
+    if (governedMCPName != null) {
+      return {
+        function_name: governedMCPName,
+        domain: null,
+        isMCPToolCall: true,
+        mcpServerName: '',
+      };
     }
     if (name.includes(Constants.mcp_delimiter)) {
       const parts = name.split(Constants.mcp_delimiter);
@@ -103,7 +114,7 @@ export default function ToolCall({
       isMCPToolCall: false,
       mcpServerName: '',
     };
-  }, [name, parsedAuthUrl]);
+  }, [governedMCPName, name, parsedAuthUrl]);
 
   const toolIconType = useMemo(() => getToolIconType(name), [name]);
   const mcpIconMap = useMCPIconMap();
