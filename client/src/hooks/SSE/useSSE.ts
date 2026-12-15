@@ -236,7 +236,7 @@ export default function useSSE(
             throw new Error('Token refresh failed.');
           }
           sse.headers = {
-            'Content-Type': 'application/json',
+            ...sse.headers,
             Authorization: `Bearer ${token}`,
           };
 

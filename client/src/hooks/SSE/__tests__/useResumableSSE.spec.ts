@@ -25,7 +25,7 @@ interface MockSSEInstance {
 const mockSSEInstances: MockSSEInstance[] = [];
 
 jest.mock('sse.js', () => ({
-  SSE: jest.fn().mockImplementation(() => {
+  SSE: jest.fn((_url: string, options: { headers: Record<string, string> }) => {
     const listeners: Record<string, SSEEventListener> = {};
     const instance: MockSSEInstance = {
       addEventListener: jest.fn((event: string, cb: SSEEventListener) => {
@@ -33,7 +33,7 @@ jest.mock('sse.js', () => ({
       }),
       stream: jest.fn(),
       close: jest.fn(),
-      headers: {},
+      headers: options.headers,
       _listeners: listeners,
       _emit: (event, data = {}) => listeners[event]?.(data as MessageEvent),
     };
@@ -192,6 +192,7 @@ jest.mock('librechat-data-provider', () => {
 });
 
 import useResumableSSE from '~/hooks/SSE/useResumableSSE';
+import useSSE from '~/hooks/SSE/useSSE';
 
 const CONV_ID = 'conv-abc-123';
 
@@ -266,6 +267,43 @@ const advanceRetryTimer = async (ms: number) => {
   });
   await flushMicrotasks();
 };
+
+describe('useSSE authentication retry', () => {
+  it.each([
+    { endpoint: GOVERNANCE_ENDPOINT, mcp: ['records'], capability: 'v1' },
+    { endpoint: GOVERNANCE_ENDPOINT, mcp: [], capability: undefined },
+    { endpoint: 'assistants', mcp: ['records'], capability: undefined },
+  ])(
+    'preserves the approval capability for $endpoint with MCP selection $mcp',
+    async ({ endpoint, mcp, capability }) => {
+      jest.mocked(request.refreshToken).mockResolvedValueOnce({
+        token: 'refreshed-token',
+        user: {
+          id: 'user-1',
+          username: 'tester',
+          name: 'Tester',
+          email: 'tester@example.test',
+          avatar: '',
+          role: 'USER',
+          provider: 'openid',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      });
+      const submission = buildSubmission({ endpointOption: { endpoint }, ephemeralAgent: { mcp } });
+      const chatHelpers = buildChatHelpers();
+      renderHook(() => useSSE(submission, chatHelpers));
+      const sse = getLastSSE();
+      expect(sse.headers[MCP_APPROVAL_HEADER]).toBe(capability);
+
+      await act(async () => sse._emit('error', { responseCode: 401 }));
+
+      expect(sse.headers[MCP_APPROVAL_HEADER]).toBe(capability);
+      expect(sse.headers.Authorization).toBe('Bearer refreshed-token');
+      expect(sse.stream).toHaveBeenCalledTimes(2);
+    },
+  );
+});
 
 describe('useResumableSSE - 404 error path', () => {
   beforeEach(() => {
