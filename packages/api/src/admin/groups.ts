@@ -30,6 +30,9 @@ const MAX_DESCRIPTION_LENGTH = 2000;
 const MAX_EMAIL_LENGTH = 500;
 const MAX_AVATAR_LENGTH = 2000;
 const MAX_EXTERNAL_ID_LENGTH = 500;
+/** PostgreSQL JSONB cannot store U+0000, so the Gateway could never record such a name. */
+const NUL = '\u0000';
+const NUL_NAME_ERROR = 'name must not contain NUL characters';
 
 interface GroupIdParams {
   id: string;
@@ -78,6 +81,7 @@ export interface AdminGroupsDeps {
   findUsers: (
     searchCriteria: FilterQuery<IUser>,
     fieldsToSelect?: string | string[] | null,
+    options?: { session?: ClientSession },
   ) => Promise<IUser[]>;
   deleteConfig: (
     principalType: PrincipalType,
@@ -113,6 +117,33 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
     deleteConfig,
     deleteAclEntries,
   } = deps;
+
+  /** Resolve every effective member per alias; an empty set marks a known ineffective alias. */
+  async function resolveAuditMembers(
+    ids: string[],
+    session: ClientSession,
+  ): Promise<Map<string, Set<string>>> {
+    if (!ids.length) return new Map();
+    const objectIds = ids.filter(isValidObjectIdString);
+    const conditions: FilterQuery<IUser>[] = [{ idOnTheSource: { $in: ids } }];
+    if (objectIds.length) conditions.push({ _id: { $in: objectIds } });
+    const users = await findUsers({ $or: conditions }, 'idOnTheSource', { session });
+    const resolved = new Map<string, Set<string>>();
+    const nativeIds = new Set<string>();
+    for (const user of users) {
+      const nativeId = user._id.toString();
+      nativeIds.add(nativeId);
+      const effectiveMemberId = user.idOnTheSource || nativeId;
+      if (!resolved.has(nativeId)) resolved.set(nativeId, new Set<string>());
+      const subjects = resolved.get(effectiveMemberId) ?? new Set<string>();
+      subjects.add(nativeId);
+      resolved.set(effectiveMemberId, subjects);
+    }
+    for (const id of objectIds) {
+      if (!resolved.has(id) && nativeIds.has(id.toLowerCase())) resolved.set(id, new Set<string>());
+    }
+    return resolved;
+  }
 
   async function listGroupsHandler(req: ServerRequest, res: Response) {
     try {
@@ -171,6 +202,9 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
         return res
           .status(400)
           .json({ error: `name must not exceed ${MAX_NAME_LENGTH} characters` });
+      }
+      if (body.name.includes(NUL)) {
+        return res.status(400).json({ error: NUL_NAME_ERROR });
       }
       if (body.source && !VALID_GROUP_SOURCES.has(body.source)) {
         return res.status(400).json({ error: 'Invalid source value' });
@@ -237,6 +271,8 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
             },
             ...groupSessionArgs(session),
           ),
+        undefined,
+        resolveAuditMembers,
         rawIds,
       );
       return res.status(201).json({ group });
@@ -270,6 +306,9 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
         return res
           .status(400)
           .json({ error: `name must not exceed ${MAX_NAME_LENGTH} characters` });
+      }
+      if (body.name !== undefined && body.name.includes(NUL)) {
+        return res.status(400).json({ error: NUL_NAME_ERROR });
       }
       if (body.description !== undefined && body.description.length > MAX_DESCRIPTION_LENGTH) {
         return res
@@ -305,8 +344,12 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
         return res.status(400).json({ error: 'No valid fields to update' });
       }
 
-      const group = await mutateGovernanceGroup(req, 'group.updated', (session) =>
-        updateGroupById(id, updateData, ...groupSessionArgs(session)),
+      const group = await mutateGovernanceGroup(
+        req,
+        'group.updated',
+        (session) => updateGroupById(id, updateData, ...groupSessionArgs(session)),
+        (session) => findGroupById(id, undefined, session),
+        resolveAuditMembers,
       );
       if (!group) {
         return res.status(404).json({ error: 'Group not found' });
@@ -330,8 +373,12 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
       if (!isValidObjectIdString(id)) {
         return res.status(400).json({ error: 'Invalid group ID format' });
       }
-      const deleted = await mutateGovernanceGroup(req, 'group.deleted', (session) =>
-        deleteGroup(id, ...groupSessionArgs(session)),
+      const deleted = await mutateGovernanceGroup(
+        req,
+        'group.deleted',
+        (session) => deleteGroup(id, ...groupSessionArgs(session)),
+        (session) => findGroupById(id, undefined, session),
+        resolveAuditMembers,
       );
       if (!deleted) {
         return res.status(404).json({ error: 'Group not found' });
@@ -450,6 +497,8 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
         req,
         'membership.added',
         async (session) => (await addUserToGroup(userId, id, ...groupSessionArgs(session))).group,
+        (session) => findGroupById(id, undefined, session),
+        resolveAuditMembers,
         [userId],
       );
       if (!group) {
@@ -506,6 +555,8 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
           isValidObjectIdString(userId)
             ? removeObjectIdMember(id, userId, session)
             : removeMemberById(id, userId, ...groupSessionArgs(session)),
+        (session) => findGroupById(id, undefined, session),
+        resolveAuditMembers,
         [userId],
       );
 

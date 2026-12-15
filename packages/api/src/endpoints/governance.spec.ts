@@ -63,6 +63,18 @@ describe('resolveUsageLabels', () => {
     process.env = { ...originalEnv };
   });
 
+  it.each([
+    'ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF',
+    'ABCDEFAB1234456789ABABCDEFABCDEF',
+    '{ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF}',
+    'urn:uuid:ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF',
+  ])('resolves usage pseudonyms with configured tenant UUID %s', async (tenant) => {
+    process.env.PILOT_TENANT_ID = tenant;
+    const pseudonym = 'sha256:67ad2dbcd8904b56d8999d24fe200b0717df695d7d4f90c5aee71e71e15994f7';
+    const result = await resolveUsageLabels(dashboard({ by_user: [row(pseudonym)] }), createDeps());
+    expect(result.by_user[0]).toMatchObject({ key: pseudonym, label: 'Nikola Test (665f1)' });
+  });
+
   it('replaces user pseudonyms with the matching LibreChat user name', async () => {
     const result = await resolveUsageLabels(dashboard(), createDeps());
 
