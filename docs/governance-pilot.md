@@ -338,10 +338,12 @@ returns the existing retry warning.
 Chat renders the card against the streamed tool call ID and reads its
 approval with the conversation and assistant message IDs. Tokens are
 available only through the authenticated, non-cacheable approval endpoint.
-A reconnect or reload can recover a pending card while the original job and
-executing server process are alive. A server interruption ends the in-process
-continuation and remaining approvals expire on the approval service. The
-client must start a new user-initiated operation to try again. An interrupted
+A reconnect or reload can recover a pending card while the original job is
+alive and approval requests reach the process executing that job. A server
+interruption ends the in-process continuation and remaining approvals expire
+on the approval service. An ambiguous network error when starting a chat
+with governed MCP tools does not cause the browser to submit it again.
+Check the conversation before starting a new operation. An interrupted
 provider call can have an unknown outcome.
 
 The test-only execution gate stays in place while argument and result

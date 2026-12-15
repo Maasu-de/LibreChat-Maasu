@@ -3,6 +3,7 @@ import {
   Constants,
   GOVERNANCE_ENDPOINT,
   LocalStorageKeys,
+  MCP_APPROVAL_HEADER,
   QueryKeys,
   StepEvents,
   request,
@@ -120,6 +121,11 @@ jest.mock('~/hooks/AuthContext', () => ({
   useAuthContext: () => ({ token: 'test-token', isAuthenticated: true }),
 }));
 
+jest.mock('~/hooks/useLocalize', () => ({
+  __esModule: true,
+  default: () => String,
+}));
+
 jest.mock('~/data-provider', () => ({
   startupConfigKey: () => ['startupConfig'],
   useGetStartupConfig: () => ({ data: { balance: { enabled: false } } }),
@@ -167,8 +173,12 @@ jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
   return {
     ...actual,
-    createPayload: jest.fn(() => ({
-      payload: { model: 'gpt-4o' },
+    createPayload: jest.fn((submission: TSubmission) => ({
+      payload: {
+        model: 'gpt-4o',
+        endpoint: submission.endpointOption.endpoint,
+        ephemeralAgent: submission.ephemeralAgent,
+      },
       server: '/api/agents/chat',
     })),
     removeNullishValues: jest.fn((v: unknown) => v),
@@ -966,7 +976,10 @@ describe('useResumableSSE - 404 error path', () => {
     }
     (request.post as jest.Mock).mockResolvedValueOnce({ streamId: 'stream-ready' });
 
-    const submission = buildSubmission();
+    const submission = buildSubmission({
+      endpointOption: { endpoint: GOVERNANCE_ENDPOINT },
+      ephemeralAgent: { mcp: ['records'] },
+    });
     const chatHelpers = buildChatHelpers();
 
     const { unmount } = renderHook(() => useResumableSSE(submission, chatHelpers));
@@ -978,12 +991,46 @@ describe('useResumableSSE - 404 error path', () => {
     }
 
     expect(request.post).toHaveBeenCalledTimes(10);
+    expect(request.post).toHaveBeenLastCalledWith(expect.any(String), expect.any(Object), {
+      headers: { [MCP_APPROVAL_HEADER]: 'v1' },
+    });
     expect(mockSSEInstances).toHaveLength(1);
     expect(mockSSEInstances[0].stream).toHaveBeenCalledTimes(1);
     expect(mockErrorHandler).not.toHaveBeenCalled();
     unmount();
     jest.useRealTimers();
   });
+
+  it.each([true, false])(
+    'retries a lost start response only for text chat (tools = %s)',
+    async (tools) => {
+      jest.useFakeTimers();
+      (request.post as jest.Mock)
+        .mockRejectedValueOnce(Object.assign(new Error('Connection lost'), { code: 'ERR_NETWORK' }))
+        .mockResolvedValueOnce({ streamId: 'next-stream' });
+      const submission = buildSubmission({
+        endpointOption: { endpoint: GOVERNANCE_ENDPOINT },
+        ...(tools && { ephemeralAgent: { mcp: ['records'] } }),
+      });
+      const { unmount } = renderHook(() => useResumableSSE(submission, buildChatHelpers()));
+
+      await flushMicrotasks();
+      await advanceRetryTimer(1000);
+
+      expect(request.post).toHaveBeenCalledTimes(tools ? 1 : 2);
+      expect(mockSSEInstances).toHaveLength(tools ? 0 : 1);
+      if (tools) {
+        expect(mockErrorHandler).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ text: 'com_ui_mcp_start_unconfirmed' }),
+          }),
+        );
+      } else {
+        expect(mockErrorHandler).not.toHaveBeenCalled();
+      }
+      unmount();
+    },
+  );
 
   it('cancels startup readiness retries on cleanup before opening a stream', async () => {
     jest.useFakeTimers();

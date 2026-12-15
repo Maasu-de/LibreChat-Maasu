@@ -49,6 +49,7 @@ import {
 } from '~/data-provider';
 import { useApplyAgentTemplate } from '~/hooks/Agents/useApplyModelSpecAgents';
 import { useAuthContext } from '~/hooks/AuthContext';
+import useLocalize from '~/hooks/useLocalize';
 import useUsageHandler from './useUsageHandler';
 import store from '~/store';
 
@@ -57,11 +58,12 @@ type ChatHelpers = Pick<
   'setMessages' | 'getMessages' | 'setConversation' | 'setIsSubmitting' | 'newConversation'
 >;
 
-const getStreamStartFailureData = (errorData?: Record<string, unknown>): TResData =>
+const getStreamStartFailureData = (
+  errorData?: Record<string, unknown>,
+  fallback = 'Error connecting to server, try refreshing the page.',
+): TResData =>
   ({
-    text: errorData
-      ? JSON.stringify(errorData)
-      : 'Error connecting to server, try refreshing the page.',
+    text: errorData ? JSON.stringify(errorData) : fallback,
     metadata: markStreamStartFailedMetadata(),
   }) as unknown as TResData;
 
@@ -398,6 +400,7 @@ export default function useResumableSSE(
   runIndex = 0,
   onGovernedMCPRejected?: (reason: 'history' | 'comparison', text: string) => void,
 ) {
+  const localize = useLocalize();
   const queryClient = useQueryClient();
   const applyAgentTemplate = useApplyAgentTemplate();
   const setActiveRunId = useSetRecoilState(store.activeRunFamily(runIndex));
@@ -1209,6 +1212,9 @@ export default function useResumableSSE(
       clearStepMaps();
 
       const url = payloadData.server;
+      const hasGovernedMCP = Boolean(
+        payload.endpoint === GOVERNANCE_ENDPOINT && payload.ephemeralAgent?.mcp?.length,
+      );
 
       let lastError: unknown = null;
       let requestAttempts = 0;
@@ -1220,10 +1226,9 @@ export default function useResumableSSE(
         requestAttempts += 1;
         try {
           // Use request.post which handles auth token refresh via axios interceptors
-          const started =
-            payload.endpoint === GOVERNANCE_ENDPOINT && payload.ephemeralAgent?.mcp?.length
-              ? request.post(url, payload, { headers: { [MCP_APPROVAL_HEADER]: 'v1' } })
-              : request.post(url, payload);
+          const started = hasGovernedMCP
+            ? request.post(url, payload, { headers: { [MCP_APPROVAL_HEADER]: 'v1' } })
+            : request.post(url, payload);
           const data = (await started) as { streamId: string };
           if (signal?.aborted) {
             return null;
@@ -1240,7 +1245,9 @@ export default function useResumableSSE(
           const isServerNotReady = isServerNotReadyError(error);
           const remainingReadinessMs = readinessDeadline - Date.now();
           const shouldRetryNetwork =
-            isNetworkError && networkAttempts < START_GENERATION_NETWORK_RETRIES - 1;
+            !hasGovernedMCP &&
+            isNetworkError &&
+            networkAttempts < START_GENERATION_NETWORK_RETRIES - 1;
           const shouldRetryServerNotReady = isServerNotReady && remainingReadinessMs > 0;
 
           if (shouldRetryNetwork || shouldRetryServerNotReady) {
@@ -1288,7 +1295,12 @@ export default function useResumableSSE(
         );
       } else {
         errorHandler({
-          data: getStreamStartFailureData(errorData),
+          data: getStreamStartFailureData(
+            errorData,
+            hasGovernedMCP && isRetryableNetworkError(lastError)
+              ? localize('com_ui_mcp_start_unconfirmed')
+              : undefined,
+          ),
           submission: currentSubmission as EventSubmission,
         });
       }
@@ -1300,6 +1312,7 @@ export default function useResumableSSE(
     [
       clearStepMaps,
       errorHandler,
+      localize,
       onGovernedMCPRejected,
       setMessages,
       setIsSubmitting,
