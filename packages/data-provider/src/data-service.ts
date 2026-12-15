@@ -421,8 +421,12 @@ export const getAvailableTools = (
 
 /* MCP Tools - Decoupled from regular tools */
 
-export const getMCPTools = (runtime = false): Promise<q.MCPServersResponse> => {
-  return request.get(mcpRuntimeView(endpoints.mcp.tools, runtime));
+export const getMCPTools = (
+  runtime = false,
+  signal?: AbortSignal,
+): Promise<q.MCPServersResponse> => {
+  const url = mcpRuntimeView(endpoints.mcp.tools, runtime);
+  return signal ? request.get(url, { signal }) : request.get(url);
 };
 
 export const getVerifyAgentToolAuth = (

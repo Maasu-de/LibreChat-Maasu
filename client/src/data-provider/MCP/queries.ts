@@ -56,7 +56,7 @@ export const useMCPToolsQuery = <TData = t.MCPServersResponse>(
   const { runtime = false, ...options } = config ?? {};
   return useQuery<t.MCPServersResponse, unknown, TData>(
     runtime ? [QueryKeys.mcpTools, 'runtime'] : [QueryKeys.mcpTools],
-    () => dataService.getMCPTools(runtime),
+    (context) => dataService.getMCPTools(runtime, runtime ? context.signal : undefined),
     {
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,

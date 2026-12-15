@@ -135,6 +135,9 @@ describe('ToolCall', () => {
     it('renders the tool name from the current runtime listing', () => {
       enableGovernedMCP();
       (useMCPToolsQuery as jest.Mock).mockReturnValue({
+        isSuccess: true,
+        isFetchedAfterMount: true,
+        fetchStatus: 'idle',
         data: {
           servers: {
             inventory: {
@@ -155,7 +158,12 @@ describe('ToolCall', () => {
 
     it('uses a generic label when the tool is absent from the runtime listing', () => {
       enableGovernedMCP();
-      (useMCPToolsQuery as jest.Mock).mockReturnValue({ data: { servers: {} } });
+      (useMCPToolsQuery as jest.Mock).mockReturnValue({
+        isSuccess: true,
+        isFetchedAfterMount: true,
+        fetchStatus: 'idle',
+        data: { servers: {} },
+      });
 
       renderWithRecoil(<ToolCall {...mockProps} name={toolId} />);
 

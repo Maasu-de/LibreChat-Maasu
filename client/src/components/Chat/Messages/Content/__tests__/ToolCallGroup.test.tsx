@@ -135,6 +135,9 @@ describe('ToolCallGroup image hoisting', () => {
     const listed = 'a'.repeat(64);
     const unlisted = 'b'.repeat(64);
     (useMCPToolsQuery as jest.Mock).mockReturnValue({
+      isSuccess: true,
+      isFetchedAfterMount: true,
+      fetchStatus: 'idle',
       data: {
         servers: {
           inventory: {

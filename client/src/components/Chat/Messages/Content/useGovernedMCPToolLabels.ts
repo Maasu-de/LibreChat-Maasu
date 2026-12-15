@@ -9,25 +9,36 @@ export function isGovernedMCPToolId(name: string): boolean {
 export default function useGovernedMCPToolLabels(hasToolId: boolean) {
   const localize = useLocalize();
   const { data: startupConfig } = useGetStartupConfig();
-  const isGoverned = startupConfig == null || startupConfig.governancePilotEnabled === true;
-  const enabled = hasToolId && isGoverned && startupConfig?.governanceMCPExecutionEnabled === true;
-  const { data } = useMCPToolsQuery({ runtime: true, enabled, retry: false });
+  const isGoverned = startupConfig?.governancePilotEnabled;
+  const enabled =
+    hasToolId && isGoverned === true && startupConfig?.governanceMCPExecutionEnabled === true;
+  const { data, fetchStatus, isFetchedAfterMount, isSuccess } = useMCPToolsQuery({
+    runtime: enabled,
+    enabled,
+    staleTime: 0,
+    refetchOnMount: true,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    retry: false,
+  });
+  const currentListing =
+    enabled && isFetchedAfterMount && isSuccess && fetchStatus === 'idle' ? data : undefined;
   const labels = useMemo(() => {
     const byId = new Map<string, string>();
-    if (!enabled || !data) return byId;
+    if (!currentListing?.servers) return byId;
 
-    for (const server of Object.values(data.servers)) {
+    for (const server of Object.values(currentListing.servers)) {
       for (const { pluginKey, name } of server.tools) {
-        const toolId = pluginKey.split(':').at(-1);
+        const toolId = /^mcp:[^:]+:([a-f0-9]{64})$/.exec(pluginKey)?.[1];
         if (toolId && name) byId.set(toolId, name.replaceAll('_', ' '));
       }
     }
     return byId;
-  }, [data, enabled]);
+  }, [currentListing]);
 
   return useCallback(
     (name: string) =>
-      isGoverned && isGovernedMCPToolId(name)
+      isGoverned !== false && isGovernedMCPToolId(name)
         ? (labels.get(name) ?? localize('com_ui_tool_name_mcp'))
         : undefined,
     [isGoverned, labels, localize],
