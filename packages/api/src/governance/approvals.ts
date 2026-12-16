@@ -206,11 +206,16 @@ export const mcpResolutionRequestSchema: z.ZodType<MCPApprovalResolutionRequest>
     decision: z.enum(['APPROVE', 'REJECT', 'CANCEL']),
   })
   .strict();
+const locationId = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((value) => !/[\uD800-\uDFFF]/u.test(value));
 export const mcpApprovalLocationSchema: z.ZodType<MCPApprovalLocation> = z
   .object({
-    conversationId: z.string().min(1).max(128),
-    messageId: z.string().min(1).max(128),
-    toolCallId: z.string().min(1).max(128),
+    conversationId: locationId,
+    messageId: locationId,
+    toolCallId: locationId,
   })
   .strict();
 
@@ -385,7 +390,7 @@ export async function awaitMCPApproval({
   expiresAt?: number;
 }> {
   const { target, confirmation } = evaluation;
-  if (!path) {
+  if (!path || (path.location && !mcpApprovalLocationSchema.safeParse(path.location).success)) {
     return { resolution: { status: 'UNSUPPORTED', stage: target.stage, confirmation } };
   }
   signal?.throwIfAborted();

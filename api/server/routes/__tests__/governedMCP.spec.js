@@ -156,6 +156,7 @@ let onToolCall;
 let reviewedName;
 let includeLookup;
 let modelToolId;
+let firstToolCallId;
 let advertisedTokenPath;
 let advertisedRegistrationEndpoint;
 let registrations;
@@ -422,7 +423,7 @@ function serveGovernanceFixture() {
             id:
               index || completedToolCalls.length
                 ? `call_lookup_${completedToolCalls.length + index}`
-                : 'call_lookup',
+                : firstToolCallId,
             function: {
               name: modelToolId,
               arguments: JSON.stringify(toolCallsPerTurn > 1 ? { index } : toolArguments),
@@ -547,6 +548,7 @@ beforeEach(async () => {
   includeLookup = true;
   reviewedName = 'lookup';
   modelToolId = lookupId;
+  firstToolCallId = 'call_lookup';
   advertisedTokenPath = undefined;
   advertisedRegistrationEndpoint = undefined;
   registrations = 0;
@@ -1444,6 +1446,41 @@ async function waitForApproval(location, toolCallId) {
   }
   throw new Error('The chat did not pause for approval');
 }
+
+it('finds and resolves an approval at the 128-character tool call ID limit', async () => {
+  firstToolCallId = 'a'.repeat(127) + '+';
+  const { location, run, abort } = await startApproval();
+  try {
+    const card = await waitForApproval(location, firstToolCallId);
+    await decide(card, 'APPROVE').expect(200);
+    await run;
+    expect(calls).toHaveLength(1);
+  } finally {
+    abort.abort();
+    await run.catch(() => {});
+  }
+});
+
+it('returns an unsupported outcome without pausing for a 129-character tool call ID', async () => {
+  firstToolCallId = 'a'.repeat(129);
+  const { location, run, abort } = await startApproval();
+  try {
+    const chat = await run;
+    const part = chat.testContent.find((part) => part?.tool_call?.id === firstToolCallId);
+    expect(part.tool_call.governedMCPOutcome).toBe(true);
+    expect(JSON.parse(part.tool_call.output)).toMatchObject({
+      status: 'UNSUPPORTED',
+      stage: 'MCP_ARGUMENTS',
+      confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
+    });
+    await locate(location, firstToolCallId).expect(400);
+    expect(pendingApprovals.size).toBe(0);
+    expect(calls).toHaveLength(0);
+  } finally {
+    abort.abort();
+    await run.catch(() => {});
+  }
+});
 
 it.each([
   { status: 'REJECTED', decision: 'REJECT' },
