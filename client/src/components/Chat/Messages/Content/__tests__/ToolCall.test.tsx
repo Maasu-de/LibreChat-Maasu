@@ -3,11 +3,13 @@ import { RecoilRoot } from 'recoil';
 import { Tools, Constants } from 'librechat-data-provider';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { useGetStartupConfig, useMCPToolsQuery } from '~/data-provider';
+import { useMCPApproval } from '~/data-provider/MCP/approvals';
 import ToolCall from '../ToolCall';
 import translations from '~/locales/en/translation.json';
 
 // Mock dependencies
 jest.mock('~/hooks', () => ({
+  useAuthContext: () => ({ user: { id: 'caller' } }),
   useLocalize: () => (key: string, values?: any) => {
     const translations: Record<string, string> = {
       com_assistants_function_use: `Used ${values?.[0]}`,
@@ -35,6 +37,8 @@ jest.mock('~/hooks', () => ({
     ref: { current: null },
   }),
 }));
+
+jest.mock('~/data-provider/MCP/approvals', () => ({ useMCPApproval: jest.fn() }));
 
 jest.mock('~/hooks/MCP', () => ({
   useMCPIconMap: () => new Map(),
@@ -126,6 +130,33 @@ describe('ToolCall', () => {
   });
 
   describe('governed MCP tool labels', () => {
+    it.each([
+      ['REJECTED', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_rejected'],
+      ['EXPIRED', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_expired'],
+      ['CANCELLED', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_cancelled'],
+      ['INVALID', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_invalid'],
+      ['REJECTED', 'MCP_RESULT', 'com_ui_mcp_result_withheld'],
+    ])('renders a polled %s %s outcome without waiting for tool output', (status, stage, label) => {
+      jest.mocked(useMCPApproval).mockReturnValue({
+        approval: undefined,
+        outcome: { status, stage } as NonNullable<ReturnType<typeof useMCPApproval>['outcome']>,
+        resolve: {} as ReturnType<typeof useMCPApproval>['resolve'],
+      });
+      renderWithRecoil(
+        <ToolCall
+          {...mockProps}
+          name={'a'.repeat(64)}
+          toolCallId="waiting-step"
+          output=""
+          initialProgress={0.1}
+          isSubmitting
+        />,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
+      expect(screen.getByText(label, { selector: '.sr-only' })).toBeInTheDocument();
+      expect(screen.queryByText('Running MCP tool', { exact: true })).not.toBeInTheDocument();
+    });
+
     const toolId = 'a'.repeat(64);
     const enableGovernedMCP = () => {
       (useGetStartupConfig as jest.Mock).mockReturnValue({

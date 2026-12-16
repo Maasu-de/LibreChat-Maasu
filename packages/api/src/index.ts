@@ -68,6 +68,7 @@ export * from './governance/connections';
 export * from './governance/tools';
 export * from './governance/access';
 export { GovernedMCPDenial, GovernedMCPExecutionFailure } from './governance/execution';
+export { forgetMCPApprovalOutcome, retainMCPApprovalOutcome } from './governance/approvals';
 export {
   createDirectMCPHandler,
   decideMCPApproval,

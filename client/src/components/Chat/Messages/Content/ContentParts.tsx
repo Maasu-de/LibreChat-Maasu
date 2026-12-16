@@ -420,6 +420,8 @@ const ContentParts = memo(function ContentParts({
           <ToolCallGroup
             key={`tool-group-${groupId}`}
             parts={group.parts}
+            messageId={messageId}
+            conversationId={conversationId}
             isSubmitting={effectiveIsSubmitting}
             isLast={group.parts.some((p) => p.idx === lastContentIdx)}
             renderPart={renderGroupedPart}

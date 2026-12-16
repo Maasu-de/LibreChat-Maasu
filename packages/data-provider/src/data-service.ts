@@ -4,7 +4,7 @@ import type {
   GovernanceModelsConfig,
   MCPApprovalResolution,
   MCPApprovalResolutionRequest,
-  MCPApprovalView,
+  MCPApprovalLookup,
 } from './types/governance';
 import type { TFileConfig } from './file-config';
 import type * as t from './types';
@@ -28,7 +28,7 @@ export function testGovernanceConnection(): Promise<q.GovernanceConnectionRespon
 
 export function getPendingMCPApproval(
   location: Parameters<typeof endpoints.pendingMCPApproval>[0],
-): Promise<{ approval: MCPApprovalView | null }> {
+): Promise<MCPApprovalLookup> {
   return request.get(endpoints.pendingMCPApproval(location));
 }
 

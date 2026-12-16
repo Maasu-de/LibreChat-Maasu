@@ -45,6 +45,22 @@ export interface MCPApprovalView extends MCPPendingApproval {
   payload: string;
 }
 
+export interface MCPApprovalOutcomeView {
+  status:
+    | Exclude<MCPApprovalResolution['status'], 'APPROVED'>
+    | MCPUnsupportedApproval['status']
+    | 'DENIED'
+    | 'UNAVAILABLE'
+    | 'FAILED'
+    | 'OUTCOME_UNKNOWN';
+  stage: MCPApprovalStage;
+}
+
+export interface MCPApprovalLookup {
+  approval: MCPApprovalView | null;
+  outcome?: MCPApprovalOutcomeView;
+}
+
 export interface GovernanceFinding {
   location: string;
   start: number;

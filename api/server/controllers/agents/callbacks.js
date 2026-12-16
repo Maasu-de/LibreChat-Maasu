@@ -288,6 +288,7 @@ function feedSubagentAggregator(aggregator, event) {
  * @param {Array<TTokenUsageEvent>} [options.usageEmitSink] - Array collecting each emitted
  *   `on_token_usage` payload (incl. cost) so the response's usage rollup can be persisted.
  * @param {Map<string, boolean>} [options.governedMCPOutcomes] - Runtime outcome flags by tool call ID.
+ * @param {(callId: string) => void} [options.onGovernedMCPToolCompleted] - Retire the polled outcome once the step has been emitted.
  * @returns {Record<string, t.EventHandler>} The default handlers.
  * @throws {Error} If the request is not found.
  */
@@ -305,6 +306,7 @@ function getDefaultHandlers({
   contextUsageSink = null,
   usageEmitSink = null,
   governedMCPOutcomes = null,
+  onGovernedMCPToolCompleted = null,
 }) {
   if (!res || !aggregateContent) {
     throw new Error(
@@ -414,6 +416,7 @@ function getDefaultHandlers({
         aggregateContent({ event, data });
         if (data?.result != null) {
           await emitEvent(res, streamId, { event, data });
+          if (outcome != null) onGovernedMCPToolCompleted?.(call.id);
         } else if (checkIfLastAgent(metadata?.last_agent_id, metadata?.langgraph_node)) {
           await emitEvent(res, streamId, { event, data });
         } else if (!metadata?.hide_sequential_outputs) {

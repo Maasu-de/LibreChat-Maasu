@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import { Button } from '@librechat/client';
 import type { ReactNode } from 'react';
-import type { MCPApprovalDecision } from 'librechat-data-provider';
+import type { MCPApprovalDecision, MCPApprovalOutcomeView } from 'librechat-data-provider';
 import { useMessageContext } from '~/Providers';
 import { useMCPApproval } from '~/data-provider/MCP/approvals';
 import { useAuthContext, useLocalize } from '~/hooks';
@@ -10,20 +10,20 @@ export default function MCPApproval({
   children,
   toolCallId,
 }: {
-  children: ReactNode;
+  children: (outcome?: MCPApprovalOutcomeView) => ReactNode;
   toolCallId: string;
 }) {
   const localize = useLocalize();
   const { user } = useAuthContext();
   const { messageId, conversationId } = useMessageContext();
-  const { approval, resolve } = useMCPApproval(
+  const { approval, outcome, resolve } = useMCPApproval(
     user?.id,
     conversationId ?? '',
     messageId ?? '',
     toolCallId,
   );
   const submitted = useRef<string>();
-  if (!approval || approval.expires_at * 1000 <= Date.now()) return <>{children}</>;
+  if (!approval || approval.expires_at * 1000 <= Date.now()) return <>{children(outcome)}</>;
 
   const decide = (decision: MCPApprovalDecision) => {
     if (submitted.current === approval.approval_id) return;

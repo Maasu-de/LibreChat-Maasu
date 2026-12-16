@@ -1,3 +1,4 @@
+import type { MCPApprovalOutcomeView } from 'librechat-data-provider';
 import { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
 
 const outcomeLabels = {
@@ -13,15 +14,25 @@ const outcomeLabels = {
   OUTCOME_UNKNOWN: 'com_ui_mcp_tool_outcome_unknown',
 } as const;
 
+type MCPOutcomeLabel =
+  | (typeof outcomeLabels)[keyof typeof outcomeLabels]
+  | 'com_ui_mcp_result_withheld';
+
 function isOutcome(status: string): status is keyof typeof outcomeLabels {
   return Object.hasOwn(outcomeLabels, status);
 }
+
+export const getMCPApprovalOutcomeLabel = ({
+  status,
+  stage,
+}: MCPApprovalOutcomeView): MCPOutcomeLabel =>
+  stage === 'MCP_RESULT' ? 'com_ui_mcp_result_withheld' : outcomeLabels[status];
 
 export function getMCPOutcomeLabel(
   name: string,
   output?: string | null,
   governedMCPOutcome?: boolean,
-) {
+): MCPOutcomeLabel | undefined {
   if (governedMCPOutcome !== true || !isGovernedMCPToolId(name) || !output?.startsWith('{'))
     return undefined;
   try {

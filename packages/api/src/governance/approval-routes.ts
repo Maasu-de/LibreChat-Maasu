@@ -105,7 +105,7 @@ export const readMCPApproval: RequestHandler = async (request, res) => {
     return;
   }
   try {
-    res.json({ approval: (await getPendingMCPApproval(user, parsed.data)) ?? null });
+    res.json(await getPendingMCPApproval(user, parsed.data));
   } catch {
     res.json({ approval: null });
   }

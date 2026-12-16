@@ -353,7 +353,9 @@ function serveGovernanceFixture() {
         status: 'PENDING',
         stage: evaluation.target.stage,
         confirmation: evaluation.confirmation,
-        expires_at: Math.floor(Date.now() / 1000) + approvalSeconds,
+        expires_at:
+          Math.floor(Date.now() / 1000) +
+          (typeof approvalSeconds === 'function' ? approvalSeconds() : approvalSeconds),
       };
       pendingApprovals.set(pending.approval_id, { pending, binding });
       res.end(JSON.stringify(pending));
@@ -1194,6 +1196,13 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
             decided = true;
             expect(calls).toHaveLength(0);
             await decide(cards[0], 'REJECT').expect(200);
+            expect((await locate(location, ids[0])).body).toEqual({
+              approval: null,
+              outcome: { status: 'REJECTED', stage: 'MCP_ARGUMENTS' },
+            });
+            expect((await locate(location, ids[1])).body.approval.approval_id).toBe(
+              cards[1].approval_id,
+            );
             await decide(cards[1], 'APPROVE').expect(200);
           },
         );
@@ -1206,6 +1215,7 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
         await waitForTurnDisposal(conversationId);
         disposed = true;
         expect(dispatchedArguments).toEqual([{ index: 1 }]);
+        expect((await locate(location, ids[0])).body).toEqual({ approval: null });
       } finally {
         model.resolve();
         if (!disposed) {
@@ -1434,6 +1444,69 @@ async function waitForApproval(location, toolCallId) {
   }
   throw new Error('The chat did not pause for approval');
 }
+
+it.each([
+  { status: 'REJECTED', decision: 'REJECT' },
+  { status: 'CANCELLED', decision: 'CANCEL' },
+  { status: 'EXPIRED' },
+  { status: 'INVALID', decision: 'APPROVE' },
+  { status: 'DENIED', decision: 'APPROVE' },
+])(
+  'polls $status independently of a pending sibling until its step completes',
+  async ({ status, decision }) => {
+    toolCallsPerTurn = 2;
+    if (status === 'EXPIRED') {
+      approvalSeconds = () => (pendingApprovals.size === 0 ? 3 : 30);
+    }
+    const { location, run, abort } = await startApproval();
+    try {
+      const cards = await Promise.all(
+        ['call_lookup', 'call_lookup_1'].map(async (id) => ({
+          id,
+          card: await waitForApproval(location, id),
+        })),
+      );
+      cards.sort((first, second) => first.card.expires_at - second.card.expires_at);
+      const [first, sibling] = cards;
+      if (status === 'INVALID') currentPolicy.policy.version++;
+      if (status === 'DENIED') description = 'An unexpected change to the tool';
+      if (decision) {
+        await decide(first.card, decision).expect(status === 'INVALID' ? 409 : 200);
+      } else {
+        await new Promise((resolve) =>
+          setTimeout(resolve, first.card.expires_at * 1000 - Date.now() + 25),
+        );
+      }
+      const terminal = { approval: null, outcome: { status, stage: 'MCP_ARGUMENTS' } };
+      let view;
+      for (let i = 0; i < 100; i++) {
+        view = (await locate(location, first.id)).body;
+        if (view.outcome) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(view).toEqual(terminal);
+      expect((await locate(location, first.id)).body).toEqual(terminal);
+      expect((await locate(location, first.id, other)).body).toEqual({ approval: null });
+      expect((await locate({ ...location, messageId: randomUUID() }, first.id)).body).toEqual({
+        approval: null,
+      });
+      expect((await locate(location, sibling.id)).body.approval.approval_id).toBe(
+        sibling.card.approval_id,
+      );
+      await decide(first.card, 'APPROVE').expect(409);
+      expect(calls).toHaveLength(0);
+      expect(modelRequests).toHaveLength(1);
+      await decide(sibling.card, 'REJECT').expect(200);
+      await run;
+      expect((await locate(location, first.id)).body).toEqual({ approval: null });
+      expect(calls).toHaveLength(0);
+    } finally {
+      abort.abort();
+      await run.catch(() => {});
+    }
+  },
+  10000,
+);
 
 it('resumes the same agent graph with the exact payload and consumes parallel submissions once', async () => {
   toolArguments = { query: 'synthetic nested input', values: [1, 2], nested: { label: 'record' } };

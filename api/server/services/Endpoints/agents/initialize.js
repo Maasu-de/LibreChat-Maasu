@@ -207,7 +207,12 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
    */
   const agentToolContexts = new Map();
 
-  const governedMCPRun = { dispatch: new AbortController(), calls: new Set(), outcomes: new Map() };
+  const governedMCPRun = {
+    dispatch: new AbortController(),
+    calls: new Set(),
+    outcomes: new Map(),
+    retireApprovals: new Map(),
+  };
   const toolExecuteOptions = {
     loadTools: async (toolNames, agentId) => {
       if (req.governanceMCPTools) {
@@ -299,6 +304,10 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     contextUsageSink,
     usageEmitSink,
     governedMCPOutcomes: governedMCPRun.outcomes,
+    onGovernedMCPToolCompleted: (callId) => {
+      governedMCPRun.retireApprovals.get(callId)?.();
+      governedMCPRun.retireApprovals.delete(callId);
+    },
   });
 
   if (!endpointOption.agent) {

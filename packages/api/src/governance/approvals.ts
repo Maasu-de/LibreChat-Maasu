@@ -3,6 +3,8 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type {
   GovernanceDecision,
   MCPApprovalConfirmation,
+  MCPApprovalLookup,
+  MCPApprovalOutcomeView,
   MCPApprovalResolution,
   MCPApprovalResolutionRequest,
   MCPApprovalView,
@@ -99,6 +101,7 @@ interface WaitingApproval {
   groupIds: string[];
   settle: (resolution: MCPApprovalResolution) => void;
   cancel: () => void;
+  expire: () => void;
   resolving: boolean;
 }
 
@@ -114,6 +117,24 @@ const active = new Map<string, WaitingApproval>();
 const byLocation = new Map<string, WaitingApproval>();
 const cancelled = new Map<string, CancelledApproval>();
 const maxWaiting = 1000;
+const outcomeLifetimeMs = 30 * 60 * 1000;
+const outcomes = new Map<
+  string,
+  { runId: string; outcome: MCPApprovalOutcomeView; timer: NodeJS.Timeout }
+>();
+
+function forgetOutcome(key: string): void {
+  clearTimeout(outcomes.get(key)?.timer);
+  outcomes.delete(key);
+}
+
+function retainOutcome(key: string, runId: string, outcome: MCPApprovalOutcomeView): void {
+  forgetOutcome(key);
+  const oldest = outcomes.keys().next().value;
+  if (outcomes.size >= maxWaiting && oldest) forgetOutcome(oldest);
+  const timer = setTimeout(() => forgetOutcome(key), outcomeLifetimeMs).unref();
+  outcomes.set(key, { runId, outcome, timer });
+}
 
 function tokenHash(token: string): Buffer {
   return createHash('sha256').update(token).digest();
@@ -233,10 +254,41 @@ const locationKey = (user: IUser, location: MCPApprovalLocation) =>
   JSON.stringify([
     approvalTenant(user),
     user.id,
+    user.openidId,
+    user.openidIssuer,
     location.conversationId,
     location.messageId,
     location.toolCallId,
   ]);
+
+function displayLocationKey(user: IUser, location: MCPApprovalLocation): string | undefined {
+  try {
+    return locationKey(user, location);
+  } catch {
+    return;
+  }
+}
+
+export function forgetMCPApprovalOutcome(
+  user: IUser,
+  location: MCPApprovalLocation,
+  runId: string,
+): void {
+  const key = displayLocationKey(user, location);
+  if (key && outcomes.get(key)?.runId === runId) forgetOutcome(key);
+}
+
+export function retainMCPApprovalOutcome(
+  user: IUser,
+  path: MCPApprovalPath,
+  outcome: MCPApprovalOutcomeView,
+): void {
+  if (!path.location) return;
+  const key = displayLocationKey(user, path.location);
+  if (key && !byLocation.has(key) && !outcomes.has(key)) {
+    retainOutcome(key, path.runId, outcome);
+  }
+}
 
 function getTool(target: DeliveryTarget): ToolReceiver {
   return target.stage === 'MCP_ARGUMENTS' ? target.receiver : target.source_tool;
@@ -382,9 +434,13 @@ export async function awaitMCPApproval({
     groupIds,
     settle: (resolution) => {
       settled = true;
+      if (key && byLocation.get(key) === entry && resolution.status !== 'APPROVED') {
+        retainOutcome(key, path.runId, { status: resolution.status, stage: pending.stage });
+      }
       resolve(resolution);
     },
     cancel: () => end('CANCELLED'),
+    expire: () => end('EXPIRED'),
     resolving: false,
   };
   const end = (status: 'EXPIRED' | 'CANCELLED') => {
@@ -418,8 +474,7 @@ export async function awaitMCPApproval({
     ).catch(() => {});
   };
   const onAbort = entry.cancel;
-  const remaining = pending.expires_at * 1000 - Date.now();
-  const timer = setTimeout(() => end('EXPIRED'), Math.max(0, remaining));
+  let timer: NodeJS.Timeout | undefined;
   try {
     if (
       !(await isAvailable(path, signal)) ||
@@ -430,12 +485,17 @@ export async function awaitMCPApproval({
       onAbort();
       return { resolution: await promise };
     }
+    active.set(pending.approval_id, entry);
+    if (key) {
+      forgetOutcome(key);
+      byLocation.set(key, entry);
+    }
+    const remaining = pending.expires_at * 1000 - Date.now();
     if (remaining <= 0) {
-      end('EXPIRED');
+      entry.expire();
       return { resolution: await promise };
     }
-    active.set(pending.approval_id, entry);
-    if (key) byLocation.set(key, entry);
+    timer = setTimeout(entry.expire, remaining);
     signal?.addEventListener('abort', onAbort, { once: true });
     path.onPending?.(view);
     return { resolution: await promise, expiresAt: pending.expires_at * 1000 };
@@ -450,16 +510,21 @@ export async function awaitMCPApproval({
 export async function getPendingMCPApproval(
   user: IUser,
   location: MCPApprovalLocation,
-): Promise<MCPApprovalView | undefined> {
-  const entry = byLocation.get(locationKey(user, location));
-  if (!entry || entry.signal?.aborted || entry.view.expires_at * 1000 <= Date.now()) return;
-  if (entry.user.openidId !== user.openidId || entry.user.openidIssuer !== user.openidIssuer)
-    return;
-  if (!(await isAvailable(entry.path, entry.signal))) {
-    entry.cancel();
-    return;
+): Promise<MCPApprovalLookup> {
+  const key = locationKey(user, location);
+  const entry = byLocation.get(key);
+  if (entry && active.get(entry.view.approval_id) === entry) {
+    const available = await isAvailable(entry.path, entry.signal);
+    if (!available || entry.signal?.aborted) {
+      entry.cancel();
+    } else if (entry.view.expires_at * 1000 <= Date.now()) {
+      entry.expire();
+    } else if (active.get(entry.view.approval_id) === entry && !outcomes.has(key)) {
+      return { approval: entry.view };
+    }
   }
-  if (!entry.signal?.aborted && active.get(entry.view.approval_id) === entry) return entry.view;
+  const outcome = outcomes.get(key)?.outcome;
+  return { approval: null, ...(outcome && { outcome }) };
 }
 
 /** Only the live continuation can consume the verified decision and resume execution. */

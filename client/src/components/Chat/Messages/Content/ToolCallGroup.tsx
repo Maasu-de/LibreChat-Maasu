@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo, useEffect, useCallback } from 'react';
+import { useState, useRef, useMemo, useEffect, useCallback, useContext } from 'react';
 import { useRecoilValue } from 'recoil';
 import { ChevronDown, Users } from 'lucide-react';
 import { Tools, Constants, ContentTypes, ToolCallTypes } from 'librechat-data-provider';
@@ -10,6 +10,8 @@ import type {
 } from 'librechat-data-provider';
 import type { PartWithIndex } from './ParallelContent';
 import { useLocalize, useExpandCollapse, scheduleMessageContentLayoutReconcile } from '~/hooks';
+import { useMCPApprovalOutcomes } from '~/data-provider/MCP/approvals';
+import { AuthContext } from '~/hooks/AuthContext';
 import { cn, getToolDisplayLabel } from '~/utils';
 import { StackedToolIcons } from './ToolOutput';
 import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
@@ -24,6 +26,7 @@ interface ToolMeta {
   iconName: string;
   hasOutput: boolean;
   governedOutcome?: boolean;
+  approvalCallId?: string;
 }
 
 function getToolMeta(part: TMessageContentParts): ToolMeta | null {
@@ -51,6 +54,7 @@ function getToolMeta(part: TMessageContentParts): ToolMeta | null {
       iconName,
       hasOutput: completed,
       governedOutcome: !!getMCPOutcomeLabel(name, tc.output, tc.governedMCPOutcome),
+      approvalCallId: !completed && isGovernedMCPToolId(name) ? tc.id : undefined,
     };
   }
 
@@ -95,6 +99,8 @@ interface ToolCallGroupProps {
   ) => React.ReactNode;
   lastContentIdx: number;
   groupAttachments?: TAttachment[];
+  conversationId?: string | null;
+  messageId?: string;
   initialExpansionState?: ToolCallGroupExpansionState;
   onExpansionChange?: (state: ToolCallGroupExpansionState) => void;
 }
@@ -111,6 +117,8 @@ export default function ToolCallGroup({
   renderPart,
   lastContentIdx,
   groupAttachments,
+  conversationId,
+  messageId,
   initialExpansionState,
   onExpansionChange,
 }: ToolCallGroupProps) {
@@ -120,11 +128,27 @@ export default function ToolCallGroup({
   const cancelLayoutReconcileRef = useRef<(() => void) | null>(null);
   const count = parts.length;
 
-  const toolMetadata = useMemo(() => parts.map((p) => getToolMeta(p.part)), [parts]);
-  const allCompleted = useMemo(
-    () => toolMetadata.every((m) => m?.hasOutput === true),
-    [toolMetadata],
+  const user = useContext(AuthContext)?.user;
+  const rawMetadata = useMemo(() => parts.map((p) => getToolMeta(p.part)), [parts]);
+  const approvalCallIds = useMemo(
+    () =>
+      isSubmitting && conversationId && messageId
+        ? rawMetadata.flatMap((meta) => (meta?.approvalCallId ? [meta.approvalCallId] : []))
+        : [],
+    [isSubmitting, conversationId, messageId, rawMetadata],
   );
+  const outcomes = useMCPApprovalOutcomes(
+    user?.id,
+    conversationId ?? '',
+    messageId ?? '',
+    approvalCallIds,
+  );
+  const toolMetadata = rawMetadata.map((meta) =>
+    meta?.approvalCallId && outcomes.has(meta.approvalCallId)
+      ? { ...meta, hasOutput: true, governedOutcome: true }
+      : meta,
+  );
+  const allCompleted = toolMetadata.every((m) => m?.hasOutput === true);
   const toolNames = useMemo(() => toolMetadata.map((m) => m?.name ?? ''), [toolMetadata]);
   const getGovernedMCPLabel = useGovernedMCPToolLabels(toolNames.some(isGovernedMCPToolId));
   const iconToolNames = useMemo(() => toolMetadata.map((m) => m?.iconName ?? ''), [toolMetadata]);
@@ -252,10 +276,7 @@ export default function ToolCallGroup({
     groupLabel = localize('com_ui_mcp_tool_group_pending', { 0: String(count) });
   }
 
-  const hasActiveToolCall = useMemo(
-    () => isSubmitting && toolMetadata.some((m) => m && !m.hasOutput),
-    [toolMetadata, isSubmitting],
-  );
+  const hasActiveToolCall = isSubmitting && toolMetadata.some((m) => m && !m.hasOutput);
 
   useEffect(() => {
     if (hasActiveToolCall && !userOverride) {

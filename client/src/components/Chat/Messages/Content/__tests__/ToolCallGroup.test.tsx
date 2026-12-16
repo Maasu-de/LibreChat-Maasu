@@ -1,11 +1,24 @@
 import React from 'react';
 import { RecoilRoot } from 'recoil';
-import { Tools, Constants, ContentTypes } from 'librechat-data-provider';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Tools, Constants, ContentTypes, dataService } from 'librechat-data-provider';
 import type { TAttachment, TMessageContentParts } from 'librechat-data-provider';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useMCPToolsQuery } from '~/data-provider';
 import ToolCallGroup from '../ToolCallGroup';
 import { scheduleMessageContentLayoutReconcile } from '~/hooks';
+
+jest.mock('librechat-data-provider', () => {
+  const actual = jest.requireActual('librechat-data-provider');
+  return {
+    ...actual,
+    dataService: { ...actual.dataService, getPendingMCPApproval: jest.fn() },
+  };
+});
+
+jest.mock('~/hooks/AuthContext', () => ({
+  AuthContext: jest.requireActual('react').createContext({ user: { id: 'caller' } }),
+}));
 
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string, values?: Record<string | number, string>) => {
@@ -105,12 +118,15 @@ const fileAttachment: TAttachment = {
   conversationId: 'c1',
 } as unknown as TAttachment;
 
-const renderGroup = (props: React.ComponentProps<typeof ToolCallGroup>) =>
-  render(
-    <RecoilRoot>
-      <ToolCallGroup {...props} />
-    </RecoilRoot>,
+const renderGroup = (props: React.ComponentProps<typeof ToolCallGroup>) => {
+  const queryClient = new QueryClient();
+  const Wrapper = ({ children }: React.PropsWithChildren) => (
+    <QueryClientProvider client={queryClient}>
+      <RecoilRoot>{children}</RecoilRoot>
+    </QueryClientProvider>
   );
+  return render(<ToolCallGroup {...props} />, { wrapper: Wrapper });
+};
 
 const mockScheduleMessageContentLayoutReconcile =
   scheduleMessageContentLayoutReconcile as jest.Mock;
@@ -151,15 +167,44 @@ describe('ToolCallGroup image hoisting', () => {
       part: makePart('pending', '{"status":"REJECTED"}', name, '{}', true),
       idx: 0,
     };
-    rerender(
-      <RecoilRoot>
-        <ToolCallGroup {...baseProps} parts={[rejected, completed]} />
-      </RecoilRoot>,
-    );
+    rerender(<ToolCallGroup {...baseProps} parts={[rejected, completed]} />);
     const summary = screen.getByRole('button', { name: '2 tool calls · 1 did not complete' });
     fireEvent.click(summary);
     expect(screen.getByTestId('inner-0')).toBeInTheDocument();
     expect(screen.getByTestId('inner-1')).toBeInTheDocument();
+  });
+
+  it('counts a polled outcome before its sibling receives tool output', async () => {
+    const lookup = jest
+      .mocked(dataService.getPendingMCPApproval)
+      .mockImplementation(async (location) =>
+        location.toolCallId === 'expired'
+          ? { approval: null, outcome: { status: 'EXPIRED', stage: 'MCP_ARGUMENTS' } }
+          : { approval: null },
+      );
+    try {
+      const name = 'a'.repeat(64);
+      renderGroup({
+        ...baseProps,
+        messageId: 'assistant',
+        conversationId: 'conversation',
+        parts: [
+          { part: makePart('expired', '', name), idx: 0 },
+          { part: makePart('pending', '', name), idx: 1 },
+        ],
+        isSubmitting: true,
+      });
+      expect(
+        await screen.findByRole('button', { name: '2 tool calls · 1 did not complete' }),
+      ).toHaveAttribute('aria-expanded', 'true');
+      expect(lookup).toHaveBeenCalledWith({
+        conversationId: 'conversation',
+        messageId: 'assistant',
+        toolCallId: 'pending',
+      });
+    } finally {
+      lookup.mockReset();
+    }
   });
 
   it.each(['tool_call', 'function'])(
