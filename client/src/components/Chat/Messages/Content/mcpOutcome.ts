@@ -22,7 +22,7 @@ export function getMCPOutcomeLabel(
   output?: string | null,
   governedMCPOutcome?: boolean,
 ) {
-  if (governedMCPOutcome === false || !isGovernedMCPToolId(name) || !output?.startsWith('{'))
+  if (governedMCPOutcome !== true || !isGovernedMCPToolId(name) || !output?.startsWith('{'))
     return undefined;
   try {
     const value: unknown = JSON.parse(output);

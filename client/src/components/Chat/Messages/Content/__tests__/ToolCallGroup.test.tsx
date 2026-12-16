@@ -74,6 +74,7 @@ const makePart = (
   output = 'done',
   name = 'fetch_image',
   args: string | Record<string, unknown> = '{}',
+  governedMCPOutcome?: boolean,
 ): TMessageContentParts =>
   ({
     type: ContentTypes.TOOL_CALL,
@@ -82,6 +83,7 @@ const makePart = (
       name,
       args,
       output,
+      governedMCPOutcome,
     },
   }) as unknown as TMessageContentParts;
 
@@ -145,7 +147,10 @@ describe('ToolCallGroup image hoisting', () => {
       isSubmitting: true,
     });
     expect(screen.getByRole('button', { name: '2 tool calls' })).toBeInTheDocument();
-    const rejected = { part: makePart('pending', '{"status":"REJECTED"}', name), idx: 0 };
+    const rejected = {
+      part: makePart('pending', '{"status":"REJECTED"}', name, '{}', true),
+      idx: 0,
+    };
     rerender(
       <RecoilRoot>
         <ToolCallGroup {...baseProps} parts={[rejected, completed]} />
@@ -156,6 +161,27 @@ describe('ToolCallGroup image hoisting', () => {
     expect(screen.getByTestId('inner-0')).toBeInTheDocument();
     expect(screen.getByTestId('inner-1')).toBeInTheDocument();
   });
+
+  it.each(['tool_call', 'function'])(
+    'counts status-shaped legacy %s output as an execution',
+    (type) => {
+      const name = 'a'.repeat(64);
+      const output = '{"status":"DENIED"}';
+      const legacy =
+        type === 'tool_call'
+          ? makePart('legacy', output, name)
+          : ({
+              type: ContentTypes.TOOL_CALL,
+              tool_call: {
+                id: 'legacy',
+                type: 'function',
+                function: { name, arguments: '{}', output },
+              },
+            } as TMessageContentParts);
+      renderGroup({ ...baseProps, parts: [{ part: legacy, idx: 0 }, parts[1]] });
+      expect(screen.getByRole('button', { name: 'Used 2 tools' })).toBeInTheDocument();
+    },
+  );
 
   it('shows names or fallback labels for governed MCP tools in a collapsed group', () => {
     const listed = 'a'.repeat(64);

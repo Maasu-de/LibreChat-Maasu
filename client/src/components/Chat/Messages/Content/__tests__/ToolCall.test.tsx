@@ -191,6 +191,7 @@ describe('ToolCall', () => {
           {...mockProps}
           name={toolId}
           output={output}
+          governedMCPOutcome
           initialProgress={0.3}
           isSubmitting
         />,
@@ -202,10 +203,16 @@ describe('ToolCall', () => {
       expect(screen.getByTestId('tool-call-info')).toHaveTextContent(status);
       rerender(
         <RecoilRoot>
-          <ToolCall {...mockProps} name={toolId} output={output} />
+          <ToolCall {...mockProps} name={toolId} output={output} governedMCPOutcome />
         </RecoilRoot>,
       );
       expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
+      rerender(
+        <RecoilRoot>
+          <ToolCall {...mockProps} name={toolId} output={output} />
+        </RecoilRoot>,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
     });
 
     it('shows a withheld model result and keeps status-shaped provider content as execution output', () => {
@@ -215,6 +222,7 @@ describe('ToolCall', () => {
           {...mockProps}
           name={toolId}
           output='{"status":"REJECTED","stage":"MCP_RESULT"}'
+          governedMCPOutcome
         />,
       );
       expect(screen.getByTestId('progress-text')).toHaveTextContent('com_ui_mcp_result_withheld');

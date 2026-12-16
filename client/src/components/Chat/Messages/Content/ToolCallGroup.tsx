@@ -77,7 +77,6 @@ function getToolMeta(part: TMessageContentParts): ToolMeta | null {
       name: fn.name,
       iconName: fn.name,
       hasOutput: !!fn.output,
-      governedOutcome: !!getMCPOutcomeLabel(fn.name, fn.output),
     };
   }
 
