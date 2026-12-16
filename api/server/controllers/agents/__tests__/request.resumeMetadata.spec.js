@@ -11,6 +11,8 @@ const mockLogger = {
 const mockGenerationJobManager = {
   getJob: jest.fn(),
   createJob: jest.fn(),
+  bindGeneration: jest.fn(),
+  withGenerationContext: (callback) => callback(),
   emitDone: jest.fn(),
   emitChunk: jest.fn(),
   emitError: jest.fn(),
@@ -96,6 +98,7 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').createApprovalRetryEvent(...args),
   getViolationInfo: jest.fn(),
   buildMessageFiles: jest.fn(() => []),
+  isGovernancePilotEnabled: () => false,
   resolveTitleTiming: jest.fn(() => 'immediate'),
   GenerationJobManager: mockGenerationJobManager,
   getReferencedQuotes: jest.fn((quotes) => {

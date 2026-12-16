@@ -472,7 +472,7 @@ export class RedisEventTransport implements IEventTransport {
           return;
         }
 
-        state.handlers.delete(subscriberId);
+        if (!state.handlers.delete(subscriberId)) return;
         state.count--;
 
         // If last subscriber left, unsubscribe from Redis and notify
@@ -485,10 +485,12 @@ export class RedisEventTransport implements IEventTransport {
            */
           this.resetReorderBuffer(streamId);
 
-          this.subscriber.unsubscribe(channel).catch((err) => {
-            logger.error(`[RedisEventTransport] Failed to unsubscribe from ${channel}:`, err);
-          });
-          this.channelSubscriptions.delete(channel);
+          if (state.abortCallbacks.length === 0) {
+            this.subscriber.unsubscribe(channel).catch((err) => {
+              logger.error(`[RedisEventTransport] Failed to unsubscribe from ${channel}:`, err);
+            });
+            this.channelSubscriptions.delete(channel);
+          }
 
           // Call all-subscribers-left callbacks
           for (const callback of state.allSubscribersLeftCallbacks) {
@@ -625,7 +627,7 @@ export class RedisEventTransport implements IEventTransport {
    * @param streamId - The stream identifier
    * @param callback - Called when abort signal is received
    */
-  onAbort(streamId: string, callback: (generationId?: string) => void): void {
+  onAbort(streamId: string, callback: (generationId?: string) => void): Promise<void> {
     const channel = CHANNELS.events(streamId);
     let state = this.streams.get(streamId);
 
@@ -652,10 +654,11 @@ export class RedisEventTransport implements IEventTransport {
         .then(() => {})
         .catch((err) => {
           this.channelSubscriptions.delete(channel);
-          logger.error(`[RedisEventTransport] Failed to subscribe to ${channel}:`, err);
+          throw err;
         });
       this.channelSubscriptions.set(channel, ready);
     }
+    return this.channelSubscriptions.get(channel)!;
   }
 
   /**

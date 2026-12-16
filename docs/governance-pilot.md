@@ -316,9 +316,11 @@ and expandable JSON for the full governed payload. Approve and run releases
 that call in the active agent turn after the server verifies current policy
 and definitions. Reject completes the call as rejected. Stop cancels the
 run and closes its pending calls. Starting a replacement turn in the same
-conversation also cancels approvals owned by the replaced generation.
-Deleting a conversation or using Delete all stops the active generations
-for the conversations deleted by that transaction. An unknown provider
+conversation cancels approvals and closes stream attachments for the replaced
+generation. The replacement starts with its own replay state. Stop and committed
+deletion still reach the generating replica after the browser disconnects.
+Single-conversation deletion and Delete all stop the active generations for
+the conversations deleted by that transaction. An unknown provider
 outcome stops further dispatch for that turn and cancels any waiting sibling
 approvals. Dispatch also stops if the approval expires during verification.
 Each card covers one call and one delivery
@@ -329,9 +331,11 @@ lifecycle separately.
 Clients advertise support with `X-LibreChat-MCP-Approval: v1` when starting
 a chat or a direct tool call. The header opts into the protocol. A client
 that omits it receives a structured `UNSUPPORTED` outcome with the stage and
-reasons if approval is required. Direct tool calls return that outcome with
-HTTP 409. A supported direct tool call returns HTTP 409 and a `PENDING`
-approval with the exact inspectable JSON payload and its expiry. Send the
+reasons if approval is required. The direct approval routes accept authenticated
+non-browser clients and apply the existing user rate limit to tool calls.
+A direct tool call that requires approval returns HTTP 409 with either
+`UNSUPPORTED` or `PENDING`. The latter includes
+an approval with the exact inspectable JSON payload and its expiry. Send the
 decision for that ID and token to `POST /api/agents/tools/mcp-approvals/resolve`.
 A successful direct approval returns the tool result in that response.
 Other decisions return `REJECTED`, `CANCELLED`, or `EXPIRED`. Unknown,
@@ -355,7 +359,9 @@ Check the conversation before starting a new operation. An interrupted
 provider call can have an unknown outcome.
 
 Tool details show the terminal outcome in the live conversation and saved
-history. Group headers account for calls that did not complete.
+history. Group headers account for calls that did not complete. Saved tool
+results without verified runtime outcome metadata use the ordinary completed-tool
+display, including provider JSON with a status field.
 
 The test-only execution gate stays in place while argument and result
 protection is integrated.

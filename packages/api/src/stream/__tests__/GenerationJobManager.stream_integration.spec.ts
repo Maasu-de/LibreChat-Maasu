@@ -770,29 +770,17 @@ describe('GenerationJobManager Integration Tests', () => {
         abortSignaled = true;
       });
 
-      // Wait for abort listener to be set up via Redis subscription
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      const replicaB = new GenerationJobManagerClass();
+      replicaB.configure(createStreamServices({ useRedis: true, redisClient: ioredisClient }));
+      expect((await replicaB.abortJob(streamId, { userId: 'user-1' })).success).toBe(true);
 
-      // Simulate "Replica B" emitting abort signal directly via Redis
-      // This is what would happen if abortJob was called on a different replica
-      const subscriber2 = (ioredisClient as unknown as { duplicate: () => unknown }).duplicate();
-      const replicaBTransport = new RedisEventTransport(
-        ioredisClient as never,
-        subscriber2 as never,
-      );
-
-      // Emit abort signal (as if from Replica B)
-      replicaBTransport.emitAbort(streamId);
-
-      // Wait for cross-replica signal propagation
+      // Wait for cross-replica signal propagation.
       await new Promise((resolve) => setTimeout(resolve, 200));
 
-      // Replica A's abort controller should be signaled
       expect(abortSignaled).toBe(true);
       expect(job.abortController.signal.aborted).toBe(true);
 
-      replicaBTransport.destroy();
-      (subscriber2 as { disconnect: () => void }).disconnect();
+      await replicaB.destroy();
       await GenerationJobManager.destroy();
     });
 
@@ -2098,10 +2086,6 @@ describe('GenerationJobManager Integration Tests', () => {
       const streamId = `cross-live-${Date.now()}`;
       await replicaA.createJob(streamId, 'user-1');
 
-      const replicaBJobStore = new RedisJobStore(ioredisClient!);
-      await replicaBJobStore.initialize();
-      await replicaBJobStore.createJob(streamId, 'user-1');
-
       const receivedOnB: unknown[] = [];
       const subB = await replicaB.subscribe(streamId, (event: unknown) => receivedOnB.push(event));
 
@@ -2122,7 +2106,6 @@ describe('GenerationJobManager Integration Tests', () => {
       }
 
       subB?.unsubscribe();
-      replicaBJobStore.destroy();
       await replicaA.destroy();
       await replicaB.destroy();
     });
@@ -2147,10 +2130,6 @@ describe('GenerationJobManager Integration Tests', () => {
       const streamId = `cross-seq-safe-${Date.now()}`;
 
       await replicaA.createJob(streamId, 'user-1');
-      const replicaBJobStore = new RedisJobStore(ioredisClient!);
-      await replicaBJobStore.initialize();
-      await replicaBJobStore.createJob(streamId, 'user-1');
-
       const receivedOnB: unknown[] = [];
       const subB = await replicaB.subscribe(streamId, (event: unknown) => receivedOnB.push(event));
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -2201,7 +2180,6 @@ describe('GenerationJobManager Integration Tests', () => {
 
       subA?.unsubscribe();
       subB?.unsubscribe();
-      replicaBJobStore.destroy();
       await replicaA.destroy();
       await replicaB.destroy();
     });
@@ -2240,10 +2218,6 @@ describe('GenerationJobManager Integration Tests', () => {
       replicaB.configure(servicesB);
       replicaB.initialize();
 
-      const replicaBJobStore = new RedisJobStore(ioredisClient!);
-      await replicaBJobStore.initialize();
-      await replicaBJobStore.createJob(streamId, 'user-1');
-
       const receivedOnB: unknown[] = [];
       const subB = await replicaB.subscribe(streamId, (event: unknown) => receivedOnB.push(event));
 
@@ -2265,7 +2239,6 @@ describe('GenerationJobManager Integration Tests', () => {
 
       subA?.unsubscribe();
       subB?.unsubscribe();
-      replicaBJobStore.destroy();
       await replicaA.destroy();
       await replicaB.destroy();
     });

@@ -110,7 +110,10 @@ async function abortMessage(req, res) {
   const userId = req.user.id;
 
   // Use GenerationJobManager to abort the job (streamId === conversationId)
-  const abortResult = await GenerationJobManager.abortJob(conversationId);
+  const abortResult = await GenerationJobManager.abortJob(conversationId, {
+    userId,
+    tenantId: req.user.tenantId,
+  });
 
   if (!abortResult.success) {
     if (!res.headersSent) {

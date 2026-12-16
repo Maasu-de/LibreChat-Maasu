@@ -130,12 +130,12 @@ router.get('/chat/stream/:streamId', async (req, res) => {
 
   if (isResume) {
     const { subscription, resumeState, pendingEvents } =
-      await GenerationJobManager.subscribeWithResume(streamId, writeEvent, onDone, onError);
+      await GenerationJobManager.subscribeWithResume(streamId, writeEvent, onDone, onError, job);
 
     if (!res.writableEnded) {
       if (resumeState) {
         writeEvent({ sync: true, resumeState, pendingEvents });
-        GenerationJobManager.markSyncSent(streamId);
+        GenerationJobManager.markSyncSent(streamId, job);
         logger.debug(
           `[AgentStream] Sent sync event for ${streamId} with ${resumeState.runSteps.length} run steps, ${pendingEvents.length} pending events`,
         );
@@ -151,7 +151,9 @@ router.get('/chat/stream/:streamId', async (req, res) => {
 
     result = subscription;
   } else {
-    result = await GenerationJobManager.subscribe(streamId, writeEvent, onDone, onError);
+    result = await GenerationJobManager.subscribe(streamId, writeEvent, onDone, onError, {
+      version: job,
+    });
   }
 
   if (!result) {
@@ -160,7 +162,11 @@ router.get('/chat/stream/:streamId', async (req, res) => {
     return;
   }
 
-  req.on('close', () => {
+  if (res.destroyed || res.writableEnded) {
+    result.unsubscribe();
+    return;
+  }
+  res.once('close', () => {
     logger.debug(`[AgentStream] Client disconnected from ${streamId}`);
     result.unsubscribe();
   });
@@ -206,7 +212,7 @@ router.get('/chat/status/:conversationId', async (req, res) => {
 
   // Get resume state which contains aggregatedContent
   // Avoid calling both getStreamInfo and getResumeState (both fetch content)
-  const resumeState = await GenerationJobManager.getResumeState(conversationId);
+  const resumeState = await GenerationJobManager.getResumeState(conversationId, job);
   const isActive = job.status === 'running';
 
   res.json({
@@ -268,7 +274,14 @@ router.post('/chat/abort', async (req, res) => {
     }
 
     logger.debug(`[AgentStream] Job found, aborting: ${jobStreamId}`);
-    const abortResult = await GenerationJobManager.abortJob(jobStreamId);
+    const abortResult = await GenerationJobManager.abortJob(jobStreamId, {
+      userId,
+      tenantId: req.user.tenantId,
+      generationId: job.generationId,
+    });
+    if (!abortResult.success) {
+      return res.status(404).json({ error: 'Job not found', streamId: jobStreamId });
+    }
     logger.debug(`[AgentStream] Job aborted successfully: ${jobStreamId}`, {
       abortResultSuccess: abortResult.success,
       abortResultUserMessageId: abortResult.jobData?.userMessage?.messageId,

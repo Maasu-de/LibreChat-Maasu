@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { logger, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import {
   Constants,
@@ -16,6 +17,7 @@ import type { StandardGraph } from '@librechat/agents';
 import type {
   SerializableJobData,
   IEventTransport,
+  JobVersion,
   UsageMetadata,
   AbortResult,
   IJobStore,
@@ -31,6 +33,7 @@ import {
 import { InMemoryEventTransport } from './implementations/InMemoryEventTransport';
 import { InMemoryJobStore } from './implementations/InMemoryJobStore';
 import { filterPersistableAbortContent } from './abortContent';
+import { generationKey, streamFromGenerationKey } from './generation';
 
 /** Error surfaced to any client still attached when a stale/hung job is reaped. */
 const REAPED_JOB_ERROR = 'Generation timed out';
@@ -150,6 +153,7 @@ export interface GenerationJobManagerOptions {
  *   when the real client connects, which would prevent readyPromise from resolving.
  */
 interface RuntimeJobState {
+  abortReady?: Promise<void>;
   abortController: AbortController;
   generationId?: string;
   readyPromise: Promise<void>;
@@ -191,6 +195,37 @@ class GenerationJobManagerClass {
 
   /** Runtime state - always in-memory, not serializable */
   private runtimeState = new Map<string, RuntimeJobState>();
+  private localGenerations = new Map<string, string>();
+
+  /** The originating generation is inherited by graph, tool, and title callbacks. */
+  private generationContext = new AsyncLocalStorage<{
+    job?: Pick<t.GenerationJob, 'streamId' | 'generationId'>;
+  }>();
+
+  withGenerationContext<T>(callback: () => T): T {
+    return this.generationContext.run({}, callback);
+  }
+
+  bindGeneration(job: t.GenerationJob): void {
+    const context = this.generationContext.getStore();
+    if (context) context.job = { streamId: job.streamId, generationId: job.generationId };
+  }
+
+  private getRuntimeForWrite(streamId: string): RuntimeJobState | undefined {
+    const origin = this.generationContext.getStore()?.job;
+    const localKey = this.localGenerations.get(streamId);
+    if (
+      origin?.streamId === streamId &&
+      localKey !== generationKey(streamId, origin.generationId)
+    ) {
+      return undefined;
+    }
+    return this.runtimeState.get(localKey ?? streamId);
+  }
+
+  private matchesJob(job: SerializableJobData | null, version: JobVersion): boolean {
+    return job != null && job.generationId === version.generationId;
+  }
 
   /** Jobs actively generating in this process. */
   private runningJobs = new Set<string>();
@@ -339,85 +374,50 @@ class GenerationJobManagerClass {
      * We resolve readyPromise immediately to eliminate startup latency.
      * The sync mechanism handles late-connecting clients.
      */
-    let resolveReady: () => void;
-    const readyPromise = new Promise<void>((resolve) => {
-      resolveReady = resolve;
-    });
+    const { promise: readyPromise, resolve: resolveReady } = Promise.withResolvers<void>();
 
-    const runtime: RuntimeJobState = {
-      abortController: new AbortController(),
-      generationId: jobData.generationId,
-      readyPromise,
-      resolveReady: resolveReady!,
-      syncSent: false,
-      earlyEventBuffer: [],
-      hasSubscriber: false,
-    };
+    const key = generationKey(streamId, jobData.generationId);
+    const runtime = this.getOrCreateRuntimeState(streamId, jobData);
+    runtime.readyPromise = readyPromise;
+    runtime.resolveReady = resolveReady;
     if (jobData.replacedGenerationId) {
-      this.eventTransport.emitAbort?.(streamId, jobData.replacedGenerationId);
+      const previousKey = generationKey(streamId, jobData.replacedGenerationId);
+      this.runtimeState.get(previousKey)?.abortController.abort();
+      if (this.runningJobs.delete(previousKey)) this.syncRunningJobMetrics();
+      this.eventTransport.emitAbort?.(previousKey, jobData.replacedGenerationId);
+      Promise.resolve(this.eventTransport.emitError(previousKey, 'Generation replaced')).catch(
+        (err) => {
+          logger.error('[GenerationJobManager] Failed to notify the replaced generation:', err);
+        },
+      );
     }
-    if (this._isRedis && jobData.generationId) {
-      const current = await this.jobStore.getJob(streamId);
-      if (current?.generationId !== jobData.generationId || current.stopping) {
-        runtime.abortController.abort();
-        resolveReady!();
-        return this.buildJobFacade(streamId, jobData, runtime);
-      }
+    try {
+      await this.listenForAbort(streamId, runtime);
+    } catch (error) {
+      runtime.abortController.abort();
+      resolveReady();
+      await this.jobStore.deleteJob(streamId, runtime);
+      this.finishRuntime(streamId, runtime, true);
+      throw error;
     }
-    this.runtimeState.get(streamId)?.abortController.abort();
-    this.runtimeState.set(streamId, runtime);
-    this.runningJobs.add(streamId);
+    const current = await this.jobStore.getJob(streamId);
+    if (
+      !this.matchesJob(current, runtime) ||
+      current?.status !== 'running' ||
+      current.stopping ||
+      runtime.abortController.signal.aborted
+    ) {
+      runtime.abortController.abort();
+      resolveReady();
+      return this.buildJobFacade(streamId, jobData, runtime);
+    }
+    this.localGenerations.set(streamId, key);
+    this.runningJobs.add(key);
     this.syncRunningJobMetrics();
     recordGenerationJob(this.storeLabel, 'created');
 
     // Resolve immediately - early event buffer handles late subscribers
-    resolveReady!();
-
-    /**
-     * Set up all-subscribers-left callback.
-     * When all SSE clients disconnect, this:
-     * 1. Resets syncSent so reconnecting clients get sync event (persisted to Redis)
-     * 2. Calls any registered allSubscribersLeft handlers (e.g., to save partial responses)
-     */
-    this.eventTransport.onAllSubscribersLeft(streamId, () => {
-      const currentRuntime = this.runtimeState.get(streamId);
-      if (currentRuntime) {
-        currentRuntime.syncSent = false;
-        currentRuntime.hasSubscriber = false;
-        // Persist syncSent=false to Redis for cross-replica consistency
-        this.jobStore.updateJob(streamId, { syncSent: false }).catch((err) => {
-          logger.error(`[GenerationJobManager] Failed to persist syncSent=false:`, err);
-        });
-        // Call registered handlers (from job.emitter.on('allSubscribersLeft', ...))
-        if (currentRuntime.allSubscribersLeftHandlers) {
-          this.jobStore
-            .getContentParts(streamId)
-            .then((result) => {
-              const parts = result?.content ?? [];
-              for (const handler of currentRuntime.allSubscribersLeftHandlers ?? []) {
-                try {
-                  handler(parts);
-                } catch (err) {
-                  logger.error(`[GenerationJobManager] Error in allSubscribersLeft handler:`, err);
-                }
-              }
-            })
-            .catch((err) => {
-              logger.error(
-                `[GenerationJobManager] Failed to get content parts for allSubscribersLeft handlers:`,
-                err,
-              );
-            });
-        }
-      }
-    });
-
-    /**
-     * Set up cross-replica abort listener (Redis mode only).
-     * When abort is triggered on ANY replica, this replica receives the signal
-     * and aborts its local AbortController (if it's the one running generation).
-     */
-    this.listenForAbort(streamId);
+    resolveReady();
 
     logger.debug(`[GenerationJobManager] Created job: ${streamId}`);
 
@@ -472,11 +472,13 @@ class GenerationJobManagerClass {
       emit: () => {
         /* handled via eventTransport */
       },
-      listenerCount: () => this.eventTransport.getSubscriberCount(streamId),
+      listenerCount: () =>
+        this.eventTransport.getSubscriberCount(generationKey(streamId, runtime.generationId)),
       setMaxListeners: () => {
         /* no-op for proxy */
       },
-      removeAllListeners: () => this.eventTransport.cleanup(streamId),
+      removeAllListeners: () =>
+        this.eventTransport.cleanup(generationKey(streamId, runtime.generationId)),
       off: () => {
         /* handled via unsubscribe */
       },
@@ -490,7 +492,8 @@ class GenerationJobManagerClass {
       generationId: jobData.generationId,
       isCurrent: async () => {
         const isLocal = () =>
-          this.runtimeState.get(streamId) === runtime && !runtime.abortController.signal.aborted;
+          this.runtimeState.get(generationKey(streamId, runtime.generationId)) === runtime &&
+          !runtime.abortController.signal.aborted;
         if (!isLocal() || !jobData.generationId) return false;
         const current = await this.jobStore.getJob(streamId);
         return (
@@ -538,102 +541,95 @@ class GenerationJobManagerClass {
    * @param streamId - The stream identifier
    * @returns Runtime state or null if job doesn't exist anywhere
    */
-  private async getOrCreateRuntimeState(streamId: string): Promise<RuntimeJobState | null> {
-    const existingRuntime = this.runtimeState.get(streamId);
+  private getOrCreateRuntimeState(streamId: string, jobData: SerializableJobData): RuntimeJobState {
+    const key = generationKey(streamId, jobData.generationId);
+    const existingRuntime = this.runtimeState.get(key);
     if (existingRuntime) {
       return existingRuntime;
     }
 
-    // Job doesn't exist locally - check Redis
-    const jobData = await this.jobStore.getJob(streamId);
-    if (!jobData) {
-      return null;
-    }
-
-    // Cross-replica scenario: job exists in Redis but not locally
-    // Create minimal runtime state for handling reconnection/subscription
-    logger.debug(`[GenerationJobManager] Creating cross-replica runtime for ${streamId}`);
-
-    let resolveReady: () => void;
-    const readyPromise = new Promise<void>((resolve) => {
-      resolveReady = resolve;
-    });
-
-    // For jobs created on other replicas, readyPromise should be pre-resolved
-    // since generation has already started
-    resolveReady!();
-
-    // Parse finalEvent from Redis if available
     let finalEvent: t.ServerSentEvent | undefined;
     if (jobData.finalEvent) {
       try {
         finalEvent = JSON.parse(jobData.finalEvent) as t.ServerSentEvent;
       } catch {
-        // Ignore parse errors
+        // Ignore parse errors.
       }
     }
 
     const runtime: RuntimeJobState = {
       abortController: new AbortController(),
       generationId: jobData.generationId,
-      readyPromise,
-      resolveReady: resolveReady!,
+      readyPromise: Promise.resolve(),
+      resolveReady: () => {},
       syncSent: jobData.syncSent ?? false,
       earlyEventBuffer: [],
       hasSubscriber: false,
       finalEvent,
       errorEvent: jobData.error,
     };
-
-    this.runtimeState.set(streamId, runtime);
-
-    // Set up all-subscribers-left callback for this replica
-    this.eventTransport.onAllSubscribersLeft(streamId, () => {
-      const currentRuntime = this.runtimeState.get(streamId);
-      if (currentRuntime) {
-        currentRuntime.syncSent = false;
-        currentRuntime.hasSubscriber = false;
-        // Persist syncSent=false to Redis
-        this.jobStore.updateJob(streamId, { syncSent: false }).catch((err) => {
-          logger.error(`[GenerationJobManager] Failed to persist syncSent=false:`, err);
-        });
-        // Call registered handlers
-        if (currentRuntime.allSubscribersLeftHandlers) {
-          this.jobStore
-            .getContentParts(streamId)
-            .then((result) => {
-              const parts = result?.content ?? [];
-              for (const handler of currentRuntime.allSubscribersLeftHandlers ?? []) {
-                try {
-                  handler(parts);
-                } catch (err) {
-                  logger.error(`[GenerationJobManager] Error in allSubscribersLeft handler:`, err);
-                }
-              }
-            })
-            .catch((err) => {
-              logger.error(
-                `[GenerationJobManager] Failed to get content parts for allSubscribersLeft handlers:`,
-                err,
-              );
-            });
-        }
-      }
-    });
-
-    // Set up cross-replica abort listener (Redis mode only)
-    // This ensures lazily-initialized jobs can receive abort signals
-    this.listenForAbort(streamId);
+    this.runtimeState.set(key, runtime);
+    this.listenForDisconnect(streamId, runtime);
     return runtime;
   }
 
-  private listenForAbort(streamId: string): void {
-    this.eventTransport.onAbort?.(streamId, (generationId) => {
-      const runtime = this.runtimeState.get(streamId);
-      if (runtime && (!generationId || generationId === runtime.generationId)) {
-        runtime.abortController.abort();
-      }
+  private listenForDisconnect(streamId: string, runtime: RuntimeJobState): void {
+    const key = generationKey(streamId, runtime.generationId);
+    this.eventTransport.onAllSubscribersLeft(key, () => {
+      if (this.runtimeState.get(key) !== runtime) return;
+      runtime.syncSent = false;
+      runtime.hasSubscriber = false;
+      this.jobStore.updateJob(streamId, { syncSent: false }, runtime).catch((err) => {
+        logger.error('[GenerationJobManager] Failed to reset sync:', err);
+      });
+      const canSavePartial = () =>
+        this.runtimeState.get(key) === runtime &&
+        !runtime.abortController.signal.aborted &&
+        !runtime.finalEvent &&
+        !runtime.errorEvent;
+      if (!runtime.allSubscribersLeftHandlers?.length || !canSavePartial()) return;
+      this.generationContext
+        .run({ job: { streamId, generationId: runtime.generationId } }, async () => {
+          const content = await this.jobStore.getContentParts(streamId, runtime);
+          const current = await this.jobStore.getJob(streamId);
+          if (
+            !this.matchesJob(current, runtime) ||
+            current?.status !== 'running' ||
+            current.stopping ||
+            !canSavePartial()
+          ) {
+            return;
+          }
+          for (const handler of runtime.allSubscribersLeftHandlers ?? []) {
+            try {
+              handler(content?.content ?? []);
+            } catch (err) {
+              logger.error('[GenerationJobManager] Stream disconnect handler failed:', err);
+            }
+          }
+        })
+        .catch((err) => {
+          logger.error('[GenerationJobManager] Failed to handle stream disconnect:', err);
+        });
     });
+  }
+
+  private async listenForAbort(streamId: string, runtime: RuntimeJobState): Promise<void> {
+    if (!runtime.abortReady) {
+      runtime.abortReady = Promise.resolve(
+        this.eventTransport.onAbort?.(
+          generationKey(streamId, runtime.generationId),
+          (generationId) => {
+            if (generationId !== runtime.generationId) return;
+            runtime.abortController.abort();
+            if (this.runningJobs.delete(generationKey(streamId, generationId))) {
+              this.syncRunningJobMetrics();
+            }
+          },
+        ),
+      );
+    }
+    await runtime.abortReady;
   }
 
   /**
@@ -645,10 +641,8 @@ class GenerationJobManagerClass {
       return undefined;
     }
 
-    const runtime = await this.getOrCreateRuntimeState(streamId);
-    if (!runtime) {
-      return undefined;
-    }
+    const runtime = this.getOrCreateRuntimeState(streamId, jobData);
+    await this.listenForAbort(streamId, runtime);
 
     return this.buildJobFacade(streamId, jobData, runtime);
   }
@@ -678,69 +672,42 @@ class GenerationJobManagerClass {
    * by the periodic cleanup job.
    */
   async completeJob(streamId: string, error?: string, generationId?: string): Promise<void> {
-    const runtime = this.runtimeState.get(streamId);
-    if (generationId) {
-      const current = await this.jobStore.getJob(streamId);
-      if (current?.generationId !== generationId || this.runtimeState.get(streamId) !== runtime) {
-        return;
-      }
-    }
-
-    // Abort the controller to signal all pending operations (e.g., OAuth flow monitors)
-    // that the job is done and they should clean up
-    if (runtime) {
-      runtime.abortController.abort();
-    }
-
-    // Clear content state and run step buffer (Redis only)
-    this.jobStore.clearContentState(streamId);
-    this.runStepBuffers?.delete(streamId);
-    this.replayEventWriteQueues.delete(streamId);
-    this.tokenUsageWriteQueues.delete(streamId);
-
-    // For error jobs, DON'T delete immediately - keep around so late-connecting
-    // clients can receive the error. This handles the race condition where error
-    // occurs before client connects to SSE stream.
-    //
-    // Cleanup strategy: Error jobs are cleaned up by periodic cleanup (every 60s)
-    // via jobStore.cleanup() which checks for jobs with status 'error' and
-    // completedAt set. The TTL is configurable via jobStore options (default: 0,
-    // meaning cleanup on next interval). This gives clients ~60s to connect and
-    // receive the error before the job is removed.
-    if (error) {
-      await this.jobStore.updateJob(streamId, {
-        status: 'error',
-        completedAt: Date.now(),
-        error,
-      });
-      this.runningJobs.delete(streamId);
-      this.syncRunningJobMetrics();
-      recordGenerationJob(this.storeLabel, 'error');
-      // Keep runtime state so subscribe() can access errorEvent
-      logger.debug(
-        `[GenerationJobManager] Job completed with error (keeping for late subscribers): ${streamId}`,
-      );
+    const runtime = this.getRuntimeForWrite(streamId);
+    const version = { generationId: generationId ?? runtime?.generationId, stopping: false };
+    const current = await this.jobStore.getJob(streamId);
+    if (!this.matchesJob(current, version) || current?.status !== 'running' || current.stopping)
       return;
-    }
-
-    // Immediate cleanup if configured (default: true) - only for successful completions
-    if (this._cleanupOnComplete) {
-      this.runtimeState.delete(streamId);
-      // Don't cleanup eventTransport here - let the done event fully transmit first.
-      // EventTransport will be cleaned up when subscribers disconnect or by periodic cleanup.
-      await this.jobStore.deleteJob(streamId);
+    if (runtime?.generationId === version.generationId) runtime?.abortController.abort();
+    const remove = !error && this._cleanupOnComplete;
+    if (remove) {
+      await this.jobStore.deleteJob(streamId, version);
     } else {
-      // Only update status if keeping the job around
-      await this.jobStore.updateJob(streamId, {
-        status: 'complete',
-        completedAt: Date.now(),
-      });
+      await this.jobStore.updateJob(
+        streamId,
+        {
+          status: error ? 'error' : 'complete',
+          completedAt: Date.now(),
+          ...(error ? { error } : {}),
+        },
+        version,
+      );
     }
+    if (!this._isRedis) this.jobStore.clearContentState(streamId, version);
+    this.finishRuntime(streamId, version, remove);
+    recordGenerationJob(this.storeLabel, error ? 'error' : 'completed');
+  }
 
-    this.runningJobs.delete(streamId);
+  private finishRuntime(streamId: string, version: JobVersion, remove: boolean): void {
+    const key = generationKey(streamId, version.generationId);
+    this.runStepBuffers?.delete(key);
+    this.replayEventWriteQueues.delete(key);
+    this.tokenUsageWriteQueues.delete(key);
+    if (remove) {
+      this.runtimeState.delete(key);
+      if (this.localGenerations.get(streamId) === key) this.localGenerations.delete(streamId);
+    }
+    this.runningJobs.delete(key);
     this.syncRunningJobMetrics();
-    recordGenerationJob(this.storeLabel, 'completed');
-    logger.debug(`[GenerationJobManager] Job completed: ${streamId}`);
   }
 
   /**
@@ -753,7 +720,7 @@ class GenerationJobManagerClass {
    */
   async abortJob(
     streamId: string,
-    owner?: { userId: string; tenantId?: string },
+    owner?: { userId: string; tenantId?: string; generationId?: string },
   ): Promise<AbortResult> {
     const jobData = await this.jobStore.getJob(streamId);
     if (
@@ -761,7 +728,8 @@ class GenerationJobManagerClass {
       (owner &&
         (jobData.status !== 'running' ||
           jobData.userId !== owner.userId ||
-          (jobData.tenantId != null && jobData.tenantId !== owner.tenantId))) ||
+          (jobData.tenantId != null && jobData.tenantId !== owner.tenantId) ||
+          ('generationId' in owner && jobData.generationId !== owner.generationId))) ||
       (jobData.status === 'running' &&
         jobData.generationId &&
         !(await this.jobStore.markStopping(streamId, jobData.generationId)))
@@ -779,27 +747,20 @@ class GenerationJobManagerClass {
         collectedUsage: [],
       };
     }
-    const runtime = this.runtimeState.get(streamId);
+    const version = { generationId: jobData.generationId, stopping: !!jobData.generationId };
+    const key = generationKey(streamId, version.generationId);
+    const runtime = this.runtimeState.get(key);
 
-    // Emit abort signal for cross-replica support (Redis mode)
-    // This ensures the generating replica receives the abort signal
-    if (this.eventTransport.emitAbort) {
-      this.eventTransport.emitAbort(streamId, jobData.generationId);
-    }
+    this.eventTransport.emitAbort?.(key, version.generationId);
+    runtime?.abortController.abort();
 
-    // Also abort local controller if we have it (same-replica abort)
-    if (runtime && (!jobData.generationId || runtime.generationId === jobData.generationId)) {
-      runtime.abortController.abort();
-    }
-
-    /** Content before clearing state */
-    const result = await this.jobStore.getContentParts(streamId);
-    const content = result?.content ?? [];
-    const abortContent = filterPersistableAbortContent(content);
+    const result = await this.jobStore.getContentParts(streamId, version);
+    const isSameGeneration = this.matchesJob(await this.jobStore.getJob(streamId), version);
+    const abortContent = filterPersistableAbortContent(
+      isSameGeneration ? (result?.content ?? []) : [],
+    );
     const shouldPersistAbortContent = abortContent.length > 0;
-
-    /** Collected usage for all models */
-    const collectedUsage = this.jobStore.getCollectedUsage(streamId);
+    const collectedUsage = this.jobStore.getCollectedUsage(streamId, version);
 
     /** Text from content parts for fallback token counting */
     const text = shouldPersistAbortContent
@@ -852,43 +813,23 @@ class GenerationJobManagerClass {
       runtime.finalEvent = abortFinalEvent;
     }
 
-    await this.eventTransport.emitDone(streamId, abortFinalEvent);
-    const current = await this.jobStore.getJob(streamId);
-    if (
-      current?.generationId !== jobData.generationId ||
-      this.runtimeState.get(streamId) !== runtime
-    ) {
-      return {
-        success: true,
-        jobData,
-        content: abortContent,
-        finalEvent: abortFinalEvent,
-        text,
-        collectedUsage,
-      };
-    }
-    this.jobStore.clearContentState(streamId);
-    this.runStepBuffers?.delete(streamId);
-    this.replayEventWriteQueues.delete(streamId);
-    this.tokenUsageWriteQueues.delete(streamId);
-
-    // Immediate cleanup if configured (default: true)
+    await this.eventTransport.emitDone(key, abortFinalEvent);
     if (this._cleanupOnComplete) {
-      this.runtimeState.delete(streamId);
-      // Don't cleanup eventTransport here - let the abort event fully transmit first.
-      await this.jobStore.deleteJob(streamId);
+      await this.jobStore.deleteJob(streamId, version);
     } else {
-      // Only update status if keeping the job around
-      await this.jobStore.updateJob(streamId, {
-        status: 'aborted',
-        completedAt: Date.now(),
-      });
+      await this.jobStore.updateJob(
+        streamId,
+        {
+          status: 'aborted',
+          completedAt: Date.now(),
+          finalEvent: JSON.stringify(abortFinalEvent),
+        },
+        version,
+      );
     }
-
-    this.runningJobs.delete(streamId);
-    this.syncRunningJobMetrics();
+    if (!this._isRedis) this.jobStore.clearContentState(streamId, version);
+    this.finishRuntime(streamId, version, this._cleanupOnComplete);
     recordGenerationJob(this.storeLabel, 'aborted');
-    logger.debug(`[GenerationJobManager] Job aborted: ${streamId}`);
 
     return {
       success: true,
@@ -930,14 +871,13 @@ class GenerationJobManagerClass {
     options?: t.SubscribeOptions,
   ): Promise<{ unsubscribe: t.UnsubscribeFn } | null> {
     const subscriptionType = options?.skipBufferReplay ? 'resume' : 'initial';
-    // Use lazy initialization to support cross-replica subscriptions
-    const runtime = await this.getOrCreateRuntimeState(streamId);
-    if (!runtime) {
+    const jobData = await this.jobStore.getJob(streamId);
+    if (!jobData || (options?.version && !this.matchesJob(jobData, options.version))) {
       recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'not_found');
       return null;
     }
-
-    const jobData = await this.jobStore.getJob(streamId);
+    const runtime = this.getOrCreateRuntimeState(streamId, jobData);
+    const key = generationKey(streamId, runtime.generationId);
 
     // If job already complete/error, send final event or error
     // Error status takes precedence to ensure errors aren't misreported as successes
@@ -958,7 +898,7 @@ class GenerationJobManagerClass {
       }
     });
 
-    const subscription = this.eventTransport.subscribe(streamId, {
+    const subscription = this.eventTransport.subscribe(key, {
       onChunk: (event) => {
         const e = event as t.ServerSentEvent;
         if (!(e as Record<string, unknown>)._internal) {
@@ -973,13 +913,20 @@ class GenerationJobManagerClass {
       if (subscription.ready) {
         await subscription.ready;
       }
+      const current = await this.jobStore.getJob(streamId);
+      if (!this.matchesJob(current, jobData)) {
+        subscription.unsubscribe();
+        recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'not_found');
+        return null;
+      }
       recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'success');
     } catch (err) {
+      subscription.unsubscribe();
       recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'error');
       throw err;
     }
 
-    const isFirst = this.eventTransport.isFirstSubscriber(streamId);
+    const isFirst = this.eventTransport.isFirstSubscriber(key);
 
     if (!runtime.hasSubscriber) {
       runtime.hasSubscriber = true;
@@ -1035,7 +982,7 @@ class GenerationJobManagerClass {
       }
 
       try {
-        await this.eventTransport.syncReorderBuffer?.(streamId, earlyReplayCount);
+        await this.eventTransport.syncReorderBuffer?.(key, earlyReplayCount);
       } catch (err) {
         logger.warn(
           `[GenerationJobManager] Failed to sync reorder buffer for ${streamId}; proceeding with current nextSeq:`,
@@ -1072,14 +1019,19 @@ class GenerationJobManagerClass {
     onChunk: t.ChunkHandler,
     onDone?: t.DoneHandler,
     onError?: t.ErrorHandler,
+    version?: JobVersion,
   ): Promise<t.SubscribeWithResumeResult> {
     const jobAtSnapshot = await this.jobStore.getJob(streamId);
+    if (!jobAtSnapshot || (version && !this.matchesJob(jobAtSnapshot, version))) {
+      return { subscription: null, resumeState: null, pendingEvents: [] };
+    }
     const terminalAtSnapshot = isTerminalJob(jobAtSnapshot);
-    const bufferLengthAtSnapshot = !this._isRedis
-      ? (this.runtimeState.get(streamId)?.earlyEventBuffer.length ?? 0)
-      : 0;
+    const runtime = this.runtimeState.get(generationKey(streamId, jobAtSnapshot.generationId));
+    const bufferLengthAtSnapshot = !this._isRedis ? (runtime?.earlyEventBuffer.length ?? 0) : 0;
 
-    const resumeState = terminalAtSnapshot ? null : await this.getResumeState(streamId);
+    const resumeState = terminalAtSnapshot
+      ? null
+      : await this.getResumeState(streamId, jobAtSnapshot);
     recordGenerationStreamSubscription(
       this.storeLabel,
       'resume_state',
@@ -1087,22 +1039,20 @@ class GenerationJobManagerClass {
     );
 
     let pendingEvents: t.ServerSentEvent[] = [];
-    if (!this._isRedis) {
-      const runtime = this.runtimeState.get(streamId);
-      if (runtime) {
-        pendingEvents = runtime.earlyEventBuffer.slice(bufferLengthAtSnapshot);
-        runtime.earlyEventBuffer = [];
-      }
+    if (!this._isRedis && runtime && runtime.generationId === jobAtSnapshot.generationId) {
+      pendingEvents = runtime.earlyEventBuffer.slice(bufferLengthAtSnapshot);
+      runtime.earlyEventBuffer = [];
     }
 
     const subscription = await this.subscribe(streamId, onChunk, onDone, onError, {
       skipBufferReplay: true,
+      version: jobAtSnapshot,
     });
 
     const jobAfterSubscribe = terminalAtSnapshot
       ? jobAtSnapshot
       : await this.jobStore.getJob(streamId);
-    if (isTerminalJob(jobAfterSubscribe)) {
+    if (!subscription || isTerminalJob(jobAfterSubscribe)) {
       return { subscription, resumeState: null, pendingEvents: [] };
     }
 
@@ -1127,21 +1077,26 @@ class GenerationJobManagerClass {
    * This is critical for streaming deltas (tool args, message content) to arrive in order.
    */
   async emitChunk(streamId: string, event: t.ServerSentEvent): Promise<void> {
-    const runtime = this.runtimeState.get(streamId);
+    const runtime = this.getRuntimeForWrite(streamId);
     if (!runtime || runtime.abortController.signal.aborted) {
       return;
     }
 
+    const version = { generationId: runtime.generationId, stopping: false };
+    const key = generationKey(streamId, version.generationId);
+
     // Refresh job activity so the store's stale-job failsafe reaps on inactivity
     // (a hung generation), not on age (a long but live stream). Parity with
     // RedisJobStore refreshing the running TTL on each appendChunk.
-    this.jobStore.recordActivity?.(streamId);
+    this.jobStore.recordActivity?.(streamId, version);
 
-    await this.trackUserMessage(streamId, event);
-    await this.trackTitleEvent(streamId, event);
-    await this.trackReplayEvent(streamId, event);
-    await this.trackContextUsage(streamId, event);
-    await this.trackTokenUsage(streamId, event);
+    await this.trackUserMessage(streamId, event, version);
+    await this.trackTitleEvent(streamId, event, version);
+    await this.trackReplayEvent(streamId, event, version);
+    await this.trackContextUsage(streamId, event, version);
+    await this.trackTokenUsage(streamId, event, version);
+
+    if (runtime.abortController.signal.aborted) return;
 
     // For Redis mode, persist chunk for later reconstruction (fire-and-forget for resumability)
     if (this._isRedis) {
@@ -1153,13 +1108,15 @@ class GenerationJobManagerClass {
 
       if (eventType && eventData !== undefined) {
         // Store in format expected by aggregateContent: { event, data }
-        this.jobStore.appendChunk(streamId, { event: eventType, data: eventData }).catch((err) => {
-          logger.error(`[GenerationJobManager] Failed to append chunk:`, err);
-        });
+        this.jobStore
+          .appendChunk(streamId, { event: eventType, data: eventData }, version)
+          .catch((err) => {
+            logger.error(`[GenerationJobManager] Failed to append chunk:`, err);
+          });
 
         // For run step events, also save to run steps key for quick retrieval
         if (eventType === 'on_run_step' || eventType === 'on_run_step_completed') {
-          this.saveRunStepFromEvent(streamId, eventData as Record<string, unknown>);
+          this.saveRunStepFromEvent(streamId, eventData as Record<string, unknown>, version);
         }
       }
     }
@@ -1171,14 +1128,18 @@ class GenerationJobManagerClass {
       }
     }
 
-    await this.eventTransport.emitChunk(streamId, event);
+    await this.eventTransport.emitChunk(key, event);
   }
 
   /**
    * Extract and save run step from event data.
    * The data is already the run step object from the event payload.
    */
-  private saveRunStepFromEvent(streamId: string, data: Record<string, unknown>): void {
+  private saveRunStepFromEvent(
+    streamId: string,
+    data: Record<string, unknown>,
+    version: JobVersion,
+  ): void {
     // The data IS the run step object
     const runStep = data as Agents.RunStep;
     if (!runStep.id) {
@@ -1186,7 +1147,7 @@ class GenerationJobManagerClass {
     }
 
     // Fire and forget - accumulate run steps
-    this.accumulateRunStep(streamId, runStep);
+    this.accumulateRunStep(streamId, runStep, version);
   }
 
   /**
@@ -1196,16 +1157,17 @@ class GenerationJobManagerClass {
    */
   private runStepBuffers: Map<string, Agents.RunStep[]> | null = null;
 
-  private accumulateRunStep(streamId: string, runStep: Agents.RunStep): void {
+  private accumulateRunStep(streamId: string, runStep: Agents.RunStep, version: JobVersion): void {
     // Lazy initialization - only create map when first used (Redis mode)
     if (!this.runStepBuffers) {
       this.runStepBuffers = new Map();
     }
 
-    let buffer = this.runStepBuffers.get(streamId);
+    const key = generationKey(streamId, version.generationId);
+    let buffer = this.runStepBuffers.get(key);
     if (!buffer) {
       buffer = [];
-      this.runStepBuffers.set(streamId, buffer);
+      this.runStepBuffers.set(key, buffer);
     }
 
     // Update or add run step
@@ -1218,7 +1180,7 @@ class GenerationJobManagerClass {
 
     // Save to Redis
     if (this.jobStore.saveRunSteps) {
-      this.jobStore.saveRunSteps(streamId, buffer).catch((err) => {
+      this.jobStore.saveRunSteps(streamId, buffer, version).catch((err) => {
         logger.error(`[GenerationJobManager] Failed to save run steps:`, err);
       });
     }
@@ -1229,14 +1191,22 @@ class GenerationJobManagerClass {
    * aggregation only reconstructs message parts, so UI-only events need their
    * own metadata slot.
    */
-  private async trackTitleEvent(streamId: string, event: t.ServerSentEvent): Promise<void> {
+  private async trackTitleEvent(
+    streamId: string,
+    event: t.ServerSentEvent,
+    version: JobVersion,
+  ): Promise<void> {
     if (!('event' in event) || event.event !== 'title') {
       return;
     }
 
-    await this.jobStore.updateJob(streamId, {
-      titleEvent: JSON.stringify(event),
-    });
+    await this.jobStore.updateJob(
+      streamId,
+      {
+        titleEvent: JSON.stringify(event),
+      },
+      version,
+    );
   }
 
   /**
@@ -1244,7 +1214,11 @@ class GenerationJobManagerClass {
    * resuming client can restore the context gauge without waiting for the
    * next model call.
    */
-  private async trackContextUsage(streamId: string, event: t.ServerSentEvent): Promise<void> {
+  private async trackContextUsage(
+    streamId: string,
+    event: t.ServerSentEvent,
+    version: JobVersion,
+  ): Promise<void> {
     if (!('event' in event) || event.event !== UsageEvents.ON_CONTEXT_USAGE) {
       return;
     }
@@ -1255,10 +1229,17 @@ class GenerationJobManagerClass {
      *  reconciled write landing after a newer snapshot — would clobber the newer
      *  run's gauge when visible calls interleave. FIFO ordering keeps each call's
      *  pre-invoke snapshot ahead of its own usage and behind the next snapshot. */
-    await this.queueJobWrite(this.tokenUsageWriteQueues, streamId, () =>
-      this.jobStore.updateJob(streamId, {
-        contextUsage: JSON.stringify((event as { data?: unknown }).data ?? null),
-      }),
+    await this.queueJobWrite(
+      this.tokenUsageWriteQueues,
+      generationKey(streamId, version.generationId),
+      () =>
+        this.jobStore.updateJob(
+          streamId,
+          {
+            contextUsage: JSON.stringify((event as { data?: unknown }).data ?? null),
+          },
+          version,
+        ),
     );
   }
 
@@ -1293,13 +1274,19 @@ class GenerationJobManagerClass {
    * Persist replay-only stream events that are needed to reconstruct active
    * UI state on resume but are not represented by aggregated message content.
    */
-  private async trackReplayEvent(streamId: string, event: t.ServerSentEvent): Promise<void> {
+  private async trackReplayEvent(
+    streamId: string,
+    event: t.ServerSentEvent,
+    version: JobVersion,
+  ): Promise<void> {
     if (!isOAuthReplayEvent(event)) {
       return;
     }
 
-    await this.queueJobWrite(this.replayEventWriteQueues, streamId, () =>
-      this.persistReplayEvent(streamId, event),
+    await this.queueJobWrite(
+      this.replayEventWriteQueues,
+      generationKey(streamId, version.generationId),
+      () => this.persistReplayEvent(streamId, event, version),
     );
   }
 
@@ -1308,19 +1295,29 @@ class GenerationJobManagerClass {
    * usage totals on any replica (the live collectedUsage array only exists
    * on the generating instance).
    */
-  private async trackTokenUsage(streamId: string, event: t.ServerSentEvent): Promise<void> {
+  private async trackTokenUsage(
+    streamId: string,
+    event: t.ServerSentEvent,
+    version: JobVersion,
+  ): Promise<void> {
     if (!('event' in event) || event.event !== UsageEvents.ON_TOKEN_USAGE) {
       return;
     }
 
-    await this.queueJobWrite(this.tokenUsageWriteQueues, streamId, () =>
-      this.persistTokenUsage(streamId, event as { data?: unknown }),
+    await this.queueJobWrite(
+      this.tokenUsageWriteQueues,
+      generationKey(streamId, version.generationId),
+      () => this.persistTokenUsage(streamId, event as { data?: unknown }, version),
     );
   }
 
-  private async persistTokenUsage(streamId: string, event: { data?: unknown }): Promise<void> {
+  private async persistTokenUsage(
+    streamId: string,
+    event: { data?: unknown },
+    version: JobVersion,
+  ): Promise<void> {
     const jobData = await this.jobStore.getJob(streamId);
-    if (!jobData || event.data == null) {
+    if (!jobData || !this.matchesJob(jobData, version) || event.data == null) {
       return;
     }
 
@@ -1359,12 +1356,16 @@ class GenerationJobManagerClass {
       }
     }
 
-    await this.jobStore.updateJob(streamId, update);
+    await this.jobStore.updateJob(streamId, update, version);
   }
 
-  private async persistReplayEvent(streamId: string, event: t.ServerSentEvent): Promise<void> {
+  private async persistReplayEvent(
+    streamId: string,
+    event: t.ServerSentEvent,
+    version: JobVersion,
+  ): Promise<void> {
     const jobData = await this.jobStore.getJob(streamId);
-    if (!jobData) {
+    if (!jobData || !this.matchesJob(jobData, version)) {
       return;
     }
 
@@ -1395,9 +1396,13 @@ class GenerationJobManagerClass {
       replayEvents.push(event);
     }
 
-    await this.jobStore.updateJob(streamId, {
-      replayEvents: JSON.stringify(replayEvents),
-    });
+    await this.jobStore.updateJob(
+      streamId,
+      {
+        replayEvents: JSON.stringify(replayEvents),
+      },
+      version,
+    );
   }
 
   /**
@@ -1406,7 +1411,11 @@ class GenerationJobManagerClass {
    * guaranteeing any cross-replica getJob() after the pub/sub window
    * finds userMessage in Redis.
    */
-  private async trackUserMessage(streamId: string, event: t.ServerSentEvent): Promise<void> {
+  private async trackUserMessage(
+    streamId: string,
+    event: t.ServerSentEvent,
+    version: JobVersion,
+  ): Promise<void> {
     if (!('created' in event)) {
       return;
     }
@@ -1427,7 +1436,7 @@ class GenerationJobManagerClass {
       updates.conversationId = message.conversationId;
     }
 
-    await this.jobStore.updateJob(streamId, updates);
+    await this.jobStore.updateJob(streamId, updates, version);
   }
 
   /**
@@ -1437,6 +1446,9 @@ class GenerationJobManagerClass {
     streamId: string,
     metadata: Partial<t.GenerationJobMetadata>,
   ): Promise<void> {
+    const runtime = this.getRuntimeForWrite(streamId);
+    if (!runtime || runtime.abortController.signal.aborted) return;
+    const version = { generationId: runtime.generationId, stopping: false };
     const updates: Partial<SerializableJobData> = {};
     if (metadata.responseMessageId) {
       updates.responseMessageId = metadata.responseMessageId;
@@ -1462,18 +1474,16 @@ class GenerationJobManagerClass {
     if (metadata.promptTokens !== undefined) {
       updates.promptTokens = metadata.promptTokens;
     }
-    await this.jobStore.updateJob(streamId, updates);
+    await this.jobStore.updateJob(streamId, updates, version);
   }
 
   /**
    * Set reference to the graph's contentParts array.
    */
   setContentParts(streamId: string, contentParts: Agents.MessageContentComplex[]): void {
-    // Use runtime state check for performance (sync check)
-    if (!this.runtimeState.has(streamId)) {
-      return;
-    }
-    this.jobStore.setContentParts(streamId, contentParts);
+    const runtime = this.getRuntimeForWrite(streamId);
+    if (!runtime || runtime.abortController.signal.aborted) return;
+    this.jobStore.setContentParts(streamId, contentParts, runtime);
   }
 
   /**
@@ -1481,36 +1491,33 @@ class GenerationJobManagerClass {
    * This array accumulates token usage from all models during generation.
    */
   setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[]): void {
-    // Use runtime state check for performance (sync check)
-    if (!this.runtimeState.has(streamId)) {
-      return;
-    }
-    this.jobStore.setCollectedUsage(streamId, collectedUsage);
+    const runtime = this.getRuntimeForWrite(streamId);
+    if (!runtime || runtime.abortController.signal.aborted) return;
+    this.jobStore.setCollectedUsage(streamId, collectedUsage, runtime);
   }
 
   /**
    * Set reference to the graph instance.
    */
   setGraph(streamId: string, graph: StandardGraph): void {
-    // Use runtime state check for performance (sync check)
-    if (!this.runtimeState.has(streamId)) {
-      return;
-    }
-    this.jobStore.setGraph(streamId, graph);
+    const runtime = this.getRuntimeForWrite(streamId);
+    if (!runtime || runtime.abortController.signal.aborted) return;
+    this.jobStore.setGraph(streamId, graph, runtime);
   }
 
   /**
    * Get resume state for reconnecting clients.
    */
-  async getResumeState(streamId: string): Promise<t.ResumeState | null> {
+  async getResumeState(streamId: string, version?: JobVersion): Promise<t.ResumeState | null> {
     const jobData = await this.jobStore.getJob(streamId);
-    if (!jobData) {
-      return null;
-    }
+    const origin = this.generationContext.getStore()?.job;
+    const expected = version ?? (origin?.streamId === streamId ? origin : undefined);
+    if (!jobData || (expected && !this.matchesJob(jobData, expected))) return null;
 
-    const result = await this.jobStore.getContentParts(streamId);
+    const result = await this.jobStore.getContentParts(streamId, jobData);
     const aggregatedContent = result?.content ?? [];
-    const runSteps = await this.jobStore.getRunSteps(streamId);
+    const runSteps = await this.jobStore.getRunSteps(streamId, jobData);
+    if (!this.matchesJob(await this.jobStore.getJob(streamId), jobData)) return null;
     let titleEvent: t.ResumeState['titleEvent'];
     if (jobData.titleEvent) {
       try {
@@ -1576,13 +1583,13 @@ class GenerationJobManagerClass {
    * Mark that sync has been sent.
    * Persists to Redis for cross-replica consistency.
    */
-  markSyncSent(streamId: string): void {
-    const runtime = this.runtimeState.get(streamId);
-    if (runtime) {
-      runtime.syncSent = true;
-    }
-    // Persist to Redis for cross-replica consistency
-    this.jobStore.updateJob(streamId, { syncSent: true }).catch((err) => {
+  markSyncSent(streamId: string, version?: JobVersion): void {
+    const runtime = version
+      ? this.runtimeState.get(generationKey(streamId, version.generationId))
+      : this.getRuntimeForWrite(streamId);
+    if (!runtime) return;
+    runtime.syncSent = true;
+    this.jobStore.updateJob(streamId, { syncSent: true }, runtime).catch((err) => {
       logger.error(`[GenerationJobManager] Failed to persist syncSent flag:`, err);
     });
   }
@@ -1592,7 +1599,7 @@ class GenerationJobManagerClass {
    * Checks local runtime first, then falls back to Redis for cross-replica scenarios.
    */
   async wasSyncSent(streamId: string): Promise<boolean> {
-    const localSyncSent = this.runtimeState.get(streamId)?.syncSent;
+    const localSyncSent = this.getRuntimeForWrite(streamId)?.syncSent;
     if (localSyncSent !== undefined) {
       return localSyncSent;
     }
@@ -1606,92 +1613,52 @@ class GenerationJobManagerClass {
    * Persists finalEvent to Redis for cross-replica access.
    */
   async emitDone(streamId: string, event: t.ServerSentEvent): Promise<void> {
-    const runtime = this.runtimeState.get(streamId);
-    if (runtime) {
-      runtime.finalEvent = event;
-    }
-    // Persist finalEvent to Redis for cross-replica consistency
-    this.jobStore.updateJob(streamId, { finalEvent: JSON.stringify(event) }).catch((err) => {
-      logger.error(`[GenerationJobManager] Failed to persist finalEvent:`, err);
-    });
-    await this.eventTransport.emitDone(streamId, event);
+    const runtime = this.getRuntimeForWrite(streamId);
+    if (!runtime) return;
+    const version = { generationId: runtime.generationId, stopping: false };
+    const current = await this.jobStore.getJob(streamId);
+    if (!this.matchesJob(current, version) || current?.stopping) return;
+    runtime.finalEvent = event;
+    await this.jobStore.updateJob(streamId, { finalEvent: JSON.stringify(event) }, version);
+    await this.eventTransport.emitDone(generationKey(streamId, version.generationId), event);
   }
 
-  /**
-   * Emit an error event.
-   * Stores the error for late-connecting subscribers (race condition where error
-   * occurs before client connects to SSE stream).
-   */
+  /** Emit an error for the originating generation. */
   async emitError(streamId: string, error: string): Promise<void> {
-    const runtime = this.runtimeState.get(streamId);
-    if (runtime) {
-      runtime.errorEvent = error;
-    }
-    // Persist error to job store for cross-replica consistency
-    this.jobStore.updateJob(streamId, { error }).catch((err) => {
-      logger.error(`[GenerationJobManager] Failed to persist error:`, err);
-    });
-    await this.eventTransport.emitError(streamId, error);
+    const runtime = this.getRuntimeForWrite(streamId);
+    if (!runtime) return;
+    const version = { generationId: runtime.generationId, stopping: false };
+    const current = await this.jobStore.getJob(streamId);
+    if (!this.matchesJob(current, version) || current?.stopping) return;
+    runtime.errorEvent = error;
+    await this.jobStore.updateJob(streamId, { error }, version);
+    await this.eventTransport.emitError(generationKey(streamId, version.generationId), error);
   }
 
-  /**
-   * Cleanup expired jobs.
-   * Also cleans up any orphaned runtime state, buffers, and event transport entries.
-   */
   private async cleanup(): Promise<void> {
     const count = await this.jobStore.cleanup();
-    let runningJobsChanged = false;
-
-    // Cleanup runtime state for deleted jobs
-    for (const streamId of this.runtimeState.keys()) {
-      if (!(await this.jobStore.hasJob(streamId))) {
-        /**
-         * Abort any still-pending generation whose job has been reaped (e.g. a
-         * stale "running" job removed by the store's failsafe timeout). This
-         * unwinds the hung in-flight work so its client/graph references can be
-         * garbage collected, rather than leaking via the pending promise.
-         */
-        const runtime = this.runtimeState.get(streamId);
-        if (runtime && !runtime.abortController.signal.aborted) {
-          runtime.abortController.abort();
-        }
-        // If a client is still attached when the job is reaped, send a terminal
-        // error first so the SSE connection closes instead of hanging open with no
-        // final/done event (the route only ends the response from onDone/onError).
-        if (this.eventTransport.getSubscriberCount(streamId) > 0) {
-          try {
-            await this.eventTransport.emitError(streamId, REAPED_JOB_ERROR);
-          } catch (err) {
-            logger.error(`[GenerationJobManager] Failed to notify reaped stream ${streamId}:`, err);
-          }
-        }
-        this.runtimeState.delete(streamId);
-        runningJobsChanged = this.runningJobs.delete(streamId) || runningJobsChanged;
-        this.runStepBuffers?.delete(streamId);
-        this.jobStore.clearContentState(streamId);
-        this.eventTransport.cleanup(streamId);
+    const keys = new Set([
+      ...this.eventTransport.getTrackedStreamIds(),
+      ...this.runtimeState.keys(),
+    ]);
+    for (const key of keys) {
+      const streamId = streamFromGenerationKey(key);
+      const job = await this.jobStore.getJob(streamId);
+      if (job && generationKey(streamId, job.generationId) === key) continue;
+      const runtime = this.runtimeState.get(key);
+      runtime?.abortController.abort();
+      if (runtime) {
+        this.jobStore.clearContentState(streamId, runtime);
+        this.finishRuntime(streamId, runtime, true);
       }
-    }
-
-    // Also check runStepBuffers for any orphaned entries (Redis mode only)
-    if (this.runStepBuffers) {
-      for (const streamId of this.runStepBuffers.keys()) {
-        if (!(await this.jobStore.hasJob(streamId))) {
-          this.runStepBuffers.delete(streamId);
+      if (this.eventTransport.getSubscriberCount(key) > 0) {
+        try {
+          await this.eventTransport.emitError(key, REAPED_JOB_ERROR);
+        } catch (err) {
+          logger.error(`[GenerationJobManager] Failed to notify reaped stream ${streamId}:`, err);
         }
       }
-    }
-
-    // Check eventTransport for orphaned streams (e.g., connections dropped without clean close)
-    // These are streams that exist in eventTransport but have no corresponding job
-    for (const streamId of this.eventTransport.getTrackedStreamIds()) {
-      if (!(await this.jobStore.hasJob(streamId)) && !this.runtimeState.has(streamId)) {
-        this.eventTransport.cleanup(streamId);
-      }
-    }
-
-    if (runningJobsChanged) {
-      this.syncRunningJobMetrics();
+      this.eventTransport.cleanup(key);
     }
 
     if (count > 0) {
@@ -1713,7 +1680,8 @@ class GenerationJobManagerClass {
       return null;
     }
 
-    const result = await this.jobStore.getContentParts(streamId);
+    const result = await this.jobStore.getContentParts(streamId, jobData);
+    if (!this.matchesJob(await this.jobStore.getJob(streamId), jobData)) return null;
     const aggregatedContent = result?.content ?? [];
 
     return {
@@ -1782,6 +1750,7 @@ class GenerationJobManagerClass {
     await this.jobStore.destroy();
     this.eventTransport.destroy();
     this.runtimeState.clear();
+    this.localGenerations.clear();
     this.runningJobs.clear();
     this.syncRunningJobMetrics();
     this.runStepBuffers?.clear();

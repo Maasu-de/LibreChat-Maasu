@@ -17,6 +17,7 @@ logger.silent = true;
 describe('RedisEventTransport Integration Tests', () => {
   let originalEnv: NodeJS.ProcessEnv;
   let ioredisClient: Redis | Cluster | null = null;
+  let closeKeyvClient: (() => Promise<void>) | undefined;
   const testPrefix = 'EventTransport-Integration-Test';
 
   beforeAll(async () => {
@@ -31,11 +32,17 @@ describe('RedisEventTransport Integration Tests', () => {
 
     jest.resetModules();
 
-    const { ioredisClient: client } = await import('../../cache/redisClients');
-    ioredisClient = client;
+    const redisClients = await import('../../cache/redisClients');
+    ioredisClient = redisClients.ioredisClient;
+    closeKeyvClient = async () => {
+      const { keyvRedisClient, keyvRedisClientReady } = redisClients;
+      await keyvRedisClientReady?.catch(() => {});
+      if (keyvRedisClient && keyvRedisClient.isOpen) await keyvRedisClient.disconnect();
+    };
   });
 
   afterAll(async () => {
+    await closeKeyvClient?.();
     if (ioredisClient) {
       try {
         // Use quit() to gracefully close - waits for pending commands

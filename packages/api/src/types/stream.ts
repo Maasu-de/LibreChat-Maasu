@@ -1,6 +1,7 @@
 import type { EventEmitter } from 'events';
 import type { Agents } from 'librechat-data-provider';
 import type { ServerSentEvent } from '~/types';
+import type { JobVersion } from '~/stream/interfaces/IJobStore';
 
 export interface GenerationJobMetadata {
   userId: string;
@@ -58,6 +59,7 @@ export interface SubscribeOptions {
    * Use for resume connections after a sync event has been sent.
    */
   skipBufferReplay?: boolean;
+  version?: JobVersion;
 }
 
 /** Result of an atomic subscribe-with-resume operation */

@@ -9,6 +9,7 @@ const mongoose = require('mongoose');
 const request = require('supertest');
 const cookieParser = require('cookie-parser');
 const passport = require('passport');
+const Redis = require('ioredis');
 const jwt = require('jsonwebtoken');
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { Tokenizer: AiTokenizer } = require('ai-tokenizer');
@@ -42,6 +43,8 @@ const {
   getGovernanceMCPOAuthBinding,
   getGovernanceMCPOAuthGeneration,
   GenerationJobManager,
+  GenerationJobManagerClass,
+  createStreamServices,
   storeGovernanceMCPOAuth,
 } = require('@librechat/api');
 
@@ -927,6 +930,7 @@ it('invalidates an older turn when another tab starts a turn in the same convers
     conversationId,
   );
   expect(calls).toHaveLength(0);
+  await waitForTurnDisposal(conversationId, 2);
 });
 
 it.each([false, true])(
@@ -943,6 +947,7 @@ it.each([false, true])(
     expect((await locate(location)).body.approval).toBeNull();
     expect((await decide(card, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
     await decide(card, 'APPROVE').expect(409);
+    await waitForTurnDisposal(conversationId);
     expect(calls).toHaveLength(0);
     expect(await GenerationJobManager.getActiveJobIdsForUser(caller.id)).not.toContain(
       conversationId,
@@ -981,6 +986,7 @@ it.each([false, true])(
         expect(await stopped.promise).toMatchObject({ final: true, aborted: true });
         expect(job.abortController.signal.aborted).toBe(true);
         await closed;
+        await waitForTurnDisposal(conversationId);
         expect(await models.Message.countDocuments({ user: caller.id, conversationId })).toBe(0);
         expect(await models.Conversation.countDocuments({ user: caller.id, conversationId })).toBe(
           0,
@@ -993,6 +999,90 @@ it.each([false, true])(
     }
   },
 );
+
+const withTestRedis = process.env.GOVERNED_TEST_REDIS_URI ? describe : describe.skip;
+withTestRedis('committed deletion from another replica with a disconnected browser', () => {
+  let redis;
+  let deletingReplica;
+  let delegation;
+
+  beforeEach(() => {
+    redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI);
+    GenerationJobManager.configure(createStreamServices({ useRedis: true, redisClient: redis }));
+    GenerationJobManager.initialize();
+    deletingReplica = new GenerationJobManagerClass();
+    deletingReplica.configure(createStreamServices({ useRedis: true, redisClient: redis }));
+    delegation = jest
+      .spyOn(GenerationJobManager, 'abortJob')
+      .mockImplementation(deletingReplica.abortJob.bind(deletingReplica));
+  });
+
+  afterEach(async () => {
+    delegation.mockRestore();
+    await deletingReplica.destroy();
+    await GenerationJobManager.destroy();
+    GenerationJobManager.configure(createStreamServices({ useRedis: false }));
+    redis.disconnect();
+  });
+
+  it.each([
+    { all: false, pending: true },
+    { all: true, pending: true },
+    { all: false, pending: false },
+    { all: true, pending: false },
+  ])(
+    'stops the originating job (Delete all: $all, awaiting approval: $pending)',
+    async ({ all, pending }) => {
+      const { conversationId, parentMessageId } = await seedConversation();
+      const response = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      if (pending) {
+        currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+      } else {
+        maxModelToolCalls = 0;
+        onModelStream = async (res) => {
+          response.resolve(res);
+          await release.promise;
+        };
+      }
+
+      try {
+        const location = await startApplicationTurn(conversationId, parentMessageId);
+        const card = pending ? await waitForApproval(location) : null;
+        const modelResponse = pending ? null : await response.promise;
+        const providerClosed =
+          modelResponse && new Promise((resolve) => modelResponse.once('close', resolve));
+        const job = await GenerationJobManager.getJob(conversationId);
+        const stopped = new Promise((resolve) =>
+          job.abortController.signal.addEventListener('abort', resolve, { once: true }),
+        );
+        const subscription = await GenerationJobManager.subscribe(conversationId, () => {});
+        subscription.unsubscribe();
+        const deletion = all
+          ? toolClient().delete('/convos/all')
+          : toolClient().delete('/convos').send({ arg: { conversationId } });
+
+        await deletion.expect(201);
+        await stopped;
+        expect(job.abortController.signal.aborted).toBe(true);
+        expect(await job.isCurrent()).toBe(false);
+        if (card) {
+          expect((await locate(location)).body.approval).toBeNull();
+          expect((await decide(card, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
+        }
+        await providerClosed;
+        await waitForTurnDisposal(conversationId);
+        expect(calls).toHaveLength(0);
+        expect(await models.Message.countDocuments({ user: caller.id, conversationId })).toBe(0);
+        expect(await models.Conversation.countDocuments({ user: caller.id, conversationId })).toBe(
+          0,
+        );
+      } finally {
+        release.resolve();
+      }
+    },
+  );
+});
 
 async function startApproval() {
   currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;

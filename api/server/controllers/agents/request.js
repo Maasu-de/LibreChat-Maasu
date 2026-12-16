@@ -18,6 +18,8 @@ const {
   sanitizeMessageForTransmit,
   checkAndIncrementPendingRequest,
   isUnpersistedPreliminaryParent,
+  isGovernancePilotEnabled,
+  isGovernanceConversationDeleted,
 } = require('@librechat/api');
 const { disposeClient, clientRegistry, requestDataMap } = require('~/server/cleanup');
 const {
@@ -236,6 +238,16 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     });
 
     job = await GenerationJobManager.createJob(streamId, userId, conversationId);
+    GenerationJobManager.bindGeneration(job);
+    if (
+      !isNewConvo &&
+      isGovernancePilotEnabled() &&
+      (await isGovernanceConversationDeleted(userId, conversationId))
+    ) {
+      await GenerationJobManager.completeJob(streamId, undefined, job.generationId);
+      await finishResumableRequest(req, userId);
+      return res.status(404).json({ error: 'Conversation not found' });
+    }
     req.isGovernanceGenerationCurrent = job.isCurrent;
     req._resumableStreamId = streamId;
     getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
@@ -788,7 +800,9 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
  * The legacy non-resumable path is kept below but no longer used by default.
  */
 const AgentController = async (req, res, next, initializeClient, addTitle) => {
-  return ResumableAgentController(req, res, next, initializeClient, addTitle);
+  return GenerationJobManager.withGenerationContext(() =>
+    ResumableAgentController(req, res, next, initializeClient, addTitle),
+  );
 };
 
 /**

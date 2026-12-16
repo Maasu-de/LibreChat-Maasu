@@ -66,6 +66,11 @@ export interface SerializableJobData {
   promptTokens?: number;
 }
 
+export interface JobVersion {
+  generationId?: string;
+  stopping?: boolean;
+}
+
 export interface CreatedJobData extends SerializableJobData {
   replacedGenerationId?: string;
 }
@@ -208,13 +213,17 @@ export interface IJobStore {
   getJob(streamId: string): Promise<SerializableJobData | null>;
 
   /** Update job data */
-  updateJob(streamId: string, updates: Partial<SerializableJobData>): Promise<void>;
+  updateJob(
+    streamId: string,
+    updates: Partial<SerializableJobData>,
+    version?: JobVersion,
+  ): Promise<void>;
 
   /** Stop authorizing work for this generation before delivering the abort signal. */
   markStopping(streamId: string, generationId: string): Promise<boolean>;
 
   /** Delete a job */
-  deleteJob(streamId: string): Promise<void>;
+  deleteJob(streamId: string, version?: JobVersion): Promise<void>;
 
   /** Check if job exists */
   hasJob(streamId: string): Promise<boolean>;
@@ -235,7 +244,7 @@ export interface IJobStore {
    *
    * @param streamId - The stream identifier
    */
-  recordActivity?(streamId: string): void;
+  recordActivity?(streamId: string, version?: JobVersion): void;
 
   /** Get total job count */
   getJobCount(): Promise<number>;
@@ -271,7 +280,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param graph - The StandardGraph instance
    */
-  setGraph(streamId: string, graph: StandardGraph): void;
+  setGraph(streamId: string, graph: StandardGraph, version?: JobVersion): void;
 
   /**
    * Set content parts reference for a job.
@@ -282,7 +291,11 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param contentParts - The content parts array
    */
-  setContentParts(streamId: string, contentParts: Agents.MessageContentComplex[]): void;
+  setContentParts(
+    streamId: string,
+    contentParts: Agents.MessageContentComplex[],
+    version?: JobVersion,
+  ): void;
 
   /**
    * Get aggregated content for a job.
@@ -293,7 +306,10 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @returns Content parts or null if not available
    */
-  getContentParts(streamId: string): Promise<{
+  getContentParts(
+    streamId: string,
+    version?: JobVersion,
+  ): Promise<{
     content: Agents.MessageContentComplex[];
   } | null>;
 
@@ -306,7 +322,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @returns Run steps or empty array
    */
-  getRunSteps(streamId: string): Promise<Agents.RunStep[]>;
+  getRunSteps(streamId: string, version?: JobVersion): Promise<Agents.RunStep[]>;
 
   /**
    * Append a streaming chunk for later reconstruction.
@@ -317,7 +333,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param event - The SSE event to append
    */
-  appendChunk(streamId: string, event: unknown): Promise<void>;
+  appendChunk(streamId: string, event: unknown, version?: JobVersion): Promise<void>;
 
   /**
    * Clear all content state for a job.
@@ -325,7 +341,7 @@ export interface IJobStore {
    *
    * @param streamId - The stream identifier
    */
-  clearContentState(streamId: string): void;
+  clearContentState(streamId: string, version?: JobVersion): void;
 
   /**
    * Save run steps to persistent storage.
@@ -335,7 +351,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param runSteps - Run steps to save
    */
-  saveRunSteps?(streamId: string, runSteps: Agents.RunStep[]): Promise<void>;
+  saveRunSteps?(streamId: string, runSteps: Agents.RunStep[], version?: JobVersion): Promise<void>;
 
   /**
    * Set collected usage reference for a job.
@@ -344,7 +360,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param collectedUsage - Array of usage metadata from all models
    */
-  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[]): void;
+  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[], version?: JobVersion): void;
 
   /**
    * Get collected usage for a job.
@@ -352,7 +368,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @returns Array of usage metadata or empty array
    */
-  getCollectedUsage(streamId: string): UsageMetadata[];
+  getCollectedUsage(streamId: string, version?: JobVersion): UsageMetadata[];
 }
 
 /**
@@ -392,7 +408,7 @@ export interface IEventTransport {
    * Called when abort is triggered from any replica.
    * Optional - only implemented in Redis transport.
    */
-  onAbort?(streamId: string, callback: (generationId?: string) => void): void;
+  onAbort?(streamId: string, callback: (generationId?: string) => void): void | Promise<void>;
 
   /** Get subscriber count for a stream */
   getSubscriberCount(streamId: string): number;
