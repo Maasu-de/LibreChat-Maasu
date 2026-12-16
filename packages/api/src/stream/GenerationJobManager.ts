@@ -14,6 +14,7 @@ import type {
   Agents,
 } from 'librechat-data-provider';
 import type { StandardGraph } from '@librechat/agents';
+import type { GovernedMCPRunRecords } from '~/governance/callRecord';
 import type {
   SerializableJobData,
   IEventTransport,
@@ -35,6 +36,7 @@ import { InMemoryJobStore } from './implementations/InMemoryJobStore';
 import { filterPersistableAbortContent } from './abortContent';
 import { aggregateStreamChunks, serializeStreamContent } from './content';
 import { generationKey, streamFromGenerationKey } from './generation';
+import { applyGovernedMCPCallRecords } from '~/governance/callRecord';
 
 /** Error surfaced to any client still attached when a stale/hung job is reaped. */
 const REAPED_JOB_ERROR = 'Generation timed out';
@@ -207,6 +209,8 @@ interface RuntimeJobState {
   earlyEventBuffer: BufferedChunk[];
   hasSubscriber: boolean;
   allSubscribersLeftHandlers?: Array<(...args: unknown[]) => void>;
+  pendingPartialSave?: Promise<void>;
+  governedMCPCallRecords?: GovernedMCPRunRecords;
 }
 
 /**
@@ -623,8 +627,13 @@ class GenerationJobManagerClass {
         !runtime.abortController.signal.aborted &&
         !runtime.finalEvent &&
         !runtime.errorEvent;
-      if (!runtime.allSubscribersLeftHandlers?.length || !canSavePartial()) return;
-      this.generationContext
+      if (
+        !runtime.allSubscribersLeftHandlers?.length ||
+        !canSavePartial() ||
+        runtime.pendingPartialSave
+      )
+        return;
+      runtime.pendingPartialSave = this.generationContext
         .run({ job: { streamId, generationId: runtime.generationId } }, async () => {
           const content = await this.jobStore.getContentParts(streamId, runtime);
           const current = await this.jobStore.getJob(streamId);
@@ -638,9 +647,14 @@ class GenerationJobManagerClass {
           ) {
             return;
           }
+          const snapshot = applyGovernedMCPCallRecords(
+            content?.content ?? [],
+            runtime.governedMCPCallRecords?.calls,
+            false,
+          );
           for (const handler of runtime.allSubscribersLeftHandlers ?? []) {
             try {
-              handler(content?.content ?? []);
+              await handler(snapshot);
             } catch (err) {
               logger.error('[GenerationJobManager] Stream disconnect handler failed:', err);
             }
@@ -648,6 +662,9 @@ class GenerationJobManagerClass {
         })
         .catch((err) => {
           logger.error('[GenerationJobManager] Failed to handle stream disconnect:', err);
+        })
+        .finally(() => {
+          runtime.pendingPartialSave = undefined;
         });
     });
   }
@@ -737,6 +754,8 @@ class GenerationJobManagerClass {
 
   private finishRuntime(streamId: string, version: JobVersion, remove: boolean): void {
     const key = generationKey(streamId, version.generationId);
+    const runtime = this.runtimeState.get(key);
+    if (runtime) runtime.governedMCPCallRecords = undefined;
     this.runStepBuffers?.delete(key);
     this.replayEventWriteQueues.delete(key);
     this.tokenUsageWriteQueues.delete(key);
@@ -791,11 +810,18 @@ class GenerationJobManagerClass {
 
     this.eventTransport.emitAbort?.(key, version.generationId);
     runtime?.abortController.abort();
+    const records = runtime?.governedMCPCallRecords;
+    if (records?.calls.size) {
+      records.atStop = new Map(records.calls);
+      await runtime?.pendingPartialSave;
+    }
 
     const result = await this.jobStore.getContentParts(streamId, version);
     const isSameGeneration = this.matchesJob(await this.jobStore.getJob(streamId), version);
     const abortContent = filterPersistableAbortContent(
-      isSameGeneration ? (result?.content ?? []) : [],
+      isSameGeneration
+        ? applyGovernedMCPCallRecords(result?.content ?? [], records?.atStop, true)
+        : [],
     );
     const shouldPersistAbortContent = abortContent.length > 0;
     const collectedUsage = this.jobStore.getCollectedUsage(streamId, version);
@@ -1482,6 +1508,11 @@ class GenerationJobManagerClass {
     const runtime = this.getRuntimeForWrite(streamId);
     if (!runtime || runtime.abortController.signal.aborted) return;
     this.jobStore.setContentParts(streamId, contentParts, runtime);
+  }
+
+  setGovernedMCPCallRecords(streamId: string, records: GovernedMCPRunRecords | undefined): void {
+    const runtime = this.getRuntimeForWrite(streamId);
+    if (runtime && records) runtime.governedMCPCallRecords = records;
   }
 
   /**

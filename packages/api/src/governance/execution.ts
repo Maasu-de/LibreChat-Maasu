@@ -10,6 +10,7 @@ import type { UserMCPConnectionOptions } from '~/mcp/types';
 import type { MCPConnection } from '~/mcp/connection';
 import type { MCPExecutionDetails } from './audit';
 import type { GovernedTool } from './tools';
+import type { GovernedMCPCallRecord } from './callRecord';
 import {
   evaluateGovernedTool,
   hasGovernedMCPCredentials,
@@ -20,6 +21,7 @@ import { createGovernanceMCPExecutionAudit } from './audit';
 import { awaitMCPApproval } from './approvals';
 import { getMCPToolResourceId } from './definitions';
 import { GovernanceMCPOAuthStaleError } from './oauth';
+import { unknownMCPOutcomeMessage } from './callRecord';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { ReauthenticationRequiredError } from '~/mcp/oauth/tokens';
 import { MCPDispatchEvidenceError } from '~/mcp/errors';
@@ -40,12 +42,25 @@ export class GovernedMCPDenial extends Error {
 
 export class GovernedMCPExecutionFailure extends Error {
   constructor(readonly status: 'FAILED' | 'OUTCOME_UNKNOWN') {
-    super(
-      status === 'FAILED'
-        ? 'The MCP call failed.'
-        : 'The MCP call was sent, but its outcome could not be confirmed. Retrying may repeat the operation.',
-    );
+    super(status === 'FAILED' ? 'The MCP call failed.' : unknownMCPOutcomeMessage);
   }
+}
+
+type GovernedMCPFailureOutput =
+  | MCPUnsupportedApproval
+  | MCPApprovalResolution
+  | { status: 'FAILED' | 'OUTCOME_UNKNOWN'; message: string }
+  | { status: 'CANCELLED' | 'UNAVAILABLE' | 'DENIED' };
+
+export function getGovernedMCPFailureOutput(
+  error: GovernedMCPDenial | GovernedMCPExecutionFailure,
+): GovernedMCPFailureOutput {
+  if (error instanceof GovernedMCPExecutionFailure) {
+    return { status: error.status, message: error.message };
+  }
+  if (error.approval) return error.approval;
+  if (error.detail?.reason === 'CANCELLED') return { status: 'CANCELLED' };
+  return { status: error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED' };
 }
 
 interface GovernedMCPCall extends Pick<UserMCPConnectionOptions, 'flowManager' | 'tokenMethods'> {
@@ -61,6 +76,7 @@ interface GovernedMCPCall extends Pick<UserMCPConnectionOptions, 'flowManager' |
   approvalPath?: MCPApprovalPath;
   isRunDispatchAvailable?: () => Promise<boolean>;
   onUnknownOutcome?: () => void;
+  onCallRecord?: (record: GovernedMCPCallRecord) => void;
 }
 
 export async function callGovernedMCPTool(
@@ -344,6 +360,7 @@ export async function callGovernedMCPTool(
       throw connectionDenial('STALE');
     }
     dispatched = true;
+    call.onCallRecord?.({ state: 'dispatched' });
     const delivery = await connection.requestGovernedTool(
       dispatch.name,
       argumentsForDispatch,
@@ -357,6 +374,7 @@ export async function callGovernedMCPTool(
     if (result.isError) throw new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
     const formatted = formatToolContent(result as MCPToolCallResponse, call.provider);
     outcome = 'SUCCESS';
+    call.onCallRecord?.({ state: 'settled', output: formatted[0], governedMCPOutcome: false });
     return formatted;
   } catch (error) {
     if (dispatched) {
@@ -365,12 +383,17 @@ export async function callGovernedMCPTool(
           ? error
           : new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
       outcome = failure.status === 'FAILED' ? 'FAILURE' : 'UNKNOWN';
+      call.onCallRecord?.({
+        state: 'settled',
+        output: JSON.stringify(getGovernedMCPFailureOutput(failure)),
+        governedMCPOutcome: true,
+      });
       if (outcome === 'UNKNOWN') call.onUnknownOutcome?.();
       throw failure;
     }
     let failure =
       error instanceof GovernedMCPDenial ? error : connectionDenial('DECISION_UNAVAILABLE');
-    if (signal?.aborted && failure.approval?.status !== 'CANCELLED') {
+    if (signal?.aborted && !failure.approval) {
       failure = connectionDenial('CANCELLED');
     }
     if (failure.detail) {
@@ -380,6 +403,11 @@ export async function callGovernedMCPTool(
       delete execution.approval_status;
     }
     audit.record('mcp.policy.decided', execution);
+    call.onCallRecord?.({
+      state: 'settled',
+      output: JSON.stringify(getGovernedMCPFailureOutput(failure)),
+      governedMCPOutcome: true,
+    });
     throw failure;
   } finally {
     audit.record('mcp.execution.completed', execution, outcome);

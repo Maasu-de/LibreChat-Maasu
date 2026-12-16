@@ -67,7 +67,13 @@ export * from './governance/servers';
 export * from './governance/connections';
 export * from './governance/tools';
 export * from './governance/access';
-export { GovernedMCPDenial, GovernedMCPExecutionFailure } from './governance/execution';
+export {
+  getGovernedMCPFailureOutput,
+  GovernedMCPDenial,
+  GovernedMCPExecutionFailure,
+} from './governance/execution';
+export type { GovernedMCPCallRecord } from './governance/callRecord';
+export { applyGovernedMCPCallRecords } from './governance/callRecord';
 export { forgetMCPApprovalOutcome, retainMCPApprovalOutcome } from './governance/approvals';
 export {
   createDirectMCPHandler,

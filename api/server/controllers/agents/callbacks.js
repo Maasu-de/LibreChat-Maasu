@@ -287,7 +287,8 @@ function feedSubagentAggregator(aggregator, event) {
  *   used to persist the breakdown only when the final call emitted usage.
  * @param {Array<TTokenUsageEvent>} [options.usageEmitSink] - Array collecting each emitted
  *   `on_token_usage` payload (incl. cost) so the response's usage rollup can be persisted.
- * @param {Map<string, boolean>} [options.governedMCPOutcomes] - Runtime outcome flags by tool call ID.
+ * @param {Map<string, import('@librechat/api').GovernedMCPCallRecord>} [options.governedMCPCallRecords] - Runtime state by tool call ID.
+ * @param {(name: string) => boolean} [options.isGovernedMCPTool] - Whether the tool belongs to the governed run.
  * @param {(callId: string) => void} [options.onGovernedMCPToolCompleted] - Retire the polled outcome once the step has been emitted.
  * @returns {Record<string, t.EventHandler>} The default handlers.
  * @throws {Error} If the request is not found.
@@ -305,7 +306,8 @@ function getDefaultHandlers({
   usageCost = null,
   contextUsageSink = null,
   usageEmitSink = null,
-  governedMCPOutcomes = null,
+  governedMCPCallRecords = null,
+  isGovernedMCPTool = null,
   onGovernedMCPToolCompleted = null,
 }) {
   if (!res || !aggregateContent) {
@@ -362,6 +364,15 @@ function getDefaultHandlers({
       handle: async (event, data, metadata) => {
         aggregateContent({ event, data });
         if (data?.stepDetails.type === StepTypes.TOOL_CALLS) {
+          for (const call of data.stepDetails.tool_calls ?? []) {
+            if (
+              call.id &&
+              isGovernedMCPTool?.(call.name) &&
+              !governedMCPCallRecords?.has(call.id)
+            ) {
+              governedMCPCallRecords?.set(call.id, { state: 'proposed' });
+            }
+          }
           await emitEvent(res, streamId, { event, data });
         } else if (checkIfLastAgent(metadata?.last_agent_id, metadata?.langgraph_node)) {
           await emitEvent(res, streamId, { event, data });
@@ -408,15 +419,14 @@ function getDefaultHandlers({
        */
       handle: async (event, data, metadata) => {
         const call = data?.result?.tool_call;
-        const outcome = governedMCPOutcomes?.get(call?.id);
-        if (outcome != null) {
-          call.governedMCPOutcome = outcome;
-          governedMCPOutcomes.delete(call.id);
+        const record = governedMCPCallRecords?.get(call?.id);
+        if (record?.state === 'settled') {
+          call.governedMCPOutcome = record.governedMCPOutcome;
         }
         aggregateContent({ event, data });
         if (data?.result != null) {
           await emitEvent(res, streamId, { event, data });
-          if (outcome != null) onGovernedMCPToolCompleted?.(call.id);
+          if (record?.state === 'settled') onGovernedMCPToolCompleted?.(call.id);
         } else if (checkIfLastAgent(metadata?.last_agent_id, metadata?.langgraph_node)) {
           await emitEvent(res, streamId, { event, data });
         } else if (!metadata?.hide_sequential_outputs) {

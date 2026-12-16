@@ -76,6 +76,7 @@ export interface MCPApprovalPath {
   runId: string;
   location?: MCPApprovalLocation;
   onPending?: (approval: MCPApprovalView) => void;
+  onResolution?: (resolution: MCPApprovalResolution) => void;
   directResult?: Promise<FormattedToolResponse>;
   isCurrent?: () => Promise<boolean>;
 }
@@ -442,6 +443,7 @@ export async function awaitMCPApproval({
       if (key && byLocation.get(key) === entry && resolution.status !== 'APPROVED') {
         retainOutcome(key, path.runId, { status: resolution.status, stage: pending.stage });
       }
+      path.onResolution?.(resolution);
       resolve(resolution);
     },
     cancel: () => end('CANCELLED'),

@@ -315,7 +315,10 @@ When a tool needs confirmation, its inline card shows the connection, tool,
 and expandable JSON for the full governed payload. Approve and run releases
 that call in the active agent turn after the server verifies current policy
 and definitions. Reject completes the call as rejected. Stop cancels the
-run and closes its pending calls. Starting a replacement turn in the same
+run and closes its pending calls. Stopped responses preserve each settled
+call's verified outcome. A call that reached dispatch without a confirmed
+result shows an unknown outcome and warns that retrying may repeat the
+operation. Starting a replacement turn in the same
 conversation cancels approvals and closes stream attachments for the replaced
 generation. The replacement starts with its own replay state. Stop and committed
 deletion still reach the generating replica after the browser disconnects.
@@ -359,15 +362,15 @@ without executing the tool. A reconnect or reload can recover a pending card
 while the original job is alive and the browser reaches that instance. In
 Redis mode a new stream replays persisted events for its generation. A resumed
 stream delivers events after its snapshot before switching to live delivery.
-When completed jobs are retained, a later attachment delivers the stored
-terminal outcome and closes the stream, including after Stop on another
-replica. Resume snapshots preserve the server's content positions for
-subsequent step updates and distinguish preliminary message metadata from
-a recorded created event. A server interruption ends the in-process
-continuation and remaining approvals expire on the approval service. After an
-ambiguous network error when starting a chat with governed MCP tools, the
-browser avoids resubmitting it. Check the conversation before starting a new
-operation. An interrupted provider call can have an unknown outcome.
+When completed jobs are retained, any replica can replay the stored terminal
+event, including a Stop event, and end the stream. Resume snapshots preserve
+the server's content positions for subsequent step updates and distinguish
+preliminary message metadata from a recorded created event. A server
+interruption ends the in-process continuation and remaining approvals expire
+on the approval service. After an ambiguous network error when starting a chat
+with governed MCP tools, the browser avoids resubmitting it. Check the
+conversation before starting a new operation. An interrupted provider call can
+have an unknown outcome.
 
 While sibling calls are still pending, the same authenticated polling endpoint
 can return `{ approval: null, outcome: { stage, status } }` from the executing

@@ -209,8 +209,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
 
   const governedMCPRun = {
     dispatch: new AbortController(),
-    calls: new Set(),
-    outcomes: new Map(),
+    records: { calls: new Map() },
     retireApprovals: new Map(),
   };
   const toolExecuteOptions = {
@@ -303,7 +302,8 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     usageCost,
     contextUsageSink,
     usageEmitSink,
-    governedMCPOutcomes: governedMCPRun.outcomes,
+    governedMCPCallRecords: governedMCPRun.records.calls,
+    isGovernedMCPTool: (name) => req.governanceMCPTools?.has(name) === true,
     onGovernedMCPToolCompleted: (callId) => {
       governedMCPRun.retireApprovals.get(callId)?.();
       governedMCPRun.retireApprovals.delete(callId);
@@ -1016,11 +1016,13 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
       fallback: usageCost.endpointTokenConfig,
     });
 
+  const governedMCPCallRecords = req.governanceMCPTools?.size ? governedMCPRun.records : undefined;
   const client = new AgentClient({
     req,
     res,
     sender,
     contentParts,
+    governedMCPCallRecords,
     agentConfigs,
     eventHandlers,
     collectedUsage,
@@ -1059,7 +1061,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     GenerationJobManager.setCollectedUsage(streamId, collectedUsage);
   }
 
-  return { client, userMCPAuthMap };
+  return { client, userMCPAuthMap, governedMCPCallRecords };
 };
 
 module.exports = { initializeClient };

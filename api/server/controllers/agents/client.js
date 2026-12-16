@@ -38,6 +38,7 @@ const {
   loadAgent: loadAgentFn,
   createMultiAgentMapper,
   filterMalformedContentParts,
+  applyGovernedMCPCallRecords,
   countFormattedMessageTokens,
   prependFileContext,
   prependQuotes,
@@ -901,7 +902,11 @@ class AgentClient extends BaseClient {
       abortController: opts.abortController,
     });
 
-    const completion = filterMalformedContentParts(this.contentParts);
+    const parts = filterMalformedContentParts(this.contentParts);
+    const stoppedRecords = this.options?.governedMCPCallRecords?.atStop;
+    const completion = stoppedRecords
+      ? applyGovernedMCPCallRecords(parts, stoppedRecords, true)
+      : parts;
     const metadata = this.buildResponseMetadata();
     return metadata ? { completion, metadata } : { completion };
   }

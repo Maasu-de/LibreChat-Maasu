@@ -8,6 +8,7 @@ const {
   GovernedMCPDenial,
   isGovernanceConversationDeleted,
   forgetMCPApprovalOutcome,
+  getGovernedMCPFailureOutput,
   retainMCPApprovalOutcome,
   GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
@@ -1138,6 +1139,7 @@ function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, ch
       governanceApprovalPath: chat.approvalPath,
       isRunDispatchAvailable: chat.isRunDispatchAvailable,
       onUnknownOutcome: chat.onUnknownOutcome,
+      onCallRecord: chat.onCallRecord,
     }),
   });
 }
@@ -1148,21 +1150,21 @@ function createGovernedMCPTool(req, entry, signal, run) {
   return tool(
     async (args, config) => {
       const toolCallId = config?.toolCall?.id;
-      const markOutcome = (outcome) => {
-        if (toolCallId) run.outcomes.set(toolCallId, outcome);
+      const record = (state) => {
+        if (toolCallId) run.records.calls.set(toolCallId, state);
       };
-      if (run.dispatch.signal.aborted || (toolCallId && run.calls.has(toolCallId))) {
-        markOutcome(true);
-        return [
-          JSON.stringify({
-            status: 'NOT_EXECUTED',
-            message:
-              'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
-          }),
-          undefined,
-        ];
+      const existing = run.records.calls.get(toolCallId);
+      const duplicate = existing != null && existing.state !== 'proposed';
+      if (run.dispatch.signal.aborted || duplicate) {
+        const output = JSON.stringify({
+          status: 'NOT_EXECUTED',
+          message:
+            'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
+        });
+        if (!duplicate) record({ state: 'settled', output, governedMCPOutcome: true });
+        return [output, undefined];
       }
-      if (toolCallId) run.calls.add(toolCallId);
+      record({ state: 'preparing' });
       const conversationId = config?.configurable?.thread_id;
       const messageId = config?.configurable?.requestBody?.messageId;
       const runId = req.governanceMCPRunId;
@@ -1182,6 +1184,17 @@ function createGovernedMCPTool(req, entry, signal, run) {
               runId,
               location: { conversationId, messageId, toolCallId },
               isCurrent,
+              onPending: () => record({ state: 'waiting' }),
+              onResolution: (resolution) =>
+                record(
+                  resolution.status === 'APPROVED'
+                    ? { state: 'preparing' }
+                    : {
+                        state: 'settled',
+                        output: JSON.stringify(resolution),
+                        governedMCPOutcome: true,
+                      },
+                ),
             }
           : undefined;
       if (approvalPath) {
@@ -1193,40 +1206,28 @@ function createGovernedMCPTool(req, entry, signal, run) {
         const callSignal = AbortSignal.any(
           [run.dispatch.signal, signal, config?.signal].filter(Boolean),
         );
-        const result = await executeGovernedMCP(req, connectionId, name, args, callSignal, {
+        return await executeGovernedMCP(req, connectionId, name, args, callSignal, {
           tool: entry,
           correlation: { conversationId, runId },
           approvalPath,
           isRunDispatchAvailable: isCurrent,
           onUnknownOutcome: () => run.dispatch.abort(),
+          onCallRecord: record,
         });
-        markOutcome(false);
-        return result;
       } catch (error) {
-        if (error instanceof GovernedMCPDenial) {
-          markOutcome(true);
-          const denial = error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED';
-          const status = error.detail?.reason === 'CANCELLED' ? 'CANCELLED' : denial;
-          const outcome = error.approval;
-          if (approvalPath && outcome?.status !== 'APPROVED') {
-            retainMCPApprovalOutcome(req.user, approvalPath, {
-              status: outcome?.status ?? status,
-              stage: outcome?.stage ?? 'MCP_ARGUMENTS',
-            });
-          }
-          return [JSON.stringify(error.approval ?? { status }), undefined];
+        if (!(error instanceof GovernedMCPDenial || error instanceof GovernedMCPExecutionFailure)) {
+          throw error;
         }
-        if (error instanceof GovernedMCPExecutionFailure) {
-          markOutcome(true);
-          if (approvalPath) {
-            retainMCPApprovalOutcome(req.user, approvalPath, {
-              status: error.status,
-              stage: 'MCP_ARGUMENTS',
-            });
-          }
-          return [JSON.stringify({ status: error.status, message: error.message }), undefined];
+        const failure = getGovernedMCPFailureOutput(error);
+        const output = JSON.stringify(failure);
+        record({ state: 'settled', output, governedMCPOutcome: true });
+        if (approvalPath && failure.status !== 'APPROVED') {
+          retainMCPApprovalOutcome(req.user, approvalPath, {
+            status: failure.status,
+            stage: failure.stage ?? 'MCP_ARGUMENTS',
+          });
         }
-        throw error;
+        return [output, undefined];
       }
     },
     {

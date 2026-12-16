@@ -1447,6 +1447,157 @@ async function waitForApproval(location, toolCallId) {
   throw new Error('The chat did not pause for approval');
 }
 
+const stopStorageModes = process.env.GOVERNED_TEST_REDIS_URI
+  ? ['in-memory', 'Redis']
+  : ['in-memory'];
+
+describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) => {
+  let redis;
+
+  beforeEach(() => {
+    if (mode === 'Redis') redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI);
+    GenerationJobManager.configure({
+      ...createStreamServices({ useRedis: !!redis, redisClient: redis }),
+      cleanupOnComplete: false,
+    });
+    GenerationJobManager.initialize();
+    currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    toolCallsPerTurn = 2;
+  });
+
+  afterEach(async () => {
+    await GenerationJobManager.destroy();
+    redis?.disconnect();
+    redis = undefined;
+    GenerationJobManager.configure(createStreamServices({ useRedis: false }));
+  });
+
+  it.each(['SUCCESS', 'REJECTED', 'EXPIRED', 'DENIED', 'OUTCOME_UNKNOWN', 'NOT_EXECUTED'])(
+    'preserves %s while cancelling the still-pending sibling in the final event and history',
+    async (outcome) => {
+      const enteredProvider = Promise.withResolvers();
+      const releaseProvider = Promise.withResolvers();
+      if (outcome === 'OUTCOME_UNKNOWN') {
+        onToolCall = async () => {
+          enteredProvider.resolve();
+          await releaseProvider.promise;
+          return { content: [{ type: 'text', text: 'late-tool-result' }] };
+        };
+      }
+      if (outcome === 'EXPIRED') approvalSeconds = () => (pendingApprovals.size === 0 ? 3 : 30);
+      const { conversationId, parentMessageId } = await seedConversation();
+      const location = await startApplicationTurn(conversationId, parentMessageId);
+      try {
+        const cards = await Promise.all(
+          ['call_lookup', 'call_lookup_1'].map(async (id) => ({
+            id,
+            card: await waitForApproval(location, id),
+          })),
+        );
+        cards.sort((first, second) => first.card.expires_at - second.card.expires_at);
+        const [first, sibling] = cards;
+        if (outcome === 'NOT_EXECUTED') {
+          onToolsList = async () => {
+            enteredProvider.resolve();
+            await releaseProvider.promise;
+          };
+        }
+        if (outcome === 'DENIED') description = 'Changed since review';
+        if (outcome !== 'EXPIRED') {
+          await decide(first.card, outcome === 'REJECTED' ? 'REJECT' : 'APPROVE').expect(200);
+        }
+        if (outcome === 'OUTCOME_UNKNOWN' || outcome === 'NOT_EXECUTED') {
+          await enteredProvider.promise;
+        } else {
+          const expected = outcome === 'SUCCESS' ? 'SUCCESS' : 'NOT_EXECUTED';
+          const completion = () =>
+            deliveries.find(
+              ({ action, outcome }) => action === 'mcp.execution.completed' && outcome === expected,
+            );
+          for (let i = 0; i < 150 && !completion(); i++) {
+            await flushGovernanceGroupAudit();
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          expect(completion()).toBeDefined();
+        }
+
+        if (outcome === 'REJECTED') {
+          const subscription = await GenerationJobManager.subscribe(conversationId, () => {});
+          expect(subscription).toBeDefined();
+          subscription.unsubscribe();
+          let partial;
+          for (let i = 0; i < 100 && !partial; i++) {
+            partial = await models.Message.findOne({
+              user: caller.id,
+              messageId: location.messageId,
+            });
+            if (!partial) await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          const toolParts = partial?.content.filter((part) => part.type === 'tool_call');
+          const rejected = toolParts?.find((part) => part.tool_call.id === first.id)?.tool_call;
+          const waiting = toolParts?.find((part) => part.tool_call.id === sibling.id)?.tool_call;
+          expect(rejected).toMatchObject({ governedMCPOutcome: true });
+          expect(JSON.parse(rejected.output)).toMatchObject({ status: 'REJECTED' });
+          expect(waiting.output).toBeUndefined();
+          expect((await locate(location, sibling.id)).body.approval.approval_id).toBe(
+            sibling.card.approval_id,
+          );
+        }
+
+        const stop = await authenticateDirect(
+          directApplicationClient().post('/api/agents/chat/abort'),
+          caller,
+        )
+          .set(
+            'User-Agent',
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+          )
+          .send({ streamId: conversationId });
+        if (stop.status !== 200) throw new Error(`Stop returned ${stop.status}: ${stop.text}`);
+        expect((await decide(sibling.card, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
+        releaseProvider.resolve();
+        await waitForTurnDisposal(conversationId);
+
+        const job = await GenerationJobManager.getJob(conversationId);
+        const saved = await models.Message.findOne({
+          user: caller.id,
+          messageId: location.messageId,
+        });
+        const final = job.finalEvent;
+        expect(final.aborted).toBe(true);
+        for (const content of [final.responseMessage.content, saved.content]) {
+          const tools = new Map(
+            content
+              .filter((part) => part.type === 'tool_call')
+              .map((part) => [part.tool_call.id, part.tool_call]),
+          );
+          expect(tools.size).toBe(2);
+          expect(tools.get(sibling.id).output).toContain('"status":"CANCELLED"');
+          expect(tools.get(sibling.id).governedMCPOutcome).toBe(true);
+          const settled = tools.get(first.id);
+          expect(settled.governedMCPOutcome).toBe(outcome !== 'SUCCESS');
+          if (outcome === 'SUCCESS') {
+            expect(settled.output).toBe('synthetic-tool-result');
+            expect(settled.progress).toBe(1);
+          } else {
+            expect(JSON.parse(settled.output)).toMatchObject({ status: outcome });
+          }
+          if (outcome === 'OUTCOME_UNKNOWN') {
+            expect(JSON.parse(settled.output).message).toContain(
+              'Retrying may repeat the operation',
+            );
+          }
+        }
+        expect(calls).toHaveLength(['SUCCESS', 'OUTCOME_UNKNOWN'].includes(outcome) ? 1 : 0);
+      } finally {
+        releaseProvider.resolve();
+        await GenerationJobManager.abortJob(conversationId, { userId: caller.id });
+      }
+    },
+    15000,
+  );
+});
+
 it('finds and resolves an approval at the 128-character tool call ID limit', async () => {
   firstToolCallId = 'a'.repeat(127) + '+';
   const { location, run, abort } = await startApproval();
