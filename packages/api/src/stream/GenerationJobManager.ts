@@ -543,6 +543,8 @@ class GenerationJobManagerClass {
           isLocal() &&
           current?.status === 'running' &&
           !current.stopping &&
+          !current.finalEvent &&
+          !current.error &&
           current.generationId === jobData.generationId
         );
       },
@@ -630,6 +632,8 @@ class GenerationJobManagerClass {
             !this.matchesJob(current, runtime) ||
             current?.status !== 'running' ||
             current.stopping ||
+            current.finalEvent ||
+            current.error ||
             !canSavePartial()
           ) {
             return;
@@ -759,14 +763,14 @@ class GenerationJobManagerClass {
     const jobData = await this.jobStore.getJob(streamId);
     if (
       !jobData ||
+      jobData.status !== 'running' ||
+      jobData.finalEvent ||
+      jobData.error ||
       (owner &&
-        (jobData.status !== 'running' ||
-          jobData.userId !== owner.userId ||
+        (jobData.userId !== owner.userId ||
           (jobData.tenantId != null && jobData.tenantId !== owner.tenantId) ||
           ('generationId' in owner && jobData.generationId !== owner.generationId))) ||
-      (jobData.status === 'running' &&
-        jobData.generationId &&
-        !(await this.jobStore.markStopping(streamId, jobData.generationId)))
+      (jobData.generationId && !(await this.jobStore.markStopping(streamId, jobData.generationId)))
     ) {
       if (!owner) {
         logger.warn(`[GenerationJobManager] Cannot abort - job not found: ${streamId}`);
@@ -1627,8 +1631,17 @@ class GenerationJobManagerClass {
     const version = { generationId: runtime.generationId, stopping: false };
     const current = await this.jobStore.getJob(streamId);
     if (!this.matchesJob(current, version) || current?.stopping) return;
+    const finalEvent = JSON.stringify(event);
+    await this.jobStore.updateJob(streamId, { finalEvent }, version);
+    const stored = await this.jobStore.getJob(streamId);
+    if (
+      !this.matchesJob(stored, version) ||
+      stored?.stopping ||
+      stored?.finalEvent !== finalEvent
+    ) {
+      return;
+    }
     runtime.finalEvent = event;
-    await this.jobStore.updateJob(streamId, { finalEvent: JSON.stringify(event) }, version);
     await this.eventTransport.emitDone(generationKey(streamId, version.generationId), event);
   }
 
@@ -1639,8 +1652,10 @@ class GenerationJobManagerClass {
     const version = { generationId: runtime.generationId, stopping: false };
     const current = await this.jobStore.getJob(streamId);
     if (!this.matchesJob(current, version) || current?.stopping) return;
-    runtime.errorEvent = error;
     await this.jobStore.updateJob(streamId, { error }, version);
+    const stored = await this.jobStore.getJob(streamId);
+    if (!this.matchesJob(stored, version) || stored?.stopping || stored?.error !== error) return;
+    runtime.errorEvent = error;
     await this.eventTransport.emitError(generationKey(streamId, version.generationId), error);
   }
 

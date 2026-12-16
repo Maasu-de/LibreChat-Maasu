@@ -655,6 +655,7 @@ describe('GenerationJobManager Integration Tests', () => {
       const jobStore = services.jobStore;
       const jobData = await jobStore.getJob(streamId);
       expect(jobData?.finalEvent).toBeDefined();
+      expect(await jobStore.markStopping(streamId, jobData!.generationId!)).toBe(false);
 
       const storedFinalEvent = JSON.parse(jobData!.finalEvent!);
       expect(storedFinalEvent.final).toBe(true);
@@ -1863,6 +1864,9 @@ describe('GenerationJobManager Integration Tests', () => {
       const finalEvent = { final: true, responseMessage: { text: 'Done' } } as ServerSentEvent;
       await manager.createJob(streamId, 'user-1');
       await manager.emitDone(streamId, finalEvent);
+      const jobStore = manager.getJobStore();
+      const job = await jobStore.getJob(streamId);
+      expect(await jobStore.markStopping(streamId, job!.generationId!)).toBe(false);
       await manager.completeJob(streamId);
 
       const doneEvents: ServerSentEvent[] = [];

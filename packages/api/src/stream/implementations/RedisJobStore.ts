@@ -301,6 +301,8 @@ export class RedisJobStore implements IJobStore {
     const stopped = await this.redis.eval(
       `if redis.call("HGET", KEYS[1], "generationId") ~= ARGV[1]
           or redis.call("HGET", KEYS[1], "status") ~= "running"
+          or (redis.call("HGET", KEYS[1], "finalEvent") or "") ~= ""
+          or (redis.call("HGET", KEYS[1], "error") or "") ~= ""
           or redis.call("HGET", KEYS[1], "stopping") == "1" then return 0 end
         redis.call("HSET", KEYS[1], "stopping", "1")
         return 1`,

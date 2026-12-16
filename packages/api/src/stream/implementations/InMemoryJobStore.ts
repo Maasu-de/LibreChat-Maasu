@@ -168,7 +168,13 @@ export class InMemoryJobStore implements IJobStore {
 
   async markStopping(streamId: string, generationId: string): Promise<boolean> {
     const job = this.jobs.get(streamId);
-    if (job?.generationId !== generationId || job.status !== 'running' || job.stopping) {
+    if (
+      job?.generationId !== generationId ||
+      job.status !== 'running' ||
+      job.stopping ||
+      job.finalEvent ||
+      job.error
+    ) {
       return false;
     }
     job.stopping = true;

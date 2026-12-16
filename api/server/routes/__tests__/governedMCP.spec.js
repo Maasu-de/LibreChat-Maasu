@@ -1017,6 +1017,8 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
   let browser;
   let url;
   let spies;
+  let completions;
+  let beforeCompletion;
 
   function spy(object, method) {
     const mock = jest.spyOn(object, method);
@@ -1026,6 +1028,8 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
 
   beforeEach(async () => {
     spies = new Set();
+    completions = [];
+    beforeCompletion = undefined;
     redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI);
     const configure = (replica) => {
       const services = createStreamServices({ useRedis: true, redisClient: redis });
@@ -1039,15 +1043,27 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
     browser = http.createServer(directApplication());
     url = await listen(browser);
     currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    const complete = GenerationJobManager.completeJob.bind(GenerationJobManager);
+    spy(GenerationJobManager, 'completeJob').mockImplementation((...args) => {
+      const completion = beforeCompletion
+        ? beforeCompletion().then(() => complete(...args))
+        : complete(...args);
+      completions.push(completion);
+      return completion;
+    });
   });
 
   afterEach(async () => {
-    for (const mock of spies) mock.mockRestore();
-    await close(browser);
-    await browserReplica.destroy();
-    await GenerationJobManager.destroy();
-    GenerationJobManager.configure(createStreamServices({ useRedis: false }));
-    redis.disconnect();
+    try {
+      await Promise.all(completions);
+    } finally {
+      for (const mock of spies) mock.mockRestore();
+      await close(browser);
+      await browserReplica.destroy();
+      await GenerationJobManager.destroy();
+      GenerationJobManager.configure(createStreamServices({ useRedis: false }));
+      redis.disconnect();
+    }
   });
 
   function useBrowserReplica() {
@@ -1126,6 +1142,7 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
       const { conversationId, parentMessageId } = await seedConversation();
       const location = await startApplicationTurn(conversationId, parentMessageId);
       const ids = ['call_lookup', 'call_lookup_1'];
+      let disposed = false;
       const propose = async () => {
         model.resolve();
         return Promise.all(ids.map((id) => waitForApproval(location, id)));
@@ -1187,10 +1204,14 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
         expect(frames[0]).toMatchObject(resume ? { sync: true } : { created: true });
         expect(frames.filter(({ final }) => final)).toHaveLength(1);
         await waitForTurnDisposal(conversationId);
+        disposed = true;
         expect(dispatchedArguments).toEqual([{ index: 1 }]);
       } finally {
         model.resolve();
-        await GenerationJobManager.abortJob(conversationId, { userId: caller.id });
+        if (!disposed) {
+          await browserReplica.abortJob(conversationId, { userId: caller.id });
+          await waitForTurnDisposal(conversationId);
+        }
       }
     },
   );
@@ -1253,14 +1274,12 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
 
       const duringCompletion = Promise.withResolvers();
       const releaseCompletion = Promise.withResolvers();
-      const complete = GenerationJobManager.completeJob.bind(GenerationJobManager);
       let disposed = false;
       if (finishing) {
-        spy(GenerationJobManager, 'completeJob').mockImplementationOnce(async (...args) => {
+        beforeCompletion = () => {
           duringCompletion.resolve();
-          await releaseCompletion.promise;
-          return complete(...args);
-        });
+          return releaseCompletion.promise;
+        };
       }
       try {
         if (attaching) {
@@ -1293,6 +1312,9 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
           if (finishing) {
             await duringCompletion.promise;
             expect(await browserReplica.getJobStatus(conversationId)).toBe('running');
+            expect(
+              (await browserReplica.abortJob(conversationId, { userId: caller.id })).success,
+            ).toBe(false);
           } else {
             await waitForTurnDisposal(conversationId);
             disposed = true;
