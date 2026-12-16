@@ -6,12 +6,13 @@ import type { Redis, Cluster } from 'ioredis';
 import type {
   CreatedJobData,
   SerializableJobData,
+  PersistedChunk,
   UsageMetadata,
   IJobStore,
   JobStatus,
   JobVersion,
 } from '~/stream/interfaces/IJobStore';
-import { createStreamContentAggregator } from '~/stream/content';
+import { aggregateStreamChunks } from '~/stream/content';
 import { generationKey, streamFromGenerationKey } from '~/stream/generation';
 
 /**
@@ -578,46 +579,12 @@ export class RedisJobStore implements IJobStore {
     }
 
     // 2. Fall back to Redis chunk reconstruction (cross-instance reconnect)
-    const chunks = await this.getChunks(streamId);
+    const chunks = await this.readChunks(streamId, version);
     if (chunks.length === 0) {
       return null;
     }
 
-    // Use the same content aggregator as live streaming
-    const { contentParts, aggregateContent } = createStreamContentAggregator();
-
-    // Valid event types for content aggregation
-    const validEvents = new Set([
-      'on_run_step',
-      'on_message_delta',
-      'on_reasoning_delta',
-      'on_run_step_delta',
-      'on_run_step_completed',
-      'on_agent_update',
-    ]);
-
-    for (const chunk of chunks) {
-      const event = chunk as { event?: string; data?: unknown };
-      if (!event.event || !event.data || !validEvents.has(event.event)) {
-        continue;
-      }
-
-      // Pass event string directly - GraphEvents values are lowercase strings
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      aggregateContent({ event: event.event as any, data: event.data as any });
-    }
-
-    // Filter out undefined entries
-    const filtered: Agents.MessageContentComplex[] = [];
-    for (const part of contentParts) {
-      if (part !== undefined) {
-        filtered.push(part);
-      }
-    }
-
-    return {
-      content: filtered,
-    };
+    return { content: aggregateStreamChunks(chunks).content };
   }
 
   /**
@@ -685,11 +652,16 @@ export class RedisJobStore implements IJobStore {
   }
 
   /** Persist a chunk only while the originating generation is still accepting output. */
-  async appendChunk(streamId: string, event: unknown, version?: JobVersion): Promise<void> {
-    await this.redis.eval(
+  async appendChunk(
+    streamId: string,
+    event: unknown,
+    version?: JobVersion,
+  ): Promise<string | void> {
+    const cursor = await this.redis.eval(
       `${CHECK_VERSION}
-        redis.call("XADD", KEYS[2], "*", "event", ARGV[3])
-        return redis.call("EXPIRE", KEYS[2], ARGV[4])`,
+        local cursor = redis.call("XADD", KEYS[2], "*", "event", ARGV[3])
+        redis.call("EXPIRE", KEYS[2], ARGV[4])
+        return cursor`,
       2,
       KEYS.job(streamId),
       KEYS.chunks(streamId),
@@ -697,28 +669,43 @@ export class RedisJobStore implements IJobStore {
       JSON.stringify(event),
       this.ttl.running,
     );
+    if (typeof cursor === 'string') return cursor;
   }
 
   /**
    * Get all chunks from Redis Stream.
    */
-  private async getChunks(streamId: string): Promise<unknown[]> {
-    const key = KEYS.chunks(streamId);
-    const entries = await this.redis.xrange(key, '-', '+');
+  async readChunks(
+    streamId: string,
+    version?: JobVersion,
+    after?: string,
+  ): Promise<PersistedChunk[]> {
+    const entries = (await this.redis.eval(
+      `${CHECK_VERSION}
+        return redis.call("XRANGE", KEYS[2], ARGV[3], "+")`,
+      2,
+      KEYS.job(streamId),
+      KEYS.chunks(streamId),
+      ...versionArgs(version),
+      after ?? '-',
+    )) as [string, string[]][] | 0;
+    if (entries === 0) return [];
 
-    return entries
-      .map(([, fields]) => {
-        const eventIdx = fields.indexOf('event');
-        if (eventIdx >= 0 && eventIdx + 1 < fields.length) {
-          try {
-            return JSON.parse(fields[eventIdx + 1]);
-          } catch {
-            return null;
-          }
-        }
-        return null;
-      })
-      .filter(Boolean);
+    const chunks: PersistedChunk[] = [];
+    for (const [cursor, fields] of entries) {
+      if (cursor === after) continue;
+      const field = fields.indexOf('event');
+      if (field < 0) continue;
+      const payload = fields[field + 1];
+      if (payload == null) continue;
+      try {
+        const event = JSON.parse(payload) as PersistedChunk['event'] | null;
+        if (event && typeof event === 'object' && 'event' in event) chunks.push({ cursor, event });
+      } catch {
+        /* ignore malformed entries */
+      }
+    }
+    return chunks;
   }
 
   /**

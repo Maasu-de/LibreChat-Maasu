@@ -146,6 +146,7 @@ let modelGroupHeaders;
 let maxModelToolCalls;
 let onModelRequest;
 let onModelStream;
+let beforeModelChunk;
 let deliveries;
 let group;
 let onAccessLookup;
@@ -406,7 +407,10 @@ function serveGovernanceFixture() {
     );
     const completedToolCalls = lastModelRequest.messages.filter(({ role }) => role === 'tool');
     const toolCall = proposed && completedToolCalls.length < maxModelToolCalls;
-    if (toolCall) onModelRequest?.();
+    if (toolCall) {
+      onModelRequest?.();
+      if (beforeModelChunk) await beforeModelChunk();
+    }
     const delta = toolCall
       ? {
           role: 'assistant',
@@ -533,6 +537,7 @@ beforeEach(async () => {
   maxModelToolCalls = 1;
   onModelRequest = undefined;
   onModelStream = undefined;
+  beforeModelChunk = undefined;
   onAccessLookup = undefined;
   onToolsList = undefined;
   onToolCall = undefined;
@@ -595,12 +600,16 @@ function direct(user = caller, name = 'lookup', args = {}, target = connectionId
     .send(args);
 }
 
-function directApplicationClient() {
+function directApplication() {
   const app = express();
   app.use(express.json(), passport.initialize());
   app.use('/api', enforceGovernancePilot);
   app.use('/api/agents', agentRouter);
-  return request(app);
+  return app;
+}
+
+function directApplicationClient() {
+  return request(directApplication());
 }
 
 function authenticateDirect(req, user) {
@@ -1001,6 +1010,308 @@ it.each([false, true])(
 );
 
 const withTestRedis = process.env.GOVERNED_TEST_REDIS_URI ? describe : describe.skip;
+withTestRedis('governed approvals across Redis SSE attachments', () => {
+  let redis;
+  let browserReplica;
+  let browserTransport;
+  let browser;
+  let url;
+  let spies;
+
+  function spy(object, method) {
+    const mock = jest.spyOn(object, method);
+    spies.add(mock);
+    return mock;
+  }
+
+  beforeEach(async () => {
+    spies = new Set();
+    redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI);
+    const configure = (replica) => {
+      const services = createStreamServices({ useRedis: true, redisClient: redis });
+      replica.configure({ ...services, cleanupOnComplete: false });
+      replica.initialize();
+      return services.eventTransport;
+    };
+    configure(GenerationJobManager);
+    browserReplica = new GenerationJobManagerClass();
+    browserTransport = configure(browserReplica);
+    browser = http.createServer(directApplication());
+    url = await listen(browser);
+    currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+  });
+
+  afterEach(async () => {
+    for (const mock of spies) mock.mockRestore();
+    await close(browser);
+    await browserReplica.destroy();
+    await GenerationJobManager.destroy();
+    GenerationJobManager.configure(createStreamServices({ useRedis: false }));
+    redis.disconnect();
+  });
+
+  function useBrowserReplica() {
+    spy(GenerationJobManager, 'subscribeWithResume').mockImplementation(
+      browserReplica.subscribeWithResume.bind(browserReplica),
+    );
+    spy(GenerationJobManager, 'subscribe').mockImplementation(
+      browserReplica.subscribe.bind(browserReplica),
+    );
+  }
+
+  async function openStream(conversationId, resume) {
+    const response = await fetch(
+      `${url}/api/agents/chat/stream/${conversationId}${resume ? '?resume=true' : ''}`,
+      {
+        headers: {
+          Authorization: `Bearer ${jwt.sign({ id: caller.id }, process.env.JWT_SECRET)}`,
+          'User-Agent':
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toMatch(/^text\/event-stream/);
+    return response;
+  }
+
+  async function collectFrames(response, onFrame) {
+    const frames = [];
+    let buffer = '';
+    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      const packets = buffer.split('\n\n');
+      buffer = packets.pop();
+      for (const packet of packets) {
+        const data = packet.split('\n').find((line) => line.startsWith('data: '));
+        if (!data) continue;
+        const frame = JSON.parse(data.slice(6));
+        frames.push(frame);
+        await onFrame?.(frame);
+      }
+    }
+    return frames;
+  }
+
+  it.each([
+    {
+      scenario: 'resume before subscription on the generating replica',
+      resume: true,
+      remote: false,
+    },
+    { scenario: 'resume before subscription on another replica', resume: true, remote: true },
+    { scenario: 'resume during live subscription setup', resume: true, remote: true, live: true },
+    {
+      scenario: 'first subscription on another replica after proposal',
+      resume: false,
+      remote: true,
+    },
+    {
+      scenario: 'resume with calls already present in the snapshot',
+      resume: true,
+      remote: false,
+      prior: true,
+    },
+  ])(
+    'surfaces both controlled tool calls on $scenario',
+    async ({ resume, remote, live, prior }) => {
+      const model = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      beforeModelChunk = () => {
+        started.resolve();
+        return model.promise;
+      };
+      toolCallsPerTurn = 2;
+      const { conversationId, parentMessageId } = await seedConversation();
+      const location = await startApplicationTurn(conversationId, parentMessageId);
+      const ids = ['call_lookup', 'call_lookup_1'];
+      const propose = async () => {
+        model.resolve();
+        return Promise.all(ids.map((id) => waitForApproval(location, id)));
+      };
+      try {
+        await started.promise;
+        let cards;
+        if (!resume || prior) {
+          cards = await propose();
+        } else if (live) {
+          const subscribe = browserTransport.subscribe.bind(browserTransport);
+          spy(browserTransport, 'subscribe').mockImplementationOnce((...args) => {
+            const subscription = subscribe(...args);
+            return {
+              ...subscription,
+              ready: subscription.ready.then(async () => {
+                cards = await propose();
+              }),
+            };
+          });
+        } else {
+          const reader = remote ? browserReplica : GenerationJobManager;
+          const subscribe = reader.subscribe.bind(reader);
+          spy(reader, 'subscribe').mockImplementationOnce(async (...args) => {
+            cards = await propose();
+            return subscribe(...args);
+          });
+        }
+        if (remote) useBrowserReplica();
+
+        const seen = new Set();
+        const stepFrames = [];
+        let decided = false;
+        const frames = await collectFrames(
+          await openStream(conversationId, resume),
+          async (frame) => {
+            for (const part of frame.resumeState?.aggregatedContent ?? []) {
+              if (ids.includes(part.tool_call?.id)) seen.add(part.tool_call.id);
+            }
+            for (const event of [frame, ...(frame.pendingEvents ?? [])]) {
+              const tools =
+                event.data?.stepDetails?.tool_calls ?? event.data?.delta?.tool_calls ?? [];
+              const matching = tools.filter(({ id }) => ids.includes(id));
+              if (matching.length === 0) continue;
+              stepFrames.push(event);
+              for (const tool of matching) seen.add(tool.id);
+            }
+            if (decided || seen.size !== ids.length) return;
+            decided = true;
+            expect(calls).toHaveLength(0);
+            await decide(cards[0], 'REJECT').expect(200);
+            await decide(cards[1], 'APPROVE').expect(200);
+          },
+        );
+        expect([...seen].sort()).toEqual(ids);
+        expect(new Set(stepFrames.map((event) => JSON.stringify(event))).size).toBe(
+          stepFrames.length,
+        );
+        expect(frames[0]).toMatchObject(resume ? { sync: true } : { created: true });
+        expect(frames.filter(({ final }) => final)).toHaveLength(1);
+        await waitForTurnDisposal(conversationId);
+        expect(dispatchedArguments).toEqual([{ index: 1 }]);
+      } finally {
+        model.resolve();
+        await GenerationJobManager.abortJob(conversationId, { userId: caller.id });
+      }
+    },
+  );
+
+  it.each([
+    {
+      scenario: 'remote Stop after disconnect from the generating replica',
+      stop: true,
+      cached: true,
+      resume: true,
+    },
+    {
+      scenario: 'remote Stop after disconnect from another replica',
+      stop: true,
+      cached: true,
+      resume: true,
+      remote: true,
+    },
+    {
+      scenario: 'remote completion after disconnect',
+      stop: false,
+      cached: true,
+      resume: true,
+      remote: true,
+    },
+    {
+      scenario: 'remote completion on a fresh replica',
+      stop: false,
+      cached: false,
+      resume: false,
+      remote: true,
+    },
+    {
+      scenario: 'remote completion after publication before status update',
+      stop: false,
+      cached: true,
+      resume: true,
+      finishing: true,
+      remote: true,
+    },
+    {
+      scenario: 'remote completion during the Redis subscription handshake',
+      stop: false,
+      cached: true,
+      resume: true,
+      remote: true,
+      attaching: true,
+    },
+  ])(
+    'ends the SSE stream once on $scenario',
+    async ({ stop, cached, resume, finishing, remote, attaching }) => {
+      const { conversationId, parentMessageId } = await seedConversation();
+      const location = await startApplicationTurn(conversationId, parentMessageId);
+      const card = await waitForApproval(location);
+      const reader = remote ? browserReplica : GenerationJobManager;
+      if (cached) {
+        const previous = await reader.subscribe(conversationId, () => {});
+        previous.unsubscribe();
+      }
+
+      const duringCompletion = Promise.withResolvers();
+      const releaseCompletion = Promise.withResolvers();
+      const complete = GenerationJobManager.completeJob.bind(GenerationJobManager);
+      let disposed = false;
+      if (finishing) {
+        spy(GenerationJobManager, 'completeJob').mockImplementationOnce(async (...args) => {
+          duringCompletion.resolve();
+          await releaseCompletion.promise;
+          return complete(...args);
+        });
+      }
+      try {
+        if (attaching) {
+          const subscribe = browserTransport.subscribe.bind(browserTransport);
+          spy(browserTransport, 'subscribe').mockImplementationOnce((...args) => {
+            const subscription = subscribe(...args);
+            return {
+              ...subscription,
+              ready: subscription.ready.then(async () => {
+                await decide(card, 'APPROVE').expect(200);
+                await waitForTurnDisposal(conversationId);
+                disposed = true;
+              }),
+            };
+          });
+        } else if (stop) {
+          const stopper = remote ? GenerationJobManager : browserReplica;
+          const job = await stopper.getJob(conversationId);
+          expect(
+            (
+              await stopper.abortJob(conversationId, {
+                userId: caller.id,
+                generationId: job.generationId,
+              })
+            ).success,
+          ).toBe(true);
+          expect((await decide(card, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
+        } else {
+          await decide(card, 'APPROVE').expect(200);
+          if (finishing) {
+            await duringCompletion.promise;
+            expect(await browserReplica.getJobStatus(conversationId)).toBe('running');
+          } else {
+            await waitForTurnDisposal(conversationId);
+            disposed = true;
+          }
+        }
+        if (remote) useBrowserReplica();
+        const frames = await collectFrames(await openStream(conversationId, resume));
+        expect(frames).toHaveLength(1);
+        expect(frames[0]).toMatchObject({ final: true });
+        expect(Boolean(frames[0].aborted)).toBe(stop);
+        expect(calls).toHaveLength(stop ? 0 : 1);
+      } finally {
+        releaseCompletion.resolve();
+        if (!disposed) await waitForTurnDisposal(conversationId);
+      }
+    },
+  );
+});
+
 withTestRedis('committed deletion from another replica with a disconnected browser', () => {
   let redis;
   let deletingReplica;

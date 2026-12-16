@@ -32,6 +32,7 @@ interface PubSubMessage {
   type: (typeof EventTypes)[keyof typeof EventTypes];
   /** Sequence number for ordering (critical for Redis Cluster) */
   seq?: number;
+  cursor?: string;
   data?: unknown;
   error?: string;
   generationId?: string;
@@ -63,7 +64,7 @@ interface StreamSubscribers {
   handlers: Map<
     string,
     {
-      onChunk: (event: unknown) => void;
+      onChunk: (event: unknown, cursor?: string) => void;
       onDone?: (event: unknown) => void;
       onError?: (error: string) => void;
     }
@@ -166,12 +167,15 @@ export class RedisEventTransport implements IEventTransport {
    *   advance the counter past a live chunk's seq during the GET window, so currentSeq is not
    *   a safe proxy for "already delivered via earlyEventBuffer."
    *   When 0/undefined (cross-replica), all pending entries are treated as live and preserved.
+   * @param subscriptionSequence - Optional counter read before attachment. The caller replays
+   *   persisted chunks and discards overlap using their cursors.
    */
-  async syncReorderBuffer(streamId: string, earlyReplayCount = 0): Promise<void> {
-    const key = KEYS.sequence(streamId);
-    const rawStr = await this.publisher.get(key);
-    const parsed = rawStr != null ? parseInt(rawStr, 10) : 0;
-    const currentSeq = Number.isNaN(parsed) ? 0 : parsed;
+  async syncReorderBuffer(
+    streamId: string,
+    earlyReplayCount = 0,
+    subscriptionSequence?: number,
+  ): Promise<void> {
+    const currentSeq = subscriptionSequence ?? (await this.getSequence(streamId));
     const state = this.streams.get(streamId);
     if (state) {
       if (state.reorderBuffer.flushTimeout) {
@@ -214,6 +218,11 @@ export class RedisEventTransport implements IEventTransport {
         this.scheduleFlushTimeout(streamId, state);
       }
     }
+  }
+
+  async getSequence(streamId: string): Promise<number> {
+    const value = await this.publisher.get(KEYS.sequence(streamId));
+    return Number(value) || 0;
   }
 
   /**
@@ -383,7 +392,7 @@ export class RedisEventTransport implements IEventTransport {
     for (const [, handlers] of streamState.handlers) {
       switch (message.type) {
         case EventTypes.CHUNK:
-          handlers.onChunk(message.data);
+          handlers.onChunk(message.data, message.cursor);
           break;
         case EventTypes.DONE:
           handlers.onDone?.(message.data);
@@ -416,7 +425,7 @@ export class RedisEventTransport implements IEventTransport {
   subscribe(
     streamId: string,
     handlers: {
-      onChunk: (event: unknown) => void;
+      onChunk: (event: unknown, cursor?: string) => void;
       onDone?: (event: unknown) => void;
       onError?: (error: string) => void;
     },
@@ -521,11 +530,11 @@ export class RedisEventTransport implements IEventTransport {
    * Performance: each emit requires two sequential Redis round-trips (INCR + PUBLISH).
    * This is the unavoidable cost of cross-replica sequence coordination.
    */
-  async emitChunk(streamId: string, event: unknown): Promise<void> {
+  async emitChunk(streamId: string, event: unknown, cursor?: string): Promise<void> {
     try {
       const channel = CHANNELS.events(streamId);
       const seq = await this.getNextSequence(streamId);
-      const message: PubSubMessage = { type: EventTypes.CHUNK, seq, data: event };
+      const message: PubSubMessage = { type: EventTypes.CHUNK, seq, data: event, cursor };
       await this.publisher.publish(channel, JSON.stringify(message));
     } catch (err) {
       logger.error(`[RedisEventTransport] Failed to publish chunk:`, err);

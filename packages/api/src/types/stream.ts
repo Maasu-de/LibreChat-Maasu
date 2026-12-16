@@ -1,7 +1,7 @@
 import type { EventEmitter } from 'events';
 import type { Agents } from 'librechat-data-provider';
 import type { ServerSentEvent } from '~/types';
-import type { JobVersion } from '~/stream/interfaces/IJobStore';
+import type { JobVersion, SerializableJobData } from '~/stream/interfaces/IJobStore';
 
 export interface GenerationJobMetadata {
   userId: string;
@@ -60,6 +60,12 @@ export interface SubscribeOptions {
    */
   skipBufferReplay?: boolean;
   version?: JobVersion;
+  /** A fresh SSE client needs the persisted prefix, including on another replica. */
+  replayInitial?: boolean;
+  chunkCursor?: string;
+  createdInSnapshot?: boolean;
+  earlyBufferOffset?: number;
+  onAttached?: (current: SerializableJobData | null, terminal: boolean) => void;
 }
 
 /** Result of an atomic subscribe-with-resume operation */
@@ -69,7 +75,7 @@ export interface SubscribeWithResumeResult {
   /**
    * Events that arrived between the resume snapshot and the subscribe call.
    * In-memory mode: drained from earlyEventBuffer (only place they exist).
-   * Redis mode: empty — chunks are persisted to the store and appear in aggregatedContent on next resume.
+   * Redis mode: replayed from the job's persisted chunk stream.
    */
   pendingEvents: ServerSentEvent[];
 }

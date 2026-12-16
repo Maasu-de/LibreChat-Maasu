@@ -141,6 +141,7 @@ jest.mock('~/hooks/Agents/useApplyModelSpecAgents', () => ({
 const mockErrorHandler = jest.fn();
 const mockFinalHandler = jest.fn();
 const mockCreatedHandler = jest.fn();
+const mockAttachmentHandler = jest.fn();
 const mockStepHandler = jest.fn();
 const mockTitleHandler = jest.fn();
 const mockSetIsSubmitting = jest.fn();
@@ -155,7 +156,7 @@ jest.mock('~/hooks/SSE/useEventHandlers', () => {
       errorHandler: mockErrorHandler,
       finalHandler: mockFinalHandler,
       createdHandler: mockCreatedHandler,
-      attachmentHandler: jest.fn(),
+      attachmentHandler: mockAttachmentHandler,
       stepHandler: mockStepHandler,
       titleHandler: mockTitleHandler,
       contentHandler: jest.fn(),
@@ -1214,6 +1215,42 @@ describe('useResumableSSE - 404 error path', () => {
       expect.objectContaining({ userMessage: expect.objectContaining({ messageId: 'msg-1' }) }),
     );
 
+    unmount();
+  });
+
+  it('delivers attachments and tool steps captured after the resume snapshot', async () => {
+    const submission = buildSubmission();
+    const { unmount } = renderHook(() => useResumableSSE(submission, buildChatHelpers()));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const attachment = { file_id: 'output-1', tool_call_id: 'call-1' };
+    const step = {
+      event: StepEvents.ON_RUN_STEP,
+      data: {
+        id: 'step-1',
+        runId: 'response-1',
+        index: 0,
+        stepDetails: { type: 'tool_calls', tool_calls: [{ id: 'call-1', name: 'lookup' }] },
+      },
+    };
+    await act(async () => {
+      getLastSSE()._emit('message', {
+        data: JSON.stringify({
+          sync: true,
+          resumeState: { runSteps: [], responseMessageId: 'response-1' },
+          pendingEvents: [step, { event: 'attachment', data: attachment }],
+        }),
+      });
+    });
+
+    expect(mockStepHandler).toHaveBeenCalledTimes(1);
+    expect(mockStepHandler).toHaveBeenCalledWith(step, expect.anything());
+    expect(mockAttachmentHandler).toHaveBeenCalledWith({
+      data: attachment,
+      submission: expect.anything(),
+    });
     unmount();
   });
 

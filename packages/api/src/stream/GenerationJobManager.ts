@@ -33,6 +33,7 @@ import {
 import { InMemoryEventTransport } from './implementations/InMemoryEventTransport';
 import { InMemoryJobStore } from './implementations/InMemoryJobStore';
 import { filterPersistableAbortContent } from './abortContent';
+import { aggregateStreamChunks } from './content';
 import { generationKey, streamFromGenerationKey } from './generation';
 
 /** Error surfaced to any client still attached when a stale/hung job is reaped. */
@@ -46,6 +47,32 @@ const TERMINAL_JOB_STATUSES = new Set<SerializableJobData['status']>([
 
 function isTerminalJob(job: SerializableJobData | null): job is SerializableJobData {
   return job != null && TERMINAL_JOB_STATUSES.has(job.status);
+}
+
+type StreamTerminal = { event: t.ServerSentEvent } | { error: string };
+type BufferedChunk = { event: t.ServerSentEvent; cursor?: string };
+
+function readFinalEvent(job: SerializableJobData): t.ServerSentEvent | undefined {
+  if (!job.finalEvent) return;
+  try {
+    return JSON.parse(job.finalEvent) as t.ServerSentEvent;
+  } catch {
+    /* Ignore malformed retained events. */
+  }
+}
+
+function getStoredTerminal(job: SerializableJobData): StreamTerminal | undefined {
+  if (job.status === 'error' && job.error) return { error: job.error };
+  const event = readFinalEvent(job);
+  if (event) return { event };
+  if (job.error) return { error: job.error };
+  if (isTerminalJob(job)) return { error: 'Generation ended without a retained outcome' };
+}
+
+function isCoveredCursor(cursor: string, boundary: string): boolean {
+  const [time, sequence] = cursor.split('-').map(BigInt);
+  const [boundaryTime, boundarySequence] = boundary.split('-').map(BigInt);
+  return time < boundaryTime || (time === boundaryTime && sequence <= boundarySequence);
 }
 
 function getToolCallName(toolCall: unknown): unknown {
@@ -120,6 +147,22 @@ function isOAuthReplayEvent(event: t.ServerSentEvent): boolean {
   return false;
 }
 
+function upsertReplayEvent<T extends t.ServerSentEvent>(events: T[], event: T): void {
+  const stepId = getReplayStepId(event);
+  const eventName = 'event' in event ? event.event : undefined;
+  const existingIndex =
+    stepId == null
+      ? -1
+      : events.findIndex(
+          (candidate) =>
+            'event' in candidate &&
+            candidate.event === eventName &&
+            getReplayStepId(candidate) === stepId,
+        );
+  if (existingIndex < 0) events.push(event);
+  else events[existingIndex] = event;
+}
+
 /**
  * Configuration options for GenerationJobManager
  */
@@ -161,7 +204,7 @@ interface RuntimeJobState {
   finalEvent?: t.ServerSentEvent;
   errorEvent?: string;
   syncSent: boolean;
-  earlyEventBuffer: t.ServerSentEvent[];
+  earlyEventBuffer: BufferedChunk[];
   hasSubscriber: boolean;
   allSubscribersLeftHandlers?: Array<(...args: unknown[]) => void>;
 }
@@ -548,15 +591,6 @@ class GenerationJobManagerClass {
       return existingRuntime;
     }
 
-    let finalEvent: t.ServerSentEvent | undefined;
-    if (jobData.finalEvent) {
-      try {
-        finalEvent = JSON.parse(jobData.finalEvent) as t.ServerSentEvent;
-      } catch {
-        // Ignore parse errors.
-      }
-    }
-
     const runtime: RuntimeJobState = {
       abortController: new AbortController(),
       generationId: jobData.generationId,
@@ -565,7 +599,7 @@ class GenerationJobManagerClass {
       syncSent: jobData.syncSent ?? false,
       earlyEventBuffer: [],
       hasSubscriber: false,
-      finalEvent,
+      finalEvent: readFinalEvent(jobData),
       errorEvent: jobData.error,
     };
     this.runtimeState.set(key, runtime);
@@ -813,19 +847,17 @@ class GenerationJobManagerClass {
       runtime.finalEvent = abortFinalEvent;
     }
 
+    const finalEvent = JSON.stringify(abortFinalEvent);
+    await this.jobStore.updateJob(
+      streamId,
+      this._cleanupOnComplete
+        ? { finalEvent }
+        : { status: 'aborted', completedAt: Date.now(), finalEvent },
+      version,
+    );
     await this.eventTransport.emitDone(key, abortFinalEvent);
     if (this._cleanupOnComplete) {
       await this.jobStore.deleteJob(streamId, version);
-    } else {
-      await this.jobStore.updateJob(
-        streamId,
-        {
-          status: 'aborted',
-          completedAt: Date.now(),
-          finalEvent: JSON.stringify(abortFinalEvent),
-        },
-        version,
-      );
     }
     if (!this._isRedis) this.jobStore.clearContentState(streamId, version);
     this.finishRuntime(streamId, version, this._cleanupOnComplete);
@@ -841,28 +873,7 @@ class GenerationJobManagerClass {
     };
   }
 
-  /**
-   * Subscribe to a job's event stream.
-   *
-   * This is called when an SSE client connects to /chat/stream/:streamId.
-   * On first subscription:
-   * - Resolves readyPromise (legacy, for API compatibility)
-   * - Replays any buffered early events (e.g., 'created' event)
-   *
-   * Supports cross-replica reconnection in Redis mode:
-   * - If job exists in Redis but not locally, creates minimal runtime state
-   * - Events are delivered via Redis pub/sub, not in-memory EventEmitter
-   *
-   * @param streamId - The stream to subscribe to
-   * @param onChunk - Handler for chunk events (streamed tokens, run steps, etc.)
-   * @param onDone - Handler for completion event (includes final message)
-   * @param onError - Handler for error events
-   * @param options - Subscription configuration
-   * @param options.skipBufferReplay - When true, skips replaying the earlyEventBuffer.
-   *   Use this when a sync event was already sent (resume), since the sync's
-   *   aggregatedContent already includes all buffered events.
-   * @returns Subscription object with unsubscribe function, or null if job not found
-   */
+  /** Attach live listeners before reading the persisted remainder of the stream. */
   async subscribe(
     streamId: string,
     onChunk: t.ChunkHandler,
@@ -876,143 +887,140 @@ class GenerationJobManagerClass {
       recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'not_found');
       return null;
     }
+
     const runtime = this.getOrCreateRuntimeState(streamId, jobData);
-    const key = generationKey(streamId, runtime.generationId);
+    const key = generationKey(streamId, jobData.generationId);
+    let replayBoundary = options?.chunkCursor;
+    let sentCreated = options?.createdInSnapshot ?? false;
+    let attaching = true;
+    let closed = false;
+    let terminal = getStoredTerminal(jobData);
+    const buffered: BufferedChunk[] = [];
 
-    // If job already complete/error, send final event or error
-    // Error status takes precedence to ensure errors aren't misreported as successes
-    setImmediate(() => {
-      if (isTerminalJob(jobData)) {
-        // Check for error status FIRST and prioritize error handling
-        if (jobData.status === 'error' && (runtime.errorEvent || jobData.error)) {
-          const errorToSend = runtime.errorEvent ?? jobData.error;
-          if (errorToSend) {
-            logger.debug(
-              `[GenerationJobManager] Sending stored error to late subscriber: ${streamId}`,
-            );
-            onError?.(errorToSend);
-          }
-        } else if (runtime.finalEvent) {
-          onDone?.(runtime.finalEvent);
-        }
+    const deliverChunk = (event: t.ServerSentEvent) => {
+      if ((event as Record<string, unknown>)._internal) return;
+      if ('created' in event) {
+        if (sentCreated) return;
+        sentCreated = true;
       }
-    });
+      onChunk(event);
+    };
 
-    const subscription = this.eventTransport.subscribe(key, {
-      onChunk: (event) => {
-        const e = event as t.ServerSentEvent;
-        if (!(e as Record<string, unknown>)._internal) {
-          onChunk(e);
-        }
+    const deliverLive = (event: t.ServerSentEvent, cursor?: string) => {
+      if (
+        closed ||
+        terminal ||
+        (cursor && replayBoundary && isCoveredCursor(cursor, replayBoundary))
+      ) {
+        return;
+      }
+      deliverChunk(event);
+    };
+
+    // Pub/Sub sequences order live frames. Only a stored chunk cursor proves replay coverage.
+    const subscriptionSequence = await this.eventTransport.getSequence?.(key);
+    const transportSubscription = this.eventTransport.subscribe(key, {
+      onChunk: (event, cursor) => {
+        if (attaching) buffered.push({ event: event as t.ServerSentEvent, cursor });
+        else deliverLive(event as t.ServerSentEvent, cursor);
       },
-      onDone: (event) => onDone?.(event as t.ServerSentEvent),
-      onError,
+      onDone: (event) => finish({ event: event as t.ServerSentEvent }),
+      onError: (error) => finish({ error }),
     });
+    let detached = false;
+    const subscription = {
+      unsubscribe: () => {
+        if (detached) return;
+        detached = true;
+        transportSubscription.unsubscribe();
+      },
+    };
+
+    const finish = (outcome: StreamTerminal) => {
+      if (closed) return;
+      if (attaching) {
+        terminal ??= outcome;
+        return;
+      }
+      closed = true;
+      outcome = terminal ?? outcome;
+      if ('event' in outcome) runtime.finalEvent = outcome.event;
+      else runtime.errorEvent = outcome.error;
+      subscription.unsubscribe();
+      if ('event' in outcome) onDone?.(outcome.event);
+      else onError?.(outcome.error);
+    };
 
     try {
-      if (subscription.ready) {
-        await subscription.ready;
+      if (transportSubscription.ready) await transportSubscription.ready;
+      const replayPersisted = options?.replayInitial || options?.chunkCursor != null;
+      const chunks =
+        replayPersisted && !terminal
+          ? await this.jobStore.readChunks?.(streamId, jobData, replayBoundary)
+          : undefined;
+      if (!runtime.hasSubscriber) {
+        await this.eventTransport.syncReorderBuffer?.(key, 0, subscriptionSequence);
       }
+
       const current = await this.jobStore.getJob(streamId);
-      if (!this.matchesJob(current, jobData)) {
+      const matching = current && this.matchesJob(current, jobData) ? current : null;
+      if (matching) terminal = getStoredTerminal(matching) ?? terminal;
+      if (!matching && !terminal) {
         subscription.unsubscribe();
         recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'not_found');
         return null;
       }
       recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'success');
+      options?.onAttached?.(matching, terminal != null);
+
+      attaching = false;
+      if (terminal) {
+        finish(terminal);
+        return subscription;
+      }
+
+      const earlyEvents = !runtime.hasSubscriber ? runtime.earlyEventBuffer : [];
+      runtime.earlyEventBuffer = [];
+      runtime.hasSubscriber = true;
+      runtime.resolveReady();
+      const earlyBufferOffset = options?.skipBufferReplay ? options.earlyBufferOffset : 0;
+      if (earlyBufferOffset != null) {
+        for (const { event, cursor } of earlyEvents.slice(earlyBufferOffset)) {
+          if (options?.replayInitial && cursor) continue;
+          if (cursor && (!replayBoundary || !isCoveredCursor(cursor, replayBoundary))) {
+            replayBoundary = cursor;
+          }
+          deliverChunk(event);
+        }
+      }
+      if (
+        this._isRedis &&
+        !sentCreated &&
+        matching?.userMessage &&
+        (!options?.skipBufferReplay || options.chunkCursor != null)
+      ) {
+        deliverChunk({
+          created: true,
+          message: { ...matching.userMessage, sender: 'User', isCreatedByUser: true },
+          streamId,
+        });
+      }
+
+      if (chunks?.length) replayBoundary = chunks[chunks.length - 1].cursor;
+      for (const { event } of chunks ?? []) deliverChunk(event);
+      for (const { event, cursor } of buffered) deliverLive(event, cursor);
+      buffered.length = 0;
+      return subscription;
     } catch (err) {
       subscription.unsubscribe();
       recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'error');
       throw err;
     }
-
-    const isFirst = this.eventTransport.isFirstSubscriber(key);
-
-    if (!runtime.hasSubscriber) {
-      runtime.hasSubscriber = true;
-
-      /**
-       * Pass earlyReplayCount to syncReorderBuffer so it can prune duplicate pub/sub
-       * entries (seqs 0..count-1) without touching live in-flight chunks.
-       *
-       * Only set when the buffer was actually replayed — those specific seqs were
-       * delivered via onChunk and their pub/sub copies are duplicates.
-       * When skipBufferReplay is true, the resume sync payload delivers aggregated
-       * content up to the Redis counter, so syncReorderBuffer should trust currentSeq
-       * as the frontier (earlyReplayCount = 0).
-       */
-      let earlyReplayCount = 0;
-
-      if (runtime.earlyEventBuffer.length > 0) {
-        if (options?.skipBufferReplay) {
-          logger.debug(
-            `[GenerationJobManager] Skipping ${runtime.earlyEventBuffer.length} buffered events for ${streamId} (skipBufferReplay)`,
-          );
-        } else {
-          earlyReplayCount = runtime.earlyEventBuffer.length;
-          logger.debug(
-            `[GenerationJobManager] Replaying ${earlyReplayCount} buffered events for ${streamId}`,
-          );
-          for (const bufferedEvent of runtime.earlyEventBuffer) {
-            onChunk(bufferedEvent);
-          }
-        }
-        runtime.earlyEventBuffer = [];
-      } else if (this._isRedis && !options?.skipBufferReplay && jobData?.userMessage) {
-        /**
-         * Cross-replica fallback: the created event was buffered on the generating
-         * instance and published via Redis pub/sub before this subscriber was active.
-         * Reconstruct from persisted metadata. Only fields stored by trackUserMessage()
-         * are available (messageId, parentMessageId, conversationId, text);
-         * sender/isCreatedByUser are invariant for user messages and added back here.
-         */
-        logger.debug(
-          `[GenerationJobManager] Cross-replica subscribe: emitting created event from metadata for ${streamId}`,
-        );
-        const createdEvent: t.CreatedEvent = {
-          created: true,
-          message: {
-            ...jobData.userMessage,
-            sender: 'User',
-            isCreatedByUser: true,
-          },
-          streamId,
-        };
-        onChunk(createdEvent);
-      }
-
-      try {
-        await this.eventTransport.syncReorderBuffer?.(key, earlyReplayCount);
-      } catch (err) {
-        logger.warn(
-          `[GenerationJobManager] Failed to sync reorder buffer for ${streamId}; proceeding with current nextSeq:`,
-          err,
-        );
-      }
-    }
-
-    if (isFirst) {
-      runtime.resolveReady();
-      logger.debug(
-        `[GenerationJobManager] First subscriber ready, resolving promise for ${streamId}`,
-      );
-    }
-
-    return subscription;
   }
 
   /**
-   * Atomic resume + subscribe: snapshots resume state and drains the early event buffer
-   * in one synchronous step, then subscribes with skipBufferReplay.
-   *
-   * Closes the timing gap between separate `getResumeState()` and `subscribe()` calls
-   * where events could arrive in earlyEventBuffer after the snapshot but before subscribe
-   * clears the buffer.
-   *
-   * In-memory mode: drained buffer events are returned as `pendingEvents` since
-   * they exist nowhere else. The caller must deliver them after the sync payload.
-   * Redis mode: `pendingEvents` is empty — chunks are persisted via appendChunk
-   * and will appear in aggregatedContent on the next resume.
+   * Build the sync snapshot, then capture gap events from its Redis cursor or
+   * the in-memory early buffer. The caller sends sync before the captured events.
    */
   async subscribeWithResume(
     streamId: string,
@@ -1025,44 +1033,54 @@ class GenerationJobManagerClass {
     if (!jobAtSnapshot || (version && !this.matchesJob(jobAtSnapshot, version))) {
       return { subscription: null, resumeState: null, pendingEvents: [] };
     }
-    const terminalAtSnapshot = isTerminalJob(jobAtSnapshot);
     const runtime = this.runtimeState.get(generationKey(streamId, jobAtSnapshot.generationId));
-    const bufferLengthAtSnapshot = !this._isRedis ? (runtime?.earlyEventBuffer.length ?? 0) : 0;
-
-    const resumeState = terminalAtSnapshot
+    const bufferLengthAtSnapshot = runtime?.earlyEventBuffer.length ?? 0;
+    const snapshot = isTerminalJob(jobAtSnapshot)
       ? null
-      : await this.getResumeState(streamId, jobAtSnapshot);
+      : await this.readResumeState(streamId, jobAtSnapshot, this._isRedis);
+    const resumeState = snapshot?.state ?? null;
     recordGenerationStreamSubscription(
       this.storeLabel,
       'resume_state',
       resumeState ? 'found' : 'missing',
     );
 
-    let pendingEvents: t.ServerSentEvent[] = [];
-    if (!this._isRedis && runtime && runtime.generationId === jobAtSnapshot.generationId) {
-      pendingEvents = runtime.earlyEventBuffer.slice(bufferLengthAtSnapshot);
-      runtime.earlyEventBuffer = [];
-    }
+    const pendingEvents: t.ServerSentEvent[] = [];
+    let capturing = true;
+    let terminalAtAttach = false;
+    const subscription = await this.subscribe(
+      streamId,
+      (event) => {
+        if (!capturing) {
+          onChunk(event);
+        } else if (resumeState && 'created' in event) {
+          resumeState.userMessage = event.message;
+        } else {
+          pendingEvents.push(event);
+        }
+      },
+      onDone,
+      onError,
+      {
+        skipBufferReplay: true,
+        version: jobAtSnapshot,
+        chunkCursor: snapshot?.cursor,
+        createdInSnapshot: !!resumeState?.userMessage,
+        earlyBufferOffset: this._isRedis ? undefined : bufferLengthAtSnapshot,
+        onAttached: (current, terminal) => {
+          terminalAtAttach = terminal;
+          if (resumeState) resumeState.responseMessageId ??= current?.responseMessageId;
+        },
+      },
+    );
+    capturing = false;
 
-    const subscription = await this.subscribe(streamId, onChunk, onDone, onError, {
-      skipBufferReplay: true,
-      version: jobAtSnapshot,
-    });
-
-    const jobAfterSubscribe = terminalAtSnapshot
-      ? jobAtSnapshot
-      : await this.jobStore.getJob(streamId);
-    if (!subscription || isTerminalJob(jobAfterSubscribe)) {
+    if (!subscription || terminalAtAttach) {
       return { subscription, resumeState: null, pendingEvents: [] };
     }
-
     if (pendingEvents.length > 0) {
       recordGenerationStreamResumePendingEvents(this.storeLabel, pendingEvents.length);
-      logger.debug(
-        `[GenerationJobManager] Captured ${pendingEvents.length} gap events for ${streamId}`,
-      );
     }
-
     return { subscription, resumeState, pendingEvents };
   }
 
@@ -1098,37 +1116,24 @@ class GenerationJobManagerClass {
 
     if (runtime.abortController.signal.aborted) return;
 
-    // For Redis mode, persist chunk for later reconstruction (fire-and-forget for resumability)
-    if (this._isRedis) {
-      // The SSE event structure is { event: string, data: unknown, ... }
-      // The aggregator expects { event: string, data: unknown } where data is the payload
-      const eventObj = event as Record<string, unknown>;
-      const eventType = eventObj.event as string | undefined;
-      const eventData = eventObj.data;
-
-      if (eventType && eventData !== undefined) {
-        // Store in format expected by aggregateContent: { event, data }
-        this.jobStore
-          .appendChunk(streamId, { event: eventType, data: eventData }, version)
-          .catch((err) => {
-            logger.error(`[GenerationJobManager] Failed to append chunk:`, err);
-          });
-
-        // For run step events, also save to run steps key for quick retrieval
-        if (eventType === 'on_run_step' || eventType === 'on_run_step_completed') {
-          this.saveRunStepFromEvent(streamId, eventData as Record<string, unknown>, version);
-        }
+    let cursor: string | void = undefined;
+    if (this._isRedis && 'event' in event && event.data !== undefined) {
+      try {
+        cursor = await this.jobStore.appendChunk(streamId, event, version);
+      } catch {
+        logger.error('[GenerationJobManager] Failed to append stream chunk');
+      }
+      if (event.event === 'on_run_step' || event.event === 'on_run_step_completed') {
+        this.saveRunStepFromEvent(streamId, event.data as Record<string, unknown>, version);
       }
     }
 
     if (!runtime.hasSubscriber) {
-      runtime.earlyEventBuffer.push(event);
-      if (!this._isRedis) {
-        return;
-      }
+      runtime.earlyEventBuffer.push({ event, cursor: cursor || undefined });
+      if (!this._isRedis) return;
     }
 
-    await this.eventTransport.emitChunk(key, event);
+    await this.eventTransport.emitChunk(key, event, cursor || undefined);
   }
 
   /**
@@ -1378,24 +1383,7 @@ class GenerationJobManagerClass {
       }
     }
 
-    const stepId = getReplayStepId(event);
-    const eventName = 'event' in event ? event.event : undefined;
-    const existingIndex =
-      stepId == null
-        ? -1
-        : replayEvents.findIndex((candidate) => {
-            if (!('event' in candidate) || candidate.event !== eventName) {
-              return false;
-            }
-            return getReplayStepId(candidate) === stepId;
-          });
-
-    if (existingIndex >= 0) {
-      replayEvents[existingIndex] = event;
-    } else {
-      replayEvents.push(event);
-    }
-
+    upsertReplayEvent(replayEvents, event);
     await this.jobStore.updateJob(
       streamId,
       {
@@ -1509,15 +1497,27 @@ class GenerationJobManagerClass {
    * Get resume state for reconnecting clients.
    */
   async getResumeState(streamId: string, version?: JobVersion): Promise<t.ResumeState | null> {
-    const jobData = await this.jobStore.getJob(streamId);
+    return (await this.readResumeState(streamId, version))?.state ?? null;
+  }
+
+  private async readResumeState(
+    streamId: string,
+    version?: JobVersion,
+    persisted = false,
+  ): Promise<{ state: t.ResumeState; cursor?: string } | null> {
+    let jobData = await this.jobStore.getJob(streamId);
     const origin = this.generationContext.getStore()?.job;
     const expected = version ?? (origin?.streamId === streamId ? origin : undefined);
     if (!jobData || (expected && !this.matchesJob(jobData, expected))) return null;
 
-    const result = await this.jobStore.getContentParts(streamId, jobData);
+    const chunks = persisted ? await this.jobStore.readChunks?.(streamId, jobData) : undefined;
+    const stored = chunks && aggregateStreamChunks(chunks);
+    const result = stored ?? (await this.jobStore.getContentParts(streamId, jobData));
     const aggregatedContent = result?.content ?? [];
-    const runSteps = await this.jobStore.getRunSteps(streamId, jobData);
-    if (!this.matchesJob(await this.jobStore.getJob(streamId), jobData)) return null;
+    const runSteps = stored?.runSteps ?? (await this.jobStore.getRunSteps(streamId, jobData));
+    const current = await this.jobStore.getJob(streamId);
+    if (!current || !this.matchesJob(current, jobData)) return null;
+    if (stored) jobData = current;
     let titleEvent: t.ResumeState['titleEvent'];
     if (jobData.titleEvent) {
       try {
@@ -1527,7 +1527,13 @@ class GenerationJobManagerClass {
       }
     }
     let replayEvents: t.ResumeState['replayEvents'];
-    if (jobData.replayEvents) {
+    if (chunks) {
+      const oauthEvents: t.StreamEvent[] = [];
+      for (const { event } of chunks) {
+        if ('event' in event && isOAuthReplayEvent(event)) upsertReplayEvent(oauthEvents, event);
+      }
+      if (oauthEvents.length) replayEvents = oauthEvents;
+    } else if (jobData.replayEvents) {
       try {
         replayEvents = JSON.parse(jobData.replayEvents) as t.ResumeState['replayEvents'];
       } catch {
@@ -1564,18 +1570,21 @@ class GenerationJobManagerClass {
     });
 
     return {
-      runSteps,
-      aggregatedContent,
-      userMessage: jobData.userMessage,
-      responseMessageId: jobData.responseMessageId,
-      conversationId: jobData.conversationId,
-      sender: jobData.sender,
-      iconURL: jobData.iconURL,
-      model: jobData.model,
-      titleEvent,
-      replayEvents,
-      collectedUsage,
-      contextUsage,
+      cursor: chunks && (chunks[chunks.length - 1]?.cursor ?? '0-0'),
+      state: {
+        runSteps,
+        aggregatedContent,
+        userMessage: jobData.userMessage,
+        responseMessageId: jobData.responseMessageId,
+        conversationId: jobData.conversationId,
+        sender: jobData.sender,
+        iconURL: jobData.iconURL,
+        model: jobData.model,
+        titleEvent,
+        replayEvents,
+        collectedUsage,
+        contextUsage,
+      },
     };
   }
 

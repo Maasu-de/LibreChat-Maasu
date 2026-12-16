@@ -1,5 +1,11 @@
 import type { StandardGraph } from '@librechat/agents';
 import type { Agents } from 'librechat-data-provider';
+import type { ServerSentEvent } from '~/types';
+
+export interface PersistedChunk {
+  cursor: string;
+  event: ServerSentEvent;
+}
 
 /**
  * Job status enum
@@ -313,6 +319,9 @@ export interface IJobStore {
     content: Agents.MessageContentComplex[];
   } | null>;
 
+  /** Read a generation's persisted chunks in order, excluding the supplied cursor. */
+  readChunks?(streamId: string, version: JobVersion, after?: string): Promise<PersistedChunk[]>;
+
   /**
    * Get run steps for a job (for resume state).
    *
@@ -333,7 +342,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param event - The SSE event to append
    */
-  appendChunk(streamId: string, event: unknown, version?: JobVersion): Promise<void>;
+  appendChunk(streamId: string, event: unknown, version?: JobVersion): Promise<string | void>;
 
   /**
    * Clear all content state for a job.
@@ -380,14 +389,14 @@ export interface IEventTransport {
   subscribe(
     streamId: string,
     handlers: {
-      onChunk: (event: unknown) => void;
+      onChunk: (event: unknown, cursor?: string) => void;
       onDone?: (event: unknown) => void;
       onError?: (error: string) => void;
     },
   ): { unsubscribe: () => void; ready?: Promise<void> };
 
   /** Publish a chunk event - returns Promise in Redis mode for ordered delivery */
-  emitChunk(streamId: string, event: unknown): void | Promise<void>;
+  emitChunk(streamId: string, event: unknown, cursor?: string): void | Promise<void>;
 
   /** Publish a done event - returns Promise in Redis mode for ordered delivery */
   emitDone(streamId: string, event: unknown): void | Promise<void>;
@@ -426,7 +435,14 @@ export interface IEventTransport {
    *   above are live chunks that arrived during the async GET window and are preserved.
    *   When 0/undefined (cross-replica), all pending entries are treated as live.
    */
-  syncReorderBuffer?(streamId: string, earlyReplayCount?: number): void | Promise<void>;
+  syncReorderBuffer?(
+    streamId: string,
+    earlyReplayCount?: number,
+    subscriptionSequence?: number,
+  ): void | Promise<void>;
+
+  /** Capture the next sequence before subscribing so later publishes cannot move the floor. */
+  getSequence?(streamId: string): Promise<number>;
 
   /** Cleanup transport resources for a specific stream */
   cleanup(streamId: string): void;

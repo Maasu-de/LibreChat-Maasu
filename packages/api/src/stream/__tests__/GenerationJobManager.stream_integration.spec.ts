@@ -1648,6 +1648,110 @@ describe('GenerationJobManager Integration Tests', () => {
   });
 
   describe('Atomic subscribeWithResume', () => {
+    testRedis('replays gap deltas in order without collapsing identical chunks', async () => {
+      const writer = createRedisManager();
+      const reader = createRedisManager();
+      const streamId = 'resume-delta-boundary';
+      const step = {
+        event: 'on_run_step',
+        data: { id: 'step-1', runId: 'run-1', index: 0, stepDetails: { type: 'message_creation' } },
+      };
+      const delta = (text: string): ServerSentEvent => ({
+        event: 'on_message_delta',
+        data: { id: 'step-1', delta: { content: { type: 'text', text } } },
+      });
+      const subscribe = reader.subscribe.bind(reader);
+      const live = Promise.withResolvers<ServerSentEvent>();
+
+      try {
+        await writer.createJob(streamId, 'owner');
+        await writer.emitChunk(streamId, step);
+        await writer.emitChunk(streamId, delta('before'));
+        jest.spyOn(reader, 'subscribe').mockImplementationOnce(async (...args) => {
+          await writer.emitChunk(streamId, delta(' gap'));
+          await writer.emitChunk(streamId, delta(' gap'));
+          return subscribe(...args);
+        });
+        const { subscription, resumeState, pendingEvents } = await reader.subscribeWithResume(
+          streamId,
+          live.resolve,
+        );
+        expect(resumeState?.runSteps).toEqual([step.data]);
+        expect(resumeState?.aggregatedContent).toEqual([{ type: 'text', text: 'before' }]);
+        expect(pendingEvents).toEqual([delta(' gap'), delta(' gap')]);
+        await writer.emitChunk(streamId, delta(' after'));
+        await expect(live.promise).resolves.toEqual(delta(' after'));
+        subscription?.unsubscribe();
+      } finally {
+        await reader.destroy();
+        await writer.destroy();
+      }
+    });
+
+    testRedis('discards a snapshot if the job is replaced before attachment', async () => {
+      const writer = createRedisManager();
+      const reader = createRedisManager();
+      const streamId = 'replaced-resume-boundary';
+      const subscribe = reader.subscribe.bind(reader);
+      try {
+        const original = await writer.createJob(streamId, 'owner');
+        jest.spyOn(reader, 'subscribe').mockImplementationOnce(async (...args) => {
+          await writer.createJob(streamId, 'owner');
+          await writer.emitChunk(streamId, { event: 'test', data: 'replacement output' });
+          return subscribe(...args);
+        });
+        const onChunk = jest.fn();
+        const onDone = jest.fn();
+        const result = await reader.subscribeWithResume(
+          streamId,
+          onChunk,
+          onDone,
+          undefined,
+          original,
+        );
+        expect(result).toEqual({ subscription: null, resumeState: null, pendingEvents: [] });
+        expect(onChunk).not.toHaveBeenCalled();
+        expect(onDone).not.toHaveBeenCalled();
+      } finally {
+        await reader.destroy();
+        await writer.destroy();
+      }
+    });
+
+    testRedis('delivers Stop after publication while a non-retained job still exists', async () => {
+      const writer = createRedisManager();
+      const reader = createRedisManager();
+      const streamId = 'stop-before-removal';
+      const beforeDelete = Promise.withResolvers<void>();
+      const allowDelete = Promise.withResolvers<void>();
+      const store = writer.getJobStore();
+      const deleteJob = store.deleteJob.bind(store);
+      jest.spyOn(store, 'deleteJob').mockImplementationOnce(async (...args) => {
+        beforeDelete.resolve();
+        await allowDelete.promise;
+        return deleteJob(...args);
+      });
+      await writer.createJob(streamId, 'owner');
+      const oldSubscription = await reader.subscribe(streamId, () => {});
+      oldSubscription?.unsubscribe();
+      const stopped = writer.abortJob(streamId);
+      try {
+        await beforeDelete.promise;
+        const onDone = jest.fn();
+        const result = await reader.subscribeWithResume(streamId, jest.fn(), onDone);
+        expect(result.resumeState).toBeNull();
+        expect(onDone).toHaveBeenCalledTimes(1);
+        expect(onDone).toHaveBeenCalledWith(
+          expect.objectContaining({ final: true, aborted: true }),
+        );
+      } finally {
+        allowDelete.resolve();
+        await stopped;
+        await reader.destroy();
+        await writer.destroy();
+      }
+    });
+
     test('should return empty pendingEvents for pre-snapshot buffer events (in-memory)', async () => {
       const manager = createInMemoryManager();
       const streamId = `atomic-drain-${Date.now()}`;

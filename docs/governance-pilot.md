@@ -351,10 +351,14 @@ Chat renders the card against the streamed tool call ID and reads its
 approval with the conversation and assistant message IDs. Tokens are
 available only through the authenticated, non-cacheable approval endpoint.
 A reconnect or reload can recover a pending card while the original job is
-alive and approval requests reach the process executing that job. A server
-interruption ends the in-process continuation and remaining approvals expire
-on the approval service. An ambiguous network error when starting a chat
-with governed MCP tools does not cause the browser to submit it again.
+alive and approval requests reach the process executing that job. In Redis
+mode a new stream replays persisted events for its generation, and a resumed
+stream delivers events after its snapshot before switching to live delivery.
+When completed jobs are retained, a later attachment delivers the stored
+terminal outcome and closes the stream, including after Stop on another
+replica. A server interruption ends the in-process continuation and remaining
+approvals expire on the approval service. After an ambiguous network error
+when starting a chat with governed MCP tools, the browser avoids resubmitting it.
 Check the conversation before starting a new operation. An interrupted
 provider call can have an unknown outcome.
 

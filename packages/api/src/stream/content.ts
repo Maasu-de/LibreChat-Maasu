@@ -1,6 +1,36 @@
 import { GraphEvents, createContentAggregator } from '@librechat/agents';
 import type { ContentAggregator, ContentAggregatorResult } from '@librechat/agents';
 import type { Agents } from 'librechat-data-provider';
+import type { PersistedChunk } from './interfaces/IJobStore';
+
+const contentEvents = new Set<string>([
+  'on_run_step',
+  'on_message_delta',
+  'on_reasoning_delta',
+  'on_run_step_delta',
+  'on_run_step_completed',
+  'on_agent_update',
+]);
+
+export function aggregateStreamChunks(chunks: PersistedChunk[]): {
+  content: Agents.MessageContentComplex[];
+  runSteps: Agents.RunStep[];
+} {
+  const { contentParts, aggregateContent } = createStreamContentAggregator();
+  const runSteps = new Map<string, Agents.RunStep>();
+  for (const { event } of chunks) {
+    if (!('event' in event) || !event.data || !contentEvents.has(event.event)) continue;
+    aggregateContent(event as Parameters<ContentAggregator>[0]);
+    if (event.event === 'on_run_step' && typeof event.data === 'object' && event.data.id) {
+      const step = event.data as Agents.RunStep;
+      runSteps.set(step.id, step);
+    }
+  }
+  return {
+    content: contentParts.filter((part) => part !== undefined),
+    runSteps: [...runSteps.values()],
+  };
+}
 
 /** Keep governed outcome metadata alongside the tool output in history and Redis replay. */
 export function createStreamContentAggregator(): ContentAggregatorResult {

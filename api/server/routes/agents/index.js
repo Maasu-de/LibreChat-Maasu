@@ -153,6 +153,7 @@ router.get('/chat/stream/:streamId', async (req, res) => {
   } else {
     result = await GenerationJobManager.subscribe(streamId, writeEvent, onDone, onError, {
       version: job,
+      replayInitial: true,
     });
   }
 
