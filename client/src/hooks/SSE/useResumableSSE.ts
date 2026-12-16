@@ -51,6 +51,7 @@ import { useApplyAgentTemplate } from '~/hooks/Agents/useApplyModelSpecAgents';
 import { useAuthContext } from '~/hooks/AuthContext';
 import useLocalize from '~/hooks/useLocalize';
 import useUsageHandler from './useUsageHandler';
+import { restoreResumeContent } from './resume';
 import store from '~/store';
 
 type ChatHelpers = Pick<
@@ -296,6 +297,7 @@ const buildResumeEventSubmission = (
   currentSubmission: TSubmission,
   currentUserMessage: TMessage,
   resumeState?: Agents.ResumeState | null,
+  content?: TMessage['content'],
 ): EventSubmission => {
   if (!resumeState) {
     return { ...currentSubmission, userMessage: currentUserMessage } as EventSubmission;
@@ -324,9 +326,7 @@ const buildResumeEventSubmission = (
     messageId: responseMessageId,
     parentMessageId: userMessage.messageId,
     conversationId,
-    content:
-      resumeState.aggregatedContent ??
-      (currentSubmission.initialResponse as TMessage | undefined)?.content,
+    content: content ?? currentSubmission.initialResponse?.content,
     sender: resumeState.sender ?? currentSubmission.initialResponse?.sender,
     iconURL: preferDefinedString(currentSubmission.initialResponse?.iconURL, resumeState.iconURL),
     model: preferDefinedString(currentSubmission.initialResponse?.model, resumeState.model),
@@ -335,6 +335,8 @@ const buildResumeEventSubmission = (
 
   return {
     ...currentSubmission,
+    /** Snapshot content already uses server indexes, including on an edited submission. */
+    ...(content != null && { editedContent: undefined }),
     conversation: {
       ...currentSubmission.conversation,
       conversationId,
@@ -725,12 +727,19 @@ export default function useResumableSSE(
               pendingEvents: data.pendingEvents?.length ?? 0,
             });
 
+            const snapshot = data.resumeState as Agents.ResumeState | undefined;
+            if (snapshot?.createdEventEmitted === true) {
+              createdStreamIdsRef.current.add(currentStreamId);
+              setDlpReview(settleSentDlpReview());
+            }
+            const snapshotContent = restoreResumeContent(snapshot);
             const runId = v4();
             setActiveRunId(runId);
             const resumeSubmission = buildResumeEventSubmission(
               currentSubmission,
               userMessage,
-              data.resumeState,
+              snapshot,
+              snapshotContent,
             );
             currentSubmission = resumeSubmission;
             submissionRef.current = resumeSubmission;
@@ -758,10 +767,7 @@ export default function useResumableSSE(
              *  countTrailingOutputChars only counts output at the very end (0
              *  when paused at a tool call), so a snapshot's budget is never
              *  double-counted. */
-            seedLive(
-              countTrailingOutputChars(data.resumeState?.aggregatedContent),
-              resumeSubmission,
-            );
+            seedLive(countTrailingOutputChars(snapshotContent), resumeSubmission);
 
             if (data.resumeState?.runSteps) {
               for (const runStep of data.resumeState.runSteps) {
@@ -769,7 +775,11 @@ export default function useResumableSSE(
               }
             }
 
-            if (data.resumeState?.aggregatedContent && userMessage?.messageId) {
+            if (
+              snapshotContent &&
+              userMessage?.messageId &&
+              (snapshot?.createdEventEmitted !== false || snapshotContent.length > 0)
+            ) {
               const messages = getMessages() ?? [];
               const userMsgId = userMessage.messageId;
               const serverResponseId = data.resumeState.responseMessageId;
@@ -799,7 +809,7 @@ export default function useResumableSSE(
                 const oldContent = messages[responseIdx]?.content;
                 const responseMessage = {
                   ...messages[responseIdx],
-                  content: data.resumeState.aggregatedContent,
+                  content: snapshotContent,
                   iconURL: preferDefinedString(
                     messages[responseIdx]?.iconURL,
                     data.resumeState.iconURL,
@@ -823,7 +833,7 @@ export default function useResumableSSE(
                   parentMessageId: userMsgId,
                   conversationId: currentSubmission.conversation?.conversationId ?? '',
                   text: '',
-                  content: data.resumeState.aggregatedContent,
+                  content: snapshotContent,
                   isCreatedByUser: false,
                   iconURL: data.resumeState.iconURL,
                   model: data.resumeState.model,

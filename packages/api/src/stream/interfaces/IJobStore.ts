@@ -41,7 +41,7 @@ export interface SerializableJobData {
   /** Response message ID for reconnection */
   responseMessageId?: string;
 
-  /** Whether the user-message created event has been emitted */
+  /** Whether userMessage came from the created event and can be replayed as such */
   createdEventEmitted?: boolean;
 
   /** Sender name for UI display */
@@ -317,6 +317,7 @@ export interface IJobStore {
     version?: JobVersion,
   ): Promise<{
     content: Agents.MessageContentComplex[];
+    contentPartIndexes?: number[];
   } | null>;
 
   /** Read a generation's persisted chunks in order, excluding the supplied cursor. */

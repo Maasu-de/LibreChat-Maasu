@@ -13,7 +13,7 @@ const contentEvents = new Set<string>([
 ]);
 
 export function aggregateStreamChunks(chunks: PersistedChunk[]): {
-  content: Agents.MessageContentComplex[];
+  content: (Agents.MessageContentComplex | undefined)[];
   runSteps: Agents.RunStep[];
 } {
   const { contentParts, aggregateContent } = createStreamContentAggregator();
@@ -27,9 +27,27 @@ export function aggregateStreamChunks(chunks: PersistedChunk[]): {
     }
   }
   return {
-    content: contentParts.filter((part) => part !== undefined),
+    content: contentParts,
     runSteps: [...runSteps.values()],
   };
+}
+
+/** Keep the wire array dense for existing clients and carry any skipped positions separately. */
+export function serializeStreamContent(parts: (Agents.MessageContentComplex | undefined)[]): {
+  content: Agents.MessageContentComplex[];
+  contentPartIndexes?: number[];
+} {
+  const content: Agents.MessageContentComplex[] = [];
+  const indexes: number[] = [];
+  let isSparse = false;
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part == null) continue;
+    isSparse ||= index !== content.length;
+    content.push(part);
+    indexes.push(index);
+  }
+  return isSparse ? { content, contentPartIndexes: indexes } : { content };
 }
 
 /** Keep governed outcome metadata alongside the tool output in history and Redis replay. */

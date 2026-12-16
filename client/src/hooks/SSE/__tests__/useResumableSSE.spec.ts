@@ -1,6 +1,7 @@
 import { renderHook, act, waitFor } from '@testing-library/react';
 import {
   Constants,
+  ContentTypes,
   GOVERNANCE_ENDPOINT,
   LocalStorageKeys,
   MCP_APPROVAL_HEADER,
@@ -200,6 +201,7 @@ const CONV_ID = 'conv-abc-123';
 type PartialSubmission = {
   conversation: { conversationId?: string; endpoint?: string };
   ephemeralAgent: TSubmission['ephemeralAgent'];
+  editedContent: TSubmission['editedContent'];
   userMessage: Record<string, unknown>;
   messages: TMessage[];
   isTemporary: boolean;
@@ -1373,7 +1375,11 @@ describe('useResumableSSE - 404 error path', () => {
       ...buildSubmission({
         conversation: { conversationId: CONV_ID },
         userMessage: originalUser,
-        initialResponse: originalResponse,
+        initialResponse: {
+          ...originalResponse,
+          content: [{ type: 'text', text: 'Edited prefix' }],
+        },
+        editedContent: { index: 0, type: ContentTypes.TEXT, text: 'Edited prefix' },
       }),
       resumeStreamId: CONV_ID,
     } as TSubmission & { resumeStreamId: string };
@@ -1404,6 +1410,8 @@ describe('useResumableSSE - 404 error path', () => {
                 },
               },
             ],
+            contentPartIndexes: [2],
+            createdEventEmitted: true,
             responseMessageId: 'follow-up-response',
             conversationId: CONV_ID,
             iconURL: 'https://example.com/spec-icon.png',
@@ -1415,6 +1423,7 @@ describe('useResumableSSE - 404 error path', () => {
               text: 'Follow-up prompt',
             },
           },
+          pendingEvents: [{ event: StepEvents.ON_RUN_STEP_COMPLETED, data: { result: {} } }],
         }),
       });
     });
@@ -1441,6 +1450,13 @@ describe('useResumableSSE - 404 error path', () => {
         iconURL: 'https://example.com/spec-icon.png',
         model: 'gpt-4.1',
       }),
+    );
+    expect(lastMessages[3].content).toHaveLength(3);
+    expect(lastMessages[3].content[0]).toBeUndefined();
+    expect(lastMessages[3].content[2].tool_call.id).toBe('call-oauth');
+    expect(mockStepHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ event: StepEvents.ON_RUN_STEP_COMPLETED }),
+      expect.objectContaining({ editedContent: undefined }),
     );
 
     unmount();
@@ -1874,6 +1890,53 @@ describe('useResumableSSE - approved DLP review on its way', () => {
     (request.post as jest.Mock).mockReset();
     (request.post as jest.Mock).mockResolvedValue({ streamId: 'stream-123' });
   });
+
+  it.each([false, true])(
+    'settles review only after authoritative resume metadata or created (recorded: %s)',
+    async (createdEventEmitted) => {
+      const submission = {
+        ...buildSubmission({ conversation: { conversationId: CONV_ID } }),
+        resumeStreamId: CONV_ID,
+      };
+      const { sse, unmount } = await openStream(submission);
+      await act(async () => {
+        sse._emit('message', {
+          data: JSON.stringify({
+            sync: true,
+            resumeState: {
+              runSteps: [],
+              aggregatedContent: [],
+              createdEventEmitted,
+              userMessage: { messageId: createdEventEmitted ? 'authoritative' : 'preliminary' },
+              conversationId: CONV_ID,
+            },
+          }),
+        });
+      });
+      if (createdEventEmitted) {
+        expect(settle(sendingReview)).toBeNull();
+      } else {
+        expect(mockSetDlpReview).not.toHaveBeenCalled();
+        await act(async () => {
+          sse._emit('message', {
+            data: JSON.stringify({
+              created: true,
+              message: { messageId: 'authoritative', conversationId: CONV_ID },
+            }),
+          });
+        });
+        expect(settle(sendingReview)).toBeNull();
+        expect(mockCreatedHandler).toHaveBeenLastCalledWith(
+          expect.objectContaining({ created: true }),
+          expect.objectContaining({
+            userMessage: expect.objectContaining({ messageId: 'authoritative' }),
+            initialResponse: expect.objectContaining({ parentMessageId: 'authoritative' }),
+          }),
+        );
+      }
+      unmount();
+    },
+  );
 
   it('reopens the review when the server kept it to be sent again', async () => {
     const { sse, unmount } = await openStream();

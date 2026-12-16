@@ -5,6 +5,7 @@ import type { TMessage, TConversation, TSubmission, Agents } from 'librechat-dat
 import type { StreamStatusResponse } from '~/data-provider';
 import { getBranchSiblingIndexesForTarget } from '~/utils';
 import { useStreamStatus } from '~/data-provider';
+import { restoreResumeContent } from './resume';
 import store from '~/store';
 
 function hasSubmissionUserMessage(
@@ -136,7 +137,7 @@ function buildSubmissionFromResumeState(
     conversationId,
     text: '',
     // aggregatedContent is authoritative - it reflects actual job state
-    content: (resumeState.aggregatedContent as TMessage['content']) ?? [],
+    content: restoreResumeContent(resumeState) ?? [],
     isCreatedByUser: false,
     role: 'assistant',
     sender: existingResponseMessage?.sender ?? resumeState.sender,

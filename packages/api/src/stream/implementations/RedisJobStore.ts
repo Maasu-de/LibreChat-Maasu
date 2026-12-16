@@ -12,7 +12,7 @@ import type {
   JobStatus,
   JobVersion,
 } from '~/stream/interfaces/IJobStore';
-import { aggregateStreamChunks } from '~/stream/content';
+import { aggregateStreamChunks, serializeStreamContent } from '~/stream/content';
 import { generationKey, streamFromGenerationKey } from '~/stream/generation';
 
 /**
@@ -561,6 +561,7 @@ export class RedisJobStore implements IJobStore {
     version?: JobVersion,
   ): Promise<{
     content: Agents.MessageContentComplex[];
+    contentPartIndexes?: number[];
   } | null> {
     // 1. Try local graph cache first (fast path for same-instance reconnect)
     const member = generationKey(streamId, version?.generationId);
@@ -586,7 +587,7 @@ export class RedisJobStore implements IJobStore {
       return null;
     }
 
-    return { content: aggregateStreamChunks(chunks).content };
+    return serializeStreamContent(aggregateStreamChunks(chunks).content);
   }
 
   /**

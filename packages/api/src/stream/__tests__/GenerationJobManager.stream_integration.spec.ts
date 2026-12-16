@@ -1,4 +1,5 @@
 /* eslint jest/no-standalone-expect: ["error", { "additionalTestBlockFunctions": ["testRedis"] }] */
+/* eslint jest/expect-expect: ["warn", { "assertFunctionNames": ["expect", "checkCreatedEvent"] }] */
 import type { Redis, Cluster } from 'ioredis';
 import type { ServerSentEvent, StreamEvent, CreatedEvent } from '~/types';
 import {
@@ -822,6 +823,7 @@ describe('GenerationJobManager Integration Tests', () => {
 
       await replicaAJobStore.createJob(streamId, userId);
       await replicaAJobStore.updateJob(streamId, {
+        createdEventEmitted: true,
         userMessage: {
           messageId: 'msg-123',
           parentMessageId: '00000000-0000-0000-0000-000000000000',
@@ -1649,6 +1651,142 @@ describe('GenerationJobManager Integration Tests', () => {
   });
 
   describe('Atomic subscribeWithResume', () => {
+    async function checkCreatedEvent(
+      writer: GenerationJobManagerClass,
+      reader: GenerationJobManagerClass,
+      resume: boolean,
+      duringAttachment = false,
+    ) {
+      const streamId = 'authoritative-created-event';
+      const placeholder = { messageId: 'placeholder', text: 'Draft' };
+      const event: CreatedEvent = {
+        created: true,
+        streamId,
+        message: { messageId: 'server-id', sender: 'User', isCreatedByUser: true, text: 'Draft' },
+      };
+      const delivered = Promise.withResolvers<ServerSentEvent>();
+      const onChunk = jest.fn(delivered.resolve);
+      const publish = async () => {
+        await writer.updateMetadata(streamId, { responseMessageId: 'server-response-id' });
+        await writer.emitChunk(streamId, event);
+      };
+      try {
+        await writer.createJob(streamId, 'owner');
+        await writer.updateMetadata(streamId, {
+          userMessage: placeholder,
+          responseMessageId: 'placeholder-response',
+        });
+        if (duringAttachment) {
+          const subscribe = reader.subscribe.bind(reader);
+          jest.spyOn(reader, 'subscribe').mockImplementationOnce(async (...args) => {
+            await publish();
+            return subscribe(...args);
+          });
+        }
+        const resumed = resume ? await reader.subscribeWithResume(streamId, onChunk) : null;
+        const subscription =
+          resumed?.subscription ??
+          (await reader.subscribe(streamId, onChunk, undefined, undefined, {
+            replayInitial: true,
+          }));
+        expect(onChunk).not.toHaveBeenCalled();
+        if (duringAttachment) {
+          expect(resumed?.resumeState).toMatchObject({
+            userMessage: { messageId: 'server-id' },
+            responseMessageId: 'server-response-id',
+            createdEventEmitted: true,
+          });
+        } else {
+          if (resumed) {
+            expect(resumed.resumeState).toMatchObject({
+              userMessage: placeholder,
+              createdEventEmitted: false,
+            });
+          }
+          await publish();
+          await expect(delivered.promise).resolves.toEqual(event);
+          expect(onChunk).toHaveBeenCalledTimes(1);
+        }
+        expect((await reader.getResumeState(streamId))?.createdEventEmitted).toBe(true);
+        subscription?.unsubscribe();
+      } finally {
+        if (reader !== writer) await reader.destroy();
+        await writer.destroy();
+      }
+    }
+
+    test.each([false, true])(
+      'delivers created on an early memory attachment (resume: %s)',
+      async (resume) => {
+        const manager = createInMemoryManager();
+        await checkCreatedEvent(manager, manager, resume);
+      },
+    );
+
+    test('includes created during in-memory resume setup', async () => {
+      const manager = createInMemoryManager();
+      await checkCreatedEvent(manager, manager, true, true);
+    });
+
+    testRedis.each([false, true])(
+      'delivers created on an early cross-replica attachment (resume: %s)',
+      async (resume) => {
+        await checkCreatedEvent(createRedisManager(), createRedisManager(), resume);
+      },
+    );
+
+    testRedis('includes created during Redis resume setup', async () => {
+      await checkCreatedEvent(createRedisManager(), createRedisManager(), true, true);
+    });
+
+    testRedis(
+      'retains sparse content positions alongside the Redis snapshot and live step indexes',
+      async () => {
+        const writer = createRedisManager();
+        const reader = createRedisManager();
+        const streamId = 'sparse-resume-content';
+        const step = (index: number, callId?: string): StreamEvent => ({
+          event: 'on_run_step',
+          data: {
+            id: `step-${index}`,
+            runId: 'response',
+            index,
+            stepDetails: callId
+              ? { type: 'tool_calls', tool_calls: [{ id: callId, name: 'lookup', args: '{}' }] }
+              : { type: 'message_creation' },
+          },
+        });
+        try {
+          await writer.createJob(streamId, 'owner');
+          for (const event of [step(0), step(1), step(2, 'first'), step(3), step(4, 'second')]) {
+            await writer.emitChunk(streamId, event);
+          }
+          const live = Promise.withResolvers<ServerSentEvent>();
+          const { subscription, resumeState } = await reader.subscribeWithResume(
+            streamId,
+            live.resolve,
+          );
+          const sparseContent = {
+            aggregatedContent: [
+              expect.objectContaining({ tool_call: expect.objectContaining({ id: 'first' }) }),
+              expect.objectContaining({ tool_call: expect.objectContaining({ id: 'second' }) }),
+            ],
+            contentPartIndexes: [2, 4],
+          };
+          expect(resumeState).toMatchObject(sparseContent);
+          expect(await reader.getResumeState(streamId)).toMatchObject(sparseContent);
+          expect(resumeState?.runSteps.map(({ index }) => index)).toEqual([0, 1, 2, 3, 4]);
+          const nextStep = step(5, 'third');
+          await writer.emitChunk(streamId, nextStep);
+          await expect(live.promise).resolves.toEqual(nextStep);
+          subscription?.unsubscribe();
+        } finally {
+          await reader.destroy();
+          await writer.destroy();
+        }
+      },
+    );
+
     testRedis('replays gap deltas in order without collapsing identical chunks', async () => {
       const writer = createRedisManager();
       const reader = createRedisManager();

@@ -356,11 +356,19 @@ mode a new stream replays persisted events for its generation, and a resumed
 stream delivers events after its snapshot before switching to live delivery.
 When completed jobs are retained, a later attachment delivers the stored
 terminal outcome and closes the stream, including after Stop on another
-replica. A server interruption ends the in-process continuation and remaining
-approvals expire on the approval service. After an ambiguous network error
-when starting a chat with governed MCP tools, the browser avoids resubmitting it.
-Check the conversation before starting a new operation. An interrupted
-provider call can have an unknown outcome.
+replica. Resume snapshots preserve the server's content positions for
+subsequent step updates and distinguish preliminary message metadata from
+a recorded created event. A server interruption ends the in-process
+continuation and remaining approvals expire on the approval service. After an
+ambiguous network error when starting a chat with governed MCP tools, the
+browser avoids resubmitting it. Check the conversation before starting a new
+operation. An interrupted provider call can have an unknown outcome.
+
+While sibling calls are still pending, the same authenticated polling endpoint
+can return `{ approval: null, outcome: { stage, status } }` from the executing
+replica. This display-only record contains no token or payload and is removed
+when the matching tool step completes, after 30 minutes, or upon eviction from
+the replica's bounded cache.
 
 Tool details show the terminal outcome in the live conversation and saved
 history. Group headers account for calls that did not complete. Saved tool

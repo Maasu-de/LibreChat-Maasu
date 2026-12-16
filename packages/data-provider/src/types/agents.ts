@@ -216,7 +216,11 @@ export namespace Agents {
     runSteps: RunStep[];
     /** Aggregated content parts - can be MessageContentComplex[] or ContentPart[] */
     aggregatedContent?: MessageContentComplex[];
+    /** Original positions of the compacted parts, when some stream slots are empty. */
+    contentPartIndexes?: number[];
     userMessage?: UserMessageMeta;
+    /** True when userMessage is backed by the authoritative server-created event. */
+    createdEventEmitted?: boolean;
     responseMessageId?: string;
     conversationId?: string;
     sender?: string;

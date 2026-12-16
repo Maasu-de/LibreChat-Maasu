@@ -33,7 +33,7 @@ import {
 import { InMemoryEventTransport } from './implementations/InMemoryEventTransport';
 import { InMemoryJobStore } from './implementations/InMemoryJobStore';
 import { filterPersistableAbortContent } from './abortContent';
-import { aggregateStreamChunks } from './content';
+import { aggregateStreamChunks, serializeStreamContent } from './content';
 import { generationKey, streamFromGenerationKey } from './generation';
 
 /** Error surfaced to any client still attached when a stale/hung job is reaped. */
@@ -998,10 +998,10 @@ class GenerationJobManagerClass {
         }
       }
       if (
-        this._isRedis &&
         !sentCreated &&
+        matching?.createdEventEmitted === true &&
         matching?.userMessage &&
-        (!options?.skipBufferReplay || options.chunkCursor != null)
+        (options?.skipBufferReplay ? options.createdInSnapshot === false : this._isRedis)
       ) {
         deliverChunk({
           created: true,
@@ -1059,6 +1059,7 @@ class GenerationJobManagerClass {
           onChunk(event);
         } else if (resumeState && 'created' in event) {
           resumeState.userMessage = event.message;
+          resumeState.createdEventEmitted = true;
         } else {
           pendingEvents.push(event);
         }
@@ -1069,11 +1070,16 @@ class GenerationJobManagerClass {
         skipBufferReplay: true,
         version: jobAtSnapshot,
         chunkCursor: snapshot?.cursor,
-        createdInSnapshot: !!resumeState?.userMessage,
+        createdInSnapshot: resumeState?.createdEventEmitted === true,
         earlyBufferOffset: this._isRedis ? undefined : bufferLengthAtSnapshot,
         onAttached: (current, terminal) => {
           terminalAtAttach = terminal;
-          if (resumeState) resumeState.responseMessageId ??= current?.responseMessageId;
+          if (!resumeState) return;
+          if (current?.createdEventEmitted && !resumeState.createdEventEmitted) {
+            resumeState.responseMessageId = current.responseMessageId;
+          } else {
+            resumeState.responseMessageId ??= current?.responseMessageId;
+          }
         },
       },
     );
@@ -1516,12 +1522,14 @@ class GenerationJobManagerClass {
 
     const chunks = persisted ? await this.jobStore.readChunks?.(streamId, jobData) : undefined;
     const stored = chunks && aggregateStreamChunks(chunks);
-    const result = stored ?? (await this.jobStore.getContentParts(streamId, jobData));
-    const aggregatedContent = result?.content ?? [];
+    const cached = stored ? null : await this.jobStore.getContentParts(streamId, jobData);
+    const { content: aggregatedContent, contentPartIndexes } = cached?.contentPartIndexes
+      ? cached
+      : serializeStreamContent(stored?.content ?? cached?.content ?? []);
     const runSteps = stored?.runSteps ?? (await this.jobStore.getRunSteps(streamId, jobData));
     const current = await this.jobStore.getJob(streamId);
     if (!current || !this.matchesJob(current, jobData)) return null;
-    if (stored) jobData = current;
+    jobData = current;
     let titleEvent: t.ResumeState['titleEvent'];
     if (jobData.titleEvent) {
       try {
@@ -1578,7 +1586,9 @@ class GenerationJobManagerClass {
       state: {
         runSteps,
         aggregatedContent,
+        contentPartIndexes,
         userMessage: jobData.userMessage,
+        createdEventEmitted: jobData.createdEventEmitted === true,
         responseMessageId: jobData.responseMessageId,
         conversationId: jobData.conversationId,
         sender: jobData.sender,
