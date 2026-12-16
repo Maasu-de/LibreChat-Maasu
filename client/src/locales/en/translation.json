@@ -984,7 +984,7 @@
   "com_ui_mcp_tool_cancelled": "Cancelled {{0}}",
   "com_ui_mcp_tool_unsupported": "Approval unavailable for {{0}}",
   "com_ui_mcp_tool_denied": "Denied {{0}}",
-  "com_ui_mcp_tool_unavailable": "Could not verify access to {{0}}",
+  "com_ui_mcp_tool_execution_unavailable": "Could not verify access to {{0}}",
   "com_ui_mcp_tool_not_executed": "Skipped {{0}}",
   "com_ui_mcp_tool_failed": "{{0}} failed",
   "com_ui_mcp_tool_outcome_unknown": "Outcome unknown for {{0}}",

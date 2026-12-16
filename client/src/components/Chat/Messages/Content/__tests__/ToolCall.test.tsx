@@ -10,22 +10,28 @@ import translations from '~/locales/en/translation.json';
 // Mock dependencies
 jest.mock('~/hooks', () => ({
   useAuthContext: () => ({ user: { id: 'caller' } }),
-  useLocalize: () => (key: string, values?: any) => {
-    const translations: Record<string, string> = {
-      com_assistants_function_use: `Used ${values?.[0]}`,
-      com_assistants_completed_function: `Completed ${values?.[0]}`,
-      com_assistants_completed_action: `Completed action on ${values?.[0]}`,
-      com_assistants_running_var: `Running ${values?.[0]}`,
-      com_assistants_running_action: 'Running action',
-      com_ui_sign_in_to_domain: `Sign in to ${values?.[0]}`,
-      com_ui_cancelled: 'Cancelled',
-      com_ui_requires_auth: 'Requires authentication',
-      com_assistants_allow_sites_you_trust: 'Only allow sites you trust',
-      com_ui_via_server: `via ${values?.[0]}`,
-      com_ui_tool_failed: 'failed',
-      com_ui_tool_name_mcp: 'MCP tool',
+  useLocalize: () => {
+    const localize = jest.requireActual('~/hooks/useLocalize').default();
+    return (key: string, values?: any) => {
+      const translations: Record<string, string> = {
+        com_assistants_function_use: `Used ${values?.[0]}`,
+        com_assistants_completed_function: `Completed ${values?.[0]}`,
+        com_assistants_completed_action: `Completed action on ${values?.[0]}`,
+        com_assistants_running_var: `Running ${values?.[0]}`,
+        com_assistants_running_action: 'Running action',
+        com_ui_sign_in_to_domain: `Sign in to ${values?.[0]}`,
+        com_ui_cancelled: 'Cancelled',
+        com_ui_requires_auth: 'Requires authentication',
+        com_assistants_allow_sites_you_trust: 'Only allow sites you trust',
+        com_ui_via_server: `via ${values?.[0]}`,
+        com_ui_tool_failed: 'failed',
+        com_ui_tool_name_mcp: 'MCP tool',
+      };
+      if (key === 'com_ui_mcp_tool_execution_unavailable') {
+        return localize(key, values);
+      }
+      return translations[key] || key;
     };
-    return translations[key] || key;
   },
   useProgress: (initialProgress: number) => (initialProgress >= 1 ? 1 : initialProgress),
   useExpandCollapse: (isExpanded: boolean) => ({
@@ -210,7 +216,7 @@ describe('ToolCall', () => {
       ['CANCELLED', 'com_ui_mcp_tool_cancelled'],
       ['UNSUPPORTED', 'com_ui_mcp_tool_unsupported'],
       ['DENIED', 'com_ui_mcp_tool_denied'],
-      ['UNAVAILABLE', 'com_ui_mcp_tool_unavailable'],
+      ['UNAVAILABLE', 'com_ui_mcp_tool_execution_unavailable'],
       ['NOT_EXECUTED', 'com_ui_mcp_tool_not_executed'],
       ['FAILED', 'com_ui_mcp_tool_failed'],
       ['OUTCOME_UNKNOWN', 'com_ui_mcp_tool_outcome_unknown'],
@@ -228,8 +234,10 @@ describe('ToolCall', () => {
         />,
       );
       expect(translations[label]).toContain('{{0}}');
-      expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
-      expect(screen.getByText(label, { selector: '[aria-live]' })).toBeInTheDocument();
+      const renderedLabel =
+        status === 'UNAVAILABLE' ? 'Could not verify access to MCP tool' : label;
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(renderedLabel);
+      expect(screen.getByText(renderedLabel, { selector: '[aria-live]' })).toBeInTheDocument();
       fireEvent.click(screen.getByTestId('progress-text'));
       expect(screen.getByTestId('tool-call-info')).toHaveTextContent(status);
       rerender(
@@ -237,7 +245,7 @@ describe('ToolCall', () => {
           <ToolCall {...mockProps} name={toolId} output={output} governedMCPOutcome />
         </RecoilRoot>,
       );
-      expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(renderedLabel);
       rerender(
         <RecoilRoot>
           <ToolCall {...mockProps} name={toolId} output={output} />

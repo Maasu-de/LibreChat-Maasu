@@ -8,7 +8,7 @@ const outcomeLabels = {
   CANCELLED: 'com_ui_mcp_tool_cancelled',
   UNSUPPORTED: 'com_ui_mcp_tool_unsupported',
   DENIED: 'com_ui_mcp_tool_denied',
-  UNAVAILABLE: 'com_ui_mcp_tool_unavailable',
+  UNAVAILABLE: 'com_ui_mcp_tool_execution_unavailable',
   NOT_EXECUTED: 'com_ui_mcp_tool_not_executed',
   FAILED: 'com_ui_mcp_tool_failed',
   OUTCOME_UNKNOWN: 'com_ui_mcp_tool_outcome_unknown',
