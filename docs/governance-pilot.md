@@ -350,9 +350,14 @@ returns the existing retry warning.
 Chat renders the card against the streamed tool call ID and reads its
 approval with the conversation and assistant message IDs. Tokens are
 available only through the authenticated, non-cacheable approval endpoint.
-A reconnect or reload can recover a pending card while the original job is
-alive and approval requests reach the process executing that job. In Redis
-mode a new stream replays persisted events for its generation, and a resumed
+Governed MCP approvals require a single LibreChat instance or sticky routing
+that keeps the generation, browser lookups, decisions, and Stop requests on
+the instance running the job. Multi-instance Redis operation without this
+affinity is unsupported for approvals. Another instance cannot recover the
+approval card or its verified decision and refuses approval submissions
+without executing the tool. A reconnect or reload can recover a pending card
+while the original job is alive and the browser reaches that instance. In
+Redis mode a new stream replays persisted events for its generation. A resumed
 stream delivers events after its snapshot before switching to live delivery.
 When completed jobs are retained, a later attachment delivers the stored
 terminal outcome and closes the stream, including after Stop on another
