@@ -128,6 +128,22 @@ function deny(res: Response): void {
   });
 }
 
+export function isGovernanceMCPApprovalRoute(method: string, path: string): boolean {
+  if (!isGovernancePilotEnabled() || !isGovernanceMCPExecutionEnabled()) return false;
+  let normalized: string;
+  try {
+    normalized = decodeURIComponent(path).replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return false;
+  }
+  return (
+    (method === 'POST' &&
+      (/^\/agents\/tools\/mcp:[a-f0-9]{24}:[a-f0-9]{64}\/call$/.test(normalized) ||
+        normalized === '/agents/tools/mcp-approvals/resolve')) ||
+    (method === 'GET' && normalized === '/agents/tools/mcp-approvals/pending')
+  );
+}
+
 /** Mounted before feature routers, including API-key-authenticated agent APIs. */
 export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
   if (!isGovernancePilotEnabled()) {
@@ -155,13 +171,7 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
     next();
     return;
   }
-  if (
-    isGovernanceMCPExecutionEnabled() &&
-    ((req.method === 'POST' &&
-      (/^\/agents\/tools\/mcp:[a-f0-9]{24}:[a-f0-9]{64}\/call$/.test(path) ||
-        path === '/agents/tools/mcp-approvals/resolve')) ||
-      (req.method === 'GET' && path === '/agents/tools/mcp-approvals/pending'))
-  ) {
+  if (isGovernanceMCPApprovalRoute(req.method, req.path)) {
     next();
     return;
   }

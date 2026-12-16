@@ -2,6 +2,7 @@ const express = require('express');
 const {
   isEnabled,
   GenerationJobManager,
+  isGovernanceMCPApprovalRoute,
   hasPersistableAbortContent,
   buildAbortedResponseMetadata,
 } = require('@librechat/api');
@@ -46,7 +47,11 @@ router.use('/v1', openai);
 
 router.use(requireJwtAuth);
 router.use(checkBan);
-router.use(uaParser);
+router.use((req, res, next) =>
+  isGovernanceMCPApprovalRoute(req.method, `/agents${req.path}`)
+    ? next()
+    : uaParser(req, res, next),
+);
 
 /**
  * Stream endpoints - mounted before chatRouter to bypass rate limiters

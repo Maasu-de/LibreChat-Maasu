@@ -8,6 +8,8 @@ const express = require('express');
 const mongoose = require('mongoose');
 const request = require('supertest');
 const cookieParser = require('cookie-parser');
+const passport = require('passport');
+const jwt = require('jsonwebtoken');
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { Tokenizer: AiTokenizer } = require('ai-tokenizer');
 const encoding = require('ai-tokenizer/encoding/o200k_base');
@@ -46,8 +48,19 @@ const {
 jest.unmock('~/config');
 
 jest.mock('~/server/middleware', () => ({
-  requireJwtAuth: (req, res, next) => (req.user ? next() : res.sendStatus(401)),
-  toolCallLimiter: (_req, _res, next) => next(),
+  requireJwtAuth: (req, res, next) => {
+    if (req.originalUrl.startsWith('/api/agents/')) {
+      return jest.requireActual('~/server/middleware/requireJwtAuth')(req, res, next);
+    }
+    return req.user ? next() : res.sendStatus(401);
+  },
+  uaParser: jest.requireActual('~/server/middleware/uaParser'),
+  checkBan: jest.requireActual('~/server/middleware/checkBan'),
+  toolCallLimiter: (req, res, next) =>
+    req.originalUrl.startsWith('/api/agents/')
+      ? jest.requireActual('~/server/middleware/limiters/toolCallLimiter')(req, res, next)
+      : next(),
+  canAccessAgentResource: () => (_req, _res, next) => next(),
   canAccessMCPServerResource: () => (_req, _res, next) => next(),
   createImportLimiters: () => ({
     importIpLimiter: (_req, _res, next) => next(),
@@ -65,7 +78,37 @@ jest.mock(
   () => (req, res, next) => (req.user ? next() : res.sendStatus(401)),
 );
 
+const mockDisposedTurns = new Map();
+jest.mock('~/server/cleanup', () => {
+  const cleanup = jest.requireActual('~/server/cleanup');
+  return {
+    ...cleanup,
+    disposeClient(client) {
+      const id = client?.conversationId;
+      cleanup.disposeClient(client);
+      if (id) mockDisposedTurns.set(id, (mockDisposedTurns.get(id) ?? 0) + 1);
+    },
+  };
+});
+
+async function waitForTurnDisposal(conversationId, count = 1) {
+  for (let i = 0; i < 250; i++) {
+    if (mockDisposedTurns.get(conversationId) === count) {
+      mockDisposedTurns.delete(conversationId);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('Generation client did not finish');
+}
+
+jest.mock('~/server/routes/agents/chat', () => require('express').Router());
+jest.mock('~/server/routes/agents/openai', () => require('express').Router());
+jest.mock('~/server/routes/agents/responses', () => require('express').Router());
+
+const agentRouter = require('~/server/routes/agents');
 const toolRouter = require('~/server/routes/agents/tools');
+const jwtStrategy = require('../../../strategies/jwtStrategy');
 const mcpRouter = require('~/server/routes/mcp');
 const convoRouter = require('~/server/routes/convos');
 const AgentController = require('~/server/controllers/agents/request');
@@ -404,7 +447,10 @@ beforeAll(async () => {
     TEST_GOVERNANCE_MCP_EXECUTION: 'true',
     PILOT_TENANT_ID: randomUUID(),
     LIBRECHAT_SERVICE_CREDENTIAL: 'synthetic-test-service',
+    JWT_SECRET: 'synthetic-test-jwt-secret',
+    BAN_VIOLATIONS: 'false',
   });
+  passport.use('jwt', jwtStrategy());
   replica = await MongoMemoryReplSet.create({
     binary: { version: '8.2.1' },
     replSet: { count: 1 },
@@ -510,6 +556,7 @@ beforeEach(async () => {
 
 afterAll(async () => {
   countTokens?.mockRestore();
+  passport.unuse('jwt');
   if (manager && caller) await manager.disconnectUserConnections(caller.id);
   if (manager && other) await manager.disconnectUserConnections(other.id);
   await close(remote);
@@ -544,6 +591,71 @@ function direct(user = caller, name = 'lookup', args = {}, target = connectionId
     .post(`/agents/tools/${encodeURIComponent(`mcp:${target}:${resourceId(target, name)}`)}/call`)
     .send(args);
 }
+
+function directApplicationClient() {
+  const app = express();
+  app.use(express.json(), passport.initialize());
+  app.use('/api', enforceGovernancePilot);
+  app.use('/api/agents', agentRouter);
+  return request(app);
+}
+
+function authenticateDirect(req, user) {
+  return req
+    .set('User-Agent', 'node')
+    .set('Authorization', `Bearer ${jwt.sign({ id: user.id }, process.env.JWT_SECRET)}`);
+}
+
+it('uses typed approval outcomes for a non-browser client through the application routes', async () => {
+  currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+  const client = directApplicationClient();
+  const call = `/api/agents/tools/${encodeURIComponent(`mcp:${connectionId}:${lookupId}`)}/call`;
+  const resolve = '/api' + approvalPath + '/resolve';
+  const pendingPath = '/api' + approvalPath + '/pending';
+
+  await client.post(call).set('User-Agent', 'node').send({}).expect(401);
+  await client.post(resolve).set('User-Agent', 'node').send({}).expect(401);
+  await client.get(pendingPath).set('User-Agent', 'node').expect(401);
+
+  const unsupported = await authenticateDirect(client.post(call), other)
+    .send({ approved: true })
+    .expect(409);
+  expect(unsupported.body).toMatchObject({ status: 'UNSUPPORTED', stage: 'MCP_ARGUMENTS' });
+
+  const args = { query: 'original direct arguments' };
+  const pending = await authenticateDirect(client.post(call), caller)
+    .set('X-LibreChat-MCP-Approval', 'v1')
+    .send(args)
+    .expect(409);
+  expect(pending.body.status).toBe('PENDING');
+  expect(JSON.parse(pending.body.payload)).toEqual(args);
+  expect(calls).toHaveLength(0);
+  await authenticateDirect(client.post(call), caller).send(args).expect(429);
+
+  const decision = {
+    approval_id: pending.body.approval_id,
+    token: pending.body.token,
+    decision: 'APPROVE',
+  };
+  const mismatch = await authenticateDirect(client.post(resolve), other).send(decision).expect(409);
+  expect(mismatch.body.status).toBe('INVALID');
+  const approved = await authenticateDirect(client.post(resolve), caller)
+    .send(decision)
+    .expect(200);
+  expect(approved.body.result).toContain('synthetic-tool-result');
+  expect(dispatchedArguments).toEqual([args]);
+  await authenticateDirect(client.post(resolve), caller).send(decision).expect(409);
+
+  const { conversationId, parentMessageId } = await seedConversation();
+  const location = await startApplicationTurn(conversationId, parentMessageId);
+  const card = await waitForApproval(location);
+  const cardResponse = await authenticateDirect(client.get(pendingPath), caller)
+    .query({ ...location, toolCallId: 'call_lookup' })
+    .expect(200);
+  expect(cardResponse.body.approval.approval_id).toBe(card.approval_id);
+  await decide(card, 'REJECT').expect(200);
+  await waitForTurnDisposal(conversationId);
+});
 
 it('dispatches one direct call and delivers only metadata', async () => {
   let durableAttempt;
