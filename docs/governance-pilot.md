@@ -351,12 +351,20 @@ Each governed proposal receives a server-generated operation ID scoped to its
 generation. The existing tool step carries that ID. The authenticated
 `GET /api/agents/tools/mcp-approvals/pending` endpoint takes the conversation,
 assistant message and server operation ID (the `toolCallId` query parameter).
-It returns the operation's exact governed arguments and checked status,
-plus a pending approval when available. Tokens are only returned by the
+It returns the operation's exact governed arguments and checked execution status,
+plus a pending approval when available. An onward-result approval is tracked
+independently and remains actionable after execution succeeds. Approving it
+authorizes transfer to the bound model and never reruns the tool.
+Tokens are only returned by the
 authenticated, non-cacheable approval endpoint. Model-provided IDs are
 checked before dispatch. IDs over 128 UTF-16 code units are unsupported, and
-repeated IDs within one generation cannot dispatch again. Each rejected
+repeated IDs within one generation cannot dispatch again. Identical ID metadata
+repeated for the same streamed call is accepted. Conflicting IDs for that call
+prevent dispatch. Each rejected
 proposal retains its own addressable operation record.
+
+A decision accepted before expiry may dispatch within the latency of writing the
+dispatch record, even if that write is acknowledged just after the deadline.
 
 Governed MCP approvals support one LibreChat instance. Multiple Redis-backed
 application replicas are unsupported for this lifecycle. A reload can recover
@@ -372,14 +380,15 @@ can show its status before the rest of the batch finishes. The ordinary tool
 steps deliver the results. Existing history without an operation projection
 keeps the ordinary tool display, including provider JSON with status fields.
 
-On restart, interrupted generations are terminated without resuming the model
-or contacting the MCP server. Redis retains the operation records for the job's
-lifetime. When job records are gone, startup can finalize the last checked
-statuses in a saved partial response. Content that was never saved is lost.
-Known terminal results and decisions in the saved partial response are kept. Pending operations are cancelled, and their approval
-tokens cannot be consumed. An approved or dispatched operation without a
-verified result is marked as outcome unknown. The original retry warning
-applies. The Gateway expires any remaining approvals held by the lost process.
+On restart, interrupted governed operations cannot resume or consume their
+approvals. Only terminal execution outcomes already in the saved assistant
+message are kept. Other known operations show outcome unknown and the retry
+warning, regardless of the last status in Redis. If the Redis job survives and
+the conversation has only a saved prompt, startup creates a minimal assistant
+message with the interruption warning. In-memory jobs leave no recovery metadata
+if there is no saved assistant message. A Redis job that stopped before the
+first governed operation record was written may appear active until job expiry.
+The Gateway expires any remaining approvals held by the lost process.
 After an ambiguous network error when starting a governed chat, the browser
 avoids automatic resubmission. Check the conversation before starting another
 operation.

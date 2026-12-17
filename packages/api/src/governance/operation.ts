@@ -8,7 +8,7 @@ import {
 import type { Agents, MCPCallProjection, MCPCallStatus } from 'librechat-data-provider';
 
 export const unknownMCPOutcomeMessage =
-  'The MCP call was sent, but its outcome could not be confirmed. Retrying may repeat the operation.';
+  'The MCP call was interrupted and may have run. Check its outcome before retrying. Retrying may repeat the operation.';
 
 export const MCP_CALL_ID_MAX = 128;
 
@@ -48,11 +48,9 @@ export function advanceMCPCall(
   return { ...record, status };
 }
 
-export function stoppedMCPStatus(status: MCPCallStatus, interrupted = false): MCPCallStatus {
+export function stoppedMCPStatus(status: MCPCallStatus): MCPCallStatus {
   if (isTerminalMCPCall(status)) return status;
-  return status === 'DISPATCHED' || (interrupted && status === 'APPROVED')
-    ? 'OUTCOME_UNKNOWN'
-    : 'CANCELLED';
+  return status === 'DISPATCHED' ? 'OUTCOME_UNKNOWN' : 'CANCELLED';
 }
 
 export function projectMCPContent(

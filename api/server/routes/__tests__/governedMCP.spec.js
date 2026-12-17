@@ -45,6 +45,7 @@ const {
   GenerationJobManager,
   GenerationJobManagerClass,
   RedisJobStore,
+  cacheConfig,
   auditSkippedMCPCall,
   createStreamServices,
   storeGovernanceMCPOAuth,
@@ -5165,6 +5166,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
   const path = require('node:path');
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const redisPrefix = 'governed-browser-' + randomUUID();
 
   // Supply the trusted warning evaluation that a result-protection consumer would produce.
   function installResultApproval(policy) {
@@ -5225,6 +5227,17 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     };
   }
 
+  async function withBrowserJobStore(check) {
+    const redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI, {
+      keyPrefix: redisPrefix + cacheConfig.GLOBAL_PREFIX_SEPARATOR,
+    });
+    try {
+      return await check(new RedisJobStore(redis));
+    } finally {
+      redis.disconnect();
+    }
+  }
+
   async function browserApp(mode, port) {
     if (!port) {
       const reservation = http.createServer();
@@ -5273,6 +5286,8 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         USE_REDIS: String(mode === 'Redis'),
         USE_REDIS_STREAMS: String(mode === 'Redis'),
         REDIS_URI: uri,
+        REDIS_KEY_PREFIX_VAR: '',
+        REDIS_KEY_PREFIX: redisPrefix,
         STREAM_KEEP_COMPLETED_JOBS: 'true',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -5572,22 +5587,21 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         const port = app.port;
         await app.closeApp(true);
         if (expired) {
-          const redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI);
-          try {
-            await new RedisJobStore(redis).deleteJob(conversationId);
-          } finally {
-            redis.disconnect();
-          }
+          await withBrowserJobStore(async (store) => {
+            expect((await store.getJob(conversationId))?.status).toBe('running');
+            await store.deleteJob(conversationId);
+            expect(await store.getJob(conversationId)).toBeNull();
+          });
         }
         app = await browserApp(mode, port);
         await page.goto(app.base + '/c/' + conversationId);
         await status(/^Completed/);
-        await status(/^Cancelled/);
+        await status(/^Outcome unknown for/);
         await pending(0);
         await settledHistory(conversationId, [
           ['SUCCEEDED', { index: 0 }],
           ['SUCCEEDED', { index: 1 }],
-          ['CANCELLED', { index: 2 }],
+          ['OUTCOME_UNKNOWN', { index: 2 }],
         ]);
         expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
         const [saved] = await models.Message.find({
@@ -5602,6 +5616,69 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       },
       65000,
     );
+
+    it('shows unknown outcomes for calls still pending in the last save before restart', async () => {
+      toolCallsPerTurn = 3;
+      const conversationId = await submit();
+      await pending(3);
+      await page.goto('about:blank');
+      await settledHistory(conversationId, [
+        ['PENDING', { index: 0 }],
+        ['PENDING', { index: 1 }],
+        ['PENDING', { index: 2 }],
+      ]);
+      await page.goto(app.base + '/c/' + conversationId);
+      await pending(3);
+      await choose(0, 'Approve and run');
+      await status(/^Completed/);
+      await choose(1, 'Reject');
+      await status(/^Rejected/);
+      await pending(1);
+      const port = app.port;
+      await app.closeApp(true);
+      app = await browserApp(mode, port);
+      await page.goto(app.base + '/c/' + conversationId);
+      await status(/^Outcome unknown for/);
+      await pending(0);
+      await settledHistory(conversationId, [
+        ['OUTCOME_UNKNOWN', { index: 0 }],
+        ['OUTCOME_UNKNOWN', { index: 1 }],
+        ['OUTCOME_UNKNOWN', { index: 2 }],
+      ]);
+      expect(dispatchedArguments).toEqual([{ index: 0 }]);
+    }, 65000);
+
+    if (mode === 'Redis') {
+      it('saves an interruption notice when there was no assistant message before restart', async () => {
+        toolCallsPerTurn = 2;
+        const conversationId = await submit();
+        await pending(2);
+        await choose(0, 'Approve and run');
+        await status(/^Completed/);
+        const assistant = { conversationId, isCreatedByUser: false };
+        expect(await models.Message.countDocuments(assistant)).toBe(0);
+        const port = app.port;
+        await app.closeApp(true);
+        expect(await models.Message.countDocuments(assistant)).toBe(0);
+        await withBrowserJobStore(async (store) => {
+          expect((await store.getJob(conversationId))?.status).toBe('running');
+        });
+        app = await browserApp(mode, port);
+        await page.goto(app.base + '/c/' + conversationId);
+        await status(/^Outcome unknown for/);
+        await pending(0);
+        await settledHistory(conversationId, [
+          ['OUTCOME_UNKNOWN', { index: 0 }],
+          ['OUTCOME_UNKNOWN', { index: 1 }],
+        ]);
+        await expectBrowser(
+          messages()
+            .getByText(/Check its outcome before retrying/)
+            .first(),
+        ).toBeVisible();
+        expect(dispatchedArguments).toEqual([{ index: 0 }]);
+      }, 65000);
+    }
 
     it('keeps each duplicate model ID occurrence separate in one batch and the next model turn', async () => {
       const plan = new Map([

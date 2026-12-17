@@ -38,6 +38,7 @@ const {
   sweepOrphanedPreviews,
   getRoleByName,
   getMessages,
+  saveMessage,
   updateMessage,
   seedDatabase,
 } = require('~/models');
@@ -88,7 +89,7 @@ const configureGenerationStreams = () => {
     ...streamServices,
     cleanupOnComplete: !isEnabled(process.env.STREAM_KEEP_COMPLETED_JOBS),
     ...(isGovernancePilotEnabled() && {
-      persistMCPPartial: createMCPPartialWriter({ getMessages, updateMessage }),
+      persistMCPPartial: createMCPPartialWriter({ getMessages, saveMessage, updateMessage }),
     }),
   });
   GenerationJobManager.initialize();
