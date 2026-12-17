@@ -179,8 +179,19 @@ export class InMemoryJobStore implements IJobStore {
     if (!job || !this.matchesVersion(job, version) || job.status !== 'running') return false;
     if (expiresAt != null && expiresAt <= Date.now()) return false;
     const old = job.governedCalls?.[record.operationId];
+    if (old?.status !== expected) return false;
     if (old?.claimed && !record.claimed) return false;
-    if (old?.status !== expected || (old?.status === record.status && old.claimed)) return false;
+    if (old?.status === record.status && (old.claimed || old.status === 'SUCCEEDED')) {
+      const result = record.resultApprovalStatus;
+      if (
+        old.status !== 'SUCCEEDED' ||
+        !result ||
+        (result === 'PENDING'
+          ? old.resultApprovalStatus != null
+          : old.resultApprovalStatus !== 'PENDING')
+      )
+        return false;
+    }
     job.governedProcess ??= processId;
     job.governedCalls = { ...job.governedCalls, [record.operationId]: record };
     return true;

@@ -28,6 +28,7 @@ export function projectMCPCall(record: MCPCallRecord): MCPCallProjection {
     status: record.status,
     arguments: record.arguments,
     ...(record.stage && { stage: record.stage }),
+    ...(record.resultApprovalStatus && { resultApprovalStatus: record.resultApprovalStatus }),
   };
 }
 

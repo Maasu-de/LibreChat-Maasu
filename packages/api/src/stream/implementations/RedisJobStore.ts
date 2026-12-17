@@ -319,7 +319,12 @@ export class RedisJobStore implements IJobStore {
         if (old and old.status or "") ~= ARGV[4] then return 0 end
         local next = cjson.decode(ARGV[6])
         if old and old.claimed and not next.claimed then return 0 end
-        if old and old.claimed and old.status == next.status then return 0 end
+        if old and old.status == next.status and (old.claimed or old.status == "SUCCEEDED") then
+          local result = next.resultApprovalStatus
+          if old.status ~= "SUCCEEDED" or not result then return 0 end
+          if result == "PENDING" and old.resultApprovalStatus then return 0 end
+          if result ~= "PENDING" and old.resultApprovalStatus ~= "PENDING" then return 0 end
+        end
         redis.call("HSETNX", KEYS[1], "governedProcess", ARGV[5])
         redis.call("HSET", KEYS[1], ARGV[3], ARGV[6])
         return 1`,

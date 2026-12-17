@@ -18,8 +18,15 @@ function approvalQuery(
     queryKey: [QueryKeys.mcpApproval, userId, conversationId, messageId, toolCallId],
     queryFn: () => dataService.getPendingMCPApproval({ conversationId, messageId, toolCallId }),
     enabled: Boolean(userId && conversationId && messageId && toolCallId),
-    refetchInterval: (data: MCPApprovalLookup | undefined) =>
-      data?.operation && isTerminalMCPCall(data.operation.status) ? false : 1000,
+    refetchInterval: (data: MCPApprovalLookup | undefined) => {
+      const operation = data?.operation;
+      if (!operation || !isTerminalMCPCall(operation.status)) return 1000;
+      // A successful call can still start its own result approval during this run.
+      return operation.status === 'SUCCEEDED' &&
+        (!operation.resultApprovalStatus || operation.resultApprovalStatus === 'PENDING')
+        ? 1000
+        : false;
+    },
     retry: false,
     cacheTime: 0,
     structuralSharing: (previous: MCPApprovalLookup | undefined, incoming: MCPApprovalLookup) => ({

@@ -5166,6 +5166,65 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  // Supply the trusted warning evaluation that a result-protection consumer would produce.
+  function installResultApproval(policy) {
+    const { MCPManager, awaitMCPApproval } = require('@librechat/api');
+    const original = MCPManager.prototype.callTool;
+    MCPManager.prototype.callTool = async function (call) {
+      const result = await original.call(this, call);
+      if (!call.toolArguments?.reviewResult) return result;
+      const { expectedGovernedTool: tool } = call;
+      const source_tool = {
+        kind: 'MCP_TOOL',
+        connection_id: call.governedConnectionId,
+        connection_fingerprint: 'sha256:' + tool.connectionFingerprint,
+        tool_id: call.toolName,
+        tool_fingerprint: 'sha256:' + tool.toolFingerprint,
+      };
+      const { resolution } = await awaitMCPApproval({
+        user: call.user,
+        path: call.governanceApprovalPath,
+        callId: call.operationId,
+        evaluation: {
+          policy,
+          target: {
+            stage: 'MCP_RESULT',
+            source_tool,
+            receiver: { kind: 'MODEL', model_id: 'test-model', tier: 'S1' },
+          },
+          access: { status: 'GRANTED' },
+          action: 'WARN',
+          findings: [
+            {
+              finding: {
+                finding_id: require('node:crypto').randomUUID(),
+                location: '/result/content/0/text',
+                category: 'EMAIL_ADDRESS',
+                start: 0,
+                end: 8,
+                confidence: 1,
+                source: 'fixture',
+              },
+              effect: { action: 'WARN' },
+              provenance: { source: 'CATEGORY_DEFAULT', category: 'EMAIL_ADDRESS' },
+            },
+          ],
+          confirmation: { required: true, reasons: ['DATA_PROTECTION_WARN'] },
+        },
+        payload: JSON.stringify(result[0]),
+        identity: {
+          connection: { id: call.governedConnectionId, name: 'records' },
+          tool: { id: call.toolName, name: 'lookup' },
+        },
+        signal: call.options.signal,
+        groupIds: [],
+      });
+      return resolution.status === 'APPROVED'
+        ? result
+        : [JSON.stringify({ status: resolution.status }), undefined];
+    };
+  }
+
   async function browserApp(mode, port) {
     if (!port) {
       const reservation = http.createServer();
@@ -5187,7 +5246,9 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       }),
     );
     const uri = process.env.GOVERNED_TEST_REDIS_URI;
-    const child = spawn(process.execPath, ['api/server/index.js'], {
+    const script = `(${installResultApproval})(${JSON.stringify(currentPolicy.policy)});
+      require('./api/server/index.js');`;
+    const child = spawn(process.execPath, ['-e', script], {
       cwd: root,
       env: {
         ...process.env,
@@ -5377,6 +5438,52 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await status(/^Finished$/);
       expect(calls).toHaveLength(0);
     }, 65000);
+
+    it.each(['Approve and send', 'Reject'])(
+      'keeps a result approval reachable after execution and reload (%s)',
+      async (decision) => {
+        const grouped = decision === 'Reject';
+        toolArguments = { reviewResult: true, index: 0 };
+        if (grouped) {
+          modelToolPlan = (completed) =>
+            completed
+              ? []
+              : [
+                  { id: 'result-review', args: toolArguments },
+                  { id: 'rejected-sibling', args: { index: 1 } },
+                ];
+        }
+        const conversationId = await submit();
+        await pending(grouped ? 2 : 1);
+        if (grouped) await choose(1, 'Reject');
+        await choose(grouped ? 0 : null, 'Approve and run');
+        const resultCard = approval().filter({ hasText: 'test-model (S1)' });
+        await expectBrowser(resultCard).toBeVisible({ timeout: 15000 });
+        expect(calls).toHaveLength(1);
+        expect(modelRequests).toHaveLength(1);
+        await page.reload();
+        await expectBrowser(resultCard).toBeVisible({ timeout: 15000 });
+        await resultCard.getByText('Inspect result for the model').click();
+        await expectBrowser(resultCard.getByText('"synthetic-tool-result"')).toBeVisible();
+        await resultCard.getByRole('button', { name: decision }).click();
+        await status(/^Finished$/);
+        await settledHistory(conversationId, [
+          ['SUCCEEDED', toolArguments],
+          ...(grouped ? [['REJECTED', { index: 1 }]] : []),
+        ]);
+        const [saved] = await models.Message.find({ conversationId, isCreatedByUser: false });
+        const call = saved.content.find((part) => part.tool_call).tool_call;
+        const approved = decision === 'Approve and send';
+        expect(call.governedMCP.resultApprovalStatus).toBe(approved ? 'APPROVED' : 'REJECTED');
+        const result = lastModelRequest.messages.find(
+          ({ role, tool_call_id }) =>
+            role === 'tool' && tool_call_id === call.governedMCP.operationId,
+        );
+        expect(result.content).toContain(approved ? 'synthetic-tool-result' : 'REJECTED');
+        expect(calls).toHaveLength(1);
+      },
+      65000,
+    );
 
     it('Stops a single chunk batch with succeeded, rejected, dispatched and pending calls', async () => {
       toolCallsPerTurn = 4;

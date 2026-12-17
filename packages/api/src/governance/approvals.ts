@@ -6,6 +6,7 @@ import type {
   MCPApprovalResolution,
   MCPApprovalResolutionRequest,
   MCPApprovalView,
+  MCPResultApprovalStatus,
   MCPUnsupportedApproval,
 } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
@@ -13,6 +14,7 @@ import type { FormattedToolResponse } from '~/mcp/types';
 import { getGovernedMCPTenant } from './authorization';
 import { loadGovernedMCPAccess } from './access';
 import { isMCPCallIdentifier } from './operation';
+import { GenerationJobManager } from '~/stream/GenerationJobManager';
 
 type PolicyRef = { id: string; version: number };
 type ToolReceiver = {
@@ -343,6 +345,24 @@ export async function awaitMCPApproval({
     return { resolution: { status: 'UNSUPPORTED', stage: target.stage, confirmation } };
   }
   signal?.throwIfAborted();
+  const location = path.location;
+  const recordResultStatus =
+    target.stage === 'MCP_RESULT' && location
+      ? (status: MCPResultApprovalStatus) =>
+          GenerationJobManager.setMCPResultApproval(
+            location.conversationId,
+            location.messageId,
+            location.toolCallId,
+            { userId: user.id, tenantId: getGovernedMCPTenant(user) ?? undefined },
+            status,
+          )
+      : undefined;
+  if (
+    recordResultStatus &&
+    (location?.toolCallId !== callId || location.conversationId !== path.conversationId)
+  ) {
+    return { resolution: invalid(callId) };
+  }
   const key = path.location ? locationKey(user, path.location) : undefined;
   if (active.size >= maxWaiting || (key && byLocation.has(key))) {
     return { resolution: invalid(callId) };
@@ -378,6 +398,7 @@ export async function awaitMCPApproval({
   };
   const { promise, resolve } = Promise.withResolvers<MCPApprovalResolution>();
   let settled = false;
+  let resultRegistered = false;
   const entry: WaitingApproval = {
     user,
     binding,
@@ -389,8 +410,10 @@ export async function awaitMCPApproval({
     settle: async (resolution) => {
       if (settled) return promise;
       settled = true;
-      if (path.onResolution) {
-        const recorded = await path.onResolution(resolution).catch(() => false);
+      if (recordResultStatus || path.onResolution) {
+        const recorded = await (recordResultStatus
+          ? resultRegistered && recordResultStatus(resolution.status).catch(() => false)
+          : path.onResolution?.(resolution).catch(() => false));
         if (!recorded) {
           resolution = signal?.aborted
             ? { status: 'CANCELLED', approval_id: pending.approval_id, stage: pending.stage }
@@ -449,6 +472,13 @@ export async function awaitMCPApproval({
     active.set(pending.approval_id, entry);
     if (key) {
       byLocation.set(key, entry);
+    }
+    if (recordResultStatus) {
+      resultRegistered = await recordResultStatus('PENDING').catch(() => false);
+      if (!resultRegistered || !(await isAvailable(path, signal))) {
+        onAbort();
+        return { resolution: await promise };
+      }
     }
     const remaining = pending.expires_at * 1000 - Date.now();
     if (remaining <= 0) {

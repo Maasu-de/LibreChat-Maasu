@@ -15,6 +15,7 @@ import type {
   TTokenUsageEvent,
   Agents,
   MCPCallStatus,
+  MCPResultApprovalStatus,
 } from 'librechat-data-provider';
 import type { StandardGraph } from '@librechat/agents';
 import type { MCPCallRecord } from '~/governance/operation';
@@ -1670,6 +1671,33 @@ class GenerationJobManagerClass {
     return written;
   }
 
+  async setMCPResultApproval(
+    streamId: string,
+    messageId: string,
+    operationId: string,
+    owner: { userId: string; tenantId?: string },
+    status: MCPResultApprovalStatus,
+  ): Promise<boolean> {
+    const job = await this.jobStore.getJob(streamId);
+    if (
+      !job?.generationId ||
+      job.governedProcess !== processId ||
+      job.userId !== owner.userId ||
+      job.tenantId !== owner.tenantId ||
+      job.responseMessageId !== messageId
+    )
+      return false;
+    const record = job.governedCalls?.[operationId];
+    if (record?.status !== 'SUCCEEDED') return false;
+    return this.jobStore.writeMCPCall(
+      streamId,
+      { generationId: job.generationId, stopping: false },
+      { ...record, resultApprovalStatus: status },
+      record.status,
+      processId,
+    );
+  }
+
   async projectMCPResponse(
     streamId: string,
     generationId: string,
@@ -1688,13 +1716,7 @@ class GenerationJobManagerClass {
   ): Promise<Agents.MessageContentComplex[]> {
     const job = await this.jobStore.getJob(streamId);
     if (job?.generationId === generationId && !job.stopping) {
-      for (const record of Object.values(job.governedCalls ?? {})) {
-        const stopped = stoppedMCPStatus(record.status);
-        if (stopped !== record.status) {
-          const status = stopped === 'CANCELLED' ? 'NOT_EXECUTED' : stopped;
-          await this.advanceMCPCall(streamId, generationId, record.operationId, status);
-        }
-      }
+      await this.stopMCPCalls(job, { generationId, stopping: false }, 'NOT_EXECUTED');
     }
     return this.projectMCPResponse(streamId, generationId, content);
   }
@@ -1720,12 +1742,20 @@ class GenerationJobManagerClass {
     }
   }
 
-  private async stopMCPCalls(job: SerializableJobData, version: JobVersion) {
+  private async stopMCPCalls(
+    job: SerializableJobData,
+    version: JobVersion,
+    waiting: 'CANCELLED' | 'NOT_EXECUTED' = 'CANCELLED',
+  ) {
     const current = await this.jobStore.getJob(job.streamId);
     if (!this.matchesJob(current, version) || !current?.governedCalls) return;
     const interrupted = current.governedProcess !== processId;
     for (const record of Object.values(current.governedCalls)) {
-      const next = advanceMCPCall(record, stoppedMCPStatus(record.status, interrupted));
+      const stopped = stoppedMCPStatus(record.status, interrupted);
+      const next =
+        record.resultApprovalStatus === 'PENDING'
+          ? { ...record, resultApprovalStatus: 'CANCELLED' as const }
+          : advanceMCPCall(record, stopped === 'CANCELLED' ? waiting : stopped);
       if (!next) continue;
       const written = await this.jobStore.writeMCPCall(
         job.streamId,

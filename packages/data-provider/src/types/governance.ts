@@ -57,11 +57,14 @@ export type MCPCallStatus =
   | 'FAILED'
   | 'OUTCOME_UNKNOWN';
 
+export type MCPResultApprovalStatus = 'PENDING' | MCPApprovalResolution['status'];
+
 export interface MCPCallProjection {
   operationId: string;
   status: MCPCallStatus;
   arguments: string;
   stage?: MCPApprovalStage;
+  resultApprovalStatus?: MCPResultApprovalStatus;
 }
 
 export function isTerminalMCPCall(status: MCPCallStatus): boolean {
@@ -73,10 +76,20 @@ export function mergeMCPCallProjection(
   incoming: MCPCallProjection | undefined,
 ): MCPCallProjection | undefined {
   if (!previous || (incoming && incoming.operationId !== previous.operationId)) return incoming;
-  if (!incoming || isTerminalMCPCall(previous.status)) return previous;
-  if (previous.status === 'DISPATCHED' && !isTerminalMCPCall(incoming.status)) return previous;
-  if (previous.status === 'APPROVED' && incoming.status === 'PENDING') return previous;
-  return incoming;
+  if (!incoming) return previous;
+  const execution =
+    isTerminalMCPCall(previous.status) ||
+    (previous.status === 'DISPATCHED' && !isTerminalMCPCall(incoming.status)) ||
+    (previous.status === 'APPROVED' && incoming.status === 'PENDING')
+      ? previous
+      : incoming;
+  const resultApprovalStatus =
+    previous.resultApprovalStatus && previous.resultApprovalStatus !== 'PENDING'
+      ? previous.resultApprovalStatus
+      : (incoming.resultApprovalStatus ?? previous.resultApprovalStatus);
+  return execution.resultApprovalStatus === resultApprovalStatus
+    ? execution
+    : { ...execution, resultApprovalStatus };
 }
 
 export interface MCPApprovalLookup {

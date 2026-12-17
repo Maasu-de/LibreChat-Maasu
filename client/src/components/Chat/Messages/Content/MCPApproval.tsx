@@ -24,7 +24,13 @@ export default function MCPApproval({
   } = useMCPApproval(user?.id, conversationId ?? '', messageId ?? '', operation.operationId);
   const submitted = useRef<string>();
   const checked = mergeMCPCallProjection(operation, current) ?? operation;
-  if (!approval || isTerminalMCPCall(checked.status) || approval.expires_at * 1000 <= Date.now())
+  if (
+    !approval ||
+    (approval.stage === 'MCP_RESULT'
+      ? checked.resultApprovalStatus !== 'PENDING'
+      : isTerminalMCPCall(checked.status)) ||
+    approval.expires_at * 1000 <= Date.now()
+  )
     return <>{children(checked)}</>;
 
   const decide = (decision: MCPApprovalDecision) => {

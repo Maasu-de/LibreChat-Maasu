@@ -306,7 +306,11 @@ export default function ToolCall({
       </>
     );
   };
-  if (!operation || !isSubmitting || isTerminalMCPCall(operation.status)) {
+  if (
+    !operation ||
+    !isSubmitting ||
+    (operation.status !== 'SUCCEEDED' && isTerminalMCPCall(operation.status))
+  ) {
     return display(operation);
   }
   return <MCPApproval operation={operation}>{display}</MCPApproval>;

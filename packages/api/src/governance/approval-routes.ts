@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { isTerminalMCPCall } from 'librechat-data-provider';
 import { MCP_APPROVAL_HEADER } from 'librechat-data-provider';
 import type { MCPApprovalView } from 'librechat-data-provider';
 import type { Request, RequestHandler, Response } from 'express';
@@ -121,12 +120,17 @@ export const readMCPApproval: RequestHandler = async (request, res) => {
       res.json({ approval: null });
       return;
     }
-    const approval = isTerminalMCPCall(record.status)
-      ? null
-      : await getPendingMCPApproval(user, parsed.data, record.arguments);
+    const approval =
+      record.status === 'PENDING' || record.resultApprovalStatus === 'PENDING'
+        ? await getPendingMCPApproval(user, parsed.data, record.arguments)
+        : null;
     record = await read();
+    const isPending =
+      approval?.stage === 'MCP_RESULT'
+        ? record?.resultApprovalStatus === 'PENDING'
+        : record?.status === 'PENDING';
     res.json({
-      approval: record?.status === 'PENDING' || approval?.stage === 'MCP_RESULT' ? approval : null,
+      approval: isPending ? approval : null,
       ...(record && { operation: projectMCPCall(record) }),
     });
   } catch {

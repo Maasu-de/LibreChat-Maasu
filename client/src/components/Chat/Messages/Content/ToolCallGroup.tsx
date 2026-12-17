@@ -139,7 +139,8 @@ export default function ToolCallGroup({
     () =>
       isSubmitting && conversationId && messageId
         ? rawMetadata.flatMap((meta) =>
-            meta?.operation && !isTerminalMCPCall(meta.operation.status)
+            meta?.operation &&
+            (meta.operation.status === 'SUCCEEDED' || !isTerminalMCPCall(meta.operation.status))
               ? [meta.operation.operationId]
               : [],
           )
@@ -157,7 +158,12 @@ export default function ToolCallGroup({
     const operation =
       mergeMCPCallProjection(meta.operation, outcomes.get(meta.operation.operationId)) ??
       meta.operation;
-    return { ...meta, operation, hasOutput: isTerminalMCPCall(operation.status) };
+    return {
+      ...meta,
+      operation,
+      hasOutput:
+        isTerminalMCPCall(operation.status) && operation.resultApprovalStatus !== 'PENDING',
+    };
   });
   const allCompleted = toolMetadata.every((m) => m?.hasOutput === true);
   const toolNames = useMemo(() => toolMetadata.map((m) => m?.name ?? ''), [toolMetadata]);
@@ -278,6 +284,8 @@ export default function ToolCallGroup({
   let groupLabel = localize('com_ui_used_n_tools', { 0: String(count) });
   if (allSubagents) {
     groupLabel = getSubagentLabel();
+  } else if (toolMetadata.some((meta) => meta?.operation?.resultApprovalStatus === 'PENDING')) {
+    groupLabel = localize('com_ui_mcp_tool_group_pending', { 0: String(count) });
   } else if (incompleteCount > 0) {
     groupLabel = localize('com_ui_mcp_tool_group_incomplete', {
       0: String(count),
