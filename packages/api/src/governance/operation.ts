@@ -1,6 +1,7 @@
 import {
   ContentTypes,
   ToolCallTypes,
+  StepTypes,
   isTerminalMCPCall,
   mergeMCPCallProjection,
 } from 'librechat-data-provider';
@@ -102,4 +103,23 @@ export function projectMCPContent(
     }
   }
   return projected;
+}
+
+/** Run steps register positions on resume. They carry the same checked view as the content. */
+export function projectMCPSteps(
+  steps: Agents.RunStep[],
+  records: Record<string, MCPCallRecord> | undefined,
+): Agents.RunStep[] {
+  if (!records) return steps;
+  return steps.map((step) => {
+    if (step.stepDetails.type !== StepTypes.TOOL_CALLS || !step.stepDetails.tool_calls?.length)
+      return step;
+    const toolCalls = step.stepDetails.tool_calls.map((call) => {
+      if (!('governedMCP' in call) || !call.governedMCP) return call;
+      const record = records[call.governedMCP.operationId];
+      if (!record) return call;
+      return { ...call, args: record.arguments, governedMCP: projectMCPCall(record) };
+    });
+    return { ...step, stepDetails: { ...step.stepDetails, tool_calls: toolCalls } };
+  });
 }

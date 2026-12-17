@@ -235,6 +235,7 @@ export interface IJobStore {
     record: MCPCallRecord,
     expected: MCPCallStatus | undefined,
     processId: string,
+    expiresAt?: number,
   ): Promise<boolean>;
 
   /** Stop authorizing work for this generation before delivering the abort signal. */

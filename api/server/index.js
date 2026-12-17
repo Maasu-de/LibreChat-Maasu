@@ -87,7 +87,9 @@ const configureGenerationStreams = () => {
   GenerationJobManager.configure({
     ...streamServices,
     cleanupOnComplete: !isEnabled(process.env.STREAM_KEEP_COMPLETED_JOBS),
-    persistMCPPartial: createMCPPartialWriter({ getMessages, updateMessage }),
+    ...(isGovernancePilotEnabled() && {
+      persistMCPPartial: createMCPPartialWriter({ getMessages, updateMessage }),
+    }),
   });
   GenerationJobManager.initialize();
 };
@@ -300,9 +302,10 @@ const startServer = async () => {
   app.use(ErrorController);
 
   configureGenerationStreams();
-  await GenerationJobManager.recoverInterruptedMCPJobs();
-  if (!GenerationJobManager.isRedis && isGovernancePilotEnabled()) {
-    await recoverVolatileMCPHistory({ getMessages, updateMessage });
+  if (isGovernancePilotEnabled()) {
+    await GenerationJobManager.recoverInterruptedMCPJobs();
+    if (!GenerationJobManager.isRedis)
+      await recoverVolatileMCPHistory({ getMessages, updateMessage });
   }
 
   const server = app.listen(port, host, async (err) => {

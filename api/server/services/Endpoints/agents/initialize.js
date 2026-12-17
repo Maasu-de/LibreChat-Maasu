@@ -219,9 +219,15 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
       const { streamId, generationId } = req.governanceGeneration;
       return GenerationJobManager.claimMCPCall(streamId, generationId, operationId);
     },
-    advance: (operationId, status) => {
+    advance: (operationId, status, expiresAt) => {
       const { streamId, generationId } = req.governanceGeneration;
-      return GenerationJobManager.advanceMCPCall(streamId, generationId, operationId, status);
+      return GenerationJobManager.advanceMCPCall(
+        streamId,
+        generationId,
+        operationId,
+        status,
+        expiresAt,
+      );
     },
   };
   const toolExecuteOptions = {

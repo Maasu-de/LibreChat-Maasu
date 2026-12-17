@@ -1544,6 +1544,16 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
         GenerationJobManager.proposeMCPCall(conversationId, job.generationId, record),
       ),
     );
+    const approved = records.find(({ status }) => status === 'APPROVED');
+    expect(
+      await GenerationJobManager.advanceMCPCall(
+        conversationId,
+        job.generationId,
+        approved.operationId,
+        'DISPATCHED',
+        Date.now() - 1,
+      ),
+    ).toBe(false);
     const toolCalls = records.map(({ operationId, arguments: args }) => ({
       type: 'tool_call',
       id: operationId,
@@ -1588,9 +1598,17 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
         ),
       );
     expect(await poll()).toEqual(expected);
-    expect(
-      projections((await GenerationJobManager.getResumeState(conversationId)).aggregatedContent),
-    ).toEqual(expected);
+    const resume = await GenerationJobManager.getResumeState(conversationId);
+    expect(projections(resume.aggregatedContent)).toEqual(expected);
+    if (redis) {
+      expect(
+        resume.runSteps.flatMap((step) =>
+          step.stepDetails.type === 'tool_calls'
+            ? step.stepDetails.tool_calls.map((call) => call.governedMCP)
+            : [],
+        ),
+      ).toEqual(expected);
+    }
     for (const { operationId, status } of expected) {
       const backwards = status === 'DISPATCHED' ? 'APPROVED' : 'PENDING';
       expect(

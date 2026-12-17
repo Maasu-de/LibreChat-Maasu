@@ -173,9 +173,11 @@ export class InMemoryJobStore implements IJobStore {
     record: MCPCallRecord,
     expected: MCPCallStatus | undefined,
     processId: string,
+    expiresAt?: number,
   ): Promise<boolean> {
     const job = this.jobs.get(streamId);
     if (!job || !this.matchesVersion(job, version) || job.status !== 'running') return false;
+    if (expiresAt != null && expiresAt <= Date.now()) return false;
     const old = job.governedCalls?.[record.operationId];
     if (old?.status !== expected || (old?.status === record.status && old.claimed)) return false;
     job.governedProcess ??= processId;

@@ -1150,7 +1150,7 @@ function createGovernedMCPTool(req, entry, signal, run) {
     async (args, config) => {
       const operationId = config?.toolCall?.id;
       const record = await run.get(operationId);
-      const setStatus = (status) => run.advance(operationId, status);
+      const setStatus = (status, expiresAt) => run.advance(operationId, status, expiresAt);
       if (
         !record ||
         record.status !== 'PENDING' ||

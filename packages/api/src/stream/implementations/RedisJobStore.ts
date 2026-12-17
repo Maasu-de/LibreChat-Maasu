@@ -304,10 +304,15 @@ export class RedisJobStore implements IJobStore {
     record: MCPCallRecord,
     expected: MCPCallStatus | undefined,
     processId: string,
+    expiresAt?: number,
   ): Promise<boolean> {
     const updated = await this.redis.eval(
       `${CHECK_VERSION}
         if redis.call("HGET", KEYS[1], "status") ~= "running" then return 0 end
+        if ARGV[7] ~= "" then
+          local now = redis.call("TIME")
+          if now[1] * 1000 + math.floor(now[2] / 1000) >= tonumber(ARGV[7]) then return 0 end
+        end
         local value = redis.call("HGET", KEYS[1], ARGV[3])
         local old = value and cjson.decode(value)
         if (old and old.status or "") ~= ARGV[4] then return 0 end
@@ -322,6 +327,7 @@ export class RedisJobStore implements IJobStore {
       expected ?? '',
       processId,
       JSON.stringify(record),
+      expiresAt ?? '',
     );
     return updated === 1;
   }

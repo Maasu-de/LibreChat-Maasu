@@ -80,7 +80,7 @@ interface GovernedMCPCall extends Pick<UserMCPConnectionOptions, 'flowManager' |
   isRunDispatchAvailable?: () => Promise<boolean>;
   onUnknownOutcome?: () => void;
   operationId?: string;
-  onCallStatus?: (status: MCPCallStatus) => Promise<boolean>;
+  onCallStatus?: (status: MCPCallStatus, expiresAt?: number) => Promise<boolean>;
 }
 
 export async function auditSkippedMCPCall(
@@ -381,7 +381,10 @@ export async function callGovernedMCPTool(
       if (!approval && !(await call.onCallStatus('APPROVED'))) {
         throw connectionDenial('CANCELLED');
       }
-      if (!(await call.onCallStatus('DISPATCHED'))) throw connectionDenial('CANCELLED');
+      if (!(await call.onCallStatus('DISPATCHED', approval?.expiresAt))) {
+        assertConfirmation(dispatch.access);
+        throw connectionDenial('CANCELLED');
+      }
     }
     signal?.throwIfAborted();
     dispatched = true;

@@ -38,7 +38,12 @@ import { InMemoryJobStore } from './implementations/InMemoryJobStore';
 import { filterPersistableAbortContent } from './abortContent';
 import { aggregateStreamChunks, serializeStreamContent } from './content';
 import { generationKey, streamFromGenerationKey } from './generation';
-import { advanceMCPCall, projectMCPContent, stoppedMCPStatus } from '~/governance/operation';
+import {
+  advanceMCPCall,
+  projectMCPContent,
+  projectMCPSteps,
+  stoppedMCPStatus,
+} from '~/governance/operation';
 
 const processId = randomUUID();
 
@@ -1622,6 +1627,7 @@ class GenerationJobManagerClass {
     generationId: string,
     operationId: string,
     status: MCPCallStatus,
+    expiresAt?: number,
   ): Promise<boolean> {
     const record = await this.getMCPCall(streamId, generationId, operationId);
     if (!record) return false;
@@ -1633,6 +1639,7 @@ class GenerationJobManagerClass {
       next,
       record.status,
       processId,
+      expiresAt,
     );
   }
 
@@ -1643,7 +1650,7 @@ class GenerationJobManagerClass {
   ): Promise<Agents.MessageContentComplex[]> {
     const job = await this.jobStore.getJob(streamId);
     return job?.generationId === generationId
-      ? projectMCPContent(content, job.governedCalls)
+      ? projectMCPContent(content, job.governedCalls, true)
       : content;
   }
 
@@ -1799,7 +1806,7 @@ class GenerationJobManagerClass {
     return {
       cursor: chunks && (chunks[chunks.length - 1]?.cursor ?? '0-0'),
       state: {
-        runSteps,
+        runSteps: projectMCPSteps(runSteps, jobData.governedCalls),
         aggregatedContent: projectMCPContent(aggregatedContent, jobData.governedCalls),
         contentPartIndexes,
         userMessage: jobData.userMessage,
@@ -1930,8 +1937,9 @@ class GenerationJobManagerClass {
     }
 
     const result = await this.jobStore.getContentParts(streamId, jobData);
-    if (!this.matchesJob(await this.jobStore.getJob(streamId), jobData)) return null;
-    const aggregatedContent = result?.content ?? [];
+    const current = await this.jobStore.getJob(streamId);
+    if (!current || !this.matchesJob(current, jobData)) return null;
+    const aggregatedContent = projectMCPContent(result?.content ?? [], current.governedCalls);
 
     return {
       active: jobData.status === 'running',
