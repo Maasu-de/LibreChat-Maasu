@@ -306,8 +306,9 @@ export class RedisJobStore implements IJobStore {
     processId: string,
     expiresAt?: number,
   ): Promise<boolean> {
-    const updated = await this.redis.eval(
-      `${CHECK_VERSION}
+    const updated = await this.redis
+      .eval(
+        `${CHECK_VERSION}
         if redis.call("HGET", KEYS[1], "status") ~= "running" then return 0 end
         if ARGV[7] ~= "" then
           local now = redis.call("TIME")
@@ -320,15 +321,18 @@ export class RedisJobStore implements IJobStore {
         redis.call("HSETNX", KEYS[1], "governedProcess", ARGV[5])
         redis.call("HSET", KEYS[1], ARGV[3], ARGV[6])
         return 1`,
-      1,
-      KEYS.job(streamId),
-      ...versionArgs(version),
-      'mcp:' + record.operationId,
-      expected ?? '',
-      processId,
-      JSON.stringify(record),
-      expiresAt ?? '',
-    );
+        1,
+        KEYS.job(streamId),
+        ...versionArgs(version),
+        'mcp:' + record.operationId,
+        expected ?? '',
+        processId,
+        JSON.stringify(record),
+        expiresAt ?? '',
+      )
+      .catch(() => {
+        throw new Error('Could not persist the governed MCP operation');
+      });
     return updated === 1;
   }
 
@@ -989,7 +993,13 @@ export class RedisJobStore implements IJobStore {
       ? Object.fromEntries(
           Object.entries(data)
             .filter(([field]) => field.startsWith('mcp:'))
-            .map(([field, value]) => [field.slice(4), JSON.parse(value) as MCPCallRecord]),
+            .map(([field, value]) => {
+              try {
+                return [field.slice(4), JSON.parse(value) as MCPCallRecord] as const;
+              } catch {
+                throw new Error('Could not read the governed MCP operation');
+              }
+            }),
         )
       : undefined;
     return {

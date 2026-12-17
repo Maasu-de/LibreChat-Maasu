@@ -1597,6 +1597,18 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
             (await locateOperation(operationId).expect(200)).body.operation,
         ),
       );
+    const { operationId: firstOperation } = expected[0];
+    expect(
+      await GenerationJobManager.readMCPCall(conversationId, messageId, firstOperation, {
+        userId: caller.id,
+        tenantId: randomUUID(),
+      }),
+    ).toBeUndefined();
+    expect(
+      await GenerationJobManager.readMCPCall(conversationId, messageId, firstOperation, {
+        userId: other.id,
+      }),
+    ).toBeUndefined();
     expect(await poll()).toEqual(expected);
     const resume = await GenerationJobManager.getResumeState(conversationId);
     expect(projections(resume.aggregatedContent)).toEqual(expected);

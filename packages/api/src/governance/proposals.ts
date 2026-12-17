@@ -25,6 +25,14 @@ interface Proposal {
   arguments: string;
 }
 
+function parseCompletion<T>(data: string): T {
+  try {
+    return JSON.parse(data) as T;
+  } catch {
+    throw new Error('The governed model returned an invalid completion');
+  }
+}
+
 export function createMCPProposals(
   write: (record: MCPCallRecord) => Promise<void>,
   isSupportedTool: (name: string) => boolean,
@@ -68,9 +76,9 @@ export function createMCPProposals(
     headers.delete('content-encoding');
     const responseInit = { status: response.status, statusText: response.statusText, headers };
     if (headers.get('content-type')?.includes('application/json')) {
-      const completion = (await response.clone().json()) as {
+      const completion = parseCompletion<{
         choices?: { message?: { tool_calls?: Omit<ToolDelta, 'index'>[] } }[];
-      };
+      }>(await response.clone().text());
       let changed = false;
       for (const { message } of completion.choices ?? []) {
         if (!message?.tool_calls?.length) continue;
@@ -108,7 +116,7 @@ export function createMCPProposals(
         controller.enqueue(event + '\n\n');
         return;
       }
-      const chunk = JSON.parse(data) as CompletionChunk;
+      const chunk = parseCompletion<CompletionChunk>(data);
       let transformed = false;
       for (const choice of chunk.choices ?? []) {
         const { delta } = choice;
