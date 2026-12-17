@@ -21,6 +21,7 @@ interface CompletionChunk {
 interface Proposal {
   index: number;
   modelId: string;
+  conflictingId?: boolean;
   name: string;
   arguments: string;
 }
@@ -55,7 +56,9 @@ export function createMCPProposals(
       args = '{}';
     }
     let status: MCPCallStatus = 'PENDING';
-    if (!isMCPCallIdentifier(proposal.modelId)) {
+    if (proposal.conflictingId) {
+      status = 'NOT_EXECUTED';
+    } else if (!isMCPCallIdentifier(proposal.modelId)) {
       status = 'UNSUPPORTED';
     } else if (duplicate || !validArgs || !isSupportedTool(proposal.name)) {
       status = 'NOT_EXECUTED';
@@ -134,7 +137,11 @@ export function createMCPProposals(
               name: '',
               arguments: '',
             };
-            proposal.modelId += call.id ?? '';
+            if (call.id && !proposal.modelId) {
+              proposal.modelId = call.id;
+            } else if (call.id && call.id !== proposal.modelId) {
+              proposal.conflictingId = true;
+            }
             proposal.name += call.function?.name ?? '';
             proposal.arguments += call.function?.arguments ?? '';
             proposals.set(call.index, proposal);
@@ -165,8 +172,15 @@ export function createMCPProposals(
           );
         }
       }
-      if (transformed) emit(chunk, controller);
-      else controller.enqueue(event + '\n\n');
+      if (!transformed) {
+        controller.enqueue(event + '\n\n');
+        return;
+      }
+      // Buffered fragments with no other delta do not form an assistant message.
+      chunk.choices = chunk.choices?.filter(
+        (choice) => choice.finish_reason || Object.keys(choice.delta ?? {}).length,
+      );
+      emit(chunk, controller);
     };
     const body = response.body
       .pipeThrough(new TextDecoderStream())

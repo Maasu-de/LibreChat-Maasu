@@ -173,6 +173,7 @@ let approvalSeconds;
 let toolArguments;
 let toolCallsPerTurn;
 let modelToolPlan;
+let streamToolFragments;
 let dispatchedArguments;
 let countTokens;
 
@@ -446,6 +447,16 @@ function serveGovernanceFixture() {
       choices: [{ index: 0, delta, finish_reason: toolCall ? 'tool_calls' : 'stop' }],
     };
     res.setHeader('Content-Type', 'text/event-stream');
+    const fragments = toolCall && streamToolFragments?.(delta.tool_calls);
+    for (const calls of fragments || []) {
+      res.write(
+        `data: ${JSON.stringify({
+          ...chunk,
+          choices: [{ index: 0, delta: { tool_calls: calls }, finish_reason: null }],
+        })}\n\n`,
+      );
+    }
+    if (fragments) delete chunk.choices[0].delta.tool_calls;
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
     await onModelStream?.(res);
     res.end('data: [DONE]\n\n');
@@ -571,6 +582,7 @@ beforeEach(async () => {
   toolArguments = {};
   toolCallsPerTurn = 1;
   modelToolPlan = undefined;
+  streamToolFragments = undefined;
   dispatchedArguments = [];
 });
 
@@ -898,6 +910,38 @@ it('uses the real governed chat initializer and agent graph to dispatch a stream
       run_id: chat.governanceMCPRunId,
     });
   }
+});
+
+it.each([
+  ['repeated IDs in separate calls', 'same', 'same', 'NOT_EXECUTED'],
+  ['the maximum ID length', 'next'.repeat(32), 'next'.repeat(32), 'SUCCEEDED'],
+  ['an over-limit ID', 'x'.repeat(129), 'x'.repeat(129), 'UNSUPPORTED'],
+  ['conflicting ID metadata', 'next', 'conflicting', 'NOT_EXECUTED'],
+])('normalizes streamed arguments with %s', async (_variant, id, repeated, outcome) => {
+  modelToolPlan = (completed) =>
+    completed
+      ? []
+      : [
+          { id: 'same', args: { index: 0 } },
+          { id, args: { index: 1 } },
+        ];
+  streamToolFragments = ([first, second]) => [
+    [first, { ...second, function: { ...second.function, arguments: '{"index":' } }],
+    [{ index: second.index, id: repeated, function: { arguments: '1}' } }],
+  ];
+  const chat = await runGovernedChat();
+  const operations = chat.testContent
+    .filter(({ type }) => type === 'tool_call')
+    .map(({ tool_call }) => tool_call.governedMCP);
+  expect(operations.map(({ status }) => status)).toEqual(['SUCCEEDED', outcome]);
+  expect(new Set(operations.map(({ operationId }) => operationId)).size).toBe(2);
+  expect(operations.map(({ arguments: args }) => JSON.parse(args))).toEqual([
+    { index: 0 },
+    { index: 1 },
+  ]);
+  expect(dispatchedArguments).toEqual(
+    outcome === 'SUCCEEDED' ? [{ index: 0 }, { index: 1 }] : [{ index: 0 }],
+  );
 });
 
 const approvalPath = '/agents/tools/mcp-approvals';
