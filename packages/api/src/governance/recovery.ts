@@ -41,8 +41,8 @@ export function createMCPPartialWriter(
   };
 }
 
-/** Before traffic resumes, settle the last checked projections saved by the volatile job store. */
-export async function recoverVolatileMCPHistory(messages: MessageMethods): Promise<void> {
+/** Before traffic resumes, settle saved projections whose operation records are gone. */
+export async function recoverSavedMCPHistory(messages: MessageMethods): Promise<void> {
   const partial = await runAsSystem(() =>
     messages.getMessages(
       {

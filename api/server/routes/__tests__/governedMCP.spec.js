@@ -44,6 +44,7 @@ const {
   getGovernanceMCPOAuthGeneration,
   GenerationJobManager,
   GenerationJobManagerClass,
+  RedisJobStore,
   createStreamServices,
   storeGovernanceMCPOAuth,
 } = require('@librechat/api');
@@ -5280,63 +5281,77 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       }
     });
 
-    it('terminates the interrupted batch on restart and preserves saved outcomes', async () => {
-      const plan = new Map([
-        [0, [{ id: 'finished-batch', args: { index: 0 } }]],
-        [
-          1,
+    const restartCases =
+      mode === 'Redis' ? [{ expired: false }, { expired: true }] : [{ expired: false }];
+    it.each(restartCases)(
+      'preserves saved outcomes on restart (Redis job expired: $expired)',
+      async ({ expired }) => {
+        const plan = new Map([
+          [0, [{ id: 'finished-batch', args: { index: 0 } }]],
           [
-            { id: 'finishes-before-stop', args: { index: 1 } },
-            { id: 'awaiting-stop', args: { index: 2 } },
+            1,
+            [
+              { id: 'finishes-before-stop', args: { index: 1 } },
+              { id: 'awaiting-stop', args: { index: 2 } },
+            ],
           ],
-        ],
-      ]);
-      modelToolPlan = (completed) => plan.get(completed) ?? [];
-      const conversationId = await submit();
-      await pending(1);
-      await choose(0, 'Approve and run');
-      await pending(2);
-      const succeeded = page.waitForResponse(
-        async (response) => {
-          if (!response.url().includes('/mcp-approvals/pending') || !response.ok()) return false;
-          const { operation } = await response.json().catch(() => ({}));
-          return operation?.status === 'SUCCEEDED' && JSON.parse(operation.arguments).index === 1;
-        },
-        { timeout: 15000 },
-      );
-      await choose(1, 'Approve and run');
-      await succeeded;
-      expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
-      await pending(1);
-      await page.goto('about:blank');
-      await settledHistory(conversationId, [
-        ['SUCCEEDED', { index: 0 }],
-        ['SUCCEEDED', { index: 1 }],
-        ['PENDING', { index: 2 }],
-      ]);
-      const port = app.port;
-      await app.closeApp(true);
-      app = await browserApp(mode, port);
-      await page.goto(app.base + '/c/' + conversationId);
-      await status(/^Completed/);
-      await status(/^Cancelled/);
-      await pending(0);
-      await settledHistory(conversationId, [
-        ['SUCCEEDED', { index: 0 }],
-        ['SUCCEEDED', { index: 1 }],
-        ['CANCELLED', { index: 2 }],
-      ]);
-      expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
-      const [saved] = await models.Message.find({
-        user: caller.id,
-        conversationId,
-        isCreatedByUser: false,
-      });
-      expect(
-        saved.content.find((part) => part.tool_call?.governedMCP?.status === 'SUCCEEDED').tool_call
-          .output,
-      ).toBe('synthetic-tool-result');
-    }, 65000);
+        ]);
+        modelToolPlan = (completed) => plan.get(completed) ?? [];
+        const conversationId = await submit();
+        await pending(1);
+        await choose(0, 'Approve and run');
+        await pending(2);
+        const succeeded = page.waitForResponse(
+          async (response) => {
+            if (!response.url().includes('/mcp-approvals/pending') || !response.ok()) return false;
+            const { operation } = await response.json().catch(() => ({}));
+            return operation?.status === 'SUCCEEDED' && JSON.parse(operation.arguments).index === 1;
+          },
+          { timeout: 15000 },
+        );
+        await choose(1, 'Approve and run');
+        await succeeded;
+        expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
+        await pending(1);
+        await page.goto('about:blank');
+        await settledHistory(conversationId, [
+          ['SUCCEEDED', { index: 0 }],
+          ['SUCCEEDED', { index: 1 }],
+          ['PENDING', { index: 2 }],
+        ]);
+        const port = app.port;
+        await app.closeApp(true);
+        if (expired) {
+          const redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI);
+          try {
+            await new RedisJobStore(redis).deleteJob(conversationId);
+          } finally {
+            redis.disconnect();
+          }
+        }
+        app = await browserApp(mode, port);
+        await page.goto(app.base + '/c/' + conversationId);
+        await status(/^Completed/);
+        await status(/^Cancelled/);
+        await pending(0);
+        await settledHistory(conversationId, [
+          ['SUCCEEDED', { index: 0 }],
+          ['SUCCEEDED', { index: 1 }],
+          ['CANCELLED', { index: 2 }],
+        ]);
+        expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
+        const [saved] = await models.Message.find({
+          user: caller.id,
+          conversationId,
+          isCreatedByUser: false,
+        });
+        expect(
+          saved.content.find((part) => part.tool_call?.governedMCP?.status === 'SUCCEEDED')
+            .tool_call.output,
+        ).toBe('synthetic-tool-result');
+      },
+      65000,
+    );
 
     it('keeps each duplicate model ID occurrence separate in one batch and the next model turn', async () => {
       const plan = new Map([

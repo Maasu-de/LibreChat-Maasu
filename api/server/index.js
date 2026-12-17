@@ -21,7 +21,7 @@ const {
   handleJsonParseError,
   GenerationJobManager,
   createMCPPartialWriter,
-  recoverVolatileMCPHistory,
+  recoverSavedMCPHistory,
   isGovernancePilotEnabled,
   QUERY_DEVTOOLS_HEADER,
   createStreamServices,
@@ -304,8 +304,7 @@ const startServer = async () => {
   configureGenerationStreams();
   if (isGovernancePilotEnabled()) {
     await GenerationJobManager.recoverInterruptedMCPJobs();
-    if (!GenerationJobManager.isRedis)
-      await recoverVolatileMCPHistory({ getMessages, updateMessage });
+    await recoverSavedMCPHistory({ getMessages, updateMessage });
   }
 
   const server = app.listen(port, host, async (err) => {

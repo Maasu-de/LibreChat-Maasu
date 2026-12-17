@@ -373,10 +373,10 @@ steps deliver the results. Existing history without an operation projection
 keeps the ordinary tool display, including provider JSON with status fields.
 
 On restart, interrupted generations are terminated without resuming the model
-or contacting the MCP server. Redis retains the operation records. With an
-in-memory store, restart can finalize the last checked statuses in a saved
-partial response. Content that was never saved is lost. Known terminal results and decisions in the saved
-partial response are kept. Pending operations are cancelled, and their approval
+or contacting the MCP server. Redis retains the operation records for the job's
+lifetime. When job records are gone, startup can finalize the last checked
+statuses in a saved partial response. Content that was never saved is lost.
+Known terminal results and decisions in the saved partial response are kept. Pending operations are cancelled, and their approval
 tokens cannot be consumed. An approved or dispatched operation without a
 verified result is marked as outcome unknown. The original retry warning
 applies. The Gateway expires any remaining approvals held by the lost process.

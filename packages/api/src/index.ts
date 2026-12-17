@@ -136,4 +136,4 @@ export { mergeMCPRevocationFailure } from './mcp/revocation';
 
 export { createMCPProposals } from './governance/proposals';
 export { projectMCPCall } from './governance/operation';
-export { createMCPPartialWriter, recoverVolatileMCPHistory } from './governance/recovery';
+export { createMCPPartialWriter, recoverSavedMCPHistory } from './governance/recovery';
