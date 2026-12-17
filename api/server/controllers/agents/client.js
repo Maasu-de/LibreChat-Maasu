@@ -38,7 +38,6 @@ const {
   loadAgent: loadAgentFn,
   createMultiAgentMapper,
   filterMalformedContentParts,
-  applyGovernedMCPCallRecords,
   countFormattedMessageTokens,
   prependFileContext,
   prependQuotes,
@@ -893,6 +892,20 @@ class AgentClient extends BaseClient {
     }
   }
 
+  async saveMessageToDatabase(message, endpointOptions, user = null) {
+    const req = this.options?.req;
+    const job = !message.isCreatedByUser && req?.governanceMCPTools && req.governanceGeneration;
+    if (!job) return super.saveMessageToDatabase(message, endpointOptions, user);
+    return GenerationJobManager.saveMCPResponse(job.streamId, job.generationId, async () => {
+      const content = await GenerationJobManager.projectMCPResponse(
+        job.streamId,
+        job.generationId,
+        message.content ?? [],
+      );
+      return super.saveMessageToDatabase({ ...message, content }, endpointOptions, user);
+    });
+  }
+
   /** @type {sendCompletion} */
   async sendCompletion(payload, opts = {}) {
     await this.chatCompletion({
@@ -903,9 +916,10 @@ class AgentClient extends BaseClient {
     });
 
     const parts = filterMalformedContentParts(this.contentParts);
-    const stoppedRecords = this.options?.governedMCPCallRecords?.atStop;
-    const completion = stoppedRecords
-      ? applyGovernedMCPCallRecords(parts, stoppedRecords, true)
+    const req = this.options?.req;
+    const job = req?.governanceMCPTools && req.governanceGeneration;
+    const completion = job
+      ? await GenerationJobManager.finalizeMCPResponse(job.streamId, job.generationId, parts)
       : parts;
     const metadata = this.buildResponseMetadata();
     return metadata ? { completion, metadata } : { completion };

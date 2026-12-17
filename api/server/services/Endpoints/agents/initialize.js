@@ -11,6 +11,8 @@ const {
   extractManualSkills,
   GenerationJobManager,
   createStreamContentAggregator,
+  createMCPProposals,
+  auditSkippedMCPCall,
   getCustomEndpointConfig,
   discoverConnectedAgents,
   resolveAgentTokenConfig,
@@ -209,10 +211,32 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
 
   const governedMCPRun = {
     dispatch: new AbortController(),
-    records: { calls: new Map() },
-    retireApprovals: new Map(),
+    get: (operationId) => {
+      const { streamId, generationId } = req.governanceGeneration;
+      return GenerationJobManager.getMCPCall(streamId, generationId, operationId);
+    },
+    claim: (operationId) => {
+      const { streamId, generationId } = req.governanceGeneration;
+      return GenerationJobManager.claimMCPCall(streamId, generationId, operationId);
+    },
+    advance: (operationId, status) => {
+      const { streamId, generationId } = req.governanceGeneration;
+      return GenerationJobManager.advanceMCPCall(streamId, generationId, operationId, status);
+    },
   };
   const toolExecuteOptions = {
+    onToolInvocationFailure: async ({ id }) => {
+      if (!req.governanceMCPTools) return;
+      const record = await governedMCPRun.get(id);
+      if (!record) return;
+      const status = record.status === 'PENDING' ? 'NOT_EXECUTED' : record.status;
+      if (status === 'DISPATCHED' || status === 'APPROVED' || status === 'SUCCEEDED') return;
+      const content = JSON.stringify({ status, stage: 'MCP_ARGUMENTS' });
+      if (record.status === 'PENDING') {
+        await governedMCPRun.advance(id, status);
+      }
+      return { toolCallId: id, content, status: 'success' };
+    },
     loadTools: async (toolNames, agentId) => {
       if (req.governanceMCPTools) {
         const loadedTools = toolNames.flatMap((name) => {
@@ -302,12 +326,9 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     usageCost,
     contextUsageSink,
     usageEmitSink,
-    governedMCPCallRecords: governedMCPRun.records.calls,
-    isGovernedMCPTool: (name) => req.governanceMCPTools?.has(name) === true,
-    onGovernedMCPToolCompleted: (callId) => {
-      governedMCPRun.retireApprovals.get(callId)?.();
-      governedMCPRun.retireApprovals.delete(callId);
-    },
+    hasGovernedMCPTools: () => !!req.governanceMCPTools?.size,
+    getGovernedMCPCall: (call) =>
+      req.governanceMCPTools && call?.id ? governedMCPRun.get(call.id) : undefined,
   });
 
   if (!endpointOption.agent) {
@@ -371,6 +392,22 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     if (tools.size > 0) {
       req.governanceMCPRunId = randomUUID();
       req.governanceMCPTools = tools;
+      req.projectMCPProposals = createMCPProposals(
+        async (record) => {
+          const { streamId, generationId } = req.governanceGeneration;
+          await GenerationJobManager.proposeMCPCall(streamId, generationId, record);
+          const tool = tools.get(record.toolName);
+          if (tool && record.status !== 'PENDING') {
+            await auditSkippedMCPCall(req.user, tool.connectionId, {
+              tool_id: tool.name,
+              call_id: record.operationId,
+              conversation_id: streamId,
+              run_id: req.governanceMCPRunId,
+            }).catch(() => logger.warn('[GovernanceMCP] Could not audit a skipped proposal'));
+          }
+        },
+        (toolName) => tools.has(toolName),
+      );
       primaryAgent = { ...primaryAgent, tools: [...tools.keys()] };
     }
   }
@@ -1016,13 +1053,11 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
       fallback: usageCost.endpointTokenConfig,
     });
 
-  const governedMCPCallRecords = req.governanceMCPTools?.size ? governedMCPRun.records : undefined;
   const client = new AgentClient({
     req,
     res,
     sender,
     contentParts,
-    governedMCPCallRecords,
     agentConfigs,
     eventHandlers,
     collectedUsage,
@@ -1061,7 +1096,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     GenerationJobManager.setCollectedUsage(streamId, collectedUsage);
   }
 
-  return { client, userMCPAuthMap, governedMCPCallRecords };
+  return { client, userMCPAuthMap };
 };
 
 module.exports = { initializeClient };

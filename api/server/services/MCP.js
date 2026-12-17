@@ -7,9 +7,7 @@ const {
   loadGovernedMCPConnections,
   GovernedMCPDenial,
   isGovernanceConversationDeleted,
-  forgetMCPApprovalOutcome,
   getGovernedMCPFailureOutput,
-  retainMCPApprovalOutcome,
   GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
@@ -1139,7 +1137,8 @@ function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, ch
       governanceApprovalPath: chat.approvalPath,
       isRunDispatchAvailable: chat.isRunDispatchAvailable,
       onUnknownOutcome: chat.onUnknownOutcome,
-      onCallRecord: chat.onCallRecord,
+      operationId: chat.operationId,
+      onCallStatus: chat.onCallStatus,
     }),
   });
 }
@@ -1149,59 +1148,54 @@ function createGovernedMCPTool(req, entry, signal, run) {
   const schema = normalizeJsonSchema(resolveJsonSchemaRefs(definition.inputSchema));
   return tool(
     async (args, config) => {
-      const toolCallId = config?.toolCall?.id;
-      const record = (state) => {
-        if (toolCallId) run.records.calls.set(toolCallId, state);
-      };
-      const existing = run.records.calls.get(toolCallId);
-      const duplicate = existing != null && existing.state !== 'proposed';
-      if (run.dispatch.signal.aborted || duplicate) {
+      const operationId = config?.toolCall?.id;
+      const record = await run.get(operationId);
+      const setStatus = (status) => run.advance(operationId, status);
+      if (
+        !record ||
+        record.status !== 'PENDING' ||
+        record.toolName !== name ||
+        run.dispatch.signal.aborted
+      ) {
+        const status = record?.status === 'UNSUPPORTED' ? 'UNSUPPORTED' : 'NOT_EXECUTED';
         const output = JSON.stringify({
-          status: 'NOT_EXECUTED',
-          message:
-            'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
+          status,
+          stage: 'MCP_ARGUMENTS',
+          ...(run.dispatch.signal.aborted && {
+            message:
+              'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
+          }),
+          ...(status === 'UNSUPPORTED' && {
+            confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
+          }),
         });
-        if (!duplicate) record({ state: 'settled', output, governedMCPOutcome: true });
+        if (record?.status === 'PENDING') await setStatus(status);
         return [output, undefined];
       }
-      record({ state: 'preparing' });
+      if (JSON.stringify(args) !== record.arguments) {
+        const output = JSON.stringify({ status: 'NOT_EXECUTED', stage: 'MCP_ARGUMENTS' });
+        await setStatus('NOT_EXECUTED');
+        return [output, undefined];
+      }
+      if (!(await run.claim(operationId))) {
+        return [JSON.stringify({ status: 'NOT_EXECUTED', stage: 'MCP_ARGUMENTS' }), undefined];
+      }
       const conversationId = config?.configurable?.thread_id;
       const messageId = config?.configurable?.requestBody?.messageId;
       const runId = req.governanceMCPRunId;
-      const isCurrent = req.isGovernanceGenerationCurrent
-        ? async () =>
-            !(await isGovernanceConversationDeleted(req.user.id, conversationId)) &&
-            (await req.isGovernanceGenerationCurrent())
-        : undefined;
+      const isCurrent = async () =>
+        !(await isGovernanceConversationDeleted(req.user.id, conversationId)) &&
+        (await req.isGovernanceGenerationCurrent());
       const approvalPath =
-        req.get?.(MCP_APPROVAL_HEADER) === 'v1' &&
-        toolCallId &&
-        conversationId &&
-        messageId &&
-        runId
+        req.get?.(MCP_APPROVAL_HEADER) === 'v1' && conversationId && messageId && runId
           ? {
               conversationId,
               runId,
-              location: { conversationId, messageId, toolCallId },
+              location: { conversationId, messageId, toolCallId: operationId },
               isCurrent,
-              onPending: () => record({ state: 'waiting' }),
-              onResolution: (resolution) =>
-                record(
-                  resolution.status === 'APPROVED'
-                    ? { state: 'preparing' }
-                    : {
-                        state: 'settled',
-                        output: JSON.stringify(resolution),
-                        governedMCPOutcome: true,
-                      },
-                ),
+              onResolution: (resolution) => setStatus(resolution.status),
             }
           : undefined;
-      if (approvalPath) {
-        run.retireApprovals.set(toolCallId, () =>
-          forgetMCPApprovalOutcome(req.user, approvalPath.location, runId),
-        );
-      }
       try {
         const callSignal = AbortSignal.any(
           [run.dispatch.signal, signal, config?.signal].filter(Boolean),
@@ -1212,22 +1206,14 @@ function createGovernedMCPTool(req, entry, signal, run) {
           approvalPath,
           isRunDispatchAvailable: isCurrent,
           onUnknownOutcome: () => run.dispatch.abort(),
-          onCallRecord: record,
+          operationId,
+          onCallStatus: setStatus,
         });
       } catch (error) {
         if (!(error instanceof GovernedMCPDenial || error instanceof GovernedMCPExecutionFailure)) {
           throw error;
         }
-        const failure = getGovernedMCPFailureOutput(error);
-        const output = JSON.stringify(failure);
-        record({ state: 'settled', output, governedMCPOutcome: true });
-        if (approvalPath && failure.status !== 'APPROVED') {
-          retainMCPApprovalOutcome(req.user, approvalPath, {
-            status: failure.status,
-            stage: failure.stage ?? 'MCP_ARGUMENTS',
-          });
-        }
-        return [output, undefined];
+        return [JSON.stringify(getGovernedMCPFailureOutput(error)), undefined];
       }
     },
     {

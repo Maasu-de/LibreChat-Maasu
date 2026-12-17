@@ -69,12 +69,10 @@ export * from './governance/tools';
 export * from './governance/access';
 export {
   getGovernedMCPFailureOutput,
+  auditSkippedMCPCall,
   GovernedMCPDenial,
   GovernedMCPExecutionFailure,
 } from './governance/execution';
-export type { GovernedMCPCallRecord } from './governance/callRecord';
-export { applyGovernedMCPCallRecords } from './governance/callRecord';
-export { forgetMCPApprovalOutcome, retainMCPApprovalOutcome } from './governance/approvals';
 export {
   createDirectMCPHandler,
   decideMCPApproval,
@@ -135,3 +133,7 @@ export type * from './flow/types';
 export type * from './types';
 
 export { mergeMCPRevocationFailure } from './mcp/revocation';
+
+export { createMCPProposals } from './governance/proposals';
+export { projectMCPCall } from './governance/operation';
+export { createMCPPartialWriter, recoverVolatileMCPHistory } from './governance/recovery';

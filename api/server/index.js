@@ -20,6 +20,9 @@ const {
   performStartupChecks,
   handleJsonParseError,
   GenerationJobManager,
+  createMCPPartialWriter,
+  recoverVolatileMCPHistory,
+  isGovernancePilotEnabled,
   QUERY_DEVTOOLS_HEADER,
   createStreamServices,
   initializeFileStorage,
@@ -34,6 +37,8 @@ const {
   updateAccessPermissions,
   sweepOrphanedPreviews,
   getRoleByName,
+  getMessages,
+  updateMessage,
   seedDatabase,
 } = require('~/models');
 const initializeOAuthReconnectManager = require('./services/initializeOAuthReconnectManager');
@@ -82,6 +87,7 @@ const configureGenerationStreams = () => {
   GenerationJobManager.configure({
     ...streamServices,
     cleanupOnComplete: !isEnabled(process.env.STREAM_KEEP_COMPLETED_JOBS),
+    persistMCPPartial: createMCPPartialWriter({ getMessages, updateMessage }),
   });
   GenerationJobManager.initialize();
 };
@@ -294,6 +300,10 @@ const startServer = async () => {
   app.use(ErrorController);
 
   configureGenerationStreams();
+  await GenerationJobManager.recoverInterruptedMCPJobs();
+  if (!GenerationJobManager.isRedis && isGovernancePilotEnabled()) {
+    await recoverVolatileMCPHistory({ getMessages, updateMessage });
+  }
 
   const server = app.listen(port, host, async (err) => {
     if (err) {

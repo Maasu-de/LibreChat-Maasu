@@ -1,16 +1,24 @@
 import { useState, useRef, useMemo, useEffect, useCallback, useContext } from 'react';
 import { useRecoilValue } from 'recoil';
 import { ChevronDown, Users } from 'lucide-react';
-import { Tools, Constants, ContentTypes, ToolCallTypes } from 'librechat-data-provider';
+import {
+  Tools,
+  Constants,
+  ContentTypes,
+  ToolCallTypes,
+  isTerminalMCPCall,
+  mergeMCPCallProjection,
+} from 'librechat-data-provider';
 import type {
   TAttachment,
   TMessageContentParts,
   Agents,
   FunctionToolCall,
+  MCPCallProjection,
 } from 'librechat-data-provider';
 import type { PartWithIndex } from './ParallelContent';
 import { useLocalize, useExpandCollapse, scheduleMessageContentLayoutReconcile } from '~/hooks';
-import { useMCPApprovalOutcomes } from '~/data-provider/MCP/approvals';
+import { useMCPOperations } from '~/data-provider/MCP/approvals';
 import { AuthContext } from '~/hooks/AuthContext';
 import { cn, getToolDisplayLabel } from '~/utils';
 import { StackedToolIcons } from './ToolOutput';
@@ -19,14 +27,12 @@ import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
 import store from '~/store';
 import { isBashProgrammaticToolCall } from './routing';
-import { getMCPOutcomeLabel } from './mcpOutcome';
 
 interface ToolMeta {
   name: string;
   iconName: string;
   hasOutput: boolean;
-  governedOutcome?: boolean;
-  approvalCallId?: string;
+  operation?: MCPCallProjection;
 }
 
 function getToolMeta(part: TMessageContentParts): ToolMeta | null {
@@ -53,8 +59,7 @@ function getToolMeta(part: TMessageContentParts): ToolMeta | null {
       name,
       iconName,
       hasOutput: completed,
-      governedOutcome: !!getMCPOutcomeLabel(name, tc.output, tc.governedMCPOutcome),
-      approvalCallId: !completed && isGovernedMCPToolId(name) ? tc.id : undefined,
+      operation: tc.governedMCP,
     };
   }
 
@@ -133,21 +138,27 @@ export default function ToolCallGroup({
   const approvalCallIds = useMemo(
     () =>
       isSubmitting && conversationId && messageId
-        ? rawMetadata.flatMap((meta) => (meta?.approvalCallId ? [meta.approvalCallId] : []))
+        ? rawMetadata.flatMap((meta) =>
+            meta?.operation && !isTerminalMCPCall(meta.operation.status)
+              ? [meta.operation.operationId]
+              : [],
+          )
         : [],
     [isSubmitting, conversationId, messageId, rawMetadata],
   );
-  const outcomes = useMCPApprovalOutcomes(
+  const outcomes = useMCPOperations(
     user?.id,
     conversationId ?? '',
     messageId ?? '',
     approvalCallIds,
   );
-  const toolMetadata = rawMetadata.map((meta) =>
-    meta?.approvalCallId && outcomes.has(meta.approvalCallId)
-      ? { ...meta, hasOutput: true, governedOutcome: true }
-      : meta,
-  );
+  const toolMetadata = rawMetadata.map((meta) => {
+    if (!meta?.operation) return meta;
+    const operation =
+      mergeMCPCallProjection(meta.operation, outcomes.get(meta.operation.operationId)) ??
+      meta.operation;
+    return { ...meta, operation, hasOutput: isTerminalMCPCall(operation.status) };
+  });
   const allCompleted = toolMetadata.every((m) => m?.hasOutput === true);
   const toolNames = useMemo(() => toolMetadata.map((m) => m?.name ?? ''), [toolMetadata]);
   const getGovernedMCPLabel = useGovernedMCPToolLabels(toolNames.some(isGovernedMCPToolId));
@@ -260,9 +271,9 @@ export default function ToolCallGroup({
       : localize('com_ui_running_n_agents', { 0: String(count) });
   const incompleteCount = toolMetadata.filter(
     (meta) =>
-      meta &&
-      (meta.governedOutcome ||
-        (!isSubmitting && !meta.hasOutput && isGovernedMCPToolId(meta.name))),
+      meta?.operation &&
+      isTerminalMCPCall(meta.operation.status) &&
+      meta.operation.status !== 'SUCCEEDED',
   ).length;
   let groupLabel = localize('com_ui_used_n_tools', { 0: String(count) });
   if (allSubagents) {
@@ -272,7 +283,7 @@ export default function ToolCallGroup({
       0: String(count),
       1: String(incompleteCount),
     });
-  } else if (!allCompleted && toolNames.some(isGovernedMCPToolId)) {
+  } else if (!allCompleted && toolMetadata.some((meta) => meta?.operation)) {
     groupLabel = localize('com_ui_mcp_tool_group_pending', { 0: String(count) });
   }
 

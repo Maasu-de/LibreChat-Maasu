@@ -153,7 +153,6 @@ a conversation. Check both regular and admin accounts; unsupported feature APIs
 must return 403 even when invoked directly. No live-provider calls are required
 by the regression tests.
 
-
 ## MCP schema comparison
 
 MCP Connections compares tool input and output schemas that use JSON Schema
@@ -207,7 +206,6 @@ creation, update, deletion, addition, and removal payloads, quarantine replay,
 and preservation of the original mutation IDs and occurrence times.
 
 ### Delivery worker and replay
-
 
 MongoDB must support transactions (replica set). A group mutation and its outbox
 event commit atomically; the request returns without contacting the Gateway.
@@ -281,7 +279,6 @@ warning for unresolved references. Older events without a kind remain unspecifie
 Deploy the Gateway that accepts this optional field before the updated LibreChat
 producer; older Gateway versions reject unknown audit fields.
 
-
 An unresolved source identifier is not a verified person: one alias can grant
 membership to multiple accounts under different issuers. Its marker deliberately
 does not claim a link to one future account. Strict correlation across account
@@ -350,38 +347,42 @@ current policy or provider definition precludes dispatch, the direct call
 returns the existing governed denial outcome. An uncertain provider outcome
 returns the existing retry warning.
 
-Chat renders the card against the streamed tool call ID and reads its
-approval with the conversation and assistant message IDs. Tokens are
-available only through the authenticated, non-cacheable approval endpoint.
-Governed MCP approvals require a single LibreChat instance or sticky routing
-that keeps the generation, browser lookups, decisions, and Stop requests on
-the instance running the job. Multi-instance Redis operation without this
-affinity is unsupported for approvals. Another instance cannot recover the
-approval card or its verified decision and refuses approval submissions
-without executing the tool. A reconnect or reload can recover a pending card
-while the original job is alive and the browser reaches that instance. In
-Redis mode a new stream replays persisted events for its generation. A resumed
-stream delivers events after its snapshot before switching to live delivery.
-When completed jobs are retained, any replica can replay the stored terminal
-event, including a Stop event, and end the stream. Resume snapshots preserve
-the server's content positions for subsequent step updates and distinguish
-preliminary message metadata from a recorded created event. A server
-interruption ends the in-process continuation and remaining approvals expire
-on the approval service. After an ambiguous network error when starting a chat
-with governed MCP tools, the browser avoids resubmitting it. Check the
-conversation before starting a new operation. An interrupted provider call can
-have an unknown outcome.
+Each governed proposal receives a server-generated operation ID scoped to its
+generation. The existing tool step carries that ID. The authenticated
+`GET /api/agents/tools/mcp-approvals/pending` endpoint takes the conversation,
+assistant message and server operation ID (the `toolCallId` query parameter).
+It returns the operation's exact governed arguments and checked status,
+plus a pending approval when available. Tokens are only returned by the
+authenticated, non-cacheable approval endpoint. Model-provided IDs are
+checked before dispatch. IDs over 128 UTF-16 code units are unsupported, and
+repeated IDs within one generation cannot dispatch again. Each rejected
+proposal retains its own addressable operation record.
 
-While sibling calls are still pending, the same authenticated polling endpoint
-can return `{ approval: null, outcome: { stage, status } }` from the executing
-replica. This display-only record contains no token or payload and is removed
-when the matching tool step completes, after 30 minutes, or upon eviction from
-the replica's bounded cache.
+Governed MCP approvals support one LibreChat instance. Multiple Redis-backed
+application replicas are unsupported for this lifecycle. A reload can recover
+pending cards while the original job is alive. In Redis mode a new stream
+replays persisted events for its generation, and a resumed stream delivers
+events after its snapshot before switching to live delivery. Resume snapshots
+preserve content positions and authoritative message IDs.
 
-Tool details show the terminal outcome in the live conversation and saved
-history. Group headers account for calls that did not complete. Saved tool
-results without verified runtime outcome metadata use the ordinary completed-tool
-display, including provider JSON with a status field.
+The generation job store holds one record for each governed operation, even
+when confirmation is disabled. Live polling, group summaries, resume, Stop and
+history use the same checked status and exact arguments. A completed sibling
+can show its status before the rest of the batch finishes. The ordinary tool
+steps deliver the results. Existing history without an operation projection
+keeps the ordinary tool display, including provider JSON with status fields.
+
+On restart, interrupted generations are terminated without resuming the model
+or contacting the MCP server. Redis retains the operation records. With an
+in-memory store, restart can finalize the last checked statuses in a saved
+partial response. Content that was never saved is lost. Known terminal results and decisions in the saved
+partial response are kept. Pending operations are cancelled, and their approval
+tokens cannot be consumed. An approved or dispatched operation without a
+verified result is marked as outcome unknown. The original retry warning
+applies. The Gateway expires any remaining approvals held by the lost process.
+After an ambiguous network error when starting a governed chat, the browser
+avoids automatic resubmission. Check the conversation before starting another
+operation.
 
 The test-only execution gate stays in place while argument and result
 protection is integrated.

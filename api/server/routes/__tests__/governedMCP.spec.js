@@ -171,6 +171,7 @@ let approvalDecisions;
 let approvalSeconds;
 let toolArguments;
 let toolCallsPerTurn;
+let modelToolPlan;
 let dispatchedArguments;
 let countTokens;
 
@@ -409,7 +410,9 @@ function serveGovernanceFixture() {
       ({ function: tool }) => tool.name === modelToolId,
     );
     const completedToolCalls = lastModelRequest.messages.filter(({ role }) => role === 'tool');
-    const toolCall = proposed && completedToolCalls.length < maxModelToolCalls;
+    const plan = modelToolPlan?.(completedToolCalls.length);
+    const toolCall =
+      proposed && (plan ? plan.length > 0 : completedToolCalls.length < maxModelToolCalls);
     if (toolCall) {
       onModelRequest?.();
       if (beforeModelChunk) await beforeModelChunk();
@@ -417,16 +420,19 @@ function serveGovernanceFixture() {
     const delta = toolCall
       ? {
           role: 'assistant',
-          tool_calls: Array.from({ length: toolCallsPerTurn }, (_, index) => ({
+          tool_calls: Array.from({ length: plan?.length ?? toolCallsPerTurn }, (_, index) => ({
             index,
             type: 'function',
             id:
-              index || completedToolCalls.length
+              plan?.[index]?.id ??
+              (index || completedToolCalls.length
                 ? `call_lookup_${completedToolCalls.length + index}`
-                : firstToolCallId,
+                : firstToolCallId),
             function: {
               name: modelToolId,
-              arguments: JSON.stringify(toolCallsPerTurn > 1 ? { index } : toolArguments),
+              arguments: JSON.stringify(
+                plan?.[index]?.args ?? (toolCallsPerTurn > 1 ? { index } : toolArguments),
+              ),
             },
           })),
         }
@@ -563,6 +569,7 @@ beforeEach(async () => {
   approvalSeconds = 30;
   toolArguments = {};
   toolCallsPerTurn = 1;
+  modelToolPlan = undefined;
   dispatchedArguments = [];
 });
 
@@ -666,7 +673,7 @@ it('uses typed approval outcomes for a non-browser client through the applicatio
   const location = await startApplicationTurn(conversationId, parentMessageId);
   const card = await waitForApproval(location);
   const cardResponse = await authenticateDirect(client.get(pendingPath), caller)
-    .query({ ...location, toolCallId: 'call_lookup' })
+    .query({ ...location, toolCallId: await operationId(location) })
     .expect(200);
   expect(cardResponse.body.approval.approval_id).toBe(card.approval_id);
   await decide(card, 'REJECT').expect(200);
@@ -847,13 +854,28 @@ async function runGovernedChat(
   });
   client.conversationId = req.body.conversationId;
   client.responseMessageId = randomUUID();
-  onStart?.({ conversationId: client.conversationId, messageId: client.responseMessageId });
-  await client.chatCompletion({
-    payload: [{ role: 'user', content: req.body.text }],
-    abortController,
+  const streamId = client.conversationId;
+  const job = await GenerationJobManager.createJob(streamId, user.id, streamId);
+  req.governanceGeneration = job;
+  req.isGovernanceGenerationCurrent = job.isCurrent;
+  await GenerationJobManager.updateMetadata(streamId, {
+    responseMessageId: client.responseMessageId,
   });
-  req.testContent = client.contentParts;
-  return req;
+  onStart?.({ conversationId: streamId, messageId: client.responseMessageId });
+  try {
+    await client.chatCompletion({
+      payload: [{ role: 'user', content: req.body.text }],
+      abortController,
+    });
+    req.testContent = await GenerationJobManager.finalizeMCPResponse(
+      streamId,
+      job.generationId,
+      client.contentParts,
+    );
+    return req;
+  } finally {
+    await GenerationJobManager.completeJob(streamId, undefined, job.generationId);
+  }
 }
 
 it('uses the real governed chat initializer and agent graph to dispatch a streamed tool call', async () => {
@@ -878,10 +900,19 @@ it('uses the real governed chat initializer and agent graph to dispatch a stream
 });
 
 const approvalPath = '/agents/tools/mcp-approvals';
-const locate = (location, toolCallId = 'call_lookup', user = caller) =>
+async function operationId(location, modelId = 'call_lookup') {
+  if (/^[a-f0-9-]{36}$/.test(modelId)) return modelId;
+  const index = Number(modelId.match(/^call_lookup_(\d+)$/)?.[1] ?? 0);
+  const job = await GenerationJobManager.getJobStore().getJob(location.conversationId);
+  return (
+    Object.values(job?.governedCalls ?? {}).sort((a, b) => a.order - b.order)[index]?.operationId ??
+    'not-yet-proposed'
+  );
+}
+const locate = async (location, modelId, user = caller) =>
   toolClient(user)
     .get(approvalPath + '/pending')
-    .query({ ...location, toolCallId });
+    .query({ ...location, toolCallId: await operationId(location, modelId) });
 const decide = (card, decision, user = caller) =>
   toolClient(user)
     .post(approvalPath + '/resolve')
@@ -1145,11 +1176,14 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
       toolCallsPerTurn = 2;
       const { conversationId, parentMessageId } = await seedConversation();
       const location = await startApplicationTurn(conversationId, parentMessageId);
-      const ids = ['call_lookup', 'call_lookup_1'];
+      const modelIds = ['call_lookup', 'call_lookup_1'];
+      let ids;
       let disposed = false;
       const propose = async () => {
         model.resolve();
-        return Promise.all(ids.map((id) => waitForApproval(location, id)));
+        const approvals = await Promise.all(modelIds.map((id) => waitForApproval(location, id)));
+        ids = await Promise.all(modelIds.map((id) => operationId(location, id)));
+        return approvals;
       };
       try {
         await started.promise;
@@ -1198,9 +1232,9 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
             decided = true;
             expect(calls).toHaveLength(0);
             await decide(cards[0], 'REJECT').expect(200);
-            expect((await locate(location, ids[0])).body).toEqual({
+            expect((await locate(location, ids[0])).body).toMatchObject({
               approval: null,
-              outcome: { status: 'REJECTED', stage: 'MCP_ARGUMENTS' },
+              operation: { status: 'REJECTED' },
             });
             expect((await locate(location, ids[1])).body.approval.approval_id).toBe(
               cards[1].approval_id,
@@ -1208,7 +1242,7 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
             await decide(cards[1], 'APPROVE').expect(200);
           },
         );
-        expect([...seen].sort()).toEqual(ids);
+        expect([...seen].sort()).toEqual([...ids].sort());
         expect(new Set(stepFrames.map((event) => JSON.stringify(event))).size).toBe(
           stepFrames.length,
         );
@@ -1217,7 +1251,10 @@ withTestRedis('governed approvals across Redis SSE attachments', () => {
         await waitForTurnDisposal(conversationId);
         disposed = true;
         expect(dispatchedArguments).toEqual([{ index: 1 }]);
-        expect((await locate(location, ids[0])).body).toEqual({ approval: null });
+        expect((await locate(location, ids[0])).body).toMatchObject({
+          approval: null,
+          operation: { status: 'REJECTED' },
+        });
       } finally {
         model.resolve();
         if (!disposed) {
@@ -1472,6 +1509,127 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
     GenerationJobManager.configure(createStreamServices({ useRedis: false }));
   });
 
+  it('projects every governed status through polling, resume, Stop and saved history', async () => {
+    const statuses = [
+      'PENDING',
+      'APPROVED',
+      'DISPATCHED',
+      'SUCCEEDED',
+      'FAILED',
+      'OUTCOME_UNKNOWN',
+      'REJECTED',
+      'EXPIRED',
+      'CANCELLED',
+      'DENIED',
+      'NOT_EXECUTED',
+      'UNSUPPORTED',
+      'INVALID',
+      'UNAVAILABLE',
+    ];
+    const { conversationId, parentMessageId } = await seedConversation();
+    const messageId = randomUUID();
+    const job = await GenerationJobManager.createJob(conversationId, caller.id, conversationId);
+    await GenerationJobManager.updateMetadata(conversationId, {
+      responseMessageId: messageId,
+      userMessage: { messageId: parentMessageId, conversationId },
+    });
+    const records = statuses.map((status, index) => ({
+      operationId: randomUUID(),
+      status,
+      arguments: JSON.stringify({ index }),
+      toolName: lookupId,
+    }));
+    await Promise.all(
+      records.map((record) =>
+        GenerationJobManager.proposeMCPCall(conversationId, job.generationId, record),
+      ),
+    );
+    const toolCalls = records.map(({ operationId, arguments: args }) => ({
+      type: 'tool_call',
+      id: operationId,
+      name: lookupId,
+      args: 'wrong provisional arguments',
+      governedMCP: { operationId, arguments: args, status: 'PENDING' },
+    }));
+    GenerationJobManager.setContentParts(
+      conversationId,
+      toolCalls.map((call) => ({
+        type: 'tool_call',
+        tool_call: call,
+      })),
+    );
+    for (const [index, call] of toolCalls.entries()) {
+      await GenerationJobManager.emitChunk(conversationId, {
+        event: 'on_run_step',
+        data: {
+          id: randomUUID(),
+          index,
+          type: 'tool_calls',
+          stepDetails: { type: 'tool_calls', tool_calls: [call] },
+        },
+      });
+    }
+    const locateOperation = (toolCallId) =>
+      authenticateDirect(
+        directApplicationClient().get('/api' + approvalPath + '/pending'),
+        caller,
+      ).query({ conversationId, messageId, toolCallId });
+    const projections = (parts) =>
+      parts.map(({ tool_call: call }) => {
+        expect(call.args).toEqual(call.governedMCP.arguments);
+        return call.governedMCP;
+      });
+    const expected = records.map(({ toolName: _toolName, ...view }) => view);
+    const poll = async () =>
+      await Promise.all(
+        expected.map(
+          async ({ operationId }) =>
+            (await locateOperation(operationId).expect(200)).body.operation,
+        ),
+      );
+    expect(await poll()).toEqual(expected);
+    expect(
+      projections((await GenerationJobManager.getResumeState(conversationId)).aggregatedContent),
+    ).toEqual(expected);
+    for (const { operationId, status } of expected) {
+      const backwards = status === 'DISPATCHED' ? 'APPROVED' : 'PENDING';
+      expect(
+        await GenerationJobManager.advanceMCPCall(
+          conversationId,
+          job.generationId,
+          operationId,
+          backwards,
+        ),
+      ).toBe(false);
+    }
+    await authenticateDirect(directApplicationClient().post('/api/agents/chat/abort'), caller)
+      .set('User-Agent', 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36')
+      .send({ streamId: conversationId })
+      .expect(200);
+    const stopped = expected.map((view) => {
+      if (view.status === 'DISPATCHED') return { ...view, status: 'OUTCOME_UNKNOWN' };
+      if (view.status === 'PENDING' || view.status === 'APPROVED') {
+        return { ...view, status: 'CANCELLED' };
+      }
+      return view;
+    });
+    const stoppedJob = await GenerationJobManager.getJob(conversationId);
+    expect(projections(stoppedJob.finalEvent.responseMessage.content)).toEqual(stopped);
+    expect(await poll()).toEqual(stopped);
+    const reloaded = await models.Message.findOne({ user: caller.id, messageId });
+    expect(projections(reloaded.content)).toEqual(stopped);
+    for (const { operationId } of stopped) {
+      expect(
+        await GenerationJobManager.advanceMCPCall(
+          conversationId,
+          job.generationId,
+          operationId,
+          'SUCCEEDED',
+        ),
+      ).toBe(false);
+    }
+  });
+
   it.each(['SUCCESS', 'REJECTED', 'EXPIRED', 'DENIED', 'OUTCOME_UNKNOWN', 'NOT_EXECUTED'])(
     'preserves %s while cancelling the still-pending sibling in the final event and history',
     async (outcome) => {
@@ -1489,9 +1647,10 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
       const location = await startApplicationTurn(conversationId, parentMessageId);
       try {
         const cards = await Promise.all(
-          ['call_lookup', 'call_lookup_1'].map(async (id) => ({
-            id,
+          ['call_lookup', 'call_lookup_1'].map(async (id, modelIndex) => ({
             card: await waitForApproval(location, id),
+            id: await operationId(location, id),
+            modelIndex,
           })),
         );
         cards.sort((first, second) => first.card.expires_at - second.card.expires_at);
@@ -1536,8 +1695,7 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
           const toolParts = partial?.content.filter((part) => part.type === 'tool_call');
           const rejected = toolParts?.find((part) => part.tool_call.id === first.id)?.tool_call;
           const waiting = toolParts?.find((part) => part.tool_call.id === sibling.id)?.tool_call;
-          expect(rejected).toMatchObject({ governedMCPOutcome: true });
-          expect(JSON.parse(rejected.output)).toMatchObject({ status: 'REJECTED' });
+          expect(rejected).toMatchObject({ governedMCP: { status: 'REJECTED' } });
           expect(waiting.output).toBeUndefined();
           expect((await locate(location, sibling.id)).body.approval.approval_id).toBe(
             sibling.card.approval_id,
@@ -1572,21 +1730,17 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
               .map((part) => [part.tool_call.id, part.tool_call]),
           );
           expect(tools.size).toBe(2);
-          expect(tools.get(sibling.id).output).toContain('"status":"CANCELLED"');
-          expect(tools.get(sibling.id).governedMCPOutcome).toBe(true);
+          expect(tools.get(sibling.id).governedMCP).toMatchObject({
+            status: 'CANCELLED',
+            arguments: JSON.stringify({ index: sibling.modelIndex }),
+          });
           const settled = tools.get(first.id);
-          expect(settled.governedMCPOutcome).toBe(outcome !== 'SUCCESS');
-          if (outcome === 'SUCCESS') {
-            expect(settled.output).toBe('synthetic-tool-result');
-            expect(settled.progress).toBe(1);
-          } else {
-            expect(JSON.parse(settled.output)).toMatchObject({ status: outcome });
-          }
-          if (outcome === 'OUTCOME_UNKNOWN') {
-            expect(JSON.parse(settled.output).message).toContain(
-              'Retrying may repeat the operation',
-            );
-          }
+          const settledStatus =
+            { SUCCESS: 'SUCCEEDED', NOT_EXECUTED: 'CANCELLED' }[outcome] ?? outcome;
+          expect(settled.governedMCP).toMatchObject({
+            status: settledStatus,
+            arguments: JSON.stringify({ index: first.modelIndex }),
+          });
         }
         expect(calls).toHaveLength(['SUCCESS', 'OUTCOME_UNKNOWN'].includes(outcome) ? 1 : 0);
       } finally {
@@ -1617,14 +1771,17 @@ it('returns an unsupported outcome without pausing for a 129-character tool call
   const { location, run, abort } = await startApproval();
   try {
     const chat = await run;
-    const part = chat.testContent.find((part) => part?.tool_call?.id === firstToolCallId);
-    expect(part.tool_call.governedMCPOutcome).toBe(true);
+    const part = chat.testContent.find((part) => part?.tool_call?.governedMCP);
+    expect(part.tool_call.governedMCP).toMatchObject({ status: 'UNSUPPORTED' });
+    expect(part.tool_call.id).not.toBe(firstToolCallId);
     expect(JSON.parse(part.tool_call.output)).toMatchObject({
       status: 'UNSUPPORTED',
       stage: 'MCP_ARGUMENTS',
-      confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
     });
-    await locate(location, firstToolCallId).expect(400);
+    await toolClient()
+      .get(approvalPath + '/pending')
+      .query({ ...location, toolCallId: firstToolCallId })
+      .expect(400);
     expect(pendingApprovals.size).toBe(0);
     expect(calls).toHaveLength(0);
   } finally {
@@ -1640,7 +1797,7 @@ it.each([
   { status: 'INVALID', decision: 'APPROVE' },
   { status: 'DENIED', decision: 'APPROVE' },
 ])(
-  'polls $status independently of a pending sibling until its step completes',
+  'polls $status independently of a pending sibling',
   async ({ status, decision }) => {
     toolCallsPerTurn = 2;
     if (status === 'EXPIRED') {
@@ -1650,8 +1807,8 @@ it.each([
     try {
       const cards = await Promise.all(
         ['call_lookup', 'call_lookup_1'].map(async (id) => ({
-          id,
           card: await waitForApproval(location, id),
+          id: await operationId(location, id),
         })),
       );
       cards.sort((first, second) => first.card.expires_at - second.card.expires_at);
@@ -1665,15 +1822,15 @@ it.each([
           setTimeout(resolve, first.card.expires_at * 1000 - Date.now() + 25),
         );
       }
-      const terminal = { approval: null, outcome: { status, stage: 'MCP_ARGUMENTS' } };
+      const terminal = { approval: null, operation: { status } };
       let view;
       for (let i = 0; i < 100; i++) {
         view = (await locate(location, first.id)).body;
-        if (view.outcome) break;
+        if (view.operation?.status === status) break;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      expect(view).toEqual(terminal);
-      expect((await locate(location, first.id)).body).toEqual(terminal);
+      expect(view).toMatchObject(terminal);
+      expect((await locate(location, first.id)).body).toMatchObject(terminal);
       expect((await locate(location, first.id, other)).body).toEqual({ approval: null });
       expect((await locate({ ...location, messageId: randomUUID() }, first.id)).body).toEqual({
         approval: null,
@@ -1797,14 +1954,8 @@ it('cancels waiting siblings after an ambiguous dispatch and records only one at
   expect(
     chat.testContent
       .filter((part) => part?.tool_call)
-      .map(({ tool_call }) => ({
-        status: JSON.parse(tool_call.output).status,
-        outcome: tool_call.governedMCPOutcome,
-      })),
-  ).toEqual([
-    { status: 'OUTCOME_UNKNOWN', outcome: true },
-    { status: 'CANCELLED', outcome: true },
-  ]);
+      .map(({ tool_call }) => tool_call.governedMCP.status),
+  ).toEqual(['OUTCOME_UNKNOWN', 'CANCELLED']);
   await flushGovernanceGroupAudit();
   expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toHaveLength(1);
   expect(deliveries.filter(({ execution }) => execution.decision === 'ALLOWED')).toHaveLength(3);
@@ -1859,7 +2010,7 @@ it('distinguishes a provider result with a status field from a runtime outcome',
   const chat = await runGovernedChat();
   expect(chat.testContent.find((part) => part?.tool_call).tool_call).toMatchObject({
     output: text,
-    governedMCPOutcome: false,
+    governedMCP: { status: 'SUCCEEDED' },
   });
 });
 
@@ -4831,3 +4982,392 @@ it.each(['direct', 'chat'])(
     });
   },
 );
+
+if (process.env.GOVERNED_BROWSER_BINARY) {
+  const { chromium, expect: expectBrowser } = require('@playwright/test');
+  const { spawn } = require('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const path = require('node:path');
+
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function browserApp(mode, port) {
+    if (!port) {
+      const reservation = http.createServer();
+      port = Number(new URL(await listen(reservation)).port);
+      await close(reservation);
+    }
+    const base = `http://127.0.0.1:${port}`;
+    const root = path.resolve(__dirname, '../../../..');
+    const configDir = mkdtempSync(path.join(tmpdir(), 'librechat-mcp-browser-'));
+    const configPath = path.join(configDir, 'librechat.yaml');
+    const config = chatConfig();
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        version: '1.3.13',
+        cache: false,
+        endpoints: config.endpoints,
+        mcpSettings: { allowedDomains: [remoteUrl] },
+      }),
+    );
+    const uri = process.env.GOVERNED_TEST_REDIS_URI;
+    const child = spawn(process.execPath, ['api/server/index.js'], {
+      cwd: root,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        MONGO_URI: replica.getUri(),
+        CONFIG_PATH: configPath,
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        DOMAIN_CLIENT: base,
+        DOMAIN_SERVER: base,
+        NO_INDEX: 'true',
+        ALLOW_SOCIAL_LOGIN: 'false',
+        OPENID_REUSE_TOKENS: 'true',
+        OPENID_ADMIN_ROLE: 'synthetic-admin',
+        USAGE_PSEUDONYMIZATION_SECRET: 'synthetic-pseudonymization-secret-0000000000000000',
+        OPENAI_MODERATION: 'false',
+        ALLOW_EMAIL_LOGIN: 'true',
+        ALLOW_REGISTRATION: 'false',
+        JWT_REFRESH_SECRET: 'synthetic-browser-refresh-secret',
+        MEILI_NO_ANALYTICS: 'true',
+        SEARCH: 'false',
+        USE_REDIS: String(mode === 'Redis'),
+        USE_REDIS_STREAMS: String(mode === 'Redis'),
+        REDIS_URI: uri,
+        STREAM_KEEP_COMPLETED_JOBS: 'true',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let log = '';
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    child.stdout.on('data', (chunk) => {
+      log += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      log += String(chunk);
+    });
+    const closeApp = async (force = false) => {
+      if (child.exitCode == null && child.signalCode == null) {
+        child.kill(force ? 'SIGKILL' : 'SIGTERM');
+      }
+      await exited;
+      rmSync(configDir, { recursive: true, force: true });
+    };
+    for (let i = 0; i < 140; i++) {
+      if (child.exitCode != null || child.signalCode != null) break;
+      if ((await fetch(base + '/readyz').catch(() => undefined))?.ok) {
+        return { base, port, closeApp, getLog: () => log };
+      }
+      await pause(250);
+    }
+    await closeApp();
+    throw new Error('Browser application failed to start\n' + log.slice(-16000));
+  }
+
+  async function browserClient(browser, application) {
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    const token = jwt.sign({ id: caller.id }, process.env.JWT_SECRET);
+    const user = {
+      id: caller.id,
+      _id: caller.id,
+      email: caller.email,
+      role: 'USER',
+      provider: 'openid',
+    };
+    await context.route('**/api/auth/refresh**', (route) =>
+      route.fulfill({ json: { token, user } }),
+    );
+    const page = await context.newPage();
+    const events = [];
+    page.on('pageerror', (err) => events.push(String(err)));
+    page.on('response', (res) => {
+      if (res.url().includes('/api/') && !res.ok()) events.push(`${res.status()} ${res.url()}`);
+    });
+    await page.goto(application.base + '/c/new');
+    return { page, context, events };
+  }
+
+  const browserModes = process.env.GOVERNED_TEST_REDIS_URI ? ['in-memory', 'Redis'] : ['in-memory'];
+  describe.each(browserModes)('Chromium governed MCP operations with %s jobs', (mode) => {
+    let app;
+    let browser;
+    let page;
+    let events;
+
+    const messages = () => page.getByTestId('messages-view');
+    const approval = () => page.getByRole('region', { name: 'Awaiting approval' });
+    const status = async (label) => {
+      const item = messages().getByText(label).first();
+      const group = messages()
+        .getByRole('button', { name: /(?:^\d+ tool calls|^Used \d+ tools)/ })
+        .first();
+      await expectBrowser
+        .poll(
+          async () => {
+            if (await item.isVisible()) return true;
+            if (
+              (await group.isVisible()) &&
+              (await group.getAttribute('aria-expanded')) === 'false'
+            ) {
+              await group.click();
+            }
+            return item.isVisible();
+          },
+          { timeout: 15000, message: 'Expected tool status ' + label },
+        )
+        .toBe(true);
+    };
+    const pending = async (count) => {
+      await expectBrowser(approval()).toHaveCount(count, { timeout: 15000 });
+    };
+    const card = (index) =>
+      approval().filter({ hasText: new RegExp('"index": ' + index + '\\s*}') });
+    const choose = async (index, action) => {
+      const item = approval().nth(0);
+      if (index == null) {
+        await item.getByRole('button', { name: action }).click();
+        return;
+      }
+      for (const panel of await approval().all()) {
+        const details = panel.locator('details');
+        if ((await details.getAttribute('open')) == null) await details.locator('summary').click();
+      }
+      await card(index).getByRole('button', { name: action }).click();
+    };
+
+    async function submit() {
+      await page.getByRole('button', { name: 'MCP Servers' }).click();
+      await page.getByRole('menuitemcheckbox', { name: /records/i }).click();
+      await page.keyboard.press('Escape');
+      const input = page.locator('#prompt-textarea');
+      await input.fill('Look up a record', { timeout: 15000 });
+      await input.press('Enter');
+      await page.waitForURL(/\/c\/[a-f0-9-]{36}$/);
+      return new URL(page.url()).pathname.split('/').pop();
+    }
+
+    async function settledHistory(conversationId, expected) {
+      await expectBrowser
+        .poll(
+          async () => {
+            const [saved] = await models.Message.find({
+              user: caller.id,
+              conversationId,
+              isCreatedByUser: false,
+            });
+            return saved?.content
+              ?.filter((part) => part.tool_call?.governedMCP)
+              .map((part) => [part.tool_call.governedMCP.status, JSON.parse(part.tool_call.args)]);
+          },
+          { timeout: 10000 },
+        )
+        .toEqual(expected);
+    }
+
+    beforeEach(async () => {
+      app = await browserApp(mode);
+      browser = await chromium.launch({
+        executablePath: process.env.GOVERNED_BROWSER_BINARY,
+        args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      });
+      ({ page, events } = await browserClient(browser, app));
+      currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    }, 65000);
+
+    afterEach(async () => {
+      await browser?.close();
+      await app?.closeApp();
+      browser = undefined;
+      app = undefined;
+    }, 25000);
+
+    it('approves and resumes the original call', async () => {
+      await submit();
+      await pending(1);
+      expect(calls).toHaveLength(0);
+      await choose(null, 'Approve and run');
+      await status(/^Finished$/);
+      expect(dispatchedArguments).toEqual([toolArguments]);
+      expect(modelRequests.at(-1).messages.some(({ role }) => role === 'tool')).toBe(true);
+    }, 65000);
+
+    it('expires an approval and continues without dispatch', async () => {
+      approvalSeconds = 4;
+      await submit();
+      await pending(1);
+      await status(/^Approval expired for/);
+      await status(/^Finished$/);
+      expect(calls).toHaveLength(0);
+    }, 65000);
+
+    it('Stops a single chunk batch with succeeded, rejected, dispatched and pending calls', async () => {
+      toolCallsPerTurn = 4;
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      onToolCall = async () => {
+        if (dispatchedArguments.at(-1)?.index === 2) {
+          entered.resolve();
+          await release.promise;
+        }
+        return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+      };
+      try {
+        const conversationId = await submit();
+        await pending(4);
+        expect(calls).toHaveLength(0);
+        await choose(0, 'Approve and run');
+        await status(/^Completed/);
+        await choose(1, 'Reject');
+        await status(/^Rejected/);
+        await choose(2, 'Approve and run');
+        await entered.promise;
+        await pending(1);
+        expect(await page.getByText('synthetic-tool-result', { exact: true }).count()).toBe(0);
+        await page.getByRole('button', { name: 'Stop generating' }).click();
+        await status(/^Outcome unknown for/);
+        await status(/^Cancelled/);
+        await status(/^Rejected/);
+        await status(/^Completed/);
+        const expected = [
+          ['SUCCEEDED', { index: 0 }],
+          ['REJECTED', { index: 1 }],
+          ['OUTCOME_UNKNOWN', { index: 2 }],
+          ['CANCELLED', { index: 3 }],
+        ];
+        await settledHistory(conversationId, expected);
+        await page.reload();
+        await status(/^Outcome unknown for/);
+        await status(/^Cancelled/);
+        await status(/^Rejected/);
+        await status(/^Completed/);
+        expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 2 }]);
+      } finally {
+        release.resolve();
+      }
+    });
+
+    it('terminates the interrupted batch on restart and preserves saved outcomes', async () => {
+      const plan = new Map([
+        [0, [{ id: 'finished-batch', args: { index: 0 } }]],
+        [
+          1,
+          [
+            { id: 'finishes-before-stop', args: { index: 1 } },
+            { id: 'awaiting-stop', args: { index: 2 } },
+          ],
+        ],
+      ]);
+      modelToolPlan = (completed) => plan.get(completed) ?? [];
+      const conversationId = await submit();
+      await pending(1);
+      await choose(0, 'Approve and run');
+      await pending(2);
+      const succeeded = page.waitForResponse(
+        async (response) => {
+          if (!response.url().includes('/mcp-approvals/pending') || !response.ok()) return false;
+          const { operation } = await response.json().catch(() => ({}));
+          return operation?.status === 'SUCCEEDED' && JSON.parse(operation.arguments).index === 1;
+        },
+        { timeout: 15000 },
+      );
+      await choose(1, 'Approve and run');
+      await succeeded;
+      expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
+      await pending(1);
+      await page.goto('about:blank');
+      await settledHistory(conversationId, [
+        ['SUCCEEDED', { index: 0 }],
+        ['SUCCEEDED', { index: 1 }],
+        ['PENDING', { index: 2 }],
+      ]);
+      const port = app.port;
+      await app.closeApp(true);
+      app = await browserApp(mode, port);
+      await page.goto(app.base + '/c/' + conversationId);
+      await status(/^Completed/);
+      await status(/^Cancelled/);
+      await pending(0);
+      await settledHistory(conversationId, [
+        ['SUCCEEDED', { index: 0 }],
+        ['SUCCEEDED', { index: 1 }],
+        ['CANCELLED', { index: 2 }],
+      ]);
+      expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
+      const [saved] = await models.Message.find({
+        user: caller.id,
+        conversationId,
+        isCreatedByUser: false,
+      });
+      expect(
+        saved.content.find((part) => part.tool_call?.governedMCP?.status === 'SUCCEEDED').tool_call
+          .output,
+      ).toBe('synthetic-tool-result');
+    }, 65000);
+
+    it('keeps each duplicate model ID occurrence separate in one batch and the next model turn', async () => {
+      const plan = new Map([
+        [
+          0,
+          [
+            { id: 'repeat', args: { index: 0 } },
+            { id: 'repeat', args: { index: 1 } },
+          ],
+        ],
+        [2, [{ id: 'repeat', args: { index: 2 } }]],
+      ]);
+      modelToolPlan = (completed) => plan.get(completed) ?? [];
+      const conversationId = await submit();
+      await pending(1);
+      await status(/^Skipped/);
+      await choose(0, 'Approve and run');
+      await status(/^Finished$/);
+      const expected = [
+        ['SUCCEEDED', { index: 0 }],
+        ['NOT_EXECUTED', { index: 1 }],
+        ['NOT_EXECUTED', { index: 2 }],
+      ];
+      await settledHistory(conversationId, expected);
+      await page.reload();
+      await status(/^Completed/);
+      await status(/^Skipped/);
+      expect(dispatchedArguments).toEqual([{ index: 0 }]);
+    });
+
+    it('displays an over-limit proposal beside a valid pending sibling after reload', async () => {
+      toolCallsPerTurn = 2;
+      firstToolCallId = 'a'.repeat(129);
+      const conversationId = await submit();
+      await pending(1);
+      await status(/^Approval unavailable for/);
+      expect(calls).toHaveLength(0);
+      await page.reload();
+      await pending(1);
+      await status(/^Approval unavailable for/);
+      await choose(1, 'Approve and run');
+      await status(/^Finished$/);
+      await settledHistory(conversationId, [
+        ['UNSUPPORTED', { index: 0 }],
+        ['SUCCEEDED', { index: 1 }],
+      ]);
+      expect(dispatchedArguments).toEqual([{ index: 1 }]);
+      expect(
+        events.some(
+          (event) => event.startsWith('400 ') && event.includes('/mcp-approvals/pending'),
+        ),
+      ).toBe(false);
+    });
+
+    it('reports changed fingerprint denial without dispatch after approval', async () => {
+      await submit();
+      await pending(1);
+      description = 'Changed after the approval was shown';
+      await choose(null, 'Approve and run');
+      await status(/^Denied/);
+      expect(calls).toHaveLength(0);
+    }, 65000);
+  });
+}

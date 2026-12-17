@@ -1,3 +1,4 @@
+import type { MCPCallStatus } from 'librechat-data-provider';
 import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -87,7 +88,7 @@ const makePart = (
   output = 'done',
   name = 'fetch_image',
   args: string | Record<string, unknown> = '{}',
-  governedMCPOutcome?: boolean,
+  status?: MCPCallStatus,
 ): TMessageContentParts =>
   ({
     type: ContentTypes.TOOL_CALL,
@@ -96,7 +97,7 @@ const makePart = (
       name,
       args,
       output,
-      governedMCPOutcome,
+      governedMCP: status && { operationId: id, status, arguments: '{}' },
     },
   }) as unknown as TMessageContentParts;
 
@@ -155,8 +156,8 @@ describe('ToolCallGroup image hoisting', () => {
 
   it('summarizes pending and rejected calls without counting them as executions', () => {
     const name = 'a'.repeat(64);
-    const pending = { part: makePart('pending', '', name), idx: 0 };
-    const completed = { part: makePart('done', 'records', name), idx: 1 };
+    const pending = { part: makePart('pending', '', name, '{}', 'PENDING'), idx: 0 };
+    const completed = { part: makePart('done', 'records', name, '{}', 'SUCCEEDED'), idx: 1 };
     const { rerender } = renderGroup({
       ...baseProps,
       parts: [pending, completed],
@@ -164,7 +165,7 @@ describe('ToolCallGroup image hoisting', () => {
     });
     expect(screen.getByRole('button', { name: '2 tool calls' })).toBeInTheDocument();
     const rejected = {
-      part: makePart('pending', '{"status":"REJECTED"}', name, '{}', true),
+      part: makePart('pending', '{"status":"REJECTED"}', name, '{}', 'REJECTED'),
       idx: 0,
     };
     rerender(<ToolCallGroup {...baseProps} parts={[rejected, completed]} />);
@@ -179,7 +180,10 @@ describe('ToolCallGroup image hoisting', () => {
       .mocked(dataService.getPendingMCPApproval)
       .mockImplementation(async (location) =>
         location.toolCallId === 'expired'
-          ? { approval: null, outcome: { status: 'EXPIRED', stage: 'MCP_ARGUMENTS' } }
+          ? {
+              approval: null,
+              operation: { status: 'EXPIRED', operationId: 'expired', arguments: '{}' },
+            }
           : { approval: null },
       );
     try {
@@ -189,8 +193,8 @@ describe('ToolCallGroup image hoisting', () => {
         messageId: 'assistant',
         conversationId: 'conversation',
         parts: [
-          { part: makePart('expired', '', name), idx: 0 },
-          { part: makePart('pending', '', name), idx: 1 },
+          { part: makePart('expired', '', name, '{}', 'PENDING'), idx: 0 },
+          { part: makePart('pending', '', name, '{}', 'PENDING'), idx: 1 },
         ],
         isSubmitting: true,
       });

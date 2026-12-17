@@ -1,3 +1,4 @@
+import type { MCPCallProjection } from './governance';
 /* eslint-disable @typescript-eslint/no-namespace */
 import type { FunctionToolCall, SummaryContentPart } from './assistants';
 import type { TTokenUsageEvent, TContextUsageEvent } from './runs';
@@ -80,8 +81,7 @@ export namespace Agents {
     id?: string;
     /** If provided, the output of the tool call */
     output?: string;
-    /** Whether a governed MCP tool output describes a runtime outcome instead of returned content. */
-    governedMCPOutcome?: boolean;
+    governedMCP?: MCPCallProjection;
     /** Auth URL */
     auth?: string;
     /** Expiration time */

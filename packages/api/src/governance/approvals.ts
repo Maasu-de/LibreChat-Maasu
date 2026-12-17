@@ -3,8 +3,6 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type {
   GovernanceDecision,
   MCPApprovalConfirmation,
-  MCPApprovalLookup,
-  MCPApprovalOutcomeView,
   MCPApprovalResolution,
   MCPApprovalResolutionRequest,
   MCPApprovalView,
@@ -14,6 +12,7 @@ import type { IUser } from '@librechat/data-schemas';
 import type { FormattedToolResponse } from '~/mcp/types';
 import { getGovernedMCPTenant } from './authorization';
 import { loadGovernedMCPAccess } from './access';
+import { isMCPCallIdentifier } from './operation';
 
 type PolicyRef = { id: string; version: number };
 type ToolReceiver = {
@@ -76,7 +75,7 @@ export interface MCPApprovalPath {
   runId: string;
   location?: MCPApprovalLocation;
   onPending?: (approval: MCPApprovalView) => void;
-  onResolution?: (resolution: MCPApprovalResolution) => void;
+  onResolution?: (resolution: MCPApprovalResolution) => Promise<boolean>;
   directResult?: Promise<FormattedToolResponse>;
   isCurrent?: () => Promise<boolean>;
 }
@@ -95,12 +94,13 @@ interface ApprovalOperation {
 
 interface WaitingApproval {
   binding: ApprovalBinding;
-  view: MCPApprovalView;
+  view: Omit<MCPApprovalView, 'payload'>;
+  resultPayload?: string;
   signal?: AbortSignal;
   path: MCPApprovalPath;
   user: IUser;
   groupIds: string[];
-  settle: (resolution: MCPApprovalResolution) => void;
+  settle: (resolution: MCPApprovalResolution) => Promise<MCPApprovalResolution>;
   cancel: () => void;
   expire: () => void;
   resolving: boolean;
@@ -118,25 +118,6 @@ const active = new Map<string, WaitingApproval>();
 const byLocation = new Map<string, WaitingApproval>();
 const cancelled = new Map<string, CancelledApproval>();
 const maxWaiting = 1000;
-const outcomeLifetimeMs = 30 * 60 * 1000;
-const outcomes = new Map<
-  string,
-  { runId: string; outcome: MCPApprovalOutcomeView; timer: NodeJS.Timeout }
->();
-
-function forgetOutcome(key: string): void {
-  clearTimeout(outcomes.get(key)?.timer);
-  outcomes.delete(key);
-}
-
-function retainOutcome(key: string, runId: string, outcome: MCPApprovalOutcomeView): void {
-  forgetOutcome(key);
-  const oldest = outcomes.keys().next().value;
-  if (outcomes.size >= maxWaiting && oldest) forgetOutcome(oldest);
-  const timer = setTimeout(() => forgetOutcome(key), outcomeLifetimeMs).unref();
-  outcomes.set(key, { runId, outcome, timer });
-}
-
 function tokenHash(token: string): Buffer {
   return createHash('sha256').update(token).digest();
 }
@@ -207,11 +188,7 @@ export const mcpResolutionRequestSchema: z.ZodType<MCPApprovalResolutionRequest>
     decision: z.enum(['APPROVE', 'REJECT', 'CANCEL']),
   })
   .strict();
-const locationId = z
-  .string()
-  .min(1)
-  .max(128)
-  .refine((value) => !/[\uD800-\uDFFF]/u.test(value));
+const locationId = z.string().refine(isMCPCallIdentifier);
 export const mcpApprovalLocationSchema: z.ZodType<MCPApprovalLocation> = z
   .object({
     conversationId: locationId,
@@ -266,35 +243,6 @@ const locationKey = (user: IUser, location: MCPApprovalLocation) =>
     location.messageId,
     location.toolCallId,
   ]);
-
-function displayLocationKey(user: IUser, location: MCPApprovalLocation): string | undefined {
-  try {
-    return locationKey(user, location);
-  } catch {
-    return;
-  }
-}
-
-export function forgetMCPApprovalOutcome(
-  user: IUser,
-  location: MCPApprovalLocation,
-  runId: string,
-): void {
-  const key = displayLocationKey(user, location);
-  if (key && outcomes.get(key)?.runId === runId) forgetOutcome(key);
-}
-
-export function retainMCPApprovalOutcome(
-  user: IUser,
-  path: MCPApprovalPath,
-  outcome: MCPApprovalOutcomeView,
-): void {
-  if (!path.location) return;
-  const key = displayLocationKey(user, path.location);
-  if (key && !byLocation.has(key) && !outcomes.has(key)) {
-    retainOutcome(key, path.runId, outcome);
-  }
-}
 
 function getTool(target: DeliveryTarget): ToolReceiver {
   return target.stage === 'MCP_ARGUMENTS' ? target.receiver : target.source_tool;
@@ -423,11 +371,10 @@ export async function awaitMCPApproval({
   ) {
     return { resolution: invalid(callId) };
   }
-  const view: MCPApprovalView = {
+  const view: Omit<MCPApprovalView, 'payload'> = {
     ...pending,
     ...identity,
     ...(target.stage === 'MCP_RESULT' && { model: target.receiver }),
-    payload,
   };
   const { promise, resolve } = Promise.withResolvers<MCPApprovalResolution>();
   let settled = false;
@@ -436,15 +383,22 @@ export async function awaitMCPApproval({
     binding,
     path,
     view,
+    ...(target.stage === 'MCP_RESULT' && { resultPayload: payload }),
     signal,
     groupIds,
-    settle: (resolution) => {
+    settle: async (resolution) => {
+      if (settled) return promise;
       settled = true;
-      if (key && byLocation.get(key) === entry && resolution.status !== 'APPROVED') {
-        retainOutcome(key, path.runId, { status: resolution.status, stage: pending.stage });
+      if (path.onResolution) {
+        const recorded = await path.onResolution(resolution).catch(() => false);
+        if (!recorded) {
+          resolution = signal?.aborted
+            ? { status: 'CANCELLED', approval_id: pending.approval_id, stage: pending.stage }
+            : invalid(pending.approval_id);
+        }
       }
-      path.onResolution?.(resolution);
       resolve(resolution);
+      return resolution;
     },
     cancel: () => end('CANCELLED'),
     expire: () => end('EXPIRED'),
@@ -468,7 +422,7 @@ export async function awaitMCPApproval({
         expiresAt,
       });
     }
-    entry.settle({ approval_id: pending.approval_id, stage: target.stage, status });
+    void entry.settle({ approval_id: pending.approval_id, stage: target.stage, status });
     void sendResolution(
       entry,
       user,
@@ -494,7 +448,6 @@ export async function awaitMCPApproval({
     }
     active.set(pending.approval_id, entry);
     if (key) {
-      forgetOutcome(key);
       byLocation.set(key, entry);
     }
     const remaining = pending.expires_at * 1000 - Date.now();
@@ -504,7 +457,7 @@ export async function awaitMCPApproval({
     }
     timer = setTimeout(entry.expire, remaining);
     signal?.addEventListener('abort', onAbort, { once: true });
-    path.onPending?.(view);
+    path.onPending?.({ ...view, payload });
     return { resolution: await promise, expiresAt: pending.expires_at * 1000 };
   } finally {
     clearTimeout(timer);
@@ -517,7 +470,8 @@ export async function awaitMCPApproval({
 export async function getPendingMCPApproval(
   user: IUser,
   location: MCPApprovalLocation,
-): Promise<MCPApprovalLookup> {
+  governedArguments: string,
+): Promise<MCPApprovalView | null> {
   const key = locationKey(user, location);
   const entry = byLocation.get(key);
   if (entry && active.get(entry.view.approval_id) === entry) {
@@ -526,12 +480,11 @@ export async function getPendingMCPApproval(
       entry.cancel();
     } else if (entry.view.expires_at * 1000 <= Date.now()) {
       entry.expire();
-    } else if (active.get(entry.view.approval_id) === entry && !outcomes.has(key)) {
-      return { approval: entry.view };
+    } else if (active.get(entry.view.approval_id) === entry) {
+      return { ...entry.view, payload: entry.resultPayload ?? governedArguments };
     }
   }
-  const outcome = outcomes.get(key)?.outcome;
-  return { approval: null, ...(outcome && { outcome }) };
+  return null;
 }
 
 /** Only the live continuation can consume the verified decision and resume execution. */
@@ -590,7 +543,7 @@ export async function resolveMCPApproval(
   if (active.get(request.approval_id) !== entry) {
     return terminal();
   }
-  entry.settle(resolution);
+  resolution = await entry.settle(resolution);
   return {
     resolution,
     ...(resolution.status === 'APPROVED' && { result: entry.path.directResult }),

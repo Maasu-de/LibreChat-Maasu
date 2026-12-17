@@ -398,7 +398,8 @@ Please follow these instructions when using tools from the respective MCP server
     governanceApprovalPath,
     isRunDispatchAvailable,
     onUnknownOutcome,
-    onCallRecord,
+    operationId,
+    onCallStatus,
   }: {
     user?: IUser;
     serverName: string;
@@ -427,7 +428,8 @@ Please follow these instructions when using tools from the respective MCP server
     governanceApprovalPath?: MCPApprovalPath;
     isRunDispatchAvailable?: () => Promise<boolean>;
     onUnknownOutcome?: () => void;
-    onCallRecord?: Parameters<typeof callGovernedMCPTool>[0]['onCallRecord'];
+    operationId?: string;
+    onCallStatus?: Parameters<typeof callGovernedMCPTool>[0]['onCallStatus'];
   }): Promise<t.FormattedToolResponse> {
     if (isGovernancePilotEnabled()) {
       if (
@@ -454,7 +456,8 @@ Please follow these instructions when using tools from the respective MCP server
           approvalPath: governanceApprovalPath,
           isRunDispatchAvailable,
           onUnknownOutcome,
-          onCallRecord,
+          operationId,
+          onCallStatus,
         },
         (params) => this.getUserConnection(params),
       );

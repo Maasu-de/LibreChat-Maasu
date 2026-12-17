@@ -1471,7 +1471,7 @@ describe('useStepHandler', () => {
             name: 'test_tool',
             args: '{}',
             output: 'Tool result output',
-            governedMCPOutcome: false,
+            governedMCP: { operationId: 'tool-call-1', status: 'SUCCEEDED', arguments: '{}' },
             type: ToolCallTypes.TOOL_CALL,
           },
         },
@@ -1494,7 +1494,7 @@ describe('useStepHandler', () => {
         (c: TMessageContentParts) => c.type === ContentTypes.TOOL_CALL,
       );
       expect(toolCallContent?.tool_call?.output).toBe('Tool result output');
-      expect(toolCallContent?.tool_call?.governedMCPOutcome).toBe(false);
+      expect(toolCallContent?.tool_call?.governedMCP?.status).toBe('SUCCEEDED');
       expect(toolCallContent?.tool_call?.progress).toBe(1);
     });
 

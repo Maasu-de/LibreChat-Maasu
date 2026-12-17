@@ -45,20 +45,43 @@ export interface MCPApprovalView extends MCPPendingApproval {
   payload: string;
 }
 
-export interface MCPApprovalOutcomeView {
-  status:
-    | Exclude<MCPApprovalResolution['status'], 'APPROVED'>
-    | MCPUnsupportedApproval['status']
-    | 'DENIED'
-    | 'UNAVAILABLE'
-    | 'FAILED'
-    | 'OUTCOME_UNKNOWN';
-  stage: MCPApprovalStage;
+export type MCPCallStatus =
+  | MCPApprovalResolution['status']
+  | MCPUnsupportedApproval['status']
+  | 'PENDING'
+  | 'DISPATCHED'
+  | 'SUCCEEDED'
+  | 'NOT_EXECUTED'
+  | 'DENIED'
+  | 'UNAVAILABLE'
+  | 'FAILED'
+  | 'OUTCOME_UNKNOWN';
+
+export interface MCPCallProjection {
+  operationId: string;
+  status: MCPCallStatus;
+  arguments: string;
+  stage?: MCPApprovalStage;
+}
+
+export function isTerminalMCPCall(status: MCPCallStatus): boolean {
+  return status !== 'PENDING' && status !== 'APPROVED' && status !== 'DISPATCHED';
+}
+
+export function mergeMCPCallProjection(
+  previous: MCPCallProjection | undefined,
+  incoming: MCPCallProjection | undefined,
+): MCPCallProjection | undefined {
+  if (!previous || (incoming && incoming.operationId !== previous.operationId)) return incoming;
+  if (!incoming || isTerminalMCPCall(previous.status)) return previous;
+  if (previous.status === 'DISPATCHED' && !isTerminalMCPCall(incoming.status)) return previous;
+  if (previous.status === 'APPROVED' && incoming.status === 'PENDING') return previous;
+  return incoming;
 }
 
 export interface MCPApprovalLookup {
   approval: MCPApprovalView | null;
-  outcome?: MCPApprovalOutcomeView;
+  operation?: MCPCallProjection;
 }
 
 export interface GovernanceFinding {

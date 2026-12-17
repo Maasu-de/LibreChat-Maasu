@@ -59,6 +59,7 @@ export interface ToolExecuteOptions {
   }>;
   /** Callback to process tool artifacts (code output files, file citations, etc.) */
   toolEndCallback?: ToolEndCallback;
+  onToolInvocationFailure?: (call: ToolCallRequest) => Promise<ToolExecuteResult | undefined>;
   /**
    * Loads a skill by name with ACL constraint (returns full body for injection).
    *
@@ -3146,7 +3147,7 @@ function getFileAuthoringQueueKey(
  * executes them in parallel, and resolves with the results.
  */
 export function createToolExecuteHandler(options: ToolExecuteOptions): EventHandler {
-  const { loadTools, toolEndCallback } = options;
+  const { loadTools, toolEndCallback, onToolInvocationFailure } = options;
 
   return {
     handle: async (_event: string, data: ToolExecuteBatchRequest) => {
@@ -3293,6 +3294,8 @@ export function createToolExecuteHandler(options: ToolExecuteOptions): EventHand
                   const tool = toolMap.get(tc.name);
 
                   if (!tool) {
+                    const handled = await onToolInvocationFailure?.(tc);
+                    if (handled) return handled;
                     logger.warn(
                       `[ON_TOOL_EXECUTE] Tool "${tc.name}" not found. Available: ${[...toolMap.keys()].map((k) => `"${k}"`).join(', ')}`,
                     );
@@ -3456,6 +3459,8 @@ export function createToolExecuteHandler(options: ToolExecuteOptions): EventHand
                       status: 'success' as const,
                     };
                   } catch (toolError) {
+                    const handled = await onToolInvocationFailure?.(tc);
+                    if (handled) return handled;
                     const { message, logContext } = getSafeToolError(toolError);
                     logger.error(`[ON_TOOL_EXECUTE] Tool ${tc.name} error`, {
                       ...logContext,

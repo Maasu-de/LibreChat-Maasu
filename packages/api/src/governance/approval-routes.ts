@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isTerminalMCPCall } from 'librechat-data-provider';
 import { MCP_APPROVAL_HEADER } from 'librechat-data-provider';
 import type { MCPApprovalView } from 'librechat-data-provider';
 import type { Request, RequestHandler, Response } from 'express';
@@ -7,6 +8,9 @@ import type { FormattedToolResponse } from '~/mcp/types';
 import type { ServerRequest } from '~/types/http';
 import { isGovernanceMCPExecutionEnabled, isGovernancePilotEnabled } from './mode';
 import { GovernedMCPDenial, GovernedMCPExecutionFailure } from './execution';
+import { GenerationJobManager } from '~/stream/GenerationJobManager';
+import { getGovernedMCPTenant } from './authorization';
+import { projectMCPCall } from './operation';
 import {
   getPendingMCPApproval,
   mcpApprovalLocationSchema,
@@ -105,7 +109,26 @@ export const readMCPApproval: RequestHandler = async (request, res) => {
     return;
   }
   try {
-    res.json(await getPendingMCPApproval(user, parsed.data));
+    const tenant = getGovernedMCPTenant(user) ?? undefined;
+    const { conversationId, messageId, toolCallId } = parsed.data;
+    const read = () =>
+      GenerationJobManager.readMCPCall(conversationId, messageId, toolCallId, {
+        userId: user.id,
+        tenantId: tenant,
+      });
+    let record = await read();
+    if (!record) {
+      res.json({ approval: null });
+      return;
+    }
+    const approval = isTerminalMCPCall(record.status)
+      ? null
+      : await getPendingMCPApproval(user, parsed.data, record.arguments);
+    record = await read();
+    res.json({
+      approval: record?.status === 'PENDING' || approval?.stage === 'MCP_RESULT' ? approval : null,
+      ...(record && { operation: projectMCPCall(record) }),
+    });
   } catch {
     res.json({ approval: null });
   }

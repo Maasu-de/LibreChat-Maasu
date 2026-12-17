@@ -5,17 +5,18 @@ import { TriangleAlert } from 'lucide-react';
 import {
   Constants,
   dataService,
+  isTerminalMCPCall,
   actionDelimiter,
   actionDomainSeparator,
 } from 'librechat-data-provider';
-import type { MCPApprovalOutcomeView, TAttachment } from 'librechat-data-provider';
+import type { MCPCallProjection, TAttachment } from 'librechat-data-provider';
 import { useLocalize, useProgress, useExpandCollapse } from '~/hooks';
 import { ToolIcon, getToolIconType, isError } from './ToolOutput';
 import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
 import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
 import MCPApproval from './MCPApproval';
-import { getMCPApprovalOutcomeLabel, getMCPOutcomeLabel } from './mcpOutcome';
+import { getMCPCallLabel } from './mcpOutcome';
 import ToolCallInfo from './ToolCallInfo';
 import ProgressText from './ProgressText';
 import { logger } from '~/utils';
@@ -26,8 +27,7 @@ export default function ToolCall({
   isLast = false,
   isSubmitting,
   name,
-  toolCallId,
-  governedMCPOutcome,
+  operation,
   args: _args = '',
   output,
   attachments,
@@ -39,8 +39,7 @@ export default function ToolCall({
   isLast?: boolean;
   isSubmitting: boolean;
   name: string;
-  toolCallId?: string;
-  governedMCPOutcome?: boolean;
+  operation?: MCPCallProjection;
   args: string | Record<string, unknown>;
   output?: string | null;
   attachments?: TAttachment[];
@@ -179,10 +178,6 @@ export default function ToolCall({
     return parsedAuthUrl?.hostname ?? '';
   }, [parsedAuthUrl]);
 
-  const streamedOutcomeLabel = useMemo(
-    () => getMCPOutcomeLabel(name, output, governedMCPOutcome),
-    [name, output, governedMCPOutcome],
-  );
   const animatedProgress = useProgress(initialProgress);
 
   const handleToggleInfo = useCallback(() => {
@@ -205,10 +200,7 @@ export default function ToolCall({
     return undefined;
   }, [isMCPToolCall, mcpServerName, domain, localize]);
 
-  const getFinishedText = (outcomeLabel: ReturnType<typeof getMCPOutcomeLabel>) => {
-    if (outcomeLabel) {
-      return localize(outcomeLabel, { 0: function_name });
-    }
+  const getFinishedText = () => {
     if (cancelled) {
       return localize('com_ui_cancelled');
     }
@@ -225,38 +217,44 @@ export default function ToolCall({
     return null;
   }
 
-  const display = (outcome?: MCPApprovalOutcomeView) => {
-    const outcomeLabel = outcome ? getMCPApprovalOutcomeLabel(outcome) : streamedOutcomeLabel;
-    const progress = outcomeLabel ? 1 : animatedProgress;
-    const showCancelled = outcomeLabel != null || cancelled || (errorState && !output);
+  const display = (current?: MCPCallProjection) => {
+    const status = current?.status;
+    const finished = status ? isTerminalMCPCall(status) : false;
+    const runningProgress = status ? Math.min(animatedProgress, 0.99) : animatedProgress;
+    const progress = finished ? 1 : runningProgress;
+    const showCancelled = status
+      ? finished && status !== 'SUCCEEDED'
+      : cancelled || (errorState && !output);
+    const label = current && localize(getMCPCallLabel(current), { 0: function_name });
+    const finishedText = label || getFinishedText();
+    const inProgressText =
+      label ||
+      (function_name
+        ? localize('com_assistants_running_var', { 0: function_name })
+        : localize('com_assistants_running_action'));
+    const input = current?.arguments ?? args ?? '';
     return (
       <>
         <span className="sr-only" aria-live="polite" aria-atomic="true">
           {(() => {
             if (progress < 1 && !showCancelled) {
-              return function_name
-                ? localize('com_assistants_running_var', { 0: function_name })
-                : localize('com_assistants_running_action');
+              return inProgressText;
             }
-            return getFinishedText(outcomeLabel);
+            return finishedText;
           })()}
         </span>
         <div className="relative my-1.5 flex h-5 shrink-0 items-center gap-2.5">
           <ProgressText
             progress={progress}
             onClick={handleToggleInfo}
-            inProgressText={
-              function_name
-                ? localize('com_assistants_running_var', { 0: function_name })
-                : localize('com_assistants_running_action')
-            }
+            inProgressText={inProgressText}
             authText={
               !showCancelled && authDomain.length > 0 ? localize('com_ui_requires_auth') : undefined
             }
-            finishedText={getFinishedText(outcomeLabel)}
+            finishedText={finishedText}
             subtitle={subtitle}
             errorSuffix={
-              errorState && !cancelled && !outcomeLabel ? localize('com_ui_tool_failed') : undefined
+              errorState && !cancelled && !status ? localize('com_ui_tool_failed') : undefined
             }
             icon={
               <ToolIcon
@@ -265,20 +263,25 @@ export default function ToolCall({
                 isAnimating={progress < 1 && !showCancelled && !errorState}
               />
             }
-            hasInput={hasInfo}
+            hasInput={hasInfo || !!input}
             isExpanded={showInfo}
             error={showCancelled}
           />
         </div>
         <div style={expandStyle}>
           <div className="overflow-hidden" ref={expandRef}>
-            {hasInfo && (
+            {(hasInfo || !!input) && (
               <div className="my-2 overflow-hidden rounded-lg border border-border-light bg-surface-secondary">
-                <ToolCallInfo input={args ?? ''} output={output} attachments={attachments} />
+                <ToolCallInfo input={input} output={output} attachments={attachments} />
               </div>
             )}
           </div>
         </div>
+        {status === 'OUTCOME_UNKNOWN' && (
+          <p role="status" className="text-xs text-text-warning">
+            {localize('com_ui_mcp_tool_retry_warning')}
+          </p>
+        )}
         {auth != null && auth && progress < 1 && !showCancelled && (
           <div className="flex w-full flex-col gap-2.5">
             <div className="mb-1 mt-2">
@@ -303,7 +306,8 @@ export default function ToolCall({
       </>
     );
   };
-  if (!toolCallId || !isSubmitting || governedMCPName == null || hasOutput || streamedOutcomeLabel)
-    return display();
-  return <MCPApproval toolCallId={toolCallId}>{display}</MCPApproval>;
+  if (!operation || !isSubmitting || isTerminalMCPCall(operation.status)) {
+    return display(operation);
+  }
+  return <MCPApproval operation={operation}>{display}</MCPApproval>;
 }

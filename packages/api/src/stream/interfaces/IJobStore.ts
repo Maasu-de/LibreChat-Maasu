@@ -1,5 +1,6 @@
 import type { StandardGraph } from '@librechat/agents';
-import type { Agents } from 'librechat-data-provider';
+import type { MCPCallRecord } from '~/governance/operation';
+import type { Agents, MCPCallStatus } from 'librechat-data-provider';
 import type { ServerSentEvent } from '~/types';
 
 export interface PersistedChunk {
@@ -23,6 +24,8 @@ export interface SerializableJobData {
   createdAt: number;
   generationId?: string;
   stopping?: boolean;
+  governedProcess?: string;
+  governedCalls?: Record<string, MCPCallRecord>;
   completedAt?: number;
   conversationId?: string;
   error?: string;
@@ -224,6 +227,15 @@ export interface IJobStore {
     updates: Partial<SerializableJobData>,
     version?: JobVersion,
   ): Promise<void>;
+
+  /** Write one operation if its generation and previous status still match. */
+  writeMCPCall(
+    streamId: string,
+    version: JobVersion,
+    record: MCPCallRecord,
+    expected: MCPCallStatus | undefined,
+    processId: string,
+  ): Promise<boolean>;
 
   /** Stop authorizing work for this generation before delivering the abort signal. */
   markStopping(streamId: string, generationId: string): Promise<boolean>;

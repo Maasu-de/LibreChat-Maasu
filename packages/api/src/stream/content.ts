@@ -50,20 +50,34 @@ export function serializeStreamContent(parts: (Agents.MessageContentComplex | un
   return isSparse ? { content, contentPartIndexes: indexes } : { content };
 }
 
-/** Keep governed outcome metadata alongside the tool output in history and Redis replay. */
+/** Preserve the operation projection when the SDK builds an ordinary tool part. */
 export function createStreamContentAggregator(): ContentAggregatorResult {
   const aggregator = createContentAggregator();
   const aggregateContent: ContentAggregator = (event) => {
     aggregator.aggregateContent(event);
-    if (event.event !== GraphEvents.ON_RUN_STEP_COMPLETED) return;
-    const call = (event.data as { result?: Agents.ToolEndEvent }).result?.tool_call;
-    if (!call?.id || call.governedMCPOutcome == null) return;
-    for (let index = aggregator.contentParts.length - 1; index >= 0; index--) {
-      const part = aggregator.contentParts[index];
-      if (part?.type !== 'tool_call' || part.tool_call?.id !== call.id) continue;
-      part.tool_call.governedMCPOutcome = call.governedMCPOutcome;
+    if (
+      event.event !== GraphEvents.ON_RUN_STEP &&
+      event.event !== GraphEvents.ON_RUN_STEP_COMPLETED
+    )
       return;
-    }
+    const data = event.data as { id?: string; result?: Agents.ToolEndEvent };
+    const step = aggregator.stepMap.get(data.result?.id ?? data.id ?? '');
+    if (step?.stepDetails.type !== 'tool_calls') return;
+    const call =
+      event.event === GraphEvents.ON_RUN_STEP_COMPLETED
+        ? data.result?.tool_call
+        : step.stepDetails.tool_calls[0];
+    const part = aggregator.contentParts[step.index];
+    if (
+      !call ||
+      !('governedMCP' in call) ||
+      !call.governedMCP ||
+      part?.type !== 'tool_call' ||
+      part.tool_call?.id !== call.governedMCP.operationId
+    )
+      return;
+    part.tool_call.governedMCP = call.governedMCP;
+    part.tool_call.args = call.governedMCP.arguments;
   };
   return { ...aggregator, aggregateContent };
 }

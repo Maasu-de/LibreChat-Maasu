@@ -1,29 +1,31 @@
 import { useRef } from 'react';
 import { Button } from '@librechat/client';
+import { isTerminalMCPCall, mergeMCPCallProjection } from 'librechat-data-provider';
 import type { ReactNode } from 'react';
-import type { MCPApprovalDecision, MCPApprovalOutcomeView } from 'librechat-data-provider';
+import type { MCPApprovalDecision, MCPCallProjection } from 'librechat-data-provider';
 import { useMessageContext } from '~/Providers';
 import { useMCPApproval } from '~/data-provider/MCP/approvals';
 import { useAuthContext, useLocalize } from '~/hooks';
 
 export default function MCPApproval({
   children,
-  toolCallId,
+  operation,
 }: {
-  children: (outcome?: MCPApprovalOutcomeView) => ReactNode;
-  toolCallId: string;
+  children: (operation: MCPCallProjection) => ReactNode;
+  operation: MCPCallProjection;
 }) {
   const localize = useLocalize();
   const { user } = useAuthContext();
   const { messageId, conversationId } = useMessageContext();
-  const { approval, outcome, resolve } = useMCPApproval(
-    user?.id,
-    conversationId ?? '',
-    messageId ?? '',
-    toolCallId,
-  );
+  const {
+    approval,
+    operation: current,
+    resolve,
+  } = useMCPApproval(user?.id, conversationId ?? '', messageId ?? '', operation.operationId);
   const submitted = useRef<string>();
-  if (!approval || approval.expires_at * 1000 <= Date.now()) return <>{children(outcome)}</>;
+  const checked = mergeMCPCallProjection(operation, current) ?? operation;
+  if (!approval || isTerminalMCPCall(checked.status) || approval.expires_at * 1000 <= Date.now())
+    return <>{children(checked)}</>;
 
   const decide = (decision: MCPApprovalDecision) => {
     if (submitted.current === approval.approval_id) return;
@@ -63,7 +65,7 @@ export default function MCPApproval({
           {localize(isResult ? 'com_ui_mcp_review_result' : 'com_ui_mcp_review_arguments')}
         </summary>
         <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all">
-          {JSON.stringify(JSON.parse(approval.payload), null, 2)}
+          {JSON.stringify(JSON.parse(isResult ? approval.payload : checked.arguments), null, 2)}
         </pre>
       </details>
       <div className="flex flex-wrap gap-2">

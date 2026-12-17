@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { StandardGraph } from '@librechat/agents';
-import type { Agents } from 'librechat-data-provider';
+import type { MCPCallRecord } from '~/governance/operation';
+import type { Agents, MCPCallStatus } from 'librechat-data-provider';
 import type {
   CreatedJobData,
   SerializableJobData,
@@ -164,6 +165,22 @@ export class InMemoryJobStore implements IJobStore {
       return;
     }
     Object.assign(job, updates);
+  }
+
+  async writeMCPCall(
+    streamId: string,
+    version: JobVersion,
+    record: MCPCallRecord,
+    expected: MCPCallStatus | undefined,
+    processId: string,
+  ): Promise<boolean> {
+    const job = this.jobs.get(streamId);
+    if (!job || !this.matchesVersion(job, version) || job.status !== 'running') return false;
+    const old = job.governedCalls?.[record.operationId];
+    if (old?.status !== expected || (old?.status === record.status && old.claimed)) return false;
+    job.governedProcess ??= processId;
+    job.governedCalls = { ...job.governedCalls, [record.operationId]: record };
+    return true;
   }
 
   async markStopping(streamId: string, generationId: string): Promise<boolean> {

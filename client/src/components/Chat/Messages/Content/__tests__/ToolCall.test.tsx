@@ -142,26 +142,29 @@ describe('ToolCall', () => {
       ['CANCELLED', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_cancelled'],
       ['INVALID', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_invalid'],
       ['REJECTED', 'MCP_RESULT', 'com_ui_mcp_result_withheld'],
-    ])('renders a polled %s %s outcome without waiting for tool output', (status, stage, label) => {
-      jest.mocked(useMCPApproval).mockReturnValue({
-        approval: undefined,
-        outcome: { status, stage } as NonNullable<ReturnType<typeof useMCPApproval>['outcome']>,
-        resolve: {} as ReturnType<typeof useMCPApproval>['resolve'],
-      });
-      renderWithRecoil(
-        <ToolCall
-          {...mockProps}
-          name={'a'.repeat(64)}
-          toolCallId="waiting-step"
-          output=""
-          initialProgress={0.1}
-          isSubmitting
-        />,
-      );
-      expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
-      expect(screen.getByText(label, { selector: '.sr-only' })).toBeInTheDocument();
-      expect(screen.queryByText('Running MCP tool', { exact: true })).not.toBeInTheDocument();
-    });
+    ] as const)(
+      'renders a polled %s %s outcome without waiting for tool output',
+      (status, stage, label) => {
+        jest.mocked(useMCPApproval).mockReturnValue({
+          approval: undefined,
+          operation: { operationId: 'waiting-step', status, stage, arguments: '{}' },
+          resolve: {} as ReturnType<typeof useMCPApproval>['resolve'],
+        });
+        renderWithRecoil(
+          <ToolCall
+            {...mockProps}
+            name={'a'.repeat(64)}
+            operation={{ operationId: 'waiting-step', status: 'PENDING', arguments: '{}' }}
+            output=""
+            initialProgress={0.1}
+            isSubmitting
+          />,
+        );
+        expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
+        expect(screen.getByText(label, { selector: '.sr-only' })).toBeInTheDocument();
+        expect(screen.queryByText('Running MCP tool', { exact: true })).not.toBeInTheDocument();
+      },
+    );
 
     const toolId = 'a'.repeat(64);
     const enableGovernedMCP = () => {
@@ -228,7 +231,7 @@ describe('ToolCall', () => {
           {...mockProps}
           name={toolId}
           output={output}
-          governedMCPOutcome
+          operation={{ operationId: 'call', status, arguments: '{}' }}
           initialProgress={0.3}
           isSubmitting
         />,
@@ -242,7 +245,12 @@ describe('ToolCall', () => {
       expect(screen.getByTestId('tool-call-info')).toHaveTextContent(status);
       rerender(
         <RecoilRoot>
-          <ToolCall {...mockProps} name={toolId} output={output} governedMCPOutcome />
+          <ToolCall
+            {...mockProps}
+            name={toolId}
+            output={output}
+            operation={{ operationId: 'call', status, arguments: '{}' }}
+          />
         </RecoilRoot>,
       );
       expect(screen.getByTestId('progress-text')).toHaveTextContent(renderedLabel);
@@ -261,7 +269,12 @@ describe('ToolCall', () => {
           {...mockProps}
           name={toolId}
           output='{"status":"REJECTED","stage":"MCP_RESULT"}'
-          governedMCPOutcome
+          operation={{
+            operationId: 'call',
+            status: 'REJECTED',
+            stage: 'MCP_RESULT',
+            arguments: '{}',
+          }}
         />,
       );
       expect(screen.getByTestId('progress-text')).toHaveTextContent('com_ui_mcp_result_withheld');
@@ -271,11 +284,11 @@ describe('ToolCall', () => {
             {...mockProps}
             name={toolId}
             output='{"status":"DENIED"}'
-            governedMCPOutcome={false}
+            operation={{ operationId: 'call', status: 'SUCCEEDED', arguments: '{}' }}
           />
         </RecoilRoot>,
       );
-      expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('com_ui_mcp_tool_completed');
     });
   });
 

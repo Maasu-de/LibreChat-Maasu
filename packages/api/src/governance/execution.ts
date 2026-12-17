@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { IUser } from '@librechat/data-schemas';
-import type { MCPApprovalResolution, MCPUnsupportedApproval } from 'librechat-data-provider';
+import type {
+  MCPApprovalResolution,
+  MCPCallStatus,
+  MCPUnsupportedApproval,
+} from 'librechat-data-provider';
 import type { MCPApprovalPath, MCPApprovalEvaluation } from './approvals';
 import type { FormattedToolResponse, MCPToolCallResponse, Provider } from '~/mcp/types';
 import type { MCPDispatchDenial, GovernedMCPAccess } from './access';
@@ -10,7 +14,6 @@ import type { UserMCPConnectionOptions } from '~/mcp/types';
 import type { MCPConnection } from '~/mcp/connection';
 import type { MCPExecutionDetails } from './audit';
 import type { GovernedTool } from './tools';
-import type { GovernedMCPCallRecord } from './callRecord';
 import {
   evaluateGovernedTool,
   hasGovernedMCPCredentials,
@@ -21,7 +24,7 @@ import { createGovernanceMCPExecutionAudit } from './audit';
 import { awaitMCPApproval } from './approvals';
 import { getMCPToolResourceId } from './definitions';
 import { GovernanceMCPOAuthStaleError } from './oauth';
-import { unknownMCPOutcomeMessage } from './callRecord';
+import { unknownMCPOutcomeMessage } from './operation';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { ReauthenticationRequiredError } from '~/mcp/oauth/tokens';
 import { MCPDispatchEvidenceError } from '~/mcp/errors';
@@ -76,7 +79,22 @@ interface GovernedMCPCall extends Pick<UserMCPConnectionOptions, 'flowManager' |
   approvalPath?: MCPApprovalPath;
   isRunDispatchAvailable?: () => Promise<boolean>;
   onUnknownOutcome?: () => void;
-  onCallRecord?: (record: GovernedMCPCallRecord) => void;
+  operationId?: string;
+  onCallStatus?: (status: MCPCallStatus) => Promise<boolean>;
+}
+
+export async function auditSkippedMCPCall(
+  user: IUser,
+  connectionId: string,
+  execution: Pick<MCPExecutionDetails, 'tool_id' | 'call_id' | 'conversation_id' | 'run_id'>,
+): Promise<void> {
+  const audit = createGovernanceMCPExecutionAudit(user, connectionId, execution.call_id);
+  audit.record(
+    'mcp.execution.completed',
+    { ...execution, policy: null, decision: 'DENIED' },
+    'NOT_EXECUTED',
+  );
+  await audit.flush();
 }
 
 export async function callGovernedMCPTool(
@@ -86,7 +104,7 @@ export async function callGovernedMCPTool(
   const { user, connectionId, toolId, options } = call;
   const signal = options?.signal;
   const execution: MCPExecutionDetails = {
-    call_id: randomUUID(),
+    call_id: call.operationId ?? randomUUID(),
     tool_id: toolId,
     policy: null,
     decision: 'DENIED',
@@ -359,8 +377,14 @@ export async function callGovernedMCPTool(
     ) {
       throw connectionDenial('STALE');
     }
+    if (call.onCallStatus) {
+      if (!approval && !(await call.onCallStatus('APPROVED'))) {
+        throw connectionDenial('CANCELLED');
+      }
+      if (!(await call.onCallStatus('DISPATCHED'))) throw connectionDenial('CANCELLED');
+    }
+    signal?.throwIfAborted();
     dispatched = true;
-    call.onCallRecord?.({ state: 'dispatched' });
     const delivery = await connection.requestGovernedTool(
       dispatch.name,
       argumentsForDispatch,
@@ -374,7 +398,7 @@ export async function callGovernedMCPTool(
     if (result.isError) throw new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
     const formatted = formatToolContent(result as MCPToolCallResponse, call.provider);
     outcome = 'SUCCESS';
-    call.onCallRecord?.({ state: 'settled', output: formatted[0], governedMCPOutcome: false });
+    await call.onCallStatus?.('SUCCEEDED');
     return formatted;
   } catch (error) {
     if (dispatched) {
@@ -383,12 +407,8 @@ export async function callGovernedMCPTool(
           ? error
           : new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
       outcome = failure.status === 'FAILED' ? 'FAILURE' : 'UNKNOWN';
-      call.onCallRecord?.({
-        state: 'settled',
-        output: JSON.stringify(getGovernedMCPFailureOutput(failure)),
-        governedMCPOutcome: true,
-      });
       if (outcome === 'UNKNOWN') call.onUnknownOutcome?.();
+      await call.onCallStatus?.(failure.status);
       throw failure;
     }
     let failure =
@@ -403,11 +423,10 @@ export async function callGovernedMCPTool(
       delete execution.approval_status;
     }
     audit.record('mcp.policy.decided', execution);
-    call.onCallRecord?.({
-      state: 'settled',
-      output: JSON.stringify(getGovernedMCPFailureOutput(failure)),
-      governedMCPOutcome: true,
-    });
+    const result = getGovernedMCPFailureOutput(failure);
+    if (result.status !== 'APPROVED') {
+      await call.onCallStatus?.(result.status);
+    }
     throw failure;
   } finally {
     audit.record('mcp.execution.completed', execution, outcome);

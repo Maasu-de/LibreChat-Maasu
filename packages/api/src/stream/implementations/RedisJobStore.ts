@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { StandardGraph } from '@librechat/agents';
-import type { Agents } from 'librechat-data-provider';
+import type { MCPCallRecord } from '~/governance/operation';
+import type { Agents, MCPCallStatus } from 'librechat-data-provider';
 import type { Redis, Cluster } from 'ioredis';
 import type {
   CreatedJobData,
@@ -295,6 +296,34 @@ export class RedisJobStore implements IJobStore {
       this.clearLocalContent(member);
       await this.untrackJob(member, KEYS.userJobs(job.userId, job.tenantId));
     }
+  }
+
+  async writeMCPCall(
+    streamId: string,
+    version: JobVersion,
+    record: MCPCallRecord,
+    expected: MCPCallStatus | undefined,
+    processId: string,
+  ): Promise<boolean> {
+    const updated = await this.redis.eval(
+      `${CHECK_VERSION}
+        if redis.call("HGET", KEYS[1], "status") ~= "running" then return 0 end
+        local value = redis.call("HGET", KEYS[1], ARGV[3])
+        local old = value and cjson.decode(value)
+        if (old and old.status or "") ~= ARGV[4] then return 0 end
+        if old and old.claimed and old.status == cjson.decode(ARGV[6]).status then return 0 end
+        redis.call("HSETNX", KEYS[1], "governedProcess", ARGV[5])
+        redis.call("HSET", KEYS[1], ARGV[3], ARGV[6])
+        return 1`,
+      1,
+      KEYS.job(streamId),
+      ...versionArgs(version),
+      'mcp:' + record.operationId,
+      expected ?? '',
+      processId,
+      JSON.stringify(record),
+    );
+    return updated === 1;
   }
 
   async markStopping(streamId: string, generationId: string): Promise<boolean> {
@@ -950,7 +979,16 @@ export class RedisJobStore implements IJobStore {
    * Deserialize job data from Redis hash.
    */
   private deserializeJob(data: Record<string, string>): SerializableJobData {
+    const governedCalls = data.governedProcess
+      ? Object.fromEntries(
+          Object.entries(data)
+            .filter(([field]) => field.startsWith('mcp:'))
+            .map(([field, value]) => [field.slice(4), JSON.parse(value) as MCPCallRecord]),
+        )
+      : undefined;
     return {
+      governedCalls,
+      governedProcess: data.governedProcess,
       streamId: data.streamId,
       userId: data.userId,
       tenantId: data.tenantId || undefined,

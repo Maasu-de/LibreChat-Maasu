@@ -249,6 +249,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
       return res.status(404).json({ error: 'Conversation not found' });
     }
     req.isGovernanceGenerationCurrent = job.isCurrent;
+    req.governanceGeneration = job;
     req._resumableStreamId = streamId;
     getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
 
@@ -367,9 +368,6 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     }
 
     client = result.client;
-    if (result.governedMCPCallRecords) {
-      GenerationJobManager.setGovernedMCPCallRecords(streamId, result.governedMCPCallRecords);
-    }
 
     // Resolve title timing from the public agents endpoint first, then fall
     // back to the agent's actual backing provider/custom endpoint. A governed
@@ -956,9 +954,7 @@ const _LegacyAgentController = async (req, res, next, initializeClient, addTitle
     // streamId === conversationId (pre-generated above)
     job = await GenerationJobManager.createJob(streamId, userId, conversationId);
     req.isGovernanceGenerationCurrent = job.isCurrent;
-    if (result.governedMCPCallRecords) {
-      GenerationJobManager.setGovernedMCPCallRecords(streamId, result.governedMCPCallRecords);
-    }
+    req.governanceGeneration = job;
 
     // Store endpoint metadata for abort handling
     GenerationJobManager.updateMetadata(streamId, {
