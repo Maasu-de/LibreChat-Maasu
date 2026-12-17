@@ -943,7 +943,7 @@ it.each([
     { index: 0 },
     { index: 1 },
   ]);
-  expect(dispatchedArguments).toEqual(
+  expect([...dispatchedArguments].sort((a, b) => a.index - b.index)).toEqual(
     outcome === 'SUCCEEDED' ? [{ index: 0 }, { index: 1 }] : [{ index: 0 }],
   );
 });
@@ -970,20 +970,6 @@ it('audits a governed proposal rejected by the tool input schema without an atte
   expect(calls).toHaveLength(0);
   await expectSkippedAudit(governedMCP.operationId);
   expect(JSON.stringify(deliveries)).not.toContain(toolArguments.account);
-});
-
-it('audits a later proposal skipped after an ambiguous dispatch without a second attempt', async () => {
-  maxModelToolCalls = 2;
-  onToolCall = () => ({ isError: true, content: [{ type: 'text', text: 'synthetic error' }] });
-  const chat = await runGovernedChat();
-  const [first, skipped] = chat.testContent
-    .filter((part) => part.tool_call)
-    .map(({ tool_call }) => tool_call.governedMCP);
-  expect(first.status).toBe('OUTCOME_UNKNOWN');
-  expect(skipped.status).toBe('NOT_EXECUTED');
-  expect(calls).toHaveLength(1);
-  await expectSkippedAudit(skipped.operationId);
-  expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toHaveLength(1);
 });
 
 const approvalPath = '/agents/tools/mcp-approvals';
@@ -2238,8 +2224,12 @@ it.each(['internal error', 'tool error result'])(
       return { isError: true, content: [{ type: 'text', text: 'synthetic-private-error' }] };
     };
 
-    await runGovernedChat();
-
+    const chat = await runGovernedChat();
+    const [first, skipped] = chat.testContent
+      .filter((part) => part?.tool_call)
+      .map(({ tool_call }) => tool_call.governedMCP);
+    expect(first.status).toBe('OUTCOME_UNKNOWN');
+    expect(skipped.status).toBe('NOT_EXECUTED');
     expect(calls).toHaveLength(1);
     expect(writtenRecords).toEqual([{ id: 'synthetic-record' }]);
     const toolResults = lastModelRequest.messages
@@ -2255,10 +2245,21 @@ it.each(['internal error', 'tool error result'])(
         message: expect.stringContaining('paused for this chat run'),
       },
     ]);
-    await flushGovernanceGroupAudit();
-    expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toHaveLength(1);
+    await expectSkippedAudit(skipped.operationId);
+    expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toEqual([
+      expect.objectContaining({
+        execution: expect.objectContaining({ call_id: first.operationId }),
+      }),
+    ]);
     expect(deliveries.filter(({ action }) => action === 'mcp.execution.completed')).toEqual([
-      expect.objectContaining({ outcome: 'UNKNOWN' }),
+      expect.objectContaining({
+        outcome: 'UNKNOWN',
+        execution: expect.objectContaining({ call_id: first.operationId }),
+      }),
+      expect.objectContaining({
+        outcome: 'NOT_EXECUTED',
+        execution: expect.objectContaining({ call_id: skipped.operationId }),
+      }),
     ]);
     expect(JSON.stringify(deliveries)).not.toContain('synthetic-record');
     expect(JSON.stringify(deliveries)).not.toContain('synthetic-private-error');
