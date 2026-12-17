@@ -1160,12 +1160,12 @@ function createGovernedMCPTool(req, entry, signal, run) {
         const status = record?.status === 'UNSUPPORTED' ? 'UNSUPPORTED' : 'NOT_EXECUTED';
         const output = JSON.stringify({
           status,
-          stage: 'MCP_ARGUMENTS',
           ...(run.dispatch.signal.aborted && {
             message:
               'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
           }),
           ...(status === 'UNSUPPORTED' && {
+            stage: 'MCP_ARGUMENTS',
             confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
           }),
         });
@@ -1173,12 +1173,12 @@ function createGovernedMCPTool(req, entry, signal, run) {
         return [output, undefined];
       }
       if (JSON.stringify(args) !== record.arguments) {
-        const output = JSON.stringify({ status: 'NOT_EXECUTED', stage: 'MCP_ARGUMENTS' });
+        const output = JSON.stringify({ status: 'NOT_EXECUTED' });
         await setStatus('NOT_EXECUTED');
         return [output, undefined];
       }
       if (!(await run.claim(operationId))) {
-        return [JSON.stringify({ status: 'NOT_EXECUTED', stage: 'MCP_ARGUMENTS' }), undefined];
+        return [JSON.stringify({ status: 'NOT_EXECUTED' }), undefined];
       }
       const conversationId = config?.configurable?.thread_id;
       const messageId = config?.configurable?.requestBody?.messageId;

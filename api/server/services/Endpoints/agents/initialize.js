@@ -237,7 +237,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
       if (!record) return;
       const status = record.status === 'PENDING' ? 'NOT_EXECUTED' : record.status;
       if (status === 'DISPATCHED' || status === 'APPROVED' || status === 'SUCCEEDED') return;
-      const content = JSON.stringify({ status, stage: 'MCP_ARGUMENTS' });
+      const content = JSON.stringify({ status });
       if (record.status === 'PENDING') {
         await governedMCPRun.advance(id, status);
       }
