@@ -317,7 +317,9 @@ export class RedisJobStore implements IJobStore {
         local value = redis.call("HGET", KEYS[1], ARGV[3])
         local old = value and cjson.decode(value)
         if (old and old.status or "") ~= ARGV[4] then return 0 end
-        if old and old.claimed and old.status == cjson.decode(ARGV[6]).status then return 0 end
+        local next = cjson.decode(ARGV[6])
+        if old and old.claimed and not next.claimed then return 0 end
+        if old and old.claimed and old.status == next.status then return 0 end
         redis.call("HSETNX", KEYS[1], "governedProcess", ARGV[5])
         redis.call("HSET", KEYS[1], ARGV[3], ARGV[6])
         return 1`,

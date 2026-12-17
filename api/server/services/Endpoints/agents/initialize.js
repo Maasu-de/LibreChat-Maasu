@@ -398,19 +398,21 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     if (tools.size > 0) {
       req.governanceMCPRunId = randomUUID();
       req.governanceMCPTools = tools;
+      const auditSkipped = async (record) => {
+        const tool = tools.get(record.toolName);
+        if (!tool) return;
+        await auditSkippedMCPCall(req.user, tool.connectionId, {
+          tool_id: tool.name,
+          call_id: record.operationId,
+          conversation_id: req.governanceGeneration.streamId,
+          run_id: req.governanceMCPRunId,
+        });
+      };
       req.projectMCPProposals = createMCPProposals(
-        async (record) => {
+        (record) => {
           const { streamId, generationId } = req.governanceGeneration;
-          await GenerationJobManager.proposeMCPCall(streamId, generationId, record);
-          const tool = tools.get(record.toolName);
-          if (tool && record.status !== 'PENDING') {
-            await auditSkippedMCPCall(req.user, tool.connectionId, {
-              tool_id: tool.name,
-              call_id: record.operationId,
-              conversation_id: streamId,
-              run_id: req.governanceMCPRunId,
-            }).catch(() => logger.warn('[GovernanceMCP] Could not audit a skipped proposal'));
-          }
+          GenerationJobManager.registerMCPNonExecutionAudit(streamId, generationId, auditSkipped);
+          return GenerationJobManager.proposeMCPCall(streamId, generationId, record);
         },
         (toolName) => tools.has(toolName),
       );

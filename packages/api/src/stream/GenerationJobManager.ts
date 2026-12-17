@@ -4,6 +4,7 @@ import { logger, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import {
   Constants,
   UsageEvents,
+  isTerminalMCPCall,
   parseTextParts,
   reconcileContextUsage,
   promptTokensFromUsage,
@@ -225,6 +226,7 @@ interface RuntimeJobState {
   allSubscribersLeftHandlers?: Array<(...args: unknown[]) => void>;
   pendingPartialSave?: Promise<void>;
   pendingMCPResponseSave?: Promise<object>;
+  auditSkippedMCPCall?: (record: MCPCallRecord) => Promise<void>;
 }
 
 /**
@@ -1574,6 +1576,29 @@ class GenerationJobManagerClass {
       processId,
     );
     if (!written) throw new Error('Generation ended before the MCP operation could be recorded');
+    await this.auditSkippedMCPCall(streamId, generationId, record);
+  }
+
+  registerMCPNonExecutionAudit(
+    streamId: string,
+    generationId: string,
+    audit: (record: MCPCallRecord) => Promise<void>,
+  ): void {
+    const runtime = this.runtimeState.get(generationKey(streamId, generationId));
+    if (runtime) runtime.auditSkippedMCPCall = audit;
+  }
+
+  private async auditSkippedMCPCall(
+    streamId: string,
+    generationId: string | undefined,
+    record: MCPCallRecord,
+  ): Promise<void> {
+    // A claimed call is audited by the shared execution boundary through completion.
+    if (record.claimed || !isTerminalMCPCall(record.status)) return;
+    const runtime = this.runtimeState.get(generationKey(streamId, generationId));
+    await runtime?.auditSkippedMCPCall?.(record).catch(() => {
+      logger.warn('[GovernanceMCP] Could not audit a skipped operation');
+    });
   }
 
   async getMCPCall(
@@ -1633,7 +1658,7 @@ class GenerationJobManagerClass {
     if (!record) return false;
     const next = advanceMCPCall(record, status);
     if (!next) return false;
-    return this.jobStore.writeMCPCall(
+    const written = await this.jobStore.writeMCPCall(
       streamId,
       { generationId, stopping: false },
       next,
@@ -1641,6 +1666,8 @@ class GenerationJobManagerClass {
       processId,
       expiresAt,
     );
+    if (written) await this.auditSkippedMCPCall(streamId, generationId, next);
+    return written;
   }
 
   async projectMCPResponse(
@@ -1700,7 +1727,16 @@ class GenerationJobManagerClass {
     for (const record of Object.values(current.governedCalls)) {
       const next = advanceMCPCall(record, stoppedMCPStatus(record.status, interrupted));
       if (!next) continue;
-      await this.jobStore.writeMCPCall(job.streamId, version, next, record.status, processId);
+      const written = await this.jobStore.writeMCPCall(
+        job.streamId,
+        version,
+        next,
+        record.status,
+        processId,
+      );
+      if (written && next.status !== record.status) {
+        await this.auditSkippedMCPCall(job.streamId, version.generationId, next);
+      }
     }
     const stopped = await this.jobStore.getJob(job.streamId);
     return this.matchesJob(stopped, version) ? stopped?.governedCalls : undefined;

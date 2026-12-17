@@ -45,6 +45,7 @@ const {
   GenerationJobManager,
   GenerationJobManagerClass,
   RedisJobStore,
+  auditSkippedMCPCall,
   createStreamServices,
   storeGovernanceMCPOAuth,
 } = require('@librechat/api');
@@ -120,7 +121,7 @@ const { getFlowStateManager } = require('~/config');
 const { getLogStores } = require('~/cache');
 const { CacheKeys } = require('librechat-data-provider');
 const { initializeClient } = require('~/server/services/Endpoints/agents/initialize');
-const { executeGovernedMCP } = require('~/server/services/MCP');
+const { executeGovernedMCP, createGovernedMCPTool } = require('~/server/services/MCP');
 
 const models = createModels(mongoose);
 let replica;
@@ -174,6 +175,7 @@ let toolArguments;
 let toolCallsPerTurn;
 let modelToolPlan;
 let streamToolFragments;
+let lookupInputSchema = { type: 'object' };
 let dispatchedArguments;
 let countTokens;
 
@@ -276,7 +278,7 @@ function serveMCP() {
       return {
         tools: [
           ...(includeLookup
-            ? [{ name: reviewedName, description, inputSchema: { type: 'object' } }]
+            ? [{ name: reviewedName, description, inputSchema: lookupInputSchema }]
             : []),
           { name: 'search', description: 'Search records', inputSchema: { type: 'object' } },
           { name: 'unreviewed', inputSchema: { type: 'object' } },
@@ -583,6 +585,7 @@ beforeEach(async () => {
   toolCallsPerTurn = 1;
   modelToolPlan = undefined;
   streamToolFragments = undefined;
+  lookupInputSchema = { type: 'object' };
   dispatchedArguments = [];
 });
 
@@ -942,6 +945,44 @@ it.each([
   expect(dispatchedArguments).toEqual(
     outcome === 'SUCCEEDED' ? [{ index: 0 }, { index: 1 }] : [{ index: 0 }],
   );
+});
+
+async function expectSkippedAudit(operationId) {
+  await flushGovernanceGroupAudit();
+  expect(deliveries.filter(({ execution }) => execution.call_id === operationId)).toEqual([
+    expect.objectContaining({ action: 'mcp.execution.completed', outcome: 'NOT_EXECUTED' }),
+  ]);
+}
+
+it('audits a governed proposal rejected by the tool input schema without an attempt', async () => {
+  lookupInputSchema = {
+    type: 'object',
+    properties: { account: { type: 'number' } },
+    required: ['account'],
+  };
+  toolArguments = { account: 'synthetic-invalid-argument' };
+  const config = await managedConfig('validated', {});
+  modelToolId = await reviewAsCaller('validated', config);
+  const chat = await runGovernedChat('validated');
+  const { governedMCP } = chat.testContent.find((part) => part?.tool_call).tool_call;
+  expect(governedMCP.status).toBe('NOT_EXECUTED');
+  expect(calls).toHaveLength(0);
+  await expectSkippedAudit(governedMCP.operationId);
+  expect(JSON.stringify(deliveries)).not.toContain(toolArguments.account);
+});
+
+it('audits a later proposal skipped after an ambiguous dispatch without a second attempt', async () => {
+  maxModelToolCalls = 2;
+  onToolCall = () => ({ isError: true, content: [{ type: 'text', text: 'synthetic error' }] });
+  const chat = await runGovernedChat();
+  const [first, skipped] = chat.testContent
+    .filter((part) => part.tool_call)
+    .map(({ tool_call }) => tool_call.governedMCP);
+  expect(first.status).toBe('OUTCOME_UNKNOWN');
+  expect(skipped.status).toBe('NOT_EXECUTED');
+  expect(calls).toHaveLength(1);
+  await expectSkippedAudit(skipped.operationId);
+  expect(deliveries.filter(({ action }) => action === 'mcp.execution.attempted')).toHaveLength(1);
 });
 
 const approvalPath = '/agents/tools/mcp-approvals';
@@ -1552,6 +1593,64 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
     redis?.disconnect();
     redis = undefined;
     GenerationJobManager.configure(createStreamServices({ useRedis: false }));
+  });
+
+  it('audits mismatched arguments and calls left waiting at finalization or Stop', async () => {
+    const { conversationId } = await seedConversation();
+    const { generationId } = await GenerationJobManager.createJob(
+      conversationId,
+      caller.id,
+      conversationId,
+    );
+    const runId = randomUUID();
+    const propose = async () => {
+      const operationId = randomUUID();
+      await GenerationJobManager.proposeMCPCall(conversationId, generationId, {
+        operationId,
+        status: 'PENDING',
+        toolName: lookupId,
+        arguments: '{"account":"synthetic-original"}',
+      });
+      return operationId;
+    };
+    GenerationJobManager.registerMCPNonExecutionAudit(conversationId, generationId, (record) =>
+      auditSkippedMCPCall(caller, connectionId, {
+        tool_id: lookupId,
+        call_id: record.operationId,
+        conversation_id: conversationId,
+        run_id: runId,
+      }),
+    );
+    const dispatch = new AbortController();
+    const tool = createGovernedMCPTool(
+      { user: caller },
+      { definition: { inputSchema: { type: 'object' } }, name: lookupId, connectionId },
+      dispatch.signal,
+      {
+        dispatch,
+        get: (id) => GenerationJobManager.getMCPCall(conversationId, generationId, id),
+        advance: (id, status) =>
+          GenerationJobManager.advanceMCPCall(conversationId, generationId, id, status),
+      },
+    );
+    const mismatch = await propose();
+    const result = await tool.invoke({
+      type: 'tool_call',
+      name: lookupId,
+      id: mismatch,
+      args: { account: 'synthetic-changed' },
+    });
+    expect(result.content).toContain('NOT_EXECUTED');
+    const uninvoked = await propose();
+    await GenerationJobManager.finalizeMCPResponse(conversationId, generationId, []);
+    const stopped = await propose();
+    await GenerationJobManager.abortJob(conversationId, { userId: caller.id });
+    for (const id of [mismatch, uninvoked, stopped]) {
+      await expectSkippedAudit(id);
+    }
+    expect(deliveries).toHaveLength(3);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(deliveries)).not.toContain('synthetic-');
   });
 
   it('projects every governed status through polling, resume, Stop and saved history', async () => {
