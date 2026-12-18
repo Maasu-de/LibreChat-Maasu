@@ -1,4 +1,5 @@
 const { logger } = require('@librechat/data-schemas');
+const { validate: isUUID } = require('uuid');
 const { Constants, ViolationTypes, isEphemeralAgentId } = require('librechat-data-provider');
 const {
   sendEvent,
@@ -19,6 +20,7 @@ const {
   checkAndIncrementPendingRequest,
   isUnpersistedPreliminaryParent,
   isGovernancePilotEnabled,
+  isGovernanceMCPExecutionEnabled,
   isGovernanceConversationDeleted,
 } = require('@librechat/api');
 const { disposeClient, clientRegistry, requestDataMap } = require('~/server/cleanup');
@@ -194,6 +196,14 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
   } = req.body;
 
   const userId = req.user.id;
+  const governed = isGovernancePilotEnabled();
+  const governedMCP =
+    governed && isGovernanceMCPExecutionEnabled() && req.body.ephemeralAgent?.mcp?.length > 0;
+  const isNewConvo = !reqConversationId || reqConversationId === Constants.NEW_CONVO;
+
+  if (governedMCP && !isNewConvo && !isUUID(reqConversationId)) {
+    return res.status(400).json({ error: 'Invalid conversation ID' });
+  }
 
   if (
     await isUnpersistedPreliminaryParent({
@@ -221,15 +231,27 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
 
   // Generate conversationId upfront if not provided - streamId === conversationId always
   // Treat "new" as a placeholder that needs a real UUID (frontend may send "new" for new convos)
-  const isNewConvo = !reqConversationId || reqConversationId === 'new';
   const conversationId = isNewConvo ? crypto.randomUUID() : reqConversationId;
   const streamId = conversationId;
+  const reservedResponseId = governed ? crypto.randomUUID() : undefined;
+  const reservedPromptId = governed ? crypto.randomUUID() : undefined;
   req.body.conversationId = conversationId;
 
   let client = null;
   let job;
 
   try {
+    if (governed && !isNewConvo) {
+      const active = await GenerationJobManager.getJob(streamId);
+      if (
+        active &&
+        (active.metadata.userId !== userId ||
+          (active.metadata.tenantId != null && active.metadata.tenantId !== req.user.tenantId))
+      ) {
+        await finishResumableRequest(req, userId);
+        return res.status(403).json({ error: 'Unauthorized' });
+      }
+    }
     logger.debug(`[ResumableAgentController] Creating job`, {
       streamId,
       conversationId,
@@ -255,14 +277,28 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
 
     // Send JSON response IMMEDIATELY so client can connect to SSE stream
     // This is critical: tool loading (MCP OAuth) may emit events that the client needs to receive
-    res.json({ streamId, conversationId, status: 'started' });
+    if (governedMCP) {
+      await GenerationJobManager.updateMetadata(streamId, {
+        responseMessageId: reservedResponseId,
+      });
+    }
+    res.json({
+      streamId,
+      conversationId,
+      status: 'started',
+      ...(governedMCP && { responseMessageId: reservedResponseId }),
+    });
 
     await attachConversationCreatedAt(req, { userId, conversationId, isNewConvo });
 
     const endpointIconURL = getEndpointIconURL(req, endpointOption);
     const responseModel = getAgentResponseModel(req, endpointOption);
-    const preliminaryUserMessage = getPreliminaryUserMessage(req.body, conversationId);
-    const preliminaryResponseMessageId = getPreliminaryResponseMessageId(req.body);
+    const preliminaryUserMessage = getPreliminaryUserMessage(
+      reservedPromptId ? { ...req.body, messageId: reservedPromptId } : req.body,
+      conversationId,
+    );
+    const preliminaryResponseMessageId =
+      reservedResponseId ?? getPreliminaryResponseMessageId(req.body);
     await GenerationJobManager.updateMetadata(streamId, {
       conversationId,
       endpoint: endpointOption.endpoint,
@@ -487,7 +523,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
               created: true,
               message: userMessage,
               streamId,
-              ...(req.governanceMCPTools && { responseMessageId: respMsgId }),
+              ...(governedMCP && { responseMessageId: respMsgId }),
             }),
           );
         };
@@ -506,7 +542,8 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           isEdited: !!editedContent,
           userMCPAuthMap: result.userMCPAuthMap,
           responseMessageId: editedResponseMessageId,
-          newResponseMessageId: req.governanceMCPTools ? crypto.randomUUID() : undefined,
+          newUserMessageId: reservedPromptId,
+          newResponseMessageId: reservedResponseId,
           progressOptions: {
             res: {
               write: () => true,

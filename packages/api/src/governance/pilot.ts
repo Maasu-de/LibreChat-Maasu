@@ -13,6 +13,19 @@ import { isGovernanceMCPApi } from './mcp';
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 type Submission = { [key: string]: JsonValue };
 
+const restrictedTurnFields = new Set([
+  'editedContent',
+  'isContinued',
+  'isRegenerate',
+  'isEdited',
+  'editedMessageId',
+]);
+const identityOverrides = new Set([
+  'overrideConvoId',
+  'overrideUserMessageId',
+  'overrideParentMessageId',
+]);
+
 const restrictedFields = new Set([
   'files',
   'attachments',
@@ -21,12 +34,6 @@ const restrictedFields = new Set([
   'tool_calls',
   'functions',
   'assistant_id',
-  'editedContent',
-  'isContinued',
-  'isRegenerate',
-  'isEdited',
-  'editedMessageId',
-  'overrideParentMessageId',
   'useResponsesApi',
   'disableStreaming',
   'web_search',
@@ -89,6 +96,12 @@ function hasUnsupportedSettings(body: Submission, agentChat = false, allowMcp = 
       return hasUnsupportedSettings(settings);
     }
     if (restrictedFields.has(key) && populated(value)) {
+      return true;
+    }
+    if (restrictedTurnFields.has(key) && (Array.isArray(value) || populated(value))) {
+      return true;
+    }
+    if (identityOverrides.has(key) && value != null) {
       return true;
     }
     if (agentChat && agentFields.has(key) && populated(value)) {
@@ -206,6 +219,8 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
       return;
     }
     const body: Submission = req.body;
+    const { conversationId, parentMessageId } = body ?? {};
+    const newConversation = !conversationId || conversationId === Constants.NEW_CONVO;
     const selection = req.body?.ephemeralAgent?.mcp;
     if (
       req.method === 'POST' &&
@@ -230,6 +245,9 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
       (!agentChat && path !== `${chat}/${GOVERNANCE_ENDPOINT.toLowerCase()}`) ||
       !body ||
       Array.isArray(body) ||
+      (conversationId != null && typeof conversationId !== 'string') ||
+      (parentMessageId != null && (typeof parentMessageId !== 'string' || !parentMessageId)) ||
+      (newConversation && parentMessageId != null && parentMessageId !== Constants.NO_PARENT) ||
       (!agentChat && body.endpoint !== GOVERNANCE_ENDPOINT) ||
       typeof body.text !== 'string' ||
       !body.text.trim() ||
