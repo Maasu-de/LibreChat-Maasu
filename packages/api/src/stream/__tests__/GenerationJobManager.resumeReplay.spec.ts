@@ -1,3 +1,6 @@
+import { StepTypes, ToolCallTypes } from 'librechat-data-provider';
+import type { StandardGraph } from '@librechat/agents';
+import type { Agents } from 'librechat-data-provider';
 import type { ServerSentEvent } from '~/types';
 import { InMemoryEventTransport } from '~/stream/implementations/InMemoryEventTransport';
 import { InMemoryJobStore } from '~/stream/implementations/InMemoryJobStore';
@@ -48,6 +51,101 @@ describe('GenerationJobManager resume replay events', () => {
     await manager?.destroy();
     manager = undefined;
   });
+
+  test.each(['attached', 'detached', 'resume gap', 'partial snapshot'])(
+    'replays a governed proposal the initial subscriber consumed (%s)',
+    async (attachment) => {
+      const jobs = createInMemoryManager();
+      manager = jobs;
+      const streamId = 'conversation';
+      const replyId = 'reserved-reply';
+      const { generationId } = await jobs.createJob(streamId, 'owner', streamId, replyId);
+      await jobs.updateMetadata(streamId, { userMessage: { messageId: 'preliminary' } });
+      const graph = { contentData: [] as Agents.RunStep[] };
+      jobs.setGraph(streamId, graph as StandardGraph);
+      const first = await jobs.subscribe(streamId, jest.fn());
+      await jobs.emitChunk(streamId, {
+        created: true,
+        streamId,
+        responseMessageId: replyId,
+        message: { messageId: 'authoritative', sender: 'User', isCreatedByUser: true },
+      });
+      const operation = {
+        operationId: 'operation',
+        arguments: '{"checked":true}',
+        status: 'PENDING' as const,
+      };
+      const tool: Agents.ToolCall = {
+        type: ToolCallTypes.TOOL_CALL,
+        id: operation.operationId,
+        name: 'lookup',
+        args: '{}',
+        governedMCP: operation,
+      };
+      const proposal: Agents.RunStep = {
+        type: StepTypes.TOOL_CALLS,
+        usage: null,
+        id: 'step',
+        runId: replyId,
+        index: 2,
+        stepDetails: {
+          type: StepTypes.TOOL_CALLS,
+          tool_calls: [tool],
+        },
+      };
+      const emitProposal = async () => {
+        await jobs.proposeMCPCall(streamId, generationId!, { ...operation, toolName: 'lookup' });
+        graph.contentData.push(proposal);
+        await jobs.emitChunk(streamId, { event: 'on_run_step', data: { ...proposal } });
+      };
+      const onChunk = jest.fn();
+      const expected = {
+        ...proposal,
+        stepDetails: {
+          type: StepTypes.TOOL_CALLS,
+          tool_calls: [{ ...tool, args: operation.arguments }],
+        },
+      };
+
+      if (attachment === 'resume gap' || attachment === 'partial snapshot') {
+        if (attachment === 'resume gap') {
+          const subscribe = jobs.subscribe.bind(jobs);
+          jest.spyOn(jobs, 'subscribe').mockImplementationOnce(async (...args) => {
+            await emitProposal();
+            return subscribe(...args);
+          });
+        } else {
+          const store = jobs.getJobStore();
+          const getRunSteps = store.getRunSteps.bind(store);
+          jest.spyOn(store, 'getRunSteps').mockImplementationOnce(async (...args) => {
+            await emitProposal();
+            return getRunSteps(...args);
+          });
+        }
+        const resumed = await jobs.subscribeWithResume(streamId, onChunk);
+        expect(resumed.resumeState?.userMessage?.messageId).toBe('authoritative');
+        expect(resumed.pendingEvents).toEqual([{ event: 'on_run_step', data: expected }]);
+        expect(onChunk).not.toHaveBeenCalled();
+        resumed.subscription?.unsubscribe();
+      } else {
+        await emitProposal();
+        if (attachment === 'detached') first?.unsubscribe();
+        const next = await jobs.subscribe(streamId, onChunk, undefined, undefined, {
+          replayInitial: true,
+        });
+        expect(onChunk.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            created: true,
+            responseMessageId: replyId,
+            message: expect.objectContaining({ messageId: 'authoritative' }),
+          }),
+          { event: 'on_run_step', data: expected },
+        ]);
+        next?.unsubscribe();
+      }
+      first?.unsubscribe();
+    },
+  );
 
   test('keeps same-timestamp replacement separate from stale completion and Stop', async () => {
     manager = createInMemoryManager();

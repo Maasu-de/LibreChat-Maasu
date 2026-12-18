@@ -3,6 +3,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { logger, getTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import {
   Constants,
+  ContentTypes,
+  StepEvents,
   UsageEvents,
   isTerminalMCPCall,
   parseTextParts,
@@ -1076,6 +1078,12 @@ class GenerationJobManagerClass {
         await this.eventTransport.syncReorderBuffer?.(key, 0, subscriptionSequence);
       }
 
+      const liveSteps =
+        !this._isRedis &&
+        jobData.governedMCP &&
+        (options?.replayInitial || options?.skipBufferReplay)
+          ? await this.jobStore.getRunSteps(streamId, jobData)
+          : [];
       const current = await this.jobStore.getJob(streamId);
       const matching = current && this.matchesJob(current, jobData) ? current : null;
       if (matching) terminal = getStoredTerminal(matching) ?? terminal;
@@ -1098,27 +1106,57 @@ class GenerationJobManagerClass {
       runtime.hasSubscriber = true;
       runtime.resolveReady();
       const earlyBufferOffset = options?.skipBufferReplay ? options.earlyBufferOffset : 0;
-      if (earlyBufferOffset != null) {
-        for (const { event, cursor } of earlyEvents.slice(earlyBufferOffset)) {
-          if (options?.replayInitial && cursor) continue;
-          if (cursor && (!replayBoundary || !isCoveredCursor(cursor, replayBoundary))) {
-            replayBoundary = cursor;
-          }
-          deliverChunk(event);
-        }
-      }
-      if (
-        !sentCreated &&
-        matching?.createdEventEmitted === true &&
-        matching?.userMessage &&
-        (options?.skipBufferReplay ? options.createdInSnapshot === false : this._isRedis)
-      ) {
+      const earlyReplay = earlyBufferOffset == null ? [] : earlyEvents.slice(earlyBufferOffset);
+      const deliverCreated = () => {
+        if (sentCreated || !matching?.createdEventEmitted || !matching.userMessage) return;
         deliverChunk({
           created: true,
           message: { ...matching.userMessage, sender: 'User', isCreatedByUser: true },
           streamId,
           responseMessageId: matching.responseMessageId,
         });
+      };
+      if (liveSteps.length && matching?.governedCalls) {
+        // An earlier subscriber may have drained the proposal event. Restore only
+        // missing governed steps, using their original indexes and checked records.
+        const replayedSteps = new Set<string>();
+        for (const { event } of [...earlyReplay, ...buffered]) {
+          if (
+            'event' in event &&
+            event.event === StepEvents.ON_RUN_STEP &&
+            typeof event.data === 'object' &&
+            typeof event.data.id === 'string'
+          ) {
+            replayedSteps.add(event.data.id);
+          }
+        }
+        for (const step of projectMCPSteps(liveSteps, matching.governedCalls)) {
+          if (replayedSteps.has(step.id) || step.stepDetails.type !== 'tool_calls') continue;
+          const missingCalls = step.stepDetails.tool_calls?.filter((call) => {
+            const id = 'governedMCP' in call && call.governedMCP?.operationId;
+            return id && matching.governedCalls?.[id] && !options?.operationsInSnapshot?.has(id);
+          });
+          if (!missingCalls?.length) continue;
+          deliverCreated();
+          deliverChunk({
+            event: StepEvents.ON_RUN_STEP,
+            data: { ...step, stepDetails: { ...step.stepDetails, tool_calls: missingCalls } },
+          });
+        }
+      }
+      for (const { event, cursor } of earlyReplay) {
+        if (options?.replayInitial && cursor) continue;
+        if (cursor && (!replayBoundary || !isCoveredCursor(cursor, replayBoundary))) {
+          replayBoundary = cursor;
+        }
+        deliverChunk(event);
+      }
+      if (
+        options?.skipBufferReplay
+          ? options.createdInSnapshot === false
+          : this._isRedis || (options?.replayInitial && matching?.governedMCP)
+      ) {
+        deliverCreated();
       }
 
       if (chunks?.length) replayBoundary = chunks[chunks.length - 1].cursor;
@@ -1154,6 +1192,13 @@ class GenerationJobManagerClass {
       ? null
       : await this.readResumeState(streamId, jobAtSnapshot, this._isRedis);
     const resumeState = snapshot?.state ?? null;
+    const operationsInSnapshot = new Set<string>();
+    if (!this._isRedis && resumeState?.governedMCP) {
+      for (const part of resumeState.aggregatedContent ?? []) {
+        const operation = part?.type === ContentTypes.TOOL_CALL && part.tool_call?.governedMCP;
+        if (operation) operationsInSnapshot.add(operation.operationId);
+      }
+    }
     recordGenerationStreamSubscription(
       this.storeLabel,
       'resume_state',
@@ -1182,6 +1227,7 @@ class GenerationJobManagerClass {
         version: jobAtSnapshot,
         chunkCursor: snapshot?.cursor,
         createdInSnapshot: resumeState?.createdEventEmitted === true,
+        operationsInSnapshot,
         earlyBufferOffset: this._isRedis ? undefined : bufferLengthAtSnapshot,
         onAttached: (current, terminal) => {
           terminalAtAttach = terminal;

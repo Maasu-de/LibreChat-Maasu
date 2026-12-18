@@ -66,6 +66,7 @@ export interface SubscribeOptions {
   replayInitial?: boolean;
   chunkCursor?: string;
   createdInSnapshot?: boolean;
+  operationsInSnapshot?: ReadonlySet<string>;
   earlyBufferOffset?: number;
   onAttached?: (current: SerializableJobData | null, terminal: boolean) => void;
 }
