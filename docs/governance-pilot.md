@@ -370,9 +370,11 @@ dispatch record, even if that write is acknowledged just after the deadline.
 
 The supported production configuration for governed MCP approvals is one
 LibreChat instance with in-memory generation jobs. A reload can recover
-pending cards while the original job is alive. In Redis mode a new stream
-replays persisted events for its generation, and a resumed stream delivers
-events after its snapshot before switching to live delivery. Resume snapshots
+pending cards while the original job is alive. An in-memory attachment also
+restores pending cards when another tab consumed the initial stream replay.
+In Redis mode a new stream replays persisted events for its generation, and a
+resumed stream delivers events after its snapshot before switching to live
+delivery. Resume snapshots
 preserve content positions and authoritative message IDs.
 
 The generation job store holds one record for each governed operation, even
@@ -394,8 +396,11 @@ Deleting an assistant reply retires its recovery marker.
 If Stop or the stream cannot deliver a governed terminal response, the browser
 briefly checks authenticated history for the finalized reply with the reserved
 message ID in that conversation. Stop waits for the start acknowledgement to get
-that identity. A resumed stream keeps the reserved reply ID even before its
-first tool proposal, so a late Stop cannot cancel a replacement generation.
+that identity, even if the user navigates away after clicking Stop. When history
+contains a partial reply for a generation that has ended, the browser checks
+for the exact finalized reply. A resumed stream keeps the reserved reply ID
+even before its first tool proposal, so a late Stop cannot cancel a replacement
+generation.
 If the finalized reply is unavailable, the browser keeps verified outcomes and
 warns the user to check before retrying. When the server confirms an error ended
 the generation before any tool proposal was admitted, the browser displays the

@@ -1,6 +1,7 @@
 import { RecoilRoot, useRecoilValue } from 'recoil';
-import { Constants } from 'librechat-data-provider';
-import { renderHook, act } from '@testing-library/react';
+import { renderHook, act, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Constants, QueryKeys, dataService } from 'librechat-data-provider';
 
 import type { TMessage, TConversation, TSubmission } from 'librechat-data-provider';
 import type { MutableSnapshot } from 'recoil';
@@ -10,6 +11,14 @@ import useResumeOnLoad from '../useResumeOnLoad';
 import store from '~/store';
 
 const mockUseStreamStatus = jest.fn();
+
+jest.mock('librechat-data-provider', () => {
+  const actual = jest.requireActual('librechat-data-provider');
+  return {
+    ...actual,
+    dataService: { ...actual.dataService, getFinalizedMCPResponse: jest.fn() },
+  };
+});
 
 jest.mock('~/data-provider', () => ({
   useStreamStatus: (conversationId: string | undefined, enabled: boolean) =>
@@ -81,6 +90,8 @@ function renderUseResumeOnLoad({
   siblingIndexParentId?: string;
   onSiblingIndex?: (siblingIndex: number) => void;
 }) {
+  const queryClient = new QueryClient();
+  queryClient.setQueryData([QueryKeys.messages, conversationId], messages);
   const getMessages = jest.fn(getMessagesOverride ?? (() => messages));
   const initializeState = (snapshot: MutableSnapshot) => {
     snapshot.set(store.conversationByIndex(0), buildConversation(conversationId));
@@ -102,14 +113,17 @@ function renderUseResumeOnLoad({
 
   const wrapper = ({ children }: { children: ReactNode }) => (
     <RecoilRoot initializeState={initializeState}>
-      <SubmissionProbe />
-      <SiblingIndexProbe />
-      {children}
+      <QueryClientProvider client={queryClient}>
+        <SubmissionProbe />
+        <SiblingIndexProbe />
+        {children}
+      </QueryClientProvider>
     </RecoilRoot>
   );
 
   return {
     getMessages,
+    queryClient,
     ...renderHook(
       () => useResumeOnLoad(conversationId, getMessages, 0, messagesLoaded, boundConversationId),
       {
@@ -122,6 +136,7 @@ function renderUseResumeOnLoad({
 describe('useResumeOnLoad', () => {
   beforeEach(() => {
     jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    jest.mocked(dataService.getFinalizedMCPResponse).mockReset();
     mockUseStreamStatus.mockReset();
     mockUseStreamStatus.mockReturnValue({
       data: undefined,
@@ -133,6 +148,65 @@ describe('useResumeOnLoad', () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
+
+  it.each([
+    ['PENDING', undefined, 'REJECTED'],
+    ['APPROVED', undefined, 'CANCELLED'],
+    ['DISPATCHED', undefined, 'OUTCOME_UNKNOWN'],
+    ['SUCCEEDED', 'PENDING', 'SUCCEEDED'],
+  ] as const)(
+    'replaces an inactive saved %s projection with the exact finalized reply',
+    async (status, resultApprovalStatus, outcome) => {
+      const userMessage = buildUserMessage();
+      const operation = { operationId: 'operation', arguments: '{}', status, resultApprovalStatus };
+      const toolCall = { name: 'tool', id: 'operation', args: '{}' };
+      const partial = {
+        ...buildSubmission(CONVERSATION_ID).initialResponse,
+        content: [{ type: 'tool_call', tool_call: { ...toolCall, governedMCP: operation } }],
+        unfinished: true,
+      } as TMessage;
+      const terminal = {
+        ...partial,
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              ...toolCall,
+              governedMCP: {
+                ...operation,
+                status: outcome,
+                resultApprovalStatus: resultApprovalStatus && 'CANCELLED',
+              },
+            },
+          },
+        ],
+      } as TMessage;
+      const history = jest
+        .mocked(dataService.getFinalizedMCPResponse)
+        .mockResolvedValue([
+          { ...terminal, parentMessageId: 'other-prompt' },
+          { ...terminal, messageId: 'other-reply' },
+          { ...terminal, conversationId: STALE_CONVERSATION_ID },
+          terminal,
+        ]);
+      mockUseStreamStatus.mockReturnValue({
+        isSuccess: true,
+        isFetching: false,
+        data: { active: false },
+      });
+
+      const key = [QueryKeys.messages, CONVERSATION_ID];
+      const { queryClient } = renderUseResumeOnLoad({ messages: [userMessage, partial] });
+
+      await waitFor(() => expect(queryClient.getQueryData(key)).toEqual([userMessage, terminal]));
+      expect(history).toHaveBeenCalledTimes(1);
+      expect(history).toHaveBeenCalledWith(
+        CONVERSATION_ID,
+        RESPONSE_MESSAGE_ID,
+        expect.any(AbortSignal),
+      );
+    },
+  );
 
   it('does not check for resume when a null-conversation submission matches a loaded user message', () => {
     renderUseResumeOnLoad({

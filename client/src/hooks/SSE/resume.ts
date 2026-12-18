@@ -1,4 +1,4 @@
-import { ContentTypes } from 'librechat-data-provider';
+import { ContentTypes, dataService, isTerminalMCPCall } from 'librechat-data-provider';
 import type { Agents, TMessage, TSubmission } from 'librechat-data-provider';
 
 export type ResumeSubmission = TSubmission & {
@@ -24,6 +24,38 @@ export function hasGovernedMCPContent(content?: TMessage['content']): boolean {
         'governedMCP' in part.tool_call &&
         part.tool_call.governedMCP != null,
     ) ?? false
+  );
+}
+
+export function hasUnresolvedMCPContent(content?: TMessage['content']): boolean {
+  return (
+    content?.some((part) => {
+      const call = part?.type === ContentTypes.TOOL_CALL ? part.tool_call : undefined;
+      const operation = call && 'governedMCP' in call ? call.governedMCP : undefined;
+      return (
+        operation &&
+        (!isTerminalMCPCall(operation.status) || operation.resultApprovalStatus === 'PENDING')
+      );
+    }) ?? false
+  );
+}
+
+export async function findFinalizedMCPResponse(
+  conversationId: string,
+  responseMessageId: string,
+  parentMessageId?: string | null,
+): Promise<TMessage | undefined> {
+  const history = await dataService.getFinalizedMCPResponse(
+    conversationId,
+    responseMessageId,
+    AbortSignal.timeout(2000),
+  );
+  return history.find(
+    (message) =>
+      message.conversationId === conversationId &&
+      message.messageId === responseMessageId &&
+      (!parentMessageId || message.parentMessageId === parentMessageId) &&
+      message.isCreatedByUser === false,
   );
 }
 

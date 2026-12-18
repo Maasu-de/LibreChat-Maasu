@@ -151,7 +151,7 @@ export default function useChatHelpers(index = 0, paramId?: string) {
       if (!completion) return;
       await completion.ready;
       const { streamId, responseMessageId } = completion;
-      if (!streamId || abortCompletion.current !== completion) return;
+      if (!streamId || (!responseMessageId && abortCompletion.current !== completion)) return;
 
       if (!responseMessageId) {
         queryClient.setQueryData<ActiveJobsResponse>([QueryKeys.activeJobs], (old) => ({
@@ -170,12 +170,10 @@ export default function useChatHelpers(index = 0, paramId?: string) {
         if (abortCompletion.current !== completion) return;
         if (await completion.apply?.(result)) return;
       } catch (error) {
-        console.error('[useChatHelpers] Abort failed:', error);
+        const status = (error as { response?: { status?: number } })?.response?.status;
+        console.error('[useChatHelpers] Abort failed', { streamId, status });
         if (responseMessageId) {
-          if (
-            abortCompletion.current === completion &&
-            (error as { response?: { status?: number } })?.response?.status === 404
-          ) {
+          if (abortCompletion.current === completion && status === 404) {
             await completion.apply?.();
           }
           return;

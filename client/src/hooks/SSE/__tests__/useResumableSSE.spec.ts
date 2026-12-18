@@ -438,6 +438,63 @@ describe('useResumableSSE - 404 error path', () => {
     );
   });
 
+  it.each(['SUCCEEDED', 'REJECTED', 'CANCELLED'] as const)(
+    'replaces the partial with one %s reply when a resumed stream delivers its final event',
+    async (status) => {
+      const original = buildSubmission();
+      const prompt = original.userMessage as TMessage;
+      const partial = {
+        ...original.initialResponse,
+        parentMessageId: prompt.messageId,
+        unfinished: true,
+      } as TMessage;
+      const response = {
+        ...partial,
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'operation',
+              governedMCP: {
+                operationId: 'operation',
+                arguments: '{}',
+                status,
+              },
+            },
+          },
+        ],
+      } as TMessage;
+      const chatHelpers = buildChatHelpers();
+      chatHelpers.getMessages.mockReturnValue([prompt, partial, prompt, partial]);
+      const submission = {
+        ...original,
+        initialResponse: partial,
+        messages: [prompt, partial],
+        resumeStreamId: CONV_ID,
+        governedResponseId: partial.messageId,
+      };
+      renderHook(() => useResumableSSE(submission, chatHelpers));
+      await flushMicrotasks();
+
+      await act(async () => {
+        getLastSSE()._emit('message', {
+          data: JSON.stringify({
+            final: true,
+            conversation: { conversationId: CONV_ID },
+            requestMessage: prompt,
+            responseMessage: response,
+          }),
+        });
+      });
+      expect(mockFinalHandler).toHaveBeenCalledTimes(1);
+      expect(mockFinalHandler).toHaveBeenCalledWith(
+        expect.objectContaining({ runMessages: [prompt, response] }),
+        expect.any(Object),
+      );
+      expect(dataService.getFinalizedMCPResponse).not.toHaveBeenCalled();
+    },
+  );
+
   it('retains checked poll outcomes and warns when the finalized reply is unavailable', async () => {
     jest.useFakeTimers();
     const replyId = 'reserved-reply';

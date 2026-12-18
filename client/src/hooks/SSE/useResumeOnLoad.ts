@@ -1,12 +1,23 @@
 import { useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useSetRecoilState, useRecoilValue, useRecoilCallback } from 'recoil';
-import { Constants, tMessageSchema, isAssistantsEndpoint } from 'librechat-data-provider';
+import {
+  Constants,
+  QueryKeys,
+  tMessageSchema,
+  isAssistantsEndpoint,
+} from 'librechat-data-provider';
 import type { TMessage, TConversation, TSubmission, Agents } from 'librechat-data-provider';
 import type { StreamStatusResponse } from '~/data-provider';
 import type { ResumeSubmission } from './resume';
 import { getBranchSiblingIndexesForTarget } from '~/utils';
 import { useStreamStatus } from '~/data-provider';
-import { getGovernedResumeResponseId, restoreResumeContent } from './resume';
+import {
+  findFinalizedMCPResponse,
+  getGovernedResumeResponseId,
+  hasUnresolvedMCPContent,
+  restoreResumeContent,
+} from './resume';
 import store from '~/store';
 
 function hasSubmissionUserMessage(
@@ -187,6 +198,7 @@ export default function useResumeOnLoad(
   messagesLoaded = true,
   boundConversationId?: string,
 ) {
+  const queryClient = useQueryClient();
   const setSubmission = useSetRecoilState(store.submissionByIndex(runIndex));
   const currentSubmission = useRecoilValue(store.submissionByIndex(runIndex));
   const currentConversation = useRecoilValue(store.conversationByIndex(runIndex));
@@ -315,6 +327,41 @@ export default function useResumeOnLoad(
       return;
     }
 
+    const messages = getMessages() ?? [];
+    const activeResponseId = streamStatus.active
+      ? streamStatus.resumeState?.responseMessageId
+      : undefined;
+    if (!streamStatus.active || activeResponseId) {
+      for (const partial of messages) {
+        if (
+          partial.conversationId !== conversationId ||
+          partial.isCreatedByUser ||
+          partial.messageId === activeResponseId ||
+          !hasUnresolvedMCPContent(partial.content)
+        )
+          continue;
+
+        void findFinalizedMCPResponse(conversationId, partial.messageId, partial.parentMessageId)
+          .then((response) => {
+            if (!response) return;
+            queryClient.setQueryData<TMessage[]>([QueryKeys.messages, conversationId], (messages) =>
+              messages?.map((message) =>
+                message.messageId === response.messageId &&
+                message.conversationId === response.conversationId &&
+                message.parentMessageId === response.parentMessageId &&
+                message.isCreatedByUser === false &&
+                hasUnresolvedMCPContent(message.content)
+                  ? { ...message, ...response }
+                  : message,
+              ),
+            );
+          })
+          .catch(() => {
+            // Keep the saved projection if the exact finalized response is unavailable.
+          });
+      }
+    }
+
     if (!streamStatus.active || !streamStatus.streamId) {
       console.log('[ResumeOnLoad] No active job to resume for:', conversationId);
       processedConvoRef.current = conversationId;
@@ -326,10 +373,9 @@ export default function useResumeOnLoad(
     console.log('[ResumeOnLoad] Found active job, creating submission...', {
       streamId: streamStatus.streamId,
       status: streamStatus.status,
-      resumeState: streamStatus.resumeState,
+      runSteps: streamStatus.resumeState?.runSteps?.length ?? 0,
+      contentParts: streamStatus.resumeState?.aggregatedContent?.length ?? 0,
     });
-
-    const messages = getMessages() || [];
 
     // Build submission from resume state if available
     if (streamStatus.resumeState) {
@@ -375,6 +421,7 @@ export default function useResumeOnLoad(
     isFetching,
     streamStatus,
     getMessages,
+    queryClient,
     setSubmission,
     restoreResumeBranch,
   ]);
