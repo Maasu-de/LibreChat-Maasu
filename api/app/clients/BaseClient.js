@@ -346,6 +346,8 @@ class BaseClient {
       responseMessageId = crypto.randomUUID();
     }
 
+    // An edited or continued turn can still use the old response to load its history.
+    responseMessageId = opts.newResponseMessageId ?? responseMessageId;
     this.responseMessageId = responseMessageId;
 
     return {
@@ -423,7 +425,7 @@ class BaseClient {
 
     if (typeof opts?.onStart === 'function') {
       const isNewConvo = !requestConvoId && parentMessageId === Constants.NO_PARENT;
-      opts.onStart(userMessage, responseMessageId, isNewConvo);
+      await opts.onStart(userMessage, responseMessageId, isNewConvo);
     }
 
     return {

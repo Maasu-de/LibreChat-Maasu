@@ -1101,6 +1101,7 @@ class GenerationJobManagerClass {
           created: true,
           message: { ...matching.userMessage, sender: 'User', isCreatedByUser: true },
           streamId,
+          responseMessageId: matching.responseMessageId,
         });
       }
 

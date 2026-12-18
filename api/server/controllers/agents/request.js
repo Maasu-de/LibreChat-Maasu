@@ -465,11 +465,11 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
       };
 
       try {
-        const onStart = (userMsg, respMsgId, _isNewConvo) => {
+        const onStart = async (userMsg, respMsgId, _isNewConvo) => {
           userMessage = userMsg;
 
           // Store userMessage and responseMessageId upfront for resume capability
-          GenerationJobManager.updateMetadata(streamId, {
+          await GenerationJobManager.updateMetadata(streamId, {
             responseMessageId: respMsgId,
             userMessage: {
               messageId: userMsg.messageId,
@@ -487,6 +487,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
               created: true,
               message: userMessage,
               streamId,
+              ...(req.governanceMCPTools && { responseMessageId: respMsgId }),
             }),
           );
         };
@@ -505,6 +506,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           isEdited: !!editedContent,
           userMCPAuthMap: result.userMCPAuthMap,
           responseMessageId: editedResponseMessageId,
+          newResponseMessageId: req.governanceMCPTools ? crypto.randomUUID() : undefined,
           progressOptions: {
             res: {
               write: () => true,

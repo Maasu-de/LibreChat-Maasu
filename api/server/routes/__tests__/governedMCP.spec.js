@@ -1086,26 +1086,30 @@ const decide = (card, decision, user = caller) =>
       decision,
     });
 
-async function startApplicationTurn(conversationId, parentMessageId) {
+async function startApplicationTurn(conversationId, parentMessageId, suppliedId = randomUUID()) {
   const messageId = randomUUID();
-  const responseMessageId = randomUUID();
   const response = await toolClient()
     .post('/start')
     .set('X-LibreChat-MCP-Approval', 'v1')
     .send({
       conversationId,
       messageId,
-      responseMessageId,
+      responseMessageId: suppliedId,
       parentMessageId,
       endpoint: GOVERNANCE_ENDPOINT,
       text: 'Look up a record',
       ephemeralAgent: { mcp: ['records'] },
     })
     .expect(200);
-  return {
-    conversationId: response.body.conversationId,
-    messageId: responseMessageId,
-  };
+  const streamId = response.body.conversationId;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const job = await GenerationJobManager.getJobStore().getJob(streamId);
+    if (job?.responseMessageId && job.responseMessageId !== suppliedId) {
+      return { conversationId: streamId, messageId: job.responseMessageId };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('The chat did not publish its response identity');
 }
 
 async function seedConversation() {

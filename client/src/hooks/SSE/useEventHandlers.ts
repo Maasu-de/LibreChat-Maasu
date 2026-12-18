@@ -86,16 +86,20 @@ export const buildCreatedInitialResponse = ({
   initialResponse,
   userMessage,
   isRegenerate = false,
-}: Pick<EventSubmission, 'initialResponse' | 'userMessage' | 'isRegenerate'>): TMessage => ({
+  responseMessageId,
+}: Pick<EventSubmission, 'initialResponse' | 'userMessage' | 'isRegenerate'> & {
+  responseMessageId?: string;
+}): TMessage => ({
   ...initialResponse,
   parentMessageId:
     isRegenerate && initialResponse.parentMessageId
       ? initialResponse.parentMessageId
       : userMessage.messageId,
   messageId:
-    isRegenerate && initialResponse.messageId
+    responseMessageId ??
+    (isRegenerate && initialResponse.messageId
       ? initialResponse.messageId
-      : `${userMessage.messageId}_`,
+      : `${userMessage.messageId}_`),
   conversationId: userMessage.conversationId ?? initialResponse.conversationId,
 });
 
@@ -510,7 +514,7 @@ export default function useEventHandlers({
   const focusRegeneratedResponse = useFocusRegeneratedResponse();
 
   const createdHandler = useCallback(
-    (data: TResData, submission: EventSubmission) => {
+    (data: TResData & { responseMessageId?: string }, submission: EventSubmission) => {
       queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
       void invalidateMCPTools(queryClient);
       const { messages, userMessage, isRegenerate = false, isTemporary = false } = submission;
@@ -528,6 +532,7 @@ export default function useEventHandlers({
         initialResponse: submission.initialResponse,
         userMessage,
         isRegenerate,
+        responseMessageId: data.responseMessageId,
       });
       if (isRegenerate) {
         setMessages([...messages, initialResponse]);

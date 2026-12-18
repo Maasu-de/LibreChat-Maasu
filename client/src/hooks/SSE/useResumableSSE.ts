@@ -666,6 +666,7 @@ export default function useResumableSSE(
               initialResponse: currentSubmission.initialResponse as TMessage,
               userMessage,
               isRegenerate: currentSubmission.isRegenerate,
+              responseMessageId: data.responseMessageId,
             });
             currentSubmission = {
               ...currentSubmission,
