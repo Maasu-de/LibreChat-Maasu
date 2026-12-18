@@ -5822,6 +5822,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
             .last(),
         ).toBeVisible();
         await pending(0);
+        if (mode === 'Redis') await status(/^Outcome unknown for/);
         await settledHistory(
           conversationId,
           mode === 'Redis'
