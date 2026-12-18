@@ -101,6 +101,7 @@ export interface MessageMethods {
     hydrate?: boolean,
   ): Promise<unknown>;
   deleteMessages(filter: FilterQuery<IMessage>, session?: ClientSession): Promise<DeleteResult>;
+  deleteMessage(user: string, conversationId: string, messageId: string): Promise<void>;
 }
 
 export function createMessageMethods(
@@ -616,6 +617,43 @@ export function createMessageMethods(
     }
   }
 
+  async function deleteMessage(user: string, conversationId: string, messageId: string) {
+    const Message = mongoose.models.Message as Model<IMessage> &
+      Partial<Pick<SchemaWithMeiliMethods, 'deleteFromMeili'>>;
+    const filter = { user, conversationId, messageId };
+    const remove = async (session?: ClientSession) => {
+      const assistant = await Message.findOne(
+        { ...filter, isCreatedByUser: false },
+        'parentMessageId',
+        { session },
+      ).lean();
+      if (assistant?.parentMessageId) {
+        await Message.updateOne(
+          {
+            user,
+            conversationId,
+            messageId: assistant.parentMessageId,
+            isCreatedByUser: true,
+            'governedMCPResponses.responseMessageId': messageId,
+          },
+          { $pull: { governedMCPResponses: { responseMessageId: messageId } } },
+          { session, timestamps: false },
+        );
+      }
+      return deleteMessages(filter, session);
+    };
+    if (!coordinateConversationDeletion?.()) {
+      await remove();
+      return;
+    }
+    const result = await mongoose.connection.transaction(remove, { readPreference: 'primary' });
+    if (result.deletedCount > 0) {
+      await Message.deleteFromMeili?.([messageId]).catch((error) => {
+        logger.error('[deleteMessage] Post-commit search cleanup failed:', error);
+      });
+    }
+  }
+
   /**
    * Retrieves paginated messages with custom sorting and cursor support.
    */
@@ -683,5 +721,6 @@ export function createMessageMethods(
     getMessagesByCursor,
     searchMessages,
     deleteMessages,
+    deleteMessage,
   };
 }

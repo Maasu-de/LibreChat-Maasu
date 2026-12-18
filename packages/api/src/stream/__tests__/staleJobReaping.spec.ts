@@ -192,11 +192,13 @@ describe('GenerationJobManager - generation abort on reaping', () => {
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const writes: string[] = [];
+      const latestText = { type: 'text' as const, text: 'Text streamed after disconnect' };
       manager.configure({
         jobStore: store,
         eventTransport: new InMemoryEventTransport(),
-        persistMCPPartial: async (job) => {
+        persistMCPPartial: async (job, content) => {
           expect(await store.getJob(job.streamId)).not.toBeNull();
+          expect(content).toEqual([latestText]);
           writes.push(job.governedCalls?.rejected.status ?? '');
           writes.push(job.governedCalls?.waiting.status ?? '');
           return [];
@@ -224,6 +226,7 @@ describe('GenerationJobManager - generation abort on reaping', () => {
         const subscription = await manager.subscribe('conversation', () => undefined);
         subscription?.unsubscribe();
         await entered.promise;
+        manager.setContentParts('conversation', [latestText]);
         await manager.advanceMCPCall('conversation', generationId, 'rejected', 'REJECTED');
 
         const finalize = () => {

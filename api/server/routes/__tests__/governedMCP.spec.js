@@ -48,6 +48,7 @@ const {
   cacheConfig,
   auditSkippedMCPCall,
   createStreamServices,
+  createMCPPartialWriter,
   recoverSavedMCPHistory,
   storeGovernanceMCPOAuth,
 } = require('@librechat/api');
@@ -79,6 +80,7 @@ jest.mock('~/server/middleware', () => ({
   }),
   configMiddleware: (_req, _res, next) => next(),
   validateConvoAccess: (_req, _res, next) => next(),
+  validateMessageReq: jest.requireActual('~/server/middleware/validateMessageReq'),
 }));
 jest.mock(
   '~/server/middleware/requireJwtAuth',
@@ -118,6 +120,7 @@ const toolRouter = require('~/server/routes/agents/tools');
 const jwtStrategy = require('../../../strategies/jwtStrategy');
 const mcpRouter = require('~/server/routes/mcp');
 const convoRouter = require('~/server/routes/convos');
+const messagesRouter = require('~/server/routes/messages');
 const AgentController = require('~/server/controllers/agents/request');
 const { getFlowStateManager } = require('~/config');
 const { getLogStores } = require('~/cache');
@@ -615,6 +618,7 @@ function toolClient(user = caller) {
   );
   app.use('/agents/tools', toolRouter);
   app.use('/convos', convoRouter);
+  app.use('/messages', messagesRouter);
   app.post('/start', (req, res, next) => {
     req.config = chatConfig();
     req.body.endpointOption = chatEndpoint();
@@ -1061,6 +1065,62 @@ it('recovers only the marked response owned by the original user and conversatio
   expect((await models.Message.findOne({ user: other.id, messageId: missing })).text).toBe(
     'Another user',
   );
+});
+
+it('merges newer response content with a saved result and respects retirement of its marker', async () => {
+  const db = createMethods(mongoose, { coordinateConversationDeletion: () => true });
+  const persist = createMCPPartialWriter(db);
+  const { conversationId, parentMessageId } = await seedConversation();
+  const responseMessageId = randomUUID();
+  const generationId = randomUUID();
+  const userId = caller.id;
+  const operationId = randomUUID();
+  const record = { operationId, status: 'SUCCEEDED', arguments: '{}', toolName: lookupId };
+  const toolPart = {
+    type: 'tool_call',
+    tool_call: {
+      type: 'tool_call',
+      id: operationId,
+      name: lookupId,
+      args: '{}',
+      governedMCP: { operationId, arguments: '{}', status: 'SUCCEEDED' },
+    },
+  };
+  const job = {
+    userId,
+    conversationId,
+    responseMessageId,
+    generationId,
+    userMessage: { messageId: parentMessageId },
+    governedCalls: { [operationId]: record },
+  };
+  await db.markGovernedMCPResponse(userId, conversationId, parentMessageId, {
+    responseMessageId,
+    generationId,
+  });
+  await models.Message.create({
+    user: userId,
+    conversationId,
+    messageId: responseMessageId,
+    parentMessageId,
+    isCreatedByUser: false,
+    unfinished: true,
+    content: [
+      { ...toolPart, tool_call: { ...toolPart.tool_call, output: 'checked result' } },
+      { type: 'text', text: 'Older streamed' },
+    ],
+  });
+  const liveText = { type: 'text', text: 'Older streamed and newer text' };
+  expect(await persist(job, [toolPart, liveText])).toEqual([
+    { ...toolPart, tool_call: { ...toolPart.tool_call, output: 'checked result' } },
+    liveText,
+  ]);
+  const saved = await models.Message.findOne({ messageId: responseMessageId }).lean();
+  expect(saved.text).toBe(liveText.text);
+  await db.deleteMessage(userId, conversationId, responseMessageId);
+  await persist(job, [], true);
+  await recoverSavedMCPHistory(db);
+  expect(await models.Message.findOne({ messageId: responseMessageId })).toBeNull();
 });
 
 const approvalPath = '/agents/tools/mcp-approvals';

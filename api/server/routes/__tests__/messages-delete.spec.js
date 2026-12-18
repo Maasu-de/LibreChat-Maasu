@@ -33,7 +33,7 @@ jest.mock('~/models', () => ({
   saveMessage: jest.fn(),
   getMessages: jest.fn(),
   updateMessage: jest.fn(),
-  deleteMessages: jest.fn(),
+  deleteMessage: jest.fn(),
   getConvosQueried: jest.fn(),
   searchMessages: jest.fn(),
   getMessagesByCursor: jest.fn(),
@@ -138,11 +138,11 @@ describe('deleteMessages – model-level IDOR prevention', () => {
   });
 });
 
-/* ─── Route-level tests: supertest + mocked deleteMessages ─── */
+/* ─── Route-level tests: supertest + mocked deleteMessage ─── */
 
 describe('DELETE /:conversationId/:messageId – route handler', () => {
   let app;
-  const { deleteMessages } = require('~/models');
+  const { deleteMessage } = require('~/models');
 
   const authenticatedUserId = 'user-owner-123';
 
@@ -162,34 +162,26 @@ describe('DELETE /:conversationId/:messageId – route handler', () => {
     jest.clearAllMocks();
   });
 
-  it('should pass user and conversationId in the deleteMessages filter', async () => {
-    deleteMessages.mockResolvedValue({ deletedCount: 1 });
+  it('should pass the authenticated user and conversation to deleteMessage', async () => {
+    deleteMessage.mockResolvedValue();
 
     await request(app).delete('/api/messages/convo-1/msg-1');
 
-    expect(deleteMessages).toHaveBeenCalledTimes(1);
-    expect(deleteMessages).toHaveBeenCalledWith({
-      messageId: 'msg-1',
-      conversationId: 'convo-1',
-      user: authenticatedUserId,
-    });
+    expect(deleteMessage).toHaveBeenCalledTimes(1);
+    expect(deleteMessage).toHaveBeenCalledWith(authenticatedUserId, 'convo-1', 'msg-1');
   });
 
   it('should return 204 on successful deletion', async () => {
-    deleteMessages.mockResolvedValue({ deletedCount: 1 });
+    deleteMessage.mockResolvedValue();
 
     const response = await request(app).delete('/api/messages/convo-1/msg-owned');
 
     expect(response.status).toBe(204);
-    expect(deleteMessages).toHaveBeenCalledWith({
-      messageId: 'msg-owned',
-      conversationId: 'convo-1',
-      user: authenticatedUserId,
-    });
+    expect(deleteMessage).toHaveBeenCalledWith(authenticatedUserId, 'convo-1', 'msg-owned');
   });
 
-  it('should return 500 when deleteMessages throws', async () => {
-    deleteMessages.mockRejectedValue(new Error('DB failure'));
+  it('should return 500 when deleteMessage throws', async () => {
+    deleteMessage.mockRejectedValue(new Error('DB failure'));
 
     const response = await request(app).delete('/api/messages/convo-1/msg-1');
 

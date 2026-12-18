@@ -53,20 +53,13 @@ export function createMCPPartialWriter(
           saved.parentMessageId !== parentMessageId)
       )
         return;
-      const existing = (saved?.content ?? []) as Agents.MessageContentComplex[];
+      const existing = [...(saved?.content ?? [])] as Agents.MessageContentComplex[];
       if (saved && (!saved.unfinished || saved.finalizedMCPGeneration === generationId)) {
         return existing;
       }
       if (existing.length === 0 && saved?.text) {
         existing.push({ type: ContentTypes.TEXT, text: saved.text });
       }
-      const [parent] = await messages.getMessages({
-        messageId: parentMessageId,
-        conversationId,
-        user: userId,
-        isCreatedByUser: true,
-      });
-      if (!parent || (parent.expiredAt && parent.expiredAt.getTime() <= Date.now())) return;
       if (!(await messages.getConvo(userId, conversationId))) return;
 
       let stopped: Agents.MessageContentComplex[];
@@ -81,14 +74,8 @@ export function createMCPPartialWriter(
           projectMCPContent(interruptMCPContent(existing), records, true),
         );
       } else {
-        stopped = projectMCPContent(
-          existing.length
-            ? existing
-            : (filterPersistableAbortContent(content) as Agents.MessageContentComplex[]),
-          governedCalls,
-          true,
-          content,
-        );
+        const live = filterPersistableAbortContent(content) as Agents.MessageContentComplex[];
+        stopped = projectMCPContent(live.length ? live : existing, governedCalls, true, existing);
       }
       const text = parseTextParts(stopped as TMessageContentParts[]);
       const metadata = interrupted ? undefined : buildAbortedResponseMetadata(job);
@@ -102,6 +89,14 @@ export function createMCPPartialWriter(
         });
         return stopped;
       }
+      const [parent] = await messages.getMessages({
+        messageId: parentMessageId,
+        conversationId,
+        user: userId,
+        isCreatedByUser: true,
+        governedMCPResponses: { $elemMatch: { responseMessageId, generationId } },
+      });
+      if (!parent || (parent.expiredAt && parent.expiredAt.getTime() <= Date.now())) return;
       const created = await messages.saveMessage(
         { userId },
         {

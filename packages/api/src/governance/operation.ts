@@ -72,22 +72,24 @@ export function projectMCPContent(
     const record = id ? records[id] : undefined;
     if (!record || !call) return part;
     seen.add(record.operationId);
+    const saved = savedCalls.get(record.operationId);
     return {
       ...part,
       tool_call: {
         ...call,
         args: record.arguments,
-        governedMCP: mergeMCPCallProjection(call.governedMCP, projectMCPCall(record)),
-        ...(call.output == null &&
-          savedCalls.get(record.operationId)?.output != null && {
-            output: savedCalls.get(record.operationId)?.output,
-          }),
+        governedMCP: mergeMCPCallProjection(
+          saved?.governedMCP ?? call.governedMCP,
+          projectMCPCall(record),
+        ),
+        ...(saved?.output != null && { output: saved.output }),
       },
     };
   });
   if (includeUnemitted) {
     for (const record of Object.values(records).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
       if (seen.has(record.operationId)) continue;
+      const saved = savedCalls.get(record.operationId);
       projected.push({
         type: ContentTypes.TOOL_CALL,
         tool_call: {
@@ -95,8 +97,8 @@ export function projectMCPContent(
           id: record.operationId,
           name: record.toolName,
           args: record.arguments,
-          governedMCP: projectMCPCall(record),
-          output: savedCalls.get(record.operationId)?.output,
+          governedMCP: mergeMCPCallProjection(saved?.governedMCP, projectMCPCall(record)),
+          output: saved?.output,
         },
       });
     }

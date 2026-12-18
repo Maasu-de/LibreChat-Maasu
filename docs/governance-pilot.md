@@ -384,6 +384,10 @@ Orderly timeout and capacity cleanup use the same finalization as Stop. They
 invalidate pending approvals and preserve checked outcomes and saved results.
 A dispatched call whose result is unavailable is marked as outcome unknown.
 
+Each generation with governed tools reserves its own assistant response ID,
+including when the request refers to a previous reply for history. Deleting
+an assistant reply retires its recovery marker.
+
 When startup finds an unfinished turn whose saved prompt had governed tools
 available, it keeps the saved results and terminal outcomes. Unresolved calls
 show outcome unknown. The response includes an interruption warning even if
