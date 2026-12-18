@@ -565,6 +565,7 @@ export default function useResumableSSE(
       let { userMessage } = currentSubmission;
       let textIndex: number | null = null;
       let finalReceived = false;
+      let createdResponseMessageId: string | undefined;
       const preCreatedStepEvents: Array<Parameters<typeof stepHandler>[0]> = [];
       const replayPreCreatedStepEvents = () => {
         if (preCreatedStepEvents.length === 0) {
@@ -647,8 +648,8 @@ export default function useResumableSSE(
         abortCompletion.current.apply = ({ aborted, finalEvent }) => {
           if (aborted !== currentStreamId || !finalEvent) return;
           if (
-            createdStreamIdsRef.current.has(currentStreamId) &&
-            finalEvent.responseMessage?.messageId !== currentSubmission.initialResponse.messageId
+            createdResponseMessageId &&
+            finalEvent.responseMessage?.messageId !== createdResponseMessageId
           ) {
             return;
           }
@@ -682,6 +683,7 @@ export default function useResumableSSE(
               conversationId: data.message?.conversationId,
             });
             createdStreamIdsRef.current.add(currentStreamId);
+            createdResponseMessageId = data.responseMessageId;
             setDlpReview(settleSentDlpReview());
             const runId = v4();
             setActiveRunId(runId);
@@ -759,6 +761,7 @@ export default function useResumableSSE(
             const snapshot = data.resumeState as Agents.ResumeState | undefined;
             if (snapshot?.createdEventEmitted === true) {
               createdStreamIdsRef.current.add(currentStreamId);
+              createdResponseMessageId = snapshot.responseMessageId;
               setDlpReview(settleSentDlpReview());
             }
             const snapshotContent = restoreResumeContent(snapshot);
