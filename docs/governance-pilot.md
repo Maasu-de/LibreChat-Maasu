@@ -312,8 +312,10 @@ When a tool needs confirmation, its inline card shows the connection, tool,
 and expandable JSON for the full governed payload. Approve and run releases
 that call in the active agent turn after the server verifies current policy
 and definitions. Reject completes the call as rejected. Stop cancels the
-run and closes its pending calls. Stopped responses preserve each settled
-call's verified outcome. A call that reached dispatch without a confirmed
+run and closes its pending calls. The Stop response and the final stream event
+carry the same checked content, so either can update the live chat. Stopped
+responses preserve newer streamed text and each settled call's verified
+outcome. A call that reached dispatch without a confirmed
 result shows an unknown outcome and warns that retrying may repeat the
 operation. Starting a replacement turn in the same
 conversation cancels approvals and closes stream attachments for the replaced

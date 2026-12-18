@@ -341,7 +341,12 @@ router.post('/chat/abort', async (req, res) => {
       }
     }
 
-    return res.json({ success: true, aborted: jobStreamId });
+    if (abortResult.mcpResponseManaged) res.set('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      aborted: jobStreamId,
+      ...(abortResult.mcpResponseManaged && { finalEvent: abortResult.finalEvent }),
+    });
   }
 
   logger.warn(`[AgentStream] Job not found for streamId: ${jobStreamId}`);

@@ -3,7 +3,7 @@ import { QueryKeys, isAssistantsEndpoint } from 'librechat-data-provider';
 import { useQueryClient } from '@tanstack/react-query';
 import { useRecoilState, useSetRecoilState } from 'recoil';
 import type { TMessage } from 'librechat-data-provider';
-import type { ActiveJobsResponse } from '~/data-provider';
+import type { AbortStreamResponse, ActiveJobsResponse } from '~/data-provider';
 import useChatFunctions from '~/hooks/Chat/useChatFunctions';
 import { useAbortStreamMutation } from '~/data-provider';
 import useNewConvo from '~/hooks/useNewConvo';
@@ -19,6 +19,7 @@ export default function useChatHelpers(index = 0, paramId?: string) {
 
   const queryClient = useQueryClient();
   const abortMutation = useAbortStreamMutation();
+  const abortCompletion = useRef<{ apply?: (result: AbortStreamResponse) => void } | null>(null);
 
   const { newConversation } = useNewConvo(index);
   const { useCreateConversationAtom } = store;
@@ -150,17 +151,18 @@ export default function useChatHelpers(index = 0, paramId?: string) {
         activeJobIds: (old?.activeJobIds ?? []).filter((id) => id !== conversationId),
       }));
 
+      const completion = abortCompletion.current;
       try {
         console.log('[useChatHelpers] Calling abort mutation for:', conversationId);
-        await abortMutation.mutateAsync({ conversationId });
+        const result = await abortMutation.mutateAsync({ conversationId });
         console.log('[useChatHelpers] Abort mutation succeeded');
-        // The SSE will receive a `done` event with `aborted: true` and clean up
-        // We still clear submissions as a fallback
-        clearAllSubmissions();
+        if (abortCompletion.current === completion) {
+          completion?.apply?.(result);
+        }
       } catch (error) {
         console.error('[useChatHelpers] Abort failed:', error);
-        // Fall back to clearing submissions
-        clearAllSubmissions();
+      } finally {
+        if (abortCompletion.current === completion) clearAllSubmissions();
       }
     } else {
       // For assistants endpoints, just clear submissions (existing behavior)
@@ -220,6 +222,7 @@ export default function useChatHelpers(index = 0, paramId?: string) {
       index,
       regenerate,
       stopGenerating,
+      abortCompletion,
       handleStopGenerating,
       handleRegenerate,
       handleContinue,

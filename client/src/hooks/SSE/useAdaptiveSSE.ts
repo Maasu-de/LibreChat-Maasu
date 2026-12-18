@@ -1,13 +1,9 @@
 import { isAssistantsEndpoint } from 'librechat-data-provider';
 import type { TSubmission } from 'librechat-data-provider';
-import type { EventHandlerParams } from './useEventHandlers';
 import useResumableSSE from './useResumableSSE';
 import useSSE from './useSSE';
 
-type ChatHelpers = Pick<
-  EventHandlerParams,
-  'setMessages' | 'getMessages' | 'setConversation' | 'setIsSubmitting' | 'newConversation'
->;
+type ChatHelpers = Parameters<typeof useResumableSSE>[1];
 
 /**
  * Adaptive SSE hook that switches between standard and resumable modes.

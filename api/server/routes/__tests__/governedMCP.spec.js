@@ -5401,6 +5401,26 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     const db = require('./api/models');
     const { GenerationJobManager } = require('@librechat/api');
     const flag = (name) => path.join(configDir, name);
+    const abort = GenerationJobManager.abortJob.bind(GenerationJobManager);
+    GenerationJobManager.abortJob = async (...args) => {
+      if (!existsSync(flag('hold-final'))) return abort(...args);
+      const transport = GenerationJobManager.eventTransport;
+      const emitDone = transport.emitDone.bind(transport);
+      transport.emitDone = (...event) => {
+        writeFileSync(flag('final-held'), '');
+        const delivery = setInterval(() => {
+          if (existsSync(flag('hold-final'))) return;
+          clearInterval(delivery);
+          void emitDone(...event);
+        }, 20);
+        delivery.unref();
+      };
+      try {
+        return await abort(...args);
+      } finally {
+        transport.emitDone = emitDone;
+      }
+    };
     const saveMessage = db.saveMessage;
     db.saveMessage = async (ctx, message, metadata) => {
       let pause;
@@ -5713,10 +5733,11 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       65000,
     );
 
-    it('Stops a single chunk batch with succeeded, rejected, dispatched and pending calls', async () => {
+    it.each([false, true])('Stops a mixed batch (SSE delayed: %s)', async (delayFinal) => {
       toolCallsPerTurn = 4;
       const entered = Promise.withResolvers();
       const release = Promise.withResolvers();
+      const releaseHTTP = Promise.withResolvers();
       onToolCall = async () => {
         if (dispatchedArguments.at(-1)?.index === 2) {
           entered.resolve();
@@ -5724,6 +5745,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         }
         return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
       };
+      const holdFinal = path.join(app.configDir, 'hold-final');
       try {
         const conversationId = await submit();
         await pending(4);
@@ -5736,11 +5758,30 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         await entered.promise;
         await pending(1);
         expect(await page.getByText('synthetic-tool-result', { exact: true }).count()).toBe(0);
+        if (delayFinal) writeFileSync(holdFinal, '');
+        else {
+          await page.route('**/api/agents/chat/abort', async (route) => {
+            const response = await route.fetch();
+            await releaseHTTP.promise;
+            await route.fulfill({ response });
+          });
+        }
+        const stopped = page.waitForResponse((res) => res.url().endsWith('/api/agents/chat/abort'));
         await page.getByRole('button', { name: 'Stop generating' }).click();
+        if (delayFinal) {
+          await expectBrowser
+            .poll(() => existsSync(path.join(app.configDir, 'final-held')))
+            .toBe(true);
+        }
         await status(/^Outcome unknown for/);
+        await expectBrowser(
+          messages().getByText(/Check its outcome before retrying/),
+        ).toBeVisible();
         await status(/^Cancelled/);
         await status(/^Rejected/);
         await status(/^Completed/);
+        releaseHTTP.resolve();
+        expect((await stopped).ok()).toBe(true);
         const expected = [
           ['SUCCEEDED', { index: 0 }],
           ['REJECTED', { index: 1 }],
@@ -5755,6 +5796,8 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         await status(/^Completed/);
         expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 2 }]);
       } finally {
+        rmSync(holdFinal, { force: true });
+        releaseHTTP.resolve();
         release.resolve();
       }
     });

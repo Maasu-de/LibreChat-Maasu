@@ -27,8 +27,9 @@ import type {
   TStartupConfig,
 } from 'librechat-data-provider';
 import type { EventHandlerParams } from './useEventHandlers';
+import type { MutableRefObject } from 'react';
 import type { TResData, TPendingDlpReview } from '~/common';
-import type { ActiveJobsResponse } from '~/data-provider';
+import type { AbortStreamResponse, ActiveJobsResponse } from '~/data-provider';
 import {
   clearAllDrafts,
   removeConvoFromAllQueries,
@@ -57,7 +58,14 @@ import store from '~/store';
 type ChatHelpers = Pick<
   EventHandlerParams,
   'setMessages' | 'getMessages' | 'setConversation' | 'setIsSubmitting' | 'newConversation'
->;
+> & {
+  abortCompletion?: MutableRefObject<{ apply?: (result: AbortStreamResponse) => void } | null>;
+};
+
+type StreamFinalEvent = NonNullable<AbortStreamResponse['finalEvent']> & {
+  dlpReview?: TPendingDlpReview['result'];
+  dlpRetryReviewId?: string;
+};
 
 const getStreamStartFailureData = (
   errorData?: Record<string, unknown>,
@@ -410,6 +418,7 @@ export default function useResumableSSE(
   const { token, isAuthenticated } = useAuthContext();
   const { setMessages, getMessages, setConversation, setIsSubmitting, newConversation } =
     chatHelpers;
+  const { abortCompletion } = chatHelpers;
 
   /**
    * Optimistically add a job ID to the active jobs cache.
@@ -578,7 +587,77 @@ export default function useResumableSSE(
       });
       sseRef.current = sse;
 
+      const handleFinal = (data: StreamFinalEvent) => {
+        if (finalReceived || sseRef.current !== sse) return;
+        finalReceived = true;
+        if (reconnectTimeoutRef.current) {
+          clearTimeout(reconnectTimeoutRef.current);
+          reconnectTimeoutRef.current = null;
+        }
+        reconnectAttemptRef.current = 0;
+        console.log('[ResumableSSE] Received FINAL event', {
+          aborted: data.aborted,
+          conversationId: data.conversation?.conversationId,
+          hasResponseMessage: !!data.responseMessage,
+        });
+        clearAllDrafts(currentSubmission.conversation?.conversationId);
+        if (optimisticStreamIdsRef.current.has(currentStreamId)) {
+          clearAllDrafts(Constants.NEW_CONVO);
+        }
+        try {
+          finalHandler(data, currentSubmission as EventSubmission);
+          if (data.dlpReview != null) {
+            /** An unsent first message leaves the chat new, not on its stream's optimistic ID. */
+            const conversationId = isInitialNewConversationSubmission(currentSubmission)
+              ? null
+              : (currentSubmission.conversation?.conversationId ?? null);
+            setDlpReview({
+              result: data.dlpReview,
+              text: data.requestMessage?.text ?? userMessage.text,
+              conversationId,
+              manualSkills: data.requestMessage?.manualSkills ?? currentSubmission.manualSkills,
+              files: userMessage.files,
+              addedConvo: currentSubmission.addedConvo,
+            });
+          } else {
+            const unsent = data.earlyAbort === true;
+            setDlpReview(settleSentDlpReview({ retryReviewId: data.dlpRetryReviewId, unsent }));
+            /** A sent turn leaves no review that could still restore or delete its files. */
+            if (!unsent && data.dlpRetryReviewId == null) {
+              setSubmittedFiles(null);
+            }
+          }
+          finalizeUsage(data, { ...currentSubmission, userMessage });
+        } catch (error) {
+          console.error('[ResumableSSE] Error in finalHandler:', error);
+          setIsSubmitting(false);
+          setShowStopButton(false);
+        }
+        // Clear handler maps on stream completion to prevent memory leaks
+        clearStepMaps();
+        // Optimistically remove from active jobs
+        removeActiveJob(currentStreamId);
+        (startupConfig?.balance?.enabled ?? false) && balanceQuery.refetch();
+        sse.close();
+        setStreamId(null);
+        optimisticStreamIdsRef.current.delete(currentStreamId);
+        createdStreamIdsRef.current.delete(currentStreamId);
+      };
+      if (abortCompletion?.current) {
+        abortCompletion.current.apply = ({ aborted, finalEvent }) => {
+          if (aborted !== currentStreamId || !finalEvent) return;
+          if (
+            createdStreamIdsRef.current.has(currentStreamId) &&
+            finalEvent.responseMessage?.messageId !== currentSubmission.initialResponse.messageId
+          ) {
+            return;
+          }
+          handleFinal(finalEvent);
+        };
+      }
+
       sse.addEventListener('open', () => {
+        if (finalReceived || sseRef.current !== sse) return;
         console.log('[ResumableSSE] Stream connected');
         setAbortScroll(false);
         // Restore UI state on successful connection (including reconnection)
@@ -588,63 +667,12 @@ export default function useResumableSSE(
       });
 
       sse.addEventListener('message', (e: MessageEvent) => {
+        if (finalReceived || sseRef.current !== sse) return;
         try {
           const data = JSON.parse(e.data);
 
           if (data.final != null) {
-            finalReceived = true;
-            if (reconnectTimeoutRef.current) {
-              clearTimeout(reconnectTimeoutRef.current);
-              reconnectTimeoutRef.current = null;
-            }
-            reconnectAttemptRef.current = 0;
-            console.log('[ResumableSSE] Received FINAL event', {
-              aborted: data.aborted,
-              conversationId: data.conversation?.conversationId,
-              hasResponseMessage: !!data.responseMessage,
-            });
-            clearAllDrafts(currentSubmission.conversation?.conversationId);
-            if (optimisticStreamIdsRef.current.has(currentStreamId)) {
-              clearAllDrafts(Constants.NEW_CONVO);
-            }
-            try {
-              finalHandler(data, currentSubmission as EventSubmission);
-              if (data.dlpReview != null) {
-                /** An unsent first message leaves the chat new, not on its stream's optimistic ID. */
-                const conversationId = isInitialNewConversationSubmission(currentSubmission)
-                  ? null
-                  : (currentSubmission.conversation?.conversationId ?? null);
-                setDlpReview({
-                  result: data.dlpReview,
-                  text: data.requestMessage?.text ?? userMessage.text,
-                  conversationId,
-                  manualSkills: data.requestMessage?.manualSkills ?? currentSubmission.manualSkills,
-                  files: userMessage.files,
-                  addedConvo: currentSubmission.addedConvo,
-                });
-              } else {
-                const unsent = data.earlyAbort === true;
-                setDlpReview(settleSentDlpReview({ retryReviewId: data.dlpRetryReviewId, unsent }));
-                /** A sent turn leaves no review that could still restore or delete its files. */
-                if (!unsent && data.dlpRetryReviewId == null) {
-                  setSubmittedFiles(null);
-                }
-              }
-              finalizeUsage(data, { ...currentSubmission, userMessage });
-            } catch (error) {
-              console.error('[ResumableSSE] Error in finalHandler:', error);
-              setIsSubmitting(false);
-              setShowStopButton(false);
-            }
-            // Clear handler maps on stream completion to prevent memory leaks
-            clearStepMaps();
-            // Optimistically remove from active jobs
-            removeActiveJob(currentStreamId);
-            (startupConfig?.balance?.enabled ?? false) && balanceQuery.refetch();
-            sse.close();
-            setStreamId(null);
-            optimisticStreamIdsRef.current.delete(currentStreamId);
-            createdStreamIdsRef.current.delete(currentStreamId);
+            handleFinal(data);
             return;
           }
 
@@ -1176,6 +1204,7 @@ export default function useResumableSSE(
     },
     [
       token,
+      abortCompletion,
       setAbortScroll,
       setActiveRunId,
       setShowStopButton,
@@ -1362,6 +1391,8 @@ export default function useResumableSSE(
     });
 
     submissionRef.current = submission;
+    const completion = {};
+    if (abortCompletion) abortCompletion.current = completion;
     const startController = new AbortController();
     const { signal } = startController;
 
@@ -1419,6 +1450,7 @@ export default function useResumableSSE(
     return () => {
       console.log('[ResumableSSE] Cleanup - closing SSE, resetting UI state');
       startController.abort();
+      if (abortCompletion?.current === completion) abortCompletion.current = null;
       // Cleanup on unmount/navigation - close connection but DO NOT abort backend
       // Reset UI state so it doesn't leak to other conversations
       // If user returns to this conversation, useResumeOnLoad will restore the state
