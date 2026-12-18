@@ -146,22 +146,29 @@ export default function useChatHelpers(index = 0, paramId?: string) {
     });
 
     // For non-assistants endpoints (using resumable streams), call abort endpoint first
-    if (conversationId && !isAssistants) {
-      queryClient.setQueryData<ActiveJobsResponse>([QueryKeys.activeJobs], (old) => ({
-        activeJobIds: (old?.activeJobIds ?? []).filter((id) => id !== conversationId),
-      }));
-
+    if (!isAssistants) {
       const completion = abortCompletion.current;
-      const responseMessageId = completion?.responseMessageId;
+      if (!completion) return;
+      await completion.ready;
+      const { streamId, responseMessageId } = completion;
+      if (!streamId || abortCompletion.current !== completion) return;
+
+      if (!responseMessageId) {
+        queryClient.setQueryData<ActiveJobsResponse>([QueryKeys.activeJobs], (old) => ({
+          activeJobIds: (old?.activeJobIds ?? []).filter((id) => id !== streamId),
+        }));
+      }
+
       try {
-        console.log('[useChatHelpers] Calling abort mutation for:', conversationId);
+        console.log('[useChatHelpers] Calling abort mutation for:', streamId);
         const result = await abortMutation.mutateAsync({
-          conversationId,
-          ...(responseMessageId && { responseMessageId, streamId: completion?.streamId }),
+          conversationId: streamId,
+          streamId,
+          responseMessageId,
         });
         console.log('[useChatHelpers] Abort mutation succeeded');
         if (abortCompletion.current !== completion) return;
-        if (await completion?.apply?.(result)) return;
+        if (await completion.apply?.(result)) return;
       } catch (error) {
         console.error('[useChatHelpers] Abort failed:', error);
         if (responseMessageId) {
@@ -169,7 +176,7 @@ export default function useChatHelpers(index = 0, paramId?: string) {
             abortCompletion.current === completion &&
             (error as { response?: { status?: number } })?.response?.status === 404
           ) {
-            await completion?.apply?.();
+            await completion.apply?.();
           }
           return;
         }

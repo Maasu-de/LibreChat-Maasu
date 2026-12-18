@@ -3,9 +3,10 @@ import { useSetRecoilState, useRecoilValue, useRecoilCallback } from 'recoil';
 import { Constants, tMessageSchema, isAssistantsEndpoint } from 'librechat-data-provider';
 import type { TMessage, TConversation, TSubmission, Agents } from 'librechat-data-provider';
 import type { StreamStatusResponse } from '~/data-provider';
+import type { ResumeSubmission } from './resume';
 import { getBranchSiblingIndexesForTarget } from '~/utils';
 import { useStreamStatus } from '~/data-provider';
-import { hasGovernedMCPContent, restoreResumeContent } from './resume';
+import { getGovernedResumeResponseId, restoreResumeContent } from './resume';
 import store from '~/store';
 
 function hasSubmissionUserMessage(
@@ -92,12 +93,12 @@ function buildSubmissionFromResumeState(
   streamId: string,
   messages: TMessage[],
   conversationId: string,
-): TSubmission {
+): ResumeSubmission {
   const userMessageData = resumeState.userMessage;
   const responseMessageId =
     resumeState.responseMessageId ?? `${userMessageData?.messageId ?? 'resume'}_`;
   const content = restoreResumeContent(resumeState);
-  const governed = hasGovernedMCPContent(content);
+  const governedResponseId = getGovernedResumeResponseId(resumeState, content);
 
   // Try to find existing user message in the messages array (from database)
   const existingUserMessage = messages.find(
@@ -109,7 +110,7 @@ function buildSubmissionFromResumeState(
     (m) =>
       !m.isCreatedByUser &&
       (m.messageId === responseMessageId ||
-        (!governed && m.parentMessageId === userMessageData?.messageId)),
+        (!governedResponseId && m.parentMessageId === userMessageData?.messageId)),
   );
 
   // Create or use existing user message
@@ -161,10 +162,11 @@ function buildSubmissionFromResumeState(
     conversation,
     isRegenerate: false,
     isTemporary: false,
-    endpointOption: {},
+    endpointOption: { endpoint: conversation.endpoint },
     // Signal to useResumableSSE to subscribe to existing stream instead of starting new
     resumeStreamId: streamId,
-  } as TSubmission & { resumeStreamId: string };
+    governedResponseId,
+  };
 }
 
 /**
@@ -358,7 +360,7 @@ export default function useResumeOnLoad(
         endpointOption: {},
         // Signal to useResumableSSE to subscribe to existing stream instead of starting new
         resumeStreamId: streamStatus.streamId,
-      } as TSubmission & { resumeStreamId: string };
+      } as ResumeSubmission;
       setSubmission(submission);
     }
   }, [

@@ -443,6 +443,7 @@ class GenerationJobManagerClass {
     streamId: string,
     userId: string,
     conversationId?: string,
+    governedResponseId?: string,
   ): Promise<t.GenerationJob> {
     const tenantId = getTenantId();
     const safeTenantId = tenantId && tenantId !== SYSTEM_TENANT_ID ? tenantId : undefined;
@@ -459,7 +460,13 @@ class GenerationJobManagerClass {
         await this.finalizeReplacedResponse(previous, runtime, previous.generationId);
       }
     }
-    const jobData = await this.jobStore.createJob(streamId, userId, conversationId, safeTenantId);
+    const jobData = await this.jobStore.createJob(
+      streamId,
+      userId,
+      conversationId,
+      safeTenantId,
+      governedResponseId,
+    );
 
     /**
      * Create runtime state with readyPromise.
@@ -612,6 +619,7 @@ class GenerationJobManagerClass {
         conversationId: jobData.conversationId,
         userMessage: jobData.userMessage,
         responseMessageId: jobData.responseMessageId,
+        governedMCP: jobData.governedMCP || !!jobData.governedCalls || undefined,
         sender: jobData.sender,
         endpoint: jobData.endpoint,
         iconURL: jobData.iconURL,
@@ -1944,6 +1952,7 @@ class GenerationJobManagerClass {
         userMessage: jobData.userMessage,
         createdEventEmitted: jobData.createdEventEmitted === true,
         responseMessageId: jobData.responseMessageId,
+        governedMCP: jobData.governedMCP || !!jobData.governedCalls || undefined,
         conversationId: jobData.conversationId,
         sender: jobData.sender,
         iconURL: jobData.iconURL,

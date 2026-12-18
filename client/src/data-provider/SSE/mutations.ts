@@ -19,6 +19,8 @@ export interface AbortStreamResponse {
 }
 
 export interface AbortStreamCompletion {
+  /** Settles when the originating start or resume has supplied its stream identity. */
+  ready: Promise<void>;
   streamId?: string;
   responseMessageId?: string;
   apply?: (result?: AbortStreamResponse) => Promise<boolean>;

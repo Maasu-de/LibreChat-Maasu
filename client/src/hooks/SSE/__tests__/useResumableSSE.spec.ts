@@ -346,9 +346,13 @@ describe('useResumableSSE - 404 error path', () => {
     localStorage.setItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`, '[]');
   };
 
-  it.each(['Stop without a final response', 'stream 404', 'stream error'])(
-    'reconciles only the originating finalized reply after %s',
-    async (termination) => {
+  it.each(
+    ['Stop without a final response', 'stream 404', 'stream error'].flatMap((termination) =>
+      [false, true].map((resumed) => ({ termination, resumed })),
+    ),
+  )(
+    'reconciles only the originating finalized reply after $termination (resumed: $resumed)',
+    async ({ termination, resumed }) => {
       jest.useFakeTimers();
       const replyId = 'reserved-reply';
       const response = {
@@ -366,17 +370,26 @@ describe('useResumableSSE - 404 error path', () => {
           { ...response, conversationId: 'different-conversation' },
         ])
         .mockResolvedValueOnce([response]);
-      jest
-        .mocked(request.post)
-        .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: replyId });
+      if (!resumed) {
+        jest
+          .mocked(request.post)
+          .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: replyId });
+      }
       const chatHelpers = {
         ...buildChatHelpers(),
         abortCompletion: { current: null as AbortStreamCompletion | null },
       };
-      const submission = buildSubmission();
+      const submission = {
+        ...buildSubmission(),
+        ...(resumed && { resumeStreamId: CONV_ID, governedResponseId: replyId }),
+      };
       try {
         renderHook(() => useResumableSSE(submission, chatHelpers));
         await flushMicrotasks();
+        expect(chatHelpers.abortCompletion.current).toMatchObject({
+          streamId: CONV_ID,
+          responseMessageId: replyId,
+        });
         const event =
           termination === 'stream 404'
             ? { responseCode: 404 }
@@ -404,6 +417,26 @@ describe('useResumableSSE - 404 error path', () => {
       }
     },
   );
+
+  it.each([
+    JSON.stringify({ code: 'budget_exceeded', scope: 'group' }),
+    JSON.stringify({ code: 'budget_exceeded', scope: 'tenant' }),
+    'Failed to start generation',
+  ])('preserves a server-confirmed pre-proposal error %s', async (error) => {
+    jest
+      .mocked(request.post)
+      .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: 'reserved-reply' });
+    renderHook(() => useResumableSSE(buildSubmission(), buildChatHelpers()));
+    await flushMicrotasks();
+    await act(async () => {
+      getLastSSE()._emit('error', { data: JSON.stringify({ error, beforeMCPOperations: true }) });
+    });
+    expect(dataService.getFinalizedMCPResponse).not.toHaveBeenCalled();
+    expect(mockFinalHandler).not.toHaveBeenCalled();
+    expect(mockErrorHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { text: error } }),
+    );
+  });
 
   it('retains checked poll outcomes and warns when the finalized reply is unavailable', async () => {
     jest.useFakeTimers();

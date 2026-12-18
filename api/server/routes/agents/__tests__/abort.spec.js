@@ -20,6 +20,7 @@ const mockLogger = {
 const mockGenerationJobManager = {
   getJob: jest.fn(),
   abortJob: jest.fn(),
+  getResumeState: jest.fn(),
   getActiveJobIdsForUser: jest.fn(),
 };
 
@@ -74,6 +75,25 @@ describe('Agent Abort Endpoint', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  it('retains the governed response ID if the job disappears during the status snapshot', async () => {
+    mockGenerationJobManager.getJob.mockResolvedValueOnce({
+      status: 'running',
+      generationId: 'requested-generation',
+      metadata: {
+        userId: 'test-user-123',
+        governedMCP: true,
+        responseMessageId: 'requested-reply',
+      },
+    });
+    mockGenerationJobManager.getResumeState.mockResolvedValueOnce(null);
+    const response = await request(app).get('/api/agents/chat/status/test-stream');
+    expect(response.body).toMatchObject({
+      active: true,
+      streamId: 'test-stream',
+      resumeState: { governedMCP: true, responseMessageId: 'requested-reply' },
+    });
   });
 
   describe('POST /chat/abort', () => {

@@ -149,6 +149,7 @@ let groupsRequired;
 let groupDenial;
 let lastModelRequest;
 let modelRequests;
+let budgetRefusal;
 let modelGroupHeaders;
 let maxModelToolCalls;
 let onModelRequest;
@@ -415,6 +416,18 @@ function serveGovernanceFixture() {
     lastModelRequest = await read(req);
     modelRequests.push(lastModelRequest);
     modelGroupHeaders.push(JSON.parse(req.headers['x-librechat-group-ids']));
+    if (budgetRefusal) {
+      res.writeHead(403).end(
+        JSON.stringify({
+          error: {
+            code: 'budget_exceeded',
+            scope: budgetRefusal,
+            message: 'Monthly limit reached.',
+          },
+        }),
+      );
+      return;
+    }
     const proposed = lastModelRequest.tools?.some(
       ({ function: tool }) => tool.name === modelToolId,
     );
@@ -424,7 +437,6 @@ function serveGovernanceFixture() {
       proposed && (plan ? plan.length > 0 : completedToolCalls.length < maxModelToolCalls);
     if (toolCall) {
       onModelRequest?.();
-      if (beforeModelChunk) await beforeModelChunk();
     }
     const delta = toolCall
       ? {
@@ -454,6 +466,7 @@ function serveGovernanceFixture() {
       choices: [{ index: 0, delta, finish_reason: toolCall ? 'tool_calls' : 'stop' }],
     };
     res.setHeader('Content-Type', 'text/event-stream');
+    if (toolCall && beforeModelChunk) await beforeModelChunk(res, chunk);
     const fragments = toolCall && streamToolFragments?.(delta.tool_calls);
     for (const calls of fragments || []) {
       res.write(
@@ -561,6 +574,7 @@ beforeEach(async () => {
   groupDenial = undefined;
   lastModelRequest = undefined;
   modelRequests = [];
+  budgetRefusal = undefined;
   modelGroupHeaders = [];
   maxModelToolCalls = 1;
   onModelRequest = undefined;
@@ -1203,6 +1217,16 @@ it('invalidates an older turn when another tab starts a turn in the same convers
   await authenticated(directApplicationClient().post('/api/agents/chat/abort'))
     .send({ streamId: conversationId, responseMessageId: first.messageId })
     .expect(404);
+  for (const body of [
+    { conversationId: 'new' },
+    { streamId: conversationId },
+    { streamId: conversationId, conversationId: 'new', responseMessageId: second.messageId },
+    { streamId: conversationId, abortKey: 'new:other-reply', responseMessageId: second.messageId },
+  ]) {
+    await authenticated(directApplicationClient().post('/api/agents/chat/abort'))
+      .send(body)
+      .expect(404);
+  }
   await authenticated(directApplicationClient().get(`/api/agents/chat/stream/${conversationId}`))
     .query({ resume: 'true', responseMessageId: first.messageId })
     .expect(404);
@@ -1931,7 +1955,7 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
     }
     await authenticateDirect(directApplicationClient().post('/api/agents/chat/abort'), caller)
       .set('User-Agent', 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36')
-      .send({ streamId: conversationId })
+      .send({ streamId: conversationId, responseMessageId: messageId })
       .expect(200);
     const stopped = expected.map((view) => {
       if (view.status === 'DISPATCHED') return { ...view, status: 'OUTCOME_UNKNOWN' };
@@ -2037,7 +2061,7 @@ describe.each(stopStorageModes)('governed batch Stop with %s storage', (mode) =>
             'User-Agent',
             'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
           )
-          .send({ streamId: conversationId });
+          .send({ streamId: conversationId, responseMessageId: location.messageId });
         if (stop.status !== 200) throw new Error(`Stop returned ${stop.status}: ${stop.text}`);
         expect((await decide(sibling.card, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
         releaseProvider.resolve();
@@ -5600,13 +5624,15 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await item.getByRole('button', { name: action }).click();
     };
 
-    async function submit() {
+    async function submit({ waitForNavigation = true } = {}) {
       await page.getByRole('button', { name: 'MCP Servers' }).click();
-      await page.getByRole('menuitemcheckbox', { name: /records/i }).click();
+      const selection = page.getByRole('menuitemcheckbox', { name: /records/i });
+      if ((await selection.getAttribute('aria-checked')) !== 'true') await selection.click();
       await page.keyboard.press('Escape');
       const input = page.locator('#prompt-textarea');
       await input.fill('Look up a record', { timeout: 15000 });
       await input.press('Enter');
+      if (!waitForNavigation) return;
       await page.waitForURL(/\/c\/[a-f0-9-]{36}$/);
       return new URL(page.url()).pathname.split('/').pop();
     }
@@ -5808,9 +5834,13 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     });
 
     if (mode === 'in-memory') {
-      it.each(['another tab', 'timeout', 'replacement'])(
-        'reconciles a mixed batch in the originating tab after %s',
-        async (termination) => {
+      it.each(
+        ['another tab', 'timeout', 'replacement'].flatMap((termination) =>
+          [false, true].map((resumeBeforeProposal) => ({ termination, resumeBeforeProposal })),
+        ),
+      )(
+        'reconciles a mixed batch after $termination (resumed before proposal: $resumeBeforeProposal)',
+        async ({ termination, resumeBeforeProposal }) => {
           await app.closeApp();
           app = await browserApp(mode, undefined, false);
           const primary = await browserClient(browser, app);
@@ -5824,11 +5854,31 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
           const headers = {
             Authorization: `Bearer ${token}`,
             'User-Agent': await page.evaluate(() => navigator.userAgent),
+            'X-LibreChat-MCP-Approval': 'v1',
           };
           const chat = app.base + '/api/agents/chat/' + encodeURIComponent(GOVERNANCE_ENDPOINT);
           const release = Promise.withResolvers();
           const dispatched = Promise.withResolvers();
+          const releaseStop = Promise.withResolvers();
           const holdFinal = path.join(app.configDir, 'hold-final');
+          const allowProposal = Promise.withResolvers();
+          if (resumeBeforeProposal) {
+            beforeModelChunk = async (res, toolChunk) => {
+              beforeModelChunk = undefined;
+              const textChunk = {
+                ...toolChunk,
+                choices: [
+                  {
+                    index: 0,
+                    delta: { role: 'assistant', content: 'Checking available records' },
+                    finish_reason: null,
+                  },
+                ],
+              };
+              res.write(`data: ${JSON.stringify(textChunk)}\n\n`);
+              await allowProposal.promise;
+            };
+          }
           modelToolPlan = (completed) => {
             if (completed === 0) return [{ id: 'earlier-call', args: { index: 4 } }];
             if (completed === 1) {
@@ -5850,6 +5900,19 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
             );
             const conversationId = await submit();
             const payload = (await started).postDataJSON();
+            if (resumeBeforeProposal) {
+              await expectBrowser(messages().getByText('Checking available records')).toBeVisible();
+              const resumed = page.waitForResponse((response) =>
+                response
+                  .url()
+                  .includes(`/chat/stream/${conversationId}?resume=true&responseMessageId=`),
+              );
+              await page.reload();
+              expect((await resumed).ok()).toBe(true);
+              await expectBrowser(messages().getByText('Checking available records')).toBeVisible();
+              expect(calls).toHaveLength(0);
+              allowProposal.resolve();
+            }
             await pending(1);
             await choose(null, 'Approve and run');
             await pending(4);
@@ -5869,13 +5932,39 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
             void reconciled.catch(() => {});
 
             if (termination === 'replacement') {
-              modelToolPlan = () => [];
+              const staleStop = resumeBeforeProposal ? Promise.withResolvers() : undefined;
+              if (staleStop) {
+                await page.route('**/api/agents/chat/abort', async (route) => {
+                  staleStop.resolve(route.request().postDataJSON());
+                  await releaseStop.promise;
+                  await route.continue();
+                });
+                await page.getByRole('button', { name: 'Stop generating' }).click();
+                expect(await staleStop.promise).toEqual({
+                  streamId: conversationId,
+                  conversationId,
+                  responseMessageId: replyId,
+                });
+              }
+              modelToolPlan = (completed) =>
+                staleStop && completed === 0
+                  ? [{ id: 'replacement-call', args: { index: 5 } }]
+                  : [];
               const replacement = await secondary.request.post(chat, {
                 headers,
                 data: { ...payload, conversationId, text: 'Replacement turn' },
               });
               expect(replacement.ok()).toBe(true);
-              expect(await replacement.text()).toContain('"status":"started"');
+              expect(await replacement.json()).toMatchObject({ status: 'started' });
+              if (staleStop) {
+                const refused = page.waitForResponse((res) => res.url().endsWith('/chat/abort'));
+                releaseStop.resolve();
+                expect((await refused).status()).toBe(404);
+                await secondary.goto(app.base + '/c/' + conversationId);
+                await expectBrowser(
+                  secondary.getByRole('region', { name: 'Awaiting approval' }),
+                ).toBeVisible({ timeout: 15000 });
+              }
             } else {
               writeFileSync(holdFinal, '');
               if (termination === 'timeout') {
@@ -5928,11 +6017,114 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
             expect(dispatchedArguments).toEqual([{ index: 4 }, { index: 0 }, { index: 2 }]);
           } finally {
             rmSync(holdFinal, { force: true });
+            allowProposal.resolve();
+            releaseStop.resolve();
             release.resolve();
           }
         },
         65000,
       );
+
+      it('retains a Stop before start acknowledgement without cancelling another conversation', async () => {
+        const firstPage = page;
+        const firstConversation = await submit();
+        await pending(1);
+        ({ page } = await browserClient(browser, app));
+        const releaseStart = Promise.withResolvers();
+        const startSent = Promise.withResolvers();
+        const stops = [];
+        await page.route('**/api/agents/chat/abort', (route) => {
+          stops.push(route.request().postDataJSON());
+          return route.continue();
+        });
+        await page.route(
+          `**/api/agents/chat/${encodeURIComponent(GOVERNANCE_ENDPOINT)}`,
+          async (route) => {
+            const response = await route.fetch();
+            startSent.resolve(await response.json());
+            await releaseStart.promise;
+            await route.fulfill({ response });
+          },
+        );
+        try {
+          const stopped = page.waitForResponse((response) =>
+            response.url().endsWith('/chat/abort'),
+          );
+          await submit({ waitForNavigation: false });
+          const { streamId, responseMessageId } = await startSent.promise;
+          expect(streamId).not.toBe(firstConversation);
+          await page.getByRole('button', { name: 'Stop generating' }).click();
+          expect(stops).toHaveLength(0);
+          const findApproval = () =>
+            [...pendingApprovals.values()].find(
+              ({ binding }) => binding.conversation_id === streamId,
+            )?.pending;
+          await expectBrowser.poll(() => !!findApproval()).toBe(true);
+          const { approval_id, token } = findApproval();
+          releaseStart.resolve();
+          const result = await stopped;
+          expect(result.ok()).toBe(true);
+          expect(await result.json()).toMatchObject({ aborted: streamId });
+          expect(stops).toEqual([{ streamId, conversationId: streamId, responseMessageId }]);
+          const laterApproval = await page.request.post(
+            app.base + '/api' + approvalPath + '/resolve',
+            {
+              headers: {
+                Authorization: `Bearer ${jwt.sign({ id: caller.id }, process.env.JWT_SECRET)}`,
+              },
+              data: { approval_id, token, decision: 'APPROVE' },
+            },
+          );
+          expect(await laterApproval.json()).toMatchObject({ status: 'CANCELLED' });
+          expect(calls).toHaveLength(0);
+          page = firstPage;
+          await pending(1);
+          await choose(null, 'Approve and run');
+          await status(/^Completed/);
+          expect(calls).toHaveLength(1);
+        } finally {
+          releaseStart.resolve();
+        }
+      }, 65000);
+
+      it.each(['group', 'tenant'])(
+        'displays a model refusal for the %s budget without reconciling',
+        async (scope) => {
+          budgetRefusal = scope;
+          const history = [];
+          page.on('request', (request) => {
+            if (request.url().includes('finalizedMCP=true')) history.push(request.url());
+          });
+          await submit({ waitForNavigation: false });
+          await expectBrowser(
+            messages().getByText(/has reached its monthly spending limit/),
+          ).toBeVisible();
+          await expectBrowser(
+            messages().getByText(/Check its outcome before retrying/),
+          ).toHaveCount(0);
+          expect(history).toEqual([]);
+          expect(calls).toHaveLength(0);
+        },
+        65000,
+      );
+
+      it('keeps the verified result when the subsequent model request is refused', async () => {
+        onToolCall = async () => {
+          budgetRefusal = 'group';
+          return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+        };
+        const conversationId = await submit();
+        await pending(1);
+        await choose(null, 'Approve and run');
+        await status(/^Completed/);
+        await expectBrowser(
+          messages()
+            .getByText(/spending limit|Monthly limit reached|budget_exceeded/)
+            .first(),
+        ).toBeVisible();
+        await settledHistory(conversationId, [['SUCCEEDED', toolArguments]]);
+        expect(calls).toHaveLength(1);
+      }, 65000);
 
       it.each([
         ['overrideUserMessageId', 'prompt', '__0', false],

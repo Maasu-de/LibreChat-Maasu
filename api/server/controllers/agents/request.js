@@ -259,7 +259,12 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
       userId,
     });
 
-    job = await GenerationJobManager.createJob(streamId, userId, conversationId);
+    job = await GenerationJobManager.createJob(
+      streamId,
+      userId,
+      conversationId,
+      governedMCP ? reservedResponseId : undefined,
+    );
     GenerationJobManager.bindGeneration(job);
     if (
       !isNewConvo &&
@@ -277,11 +282,6 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
 
     // Send JSON response IMMEDIATELY so client can connect to SSE stream
     // This is critical: tool loading (MCP OAuth) may emit events that the client needs to receive
-    if (governedMCP) {
-      await GenerationJobManager.updateMetadata(streamId, {
-        responseMessageId: reservedResponseId,
-      });
-    }
     res.json({
       streamId,
       conversationId,
@@ -787,8 +787,8 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           GenerationJobManager.completeJob(streamId, undefined, job.generationId);
         } else {
           logger.error(`[ResumableAgentController] Generation error for ${streamId}:`, error);
-          const message = getBudgetErrorMessage(error) ?? error.message;
-          await GenerationJobManager.emitError(streamId, message || 'Generation failed');
+          const message = getBudgetErrorMessage(error) || error.message || 'Generation failed';
+          await GenerationJobManager.emitError(streamId, message);
           GenerationJobManager.completeJob(streamId, message, job.generationId);
         }
 
@@ -820,12 +820,12 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     });
   } catch (error) {
     logger.error('[ResumableAgentController] Initialization error:', error);
-    const message = getBudgetErrorMessage(error) ?? error.message;
+    const message = getBudgetErrorMessage(error) || error.message || 'Failed to start generation';
     if (!res.headersSent) {
-      res.status(500).json({ error: message || 'Failed to start generation' });
+      res.status(500).json({ error: message });
     } else if (await job?.isCurrent?.()) {
       // JSON already sent, emit error to stream so client can receive it
-      await GenerationJobManager.emitError(streamId, message || 'Failed to start generation');
+      await GenerationJobManager.emitError(streamId, message);
     }
     if (job) GenerationJobManager.completeJob(streamId, message, job.generationId);
     await finishResumableRequest(req, userId);

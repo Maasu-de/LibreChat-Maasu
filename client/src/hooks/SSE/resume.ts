@@ -1,5 +1,19 @@
 import { ContentTypes } from 'librechat-data-provider';
-import type { Agents, TMessage } from 'librechat-data-provider';
+import type { Agents, TMessage, TSubmission } from 'librechat-data-provider';
+
+export type ResumeSubmission = TSubmission & {
+  resumeStreamId: string;
+  governedResponseId?: string;
+};
+
+export function getGovernedResumeResponseId(
+  state?: Agents.ResumeState | null,
+  content?: TMessage['content'],
+): string | undefined {
+  return state?.governedMCP || hasGovernedMCPContent(content)
+    ? state?.responseMessageId
+    : undefined;
+}
 
 export function hasGovernedMCPContent(content?: TMessage['content']): boolean {
   return (

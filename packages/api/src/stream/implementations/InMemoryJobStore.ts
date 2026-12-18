@@ -100,6 +100,7 @@ export class InMemoryJobStore implements IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
+    governedResponseId?: string,
   ): Promise<CreatedJobData> {
     if (!this.jobs.has(streamId) && this.jobs.size >= this.maxJobs) {
       await this.evictOldest();
@@ -120,6 +121,7 @@ export class InMemoryJobStore implements IJobStore {
       createdAt: Date.now(),
       generationId: randomUUID(),
       conversationId,
+      ...(governedResponseId && { governedMCP: true, responseMessageId: governedResponseId }),
       syncSent: false,
     };
 
@@ -183,6 +185,7 @@ export class InMemoryJobStore implements IJobStore {
   ): Promise<boolean> {
     const job = this.jobs.get(streamId);
     if (!job || !this.matchesVersion(job, version) || job.status !== 'running') return false;
+    if (job.error && expected == null) return false;
     if (expiresAt != null && expiresAt <= Date.now()) return false;
     const old = job.governedCalls?.[record.operationId];
     if (old?.status !== expected) return false;

@@ -26,6 +26,7 @@ export interface SerializableJobData {
   stopping?: boolean;
   governedProcess?: string;
   governedCalls?: Record<string, MCPCallRecord>;
+  governedMCP?: boolean;
   completedAt?: number;
   conversationId?: string;
   error?: string;
@@ -217,6 +218,7 @@ export interface IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
+    governedResponseId?: string,
   ): Promise<CreatedJobData>;
 
   /** Get a job by streamId (streamId === conversationId) */

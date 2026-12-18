@@ -330,6 +330,7 @@ describe('ResumableAgentController resume metadata', () => {
       conversationId,
       'user-123',
       conversationId,
+      undefined,
     );
   });
 

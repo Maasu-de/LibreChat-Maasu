@@ -174,6 +174,7 @@ export class RedisJobStore implements IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
+    governedResponseId?: string,
   ): Promise<CreatedJobData> {
     const job: SerializableJobData = {
       streamId,
@@ -184,6 +185,7 @@ export class RedisJobStore implements IJobStore {
       generationId: randomUUID(),
       stopping: false,
       conversationId,
+      ...(governedResponseId && { governedMCP: true, responseMessageId: governedResponseId }),
       syncSent: false,
     };
 
@@ -314,6 +316,7 @@ export class RedisJobStore implements IJobStore {
       .eval(
         `${CHECK_VERSION}
         if redis.call("HGET", KEYS[1], "status") ~= "running" then return 0 end
+        if ARGV[4] == "" and (redis.call("HGET", KEYS[1], "error") or "") ~= "" then return 0 end
         if ARGV[7] ~= "" then
           local now = redis.call("TIME")
           if now[1] * 1000 + math.floor(now[2] / 1000) >= tonumber(ARGV[7]) then return 0 end
@@ -1018,6 +1021,7 @@ export class RedisJobStore implements IJobStore {
     return {
       governedCalls,
       governedProcess: data.governedProcess,
+      governedMCP: data.governedMCP === '1' ? true : undefined,
       streamId: data.streamId,
       userId: data.userId,
       tenantId: data.tenantId || undefined,

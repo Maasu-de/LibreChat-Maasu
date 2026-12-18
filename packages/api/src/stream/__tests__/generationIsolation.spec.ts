@@ -63,6 +63,29 @@ describe.each(modes)('$mode generation isolation', ({ redis }) => {
     replicaClient?.disconnect();
   });
 
+  test('exposes the reserved reply before proposals and prevents admission after an error', async () => {
+    configure(false);
+    const responseMessageId = randomUUID();
+    const job = await manager.createJob(streamId, owner, streamId, responseMessageId);
+    const beforeProposal = { governedMCP: true, responseMessageId };
+    expect(job.metadata).toMatchObject(beforeProposal);
+    expect((await other.getJob(streamId))?.metadata).toMatchObject(beforeProposal);
+    expect(await other.getResumeState(streamId)).toMatchObject({
+      ...beforeProposal,
+      createdEventEmitted: false,
+    });
+    await manager.emitError(streamId, 'budget exceeded');
+    await expect(
+      manager.proposeMCPCall(streamId, job.generationId!, {
+        operationId: randomUUID(),
+        toolName: 'lookup',
+        status: 'PENDING',
+        arguments: '{}',
+        order: 0,
+      }),
+    ).rejects.toThrow('Generation ended before the MCP operation could be recorded');
+  });
+
   test.each([true, false])(
     'keeps a replacement live while an older abort finishes (cleanup: %s)',
     async (cleanup) => {

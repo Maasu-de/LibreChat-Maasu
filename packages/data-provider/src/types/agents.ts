@@ -222,6 +222,8 @@ export namespace Agents {
     /** True when userMessage is backed by the authoritative server-created event. */
     createdEventEmitted?: boolean;
     responseMessageId?: string;
+    /** The response ID is reserved for this governed generation, even before a tool is proposed. */
+    governedMCP?: boolean;
     conversationId?: string;
     sender?: string;
     iconURL?: string;

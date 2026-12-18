@@ -123,10 +123,24 @@ router.get('/chat/stream/:streamId', async (req, res) => {
     res.end();
   };
 
-  const onError = (error) => {
-    if (!res.writableEnded) {
+  const onError = async (error) => {
+    let beforeMCPOperations = false;
+    if (job.metadata.governedMCP) {
+      const ended = await GenerationJobManager.getJobStore()
+        .getJob(streamId)
+        .catch(() => null);
+      beforeMCPOperations =
+        ended != null &&
+        ended.generationId === job.generationId &&
+        ended.error === error &&
+        !ended.governedCalls;
+    }
+    if (!res.destroyed && !res.writableEnded) {
       streamTelemetry.recordErrorEventEmitted();
-      writeEvent({ error }, { eventName: 'error' });
+      writeEvent(
+        { error, ...(beforeMCPOperations && { beforeMCPOperations }) },
+        { eventName: 'error' },
+      );
       res.end();
     }
   };
@@ -218,7 +232,17 @@ router.get('/chat/status/:conversationId', async (req, res) => {
 
   // Get resume state which contains aggregatedContent
   // Avoid calling both getStreamInfo and getResumeState (both fetch content)
-  const resumeState = await GenerationJobManager.getResumeState(conversationId, job);
+  const resumeState =
+    (await GenerationJobManager.getResumeState(conversationId, job)) ??
+    (job.metadata.governedMCP
+      ? {
+          runSteps: [],
+          governedMCP: true,
+          conversationId,
+          userMessage: job.metadata.userMessage,
+          responseMessageId: job.metadata.responseMessageId,
+        }
+      : null);
   const isActive = job.status === 'running';
 
   res.json({
@@ -244,21 +268,17 @@ router.post('/chat/abort', async (req, res) => {
 
   const { streamId, conversationId, abortKey, responseMessageId } = req.body;
   const userId = req.user?.id;
+  const abortKeyStreamId = typeof abortKey === 'string' ? abortKey.split(':')[0] : undefined;
 
   // streamId === conversationId, so try any of the provided IDs
   // Skip "new" as it's a placeholder for new conversations, not an actual ID
   let jobStreamId =
-    streamId || (conversationId !== 'new' ? conversationId : null) || abortKey?.split(':')[0];
+    streamId || (conversationId !== 'new' ? conversationId : null) || abortKeyStreamId;
   let job = jobStreamId ? await GenerationJobManager.getJob(jobStreamId) : null;
 
   // Fallback: if job not found and we have a userId, look up active jobs for user
   // This handles the case where frontend sends "new" but job was created with a UUID
-  if (
-    !job &&
-    userId &&
-    responseMessageId == null &&
-    (!jobStreamId || !isGovernancePilotEnabled())
-  ) {
+  if (!job && userId && responseMessageId == null && !isGovernancePilotEnabled()) {
     logger.debug(`[AgentStream] Job not found by ID, checking active jobs for user: ${userId}`);
     const activeJobIds = await GenerationJobManager.getActiveJobIdsForUser(
       userId,
@@ -283,7 +303,13 @@ router.post('/chat/abort', async (req, res) => {
     if (hasTenantMismatch(job, req.user)) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
-    if (responseMessageId != null && job.metadata.responseMessageId !== responseMessageId) {
+    if (
+      (job.metadata.governedMCP &&
+        (!responseMessageId ||
+          (conversationId != null && conversationId !== jobStreamId) ||
+          (abortKey != null && abortKeyStreamId !== jobStreamId))) ||
+      (responseMessageId != null && job.metadata.responseMessageId !== responseMessageId)
+    ) {
       return res.status(404).json({ error: 'Job not found', streamId: jobStreamId });
     }
 

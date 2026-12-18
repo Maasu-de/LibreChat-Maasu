@@ -393,9 +393,13 @@ Deleting an assistant reply retires its recovery marker.
 
 If Stop or the stream cannot deliver a governed terminal response, the browser
 briefly checks authenticated history for the finalized reply with the reserved
-message ID in that conversation. A stale Stop cannot cancel the replacement
-generation. If the finalized reply is unavailable, the browser keeps verified
-outcomes and warns the user to check before retrying.
+message ID in that conversation. Stop waits for the start acknowledgement to get
+that identity. A resumed stream keeps the reserved reply ID even before its
+first tool proposal, so a late Stop cannot cancel a replacement generation.
+If the finalized reply is unavailable, the browser keeps verified outcomes and
+warns the user to check before retrying. When the server confirms an error ended
+the generation before any tool proposal was admitted, the browser displays the
+server error directly.
 
 When startup finds an unfinished turn whose saved prompt had governed tools
 available, it keeps the saved results and terminal outcomes. Unresolved calls
