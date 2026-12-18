@@ -34,6 +34,7 @@ interface ContentState {
 export class InMemoryJobStore implements IJobStore {
   private jobs = new Map<string, SerializableJobData>();
   private contentState = new Map<string, ContentState>();
+  private onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>;
   private cleanupInterval: NodeJS.Timeout | null = null;
 
   /** Maps userId -> Set of streamIds (conversationIds) for active jobs */
@@ -73,13 +74,18 @@ export class InMemoryJobStore implements IJobStore {
     }
   }
 
-  async initialize(): Promise<void> {
+  async initialize(
+    onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>,
+  ): Promise<void> {
+    this.onRunningJobRemoval = onRunningJobRemoval;
     if (this.cleanupInterval) {
       return;
     }
 
     this.cleanupInterval = setInterval(() => {
-      this.cleanup();
+      this.cleanup().catch((error) => {
+        logger.error('[InMemoryJobStore] Cleanup failed:', error);
+      });
     }, 60000);
 
     if (this.cleanupInterval.unref) {
@@ -278,7 +284,7 @@ export class InMemoryJobStore implements IJobStore {
     }
 
     for (const job of toDelete) {
-      await this.deleteJob(job.streamId, job);
+      await this.removeExpiredJob(job);
     }
 
     if (staleRunning > 0) {
@@ -295,20 +301,25 @@ export class InMemoryJobStore implements IJobStore {
   }
 
   private async evictOldest(): Promise<void> {
-    let oldestId: string | null = null;
+    let oldest: SerializableJobData | undefined;
     let oldestTime = Infinity;
 
-    for (const [streamId, job] of this.jobs) {
+    for (const job of this.jobs.values()) {
       if (job.createdAt < oldestTime) {
         oldestTime = job.createdAt;
-        oldestId = streamId;
+        oldest = job;
       }
     }
 
-    if (oldestId) {
-      logger.warn(`[InMemoryJobStore] Evicting oldest job: ${oldestId}`);
-      await this.deleteJob(oldestId);
+    if (oldest) {
+      logger.warn(`[InMemoryJobStore] Evicting oldest job: ${oldest.streamId}`);
+      await this.removeExpiredJob(oldest);
     }
+  }
+
+  private async removeExpiredJob(job: SerializableJobData): Promise<void> {
+    if (job.status === 'running' && (await this.onRunningJobRemoval?.(job))) return;
+    await this.deleteJob(job.streamId, job);
   }
 
   /** Get job count (for monitoring) */

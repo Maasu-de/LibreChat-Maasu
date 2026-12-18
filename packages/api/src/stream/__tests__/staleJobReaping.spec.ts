@@ -181,6 +181,76 @@ describe('GenerationJobManager - generation abort on reaping', () => {
     }
   });
 
+  it.each(['error', 'replacement', 'Stop', 'capacity', 'failed snapshot'] as const)(
+    'orders the disconnect snapshot before governed %s finalization',
+    async (path) => {
+      const { GenerationJobManagerClass } = await import('../GenerationJobManager');
+      const { InMemoryJobStore } = await import('../implementations/InMemoryJobStore');
+      const { InMemoryEventTransport } = await import('../implementations/InMemoryEventTransport');
+      const manager = new GenerationJobManagerClass();
+      const store = new InMemoryJobStore({ maxJobs: 1 });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const writes: string[] = [];
+      manager.configure({
+        jobStore: store,
+        eventTransport: new InMemoryEventTransport(),
+        persistMCPPartial: async (job) => {
+          expect(await store.getJob(job.streamId)).not.toBeNull();
+          writes.push(job.governedCalls?.rejected.status ?? '');
+          writes.push(job.governedCalls?.waiting.status ?? '');
+          return [];
+        },
+      });
+      manager.initialize();
+
+      try {
+        const job = await manager.createJob('conversation', 'user');
+        const generationId = job.generationId!;
+        for (const operationId of ['rejected', 'waiting']) {
+          await manager.proposeMCPCall('conversation', generationId, {
+            operationId,
+            status: 'PENDING',
+            toolName: 'lookup',
+            arguments: '{}',
+          });
+        }
+        job.emitter.on('allSubscribersLeft', async () => {
+          entered.resolve();
+          await release.promise;
+          if (path === 'failed snapshot') throw new Error('test disconnect save failed');
+          writes.push('snapshot');
+        });
+        const subscription = await manager.subscribe('conversation', () => undefined);
+        subscription?.unsubscribe();
+        await entered.promise;
+        await manager.advanceMCPCall('conversation', generationId, 'rejected', 'REJECTED');
+
+        const finalize = () => {
+          if (path === 'capacity') return manager.createJob('other', 'user');
+          if (path === 'replacement') return manager.createJob('conversation', 'user');
+          if (path === 'Stop') return manager.abortJob('conversation');
+          return manager.completeJob('conversation', 'test error', generationId);
+        };
+        const terminal = finalize();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(writes).toEqual([]);
+        release.resolve();
+        await terminal;
+        expect(writes).toEqual([
+          ...(path === 'failed snapshot' ? [] : ['snapshot']),
+          'REJECTED',
+          'CANCELLED',
+        ]);
+        expect(job.abortController.signal.aborted).toBe(true);
+        if (path === 'capacity') expect(await store.hasJob('conversation')).toBe(false);
+      } finally {
+        release.resolve();
+        await manager.destroy();
+      }
+    },
+  );
+
   it('sends a terminal error to a still-connected client when its job is reaped', async () => {
     const { GenerationJobManagerClass } = await import('../GenerationJobManager');
     const { InMemoryJobStore } = await import('../implementations/InMemoryJobStore');

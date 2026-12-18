@@ -110,6 +110,7 @@ export interface RedisJobStoreOptions {
 
 export class RedisJobStore implements IJobStore {
   private redis: Redis | Cluster;
+  private onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>;
   private cleanupInterval: NodeJS.Timeout | null = null;
   private ttl: typeof DEFAULT_TTL;
 
@@ -146,7 +147,10 @@ export class RedisJobStore implements IJobStore {
     this.isCluster = (redis as Cluster).isCluster === true;
   }
 
-  async initialize(): Promise<void> {
+  async initialize(
+    onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>,
+  ): Promise<void> {
+    this.onRunningJobRemoval = onRunningJobRemoval;
     if (this.cleanupInterval) {
       return;
     }
@@ -449,7 +453,9 @@ export class RedisJobStore implements IJobStore {
           // Stale running job (failsafe - running for > configured TTL)
           if (now - job.createdAt > this.ttl.running * 1000) {
             logger.warn(`[RedisJobStore] Cleaning up stale job: ${streamId}`);
-            await this.deleteJob(streamId, job);
+            if (!(await this.onRunningJobRemoval?.(job))) {
+              await this.deleteJob(streamId, job);
+            }
             return 1;
           }
 

@@ -226,8 +226,8 @@ interface RuntimeJobState {
   earlyEventBuffer: BufferedChunk[];
   hasSubscriber: boolean;
   allSubscribersLeftHandlers?: Array<(...args: unknown[]) => void>;
-  pendingPartialSave?: Promise<void>;
-  pendingMCPResponseSave?: Promise<object>;
+  pendingResponseSave?: Promise<unknown>;
+  finalizingResponse?: boolean;
   auditSkippedMCPCall?: (record: MCPCallRecord) => Promise<void>;
 }
 
@@ -326,10 +326,27 @@ class GenerationJobManagerClass {
       return;
     }
 
-    this.jobStore.initialize();
+    this.jobStore.initialize(async (job) => {
+      const runtime = this.runtimeState.get(generationKey(job.streamId, job.generationId));
+      if (!this.persistMCPPartial || (!job.governedCalls && !runtime?.pendingResponseSave)) {
+        return false;
+      }
+      if (job.error || job.finalEvent) {
+        await this.completeJob(job.streamId, job.error, job.generationId);
+        await this.jobStore.deleteJob(job.streamId, {
+          generationId: job.generationId,
+          stopping: false,
+        });
+      } else {
+        await this.abortJob(job.streamId, job, 'cleanup');
+      }
+      return true;
+    });
 
     this.cleanupInterval = setInterval(() => {
-      this.cleanup();
+      this.cleanup().catch((error) => {
+        logger.error('[GenerationJobManager] Stream cleanup failed:', error);
+      });
     }, 60000);
 
     if (this.cleanupInterval.unref) {
@@ -434,16 +451,13 @@ class GenerationJobManagerClass {
       previous &&
       previous.userId === userId &&
       previous.tenantId === safeTenantId &&
-      previous.governedCalls &&
-      previous.generationId &&
-      (await this.jobStore.markStopping(streamId, previous.generationId))
+      previous.generationId
     ) {
-      const version = { generationId: previous.generationId, stopping: true };
-      this.runtimeState
-        .get(generationKey(streamId, previous.generationId))
-        ?.abortController.abort();
-      const records = await this.stopMCPCalls(previous, version);
-      await this.persistMCPPartial?.({ ...previous, governedCalls: records }, []);
+      const runtime = this.runtimeState.get(generationKey(streamId, previous.generationId));
+      if (runtime) runtime.finalizingResponse = true;
+      if (previous.governedCalls || runtime?.pendingResponseSave) {
+        await this.finalizeReplacedResponse(previous, runtime, previous.generationId);
+      }
     }
     const jobData = await this.jobStore.createJob(streamId, userId, conversationId, safeTenantId);
 
@@ -663,41 +677,41 @@ class GenerationJobManagerClass {
         this.runtimeState.get(key) === runtime &&
         !runtime.abortController.signal.aborted &&
         !runtime.finalEvent &&
-        !runtime.errorEvent;
+        !runtime.errorEvent &&
+        !runtime.finalizingResponse;
       if (
         !runtime.allSubscribersLeftHandlers?.length ||
         !canSavePartial() ||
-        runtime.pendingPartialSave
+        runtime.pendingResponseSave
       )
         return;
-      runtime.pendingPartialSave = this.generationContext
-        .run({ job: { streamId, generationId: runtime.generationId } }, async () => {
-          const content = await this.jobStore.getContentParts(streamId, runtime);
-          const current = await this.jobStore.getJob(streamId);
-          if (
-            !this.matchesJob(current, runtime) ||
-            current?.status !== 'running' ||
-            current.stopping ||
-            current.finalEvent ||
-            current.error ||
-            !canSavePartial()
-          ) {
-            return;
-          }
-          const snapshot = projectMCPContent(content?.content ?? [], current.governedCalls, true);
-          for (const handler of runtime.allSubscribersLeftHandlers ?? []) {
-            try {
-              await handler(snapshot);
-            } catch (err) {
-              logger.error('[GenerationJobManager] Stream disconnect handler failed:', err);
+      this.generationContext
+        .run({ job: { streamId, generationId: runtime.generationId } }, () =>
+          this.queueResponseSave(runtime, async () => {
+            const content = await this.jobStore.getContentParts(streamId, runtime);
+            const current = await this.jobStore.getJob(streamId);
+            if (
+              !this.matchesJob(current, runtime) ||
+              current?.status !== 'running' ||
+              current.stopping ||
+              current.finalEvent ||
+              current.error ||
+              !canSavePartial()
+            ) {
+              return;
             }
-          }
-        })
+            const snapshot = projectMCPContent(content?.content ?? [], current.governedCalls, true);
+            for (const handler of runtime.allSubscribersLeftHandlers ?? []) {
+              try {
+                await handler(snapshot);
+              } catch (err) {
+                logger.error('[GenerationJobManager] Stream disconnect handler failed:', err);
+              }
+            }
+          }),
+        )
         .catch((err) => {
           logger.error('[GenerationJobManager] Failed to handle stream disconnect:', err);
-        })
-        .finally(() => {
-          runtime.pendingPartialSave = undefined;
         });
     });
   }
@@ -760,16 +774,21 @@ class GenerationJobManagerClass {
    * by the periodic cleanup job.
    */
   async completeJob(streamId: string, error?: string, generationId?: string): Promise<void> {
-    const runtime = this.getRuntimeForWrite(streamId);
-    const version = { generationId: generationId ?? runtime?.generationId, stopping: false };
+    const version = {
+      generationId: generationId ?? this.getRuntimeForWrite(streamId)?.generationId,
+      stopping: false,
+    };
+    const runtime = this.runtimeState.get(generationKey(streamId, version.generationId));
     const current = await this.jobStore.getJob(streamId);
     if (!this.matchesJob(current, version) || current?.status !== 'running' || current.stopping)
       return;
-    if (runtime?.generationId === version.generationId) runtime?.abortController.abort();
-    if (error && current.governedCalls) {
-      const records = await this.stopMCPCalls(current, version);
-      await this.persistMCPPartial?.({ ...current, governedCalls: records }, []);
-    }
+    runtime?.abortController.abort();
+    await this.queueResponseSave(runtime, async () => {
+      if (error && current.governedCalls) {
+        const records = await this.stopMCPCalls(current, version);
+        await this.persistStoppedMCPResponse(current, version, records);
+      }
+    });
     const remove = !error && this._cleanupOnComplete;
     if (remove) {
       await this.jobStore.deleteJob(streamId, version);
@@ -813,8 +832,9 @@ class GenerationJobManagerClass {
   async abortJob(
     streamId: string,
     owner?: { userId: string; tenantId?: string; generationId?: string },
-    recover = false,
+    mode?: 'restart' | 'cleanup',
   ): Promise<AbortResult> {
+    const recover = mode === 'restart';
     const jobData = await this.jobStore.getJob(streamId);
     if (
       !jobData ||
@@ -848,29 +868,21 @@ class GenerationJobManagerClass {
 
     this.eventTransport.emitAbort?.(key, version.generationId);
     runtime?.abortController.abort();
-    const records = recover ? jobData.governedCalls : await this.stopMCPCalls(jobData, version);
-    if (records) await Promise.all([runtime?.pendingPartialSave, runtime?.pendingMCPResponseSave]);
-
-    const result = await this.jobStore.getContentParts(streamId, version);
-    const isSameGeneration = this.matchesJob(await this.jobStore.getJob(streamId), version);
-    const storedContent = result?.content ?? [];
-    let savedContent: Agents.MessageContentComplex[] | undefined;
-    if (records && isSameGeneration) {
-      try {
-        savedContent = await this.persistMCPPartial?.(
-          { ...jobData, governedCalls: records },
-          storedContent,
-          recover,
-        );
-      } catch (error) {
-        if (recover) throw error;
-        logger.error('[GenerationJobManager] Could not update the saved MCP partial response');
-      }
-    }
-    const projected = recover
-      ? savedContent
-      : projectMCPContent(storedContent, records, true, savedContent);
-    const abortContent = filterPersistableAbortContent(isSameGeneration ? projected : []);
+    const projected = await this.queueResponseSave(runtime, async () => {
+      const records = recover ? jobData.governedCalls : await this.stopMCPCalls(jobData, version);
+      const result = await this.jobStore.getContentParts(streamId, version);
+      if (!this.matchesJob(await this.jobStore.getJob(streamId), version)) return [];
+      const storedContent = result?.content ?? [];
+      const savedContent = await this.persistStoppedMCPResponse(
+        jobData,
+        version,
+        records,
+        storedContent,
+        recover,
+      );
+      return savedContent ?? projectMCPContent(storedContent, records, true);
+    });
+    const abortContent = filterPersistableAbortContent(projected);
     const shouldPersistAbortContent = abortContent.length > 0;
     const collectedUsage = this.jobStore.getCollectedUsage(streamId, version);
 
@@ -926,7 +938,7 @@ class GenerationJobManagerClass {
     }
 
     const finalEvent = JSON.stringify(abortFinalEvent);
-    const removeJob = recover || this._cleanupOnComplete;
+    const removeJob = mode != null || this._cleanupOnComplete;
     await this.jobStore.updateJob(
       streamId,
       removeJob ? { finalEvent } : { status: 'aborted', completedAt: Date.now(), finalEvent },
@@ -947,13 +959,14 @@ class GenerationJobManagerClass {
       finalEvent: abortFinalEvent,
       text,
       collectedUsage,
+      mcpResponseManaged: !!jobData.governedCalls && !!this.persistMCPPartial,
     };
   }
 
   async recoverInterruptedMCPJobs(): Promise<void> {
     for (const job of await this.jobStore.getRunningJobs()) {
       if (job.governedProcess && job.governedProcess !== processId) {
-        await this.abortJob(job.streamId, job, true);
+        await this.abortJob(job.streamId, job, 'restart');
       }
     }
   }
@@ -1734,12 +1747,56 @@ class GenerationJobManagerClass {
       if (job?.generationId !== generationId || job.stopping || job.status !== 'running') return {};
       return write();
     };
-    const pending = (runtime.pendingMCPResponseSave ?? Promise.resolve({})).then(save, save);
-    runtime.pendingMCPResponseSave = pending;
+    runtime.finalizingResponse = true;
+    return this.queueResponseSave(runtime, save);
+  }
+
+  private async queueResponseSave<T>(
+    runtime: RuntimeJobState | undefined,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    if (!runtime) return write();
+    const pending = (runtime.pendingResponseSave ?? Promise.resolve()).then(write, write);
+    runtime.pendingResponseSave = pending;
     try {
       return await pending;
     } finally {
-      if (runtime.pendingMCPResponseSave === pending) runtime.pendingMCPResponseSave = undefined;
+      if (runtime.pendingResponseSave === pending) runtime.pendingResponseSave = undefined;
+    }
+  }
+
+  private async finalizeReplacedResponse(
+    previous: SerializableJobData,
+    runtime: RuntimeJobState | undefined,
+    generationId: string,
+  ): Promise<void> {
+    if (!(await this.jobStore.markStopping(previous.streamId, generationId))) {
+      await runtime?.pendingResponseSave?.catch(() => undefined);
+      return;
+    }
+    runtime?.abortController.abort();
+    const version = { generationId, stopping: true };
+    await this.queueResponseSave(runtime, async () => {
+      const records = await this.stopMCPCalls(previous, version);
+      await this.persistStoppedMCPResponse(previous, version, records);
+    });
+  }
+
+  private async persistStoppedMCPResponse(
+    job: SerializableJobData,
+    version: JobVersion,
+    records: SerializableJobData['governedCalls'],
+    content?: Agents.MessageContentComplex[],
+    recover = false,
+  ): Promise<Agents.MessageContentComplex[] | undefined> {
+    if (!records || !this.persistMCPPartial) return;
+    try {
+      const parts =
+        content ?? (await this.jobStore.getContentParts(job.streamId, version))?.content;
+      return await this.persistMCPPartial({ ...job, governedCalls: records }, parts ?? [], recover);
+    } catch (error) {
+      if (recover) throw error;
+      logger.error('[GenerationJobManager] Could not update the saved MCP partial response');
     }
   }
 

@@ -156,6 +156,7 @@ export interface UsageMetadata {
  * for token spending and message saving without storing callbacks
  */
 export interface AbortResult {
+  mcpResponseManaged?: boolean;
   /** Whether the abort was successful */
   success: boolean;
   /** The job data at time of abort */
@@ -208,7 +209,7 @@ export interface ResumeState {
  */
 export interface IJobStore {
   /** Initialize the store (e.g., connect to Redis, start cleanup intervals) */
-  initialize(): Promise<void>;
+  initialize(onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>): Promise<void>;
 
   /** Create a new job */
   createJob(
