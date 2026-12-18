@@ -6025,69 +6025,220 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         65000,
       );
 
-      it('retains a Stop before start acknowledgement without cancelling another conversation', async () => {
-        const firstPage = page;
-        const firstConversation = await submit();
-        await pending(1);
-        ({ page } = await browserClient(browser, app));
-        const releaseStart = Promise.withResolvers();
-        const startSent = Promise.withResolvers();
-        const stops = [];
-        await page.route('**/api/agents/chat/abort', (route) => {
-          stops.push(route.request().postDataJSON());
-          return route.continue();
-        });
-        await page.route(
-          `**/api/agents/chat/${encodeURIComponent(GOVERNANCE_ENDPOINT)}`,
-          async (route) => {
-            const response = await route.fetch();
-            startSent.resolve(await response.json());
-            await releaseStart.promise;
-            await route.fulfill({ response });
-          },
-        );
-        try {
-          const stopped = page.waitForResponse((response) =>
-            response.url().endsWith('/chat/abort'),
-          );
-          void stopped.catch(() => {});
-          await submit({ waitForNavigation: false });
-          const { streamId, responseMessageId } = await startSent.promise;
-          expect(streamId).not.toBe(firstConversation);
-          await page.getByRole('button', { name: 'Stop generating' }).click();
-          expect(stops).toHaveLength(0);
-          const findApproval = () =>
-            [...pendingApprovals.values()].find(
-              ({ binding }) => binding.call.conversation_id === streamId,
-            )?.pending;
-          await expectBrowser.poll(() => !!findApproval()).toBe(true);
-          const { approval_id, token } = findApproval();
-          releaseStart.resolve();
-          const result = await stopped;
-          expect(result.ok()).toBe(true);
-          expect(await result.json()).toMatchObject({ aborted: streamId });
-          expect(stops).toEqual([{ streamId, conversationId: streamId, responseMessageId }]);
-          const laterApproval = await page.request.post(
-            app.base + '/api' + approvalPath + '/resolve',
-            {
-              headers: {
-                Authorization: `Bearer ${jwt.sign({ id: caller.id }, process.env.JWT_SECRET)}`,
-              },
-              data: { approval_id, token, decision: 'APPROVE' },
+      it.each([false, true])(
+        'retains a Stop before start acknowledgement (navigate away: %s)',
+        async (navigateAway) => {
+          const firstPage = page;
+          const firstConversation = await submit();
+          await pending(1);
+          ({ page } = await browserClient(browser, app));
+          const releaseStart = Promise.withResolvers();
+          const startSent = Promise.withResolvers();
+          const stops = [];
+          await page.route('**/api/agents/chat/abort', (route) => {
+            stops.push(route.request().postDataJSON());
+            return route.continue();
+          });
+          await page.route(
+            `**/api/agents/chat/${encodeURIComponent(GOVERNANCE_ENDPOINT)}`,
+            async (route) => {
+              const response = await route.fetch();
+              startSent.resolve(await response.json());
+              await releaseStart.promise;
+              await route.fulfill({ response });
             },
           );
-          expect(await laterApproval.json()).toMatchObject({ status: 'CANCELLED' });
-          await settledHistory(streamId, [['CANCELLED', toolArguments]]);
-          expect(calls).toHaveLength(0);
-          page = firstPage;
-          await pending(1);
-          await choose(null, 'Approve and run');
-          await status(/^Completed/);
-          expect(calls).toHaveLength(1);
-        } finally {
-          releaseStart.resolve();
+          try {
+            const stopped = page.waitForResponse((response) =>
+              response.url().endsWith('/chat/abort'),
+            );
+            void stopped.catch(() => {});
+            await submit({ waitForNavigation: false });
+            const { streamId, responseMessageId } = await startSent.promise;
+            expect(streamId).not.toBe(firstConversation);
+            await page.getByRole('button', { name: 'Stop generating' }).click();
+            expect(stops).toHaveLength(0);
+            const findApproval = () =>
+              [...pendingApprovals.values()].find(
+                ({ binding }) => binding.call.conversation_id === streamId,
+              )?.pending;
+            await expectBrowser.poll(() => !!findApproval()).toBe(true);
+            const { approval_id, token } = findApproval();
+            if (navigateAway) {
+              await page.getByRole('button', { name: 'New chat', exact: true }).first().click();
+              await expectBrowser(
+                page.getByRole('button', { name: 'Stop generating' }),
+              ).toHaveCount(0);
+            }
+            releaseStart.resolve();
+            const result = await stopped;
+            expect(result.ok()).toBe(true);
+            expect(await result.json()).toMatchObject({ aborted: streamId });
+            expect(stops).toEqual([{ streamId, conversationId: streamId, responseMessageId }]);
+            const laterApproval = await page.request.post(
+              app.base + '/api' + approvalPath + '/resolve',
+              {
+                headers: {
+                  Authorization: `Bearer ${jwt.sign({ id: caller.id }, process.env.JWT_SECRET)}`,
+                },
+                data: { approval_id, token, decision: 'APPROVE' },
+              },
+            );
+            expect(await laterApproval.json()).toMatchObject({ status: 'CANCELLED' });
+            await settledHistory(streamId, [['CANCELLED', toolArguments]]);
+            if (navigateAway) {
+              await pending(0);
+              expect(page.url()).toBe(app.base + '/c/new');
+            }
+            expect(calls).toHaveLength(0);
+            page = firstPage;
+            await pending(1);
+            await choose(null, 'Approve and run');
+            await status(/^Completed/);
+            expect(calls).toHaveLength(1);
+          } finally {
+            releaseStart.resolve();
+          }
+        },
+        65000,
+      );
+
+      it('keeps governed arguments and results out of resume diagnostics', async () => {
+        modelToolPlan = (completed) =>
+          [
+            [{ id: 'private-argument', args: { index: 0, value: 'synthetic-private-argument' } }],
+            [{ id: 'next-operation', args: { index: 1 } }],
+          ][completed] ?? [];
+        const diagnostics = [];
+        page.on('console', async (message) => {
+          if (!message.text().startsWith('[ResumeOnLoad] Found active job')) return;
+          diagnostics.push(await message.args()[1].jsonValue());
+        });
+        const conversationId = await submit();
+        async function reloadSnapshot() {
+          const snapshot = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === `/api/agents/chat/status/${conversationId}`,
+          );
+          await page.reload();
+          return (await (await snapshot).json()).resumeState;
         }
+        await pending(1);
+        expect(JSON.stringify(await reloadSnapshot())).toContain('synthetic-private-argument');
+        await pending(1);
+        await expectBrowser.poll(() => diagnostics.length).toBe(1);
+        await choose(null, 'Approve and run');
+        await expectBrowser(card(1)).toBeVisible();
+        const resumed = JSON.stringify(await reloadSnapshot());
+        expect(resumed).toContain('synthetic-private-argument');
+        expect(resumed).toContain('synthetic-tool-result');
+        await expectBrowser(card(1)).toBeVisible();
+        await expectBrowser.poll(() => diagnostics.length).toBe(2);
+        for (const entry of diagnostics) {
+          expect(entry).toEqual({
+            streamId: conversationId,
+            status: 'running',
+            runSteps: expect.any(Number),
+            contentParts: expect.any(Number),
+          });
+        }
+        await choose(1, 'Reject');
+        await settledHistory(conversationId, [
+          ['SUCCEEDED', { index: 0, value: 'synthetic-private-argument' }],
+          ['REJECTED', { index: 1 }],
+        ]);
+        expect(dispatchedArguments).toEqual([{ index: 0, value: 'synthetic-private-argument' }]);
       }, 65000);
+
+      it.each([false, true])(
+        'restores pending cards after a second tab drains the initial replay (closed: %s)',
+        async (closeFirstSubscriber) => {
+          const origin = page;
+          const allowAttachment = Promise.withResolvers();
+          const attachmentHeld = Promise.withResolvers();
+          await origin.route('**/api/agents/chat/stream/**', async (route) => {
+            attachmentHeld.resolve();
+            await allowAttachment.promise;
+            await route.continue();
+          });
+          toolCallsPerTurn = 2;
+          try {
+            const conversationId = await submit();
+            await attachmentHeld.promise;
+            ({ page } = await browserClient(browser, app));
+            await page.goto(app.base + '/c/' + conversationId);
+            await pending(2);
+            if (closeFirstSubscriber) await page.close();
+            page = origin;
+            allowAttachment.resolve();
+            await pending(2);
+            expect(calls).toHaveLength(0);
+            await choose(0, 'Reject');
+            await status(/^Rejected/);
+            await choose(1, 'Approve and run');
+            await status(/^Completed/);
+            await settledHistory(conversationId, [
+              ['REJECTED', { index: 0 }],
+              ['SUCCEEDED', { index: 1 }],
+            ]);
+            expect(dispatchedArguments).toEqual([{ index: 1 }]);
+          } finally {
+            allowAttachment.resolve();
+          }
+        },
+        65000,
+      );
+
+      it.each([
+        ['Reject', 'REJECTED', /^Rejected/],
+        ['Approve and run', 'SUCCEEDED', /^Completed/],
+        ['Stop generating', 'CANCELLED', /^Cancelled/],
+      ])(
+        'refreshes the loaded partial when %s wins the status race',
+        async (action, outcome, label) => {
+          const origin = page;
+          const conversationId = await submit();
+          await pending(1);
+          await origin.goto(app.base + '/c/new');
+          await settledHistory(conversationId, [['PENDING', toolArguments]]);
+          ({ page } = await browserClient(browser, app));
+          await page.goto(app.base + '/c/' + conversationId);
+          await pending(1);
+          const allowStatus = Promise.withResolvers();
+          const statusHeld = Promise.withResolvers();
+          await origin.route(`**/api/agents/chat/status/${conversationId}`, async (route) => {
+            statusHeld.resolve();
+            await allowStatus.promise;
+            await route.continue();
+          });
+          try {
+            await origin.goto(app.base + '/c/' + conversationId);
+            await statusHeld.promise;
+            if (action === 'Stop generating') {
+              await page.getByRole('button', { name: action }).click();
+            } else {
+              await choose(null, action);
+            }
+            await settledHistory(conversationId, [[outcome, toolArguments]]);
+            await expectBrowser(page.getByRole('button', { name: 'Stop generating' })).toHaveCount(
+              0,
+            );
+            await expectBrowser(
+              page.getByRole('button', { name: 'Previous sibling message' }),
+            ).toHaveCount(0);
+            page = origin;
+            allowStatus.resolve();
+            await status(label);
+            await expectBrowser(
+              messages().getByText(/Check its outcome before retrying/),
+            ).toHaveCount(0);
+            expect(calls).toHaveLength(outcome === 'SUCCEEDED' ? 1 : 0);
+          } finally {
+            allowStatus.resolve();
+          }
+        },
+        65000,
+      );
 
       it.each(['group', 'tenant'])(
         'displays a model refusal for the %s budget without reconciling',
