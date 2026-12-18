@@ -1,8 +1,9 @@
 import mongoose from 'mongoose';
-import { logger } from '@librechat/data-schemas';
+import { deletedConversations, logger } from '@librechat/data-schemas';
 import type { ConversationMethods, IConversation, ToolCallMethods } from '@librechat/data-schemas';
 import type { Model, Types } from 'mongoose';
 import type { ServerRequest } from '~/types/http';
+import { GenerationJobManager } from '~/stream/GenerationJobManager';
 import {
   deleteConvoSharedLinksWithCleanup,
   deleteAllSharedLinksWithCleanup,
@@ -13,6 +14,18 @@ type DeletionRequest = Pick<ServerRequest, 'user'>;
 type ConversationDeletionResponse = Awaited<ReturnType<ConversationMethods['deleteConvos']>> & {
   cleanupFailures?: string[];
 };
+
+export async function isGovernanceConversationDeleted(
+  user: string,
+  conversationId: string,
+): Promise<boolean> {
+  return (
+    (await deletedConversations(mongoose).findOne(
+      { _id: { user, conversationId } },
+      { readPreference: 'primary' },
+    )) != null
+  );
+}
 
 async function findBulkCleanupRecords(
   model: Model<{ conversationId: string; createdAt?: Date }>,
@@ -72,6 +85,20 @@ export async function deleteGovernanceConversations(
 
   if (conversationId && result.deletedCount === 0 && !alreadyDeleted) return result;
   const tasks = {
+    active_generation: async () => {
+      const ids = conversationId ? [conversationId] : conversationIds;
+      const outcomes = await Promise.allSettled(
+        ids.map((id) =>
+          GenerationJobManager.abortJob(id, {
+            userId: user,
+            tenantId: req.user?.tenantId ?? undefined,
+          }),
+        ),
+      );
+      if (outcomes.some((outcome) => outcome.status === 'rejected')) {
+        throw new Error('Could not stop deleted conversation generations');
+      }
+    },
     conversation_metadata: cleanup,
     search_index: cleanupSearch,
     tool_calls: async () => {

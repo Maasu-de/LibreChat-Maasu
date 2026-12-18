@@ -15,6 +15,7 @@ const {
 } = require('@librechat/agents');
 const {
   sendEvent,
+  projectMCPCall,
   computeUsageCostUSD,
   GenerationJobManager,
   writeAttachmentEvent,
@@ -287,6 +288,8 @@ function feedSubagentAggregator(aggregator, event) {
  *   used to persist the breakdown only when the final call emitted usage.
  * @param {Array<TTokenUsageEvent>} [options.usageEmitSink] - Array collecting each emitted
  *   `on_token_usage` payload (incl. cost) so the response's usage rollup can be persisted.
+ * @param {(call: object) => Promise<object> | undefined} [options.getGovernedMCPCall]
+ * @param {() => boolean} [options.hasGovernedMCPTools]
  * @returns {Record<string, t.EventHandler>} The default handlers.
  * @throws {Error} If the request is not found.
  */
@@ -303,6 +306,8 @@ function getDefaultHandlers({
   usageCost = null,
   contextUsageSink = null,
   usageEmitSink = null,
+  getGovernedMCPCall = null,
+  hasGovernedMCPTools = null,
 }) {
   if (!res || !aggregateContent) {
     throw new Error(
@@ -341,6 +346,15 @@ function getDefaultHandlers({
     }
     return emitEvent(res, streamId, { event: UsageEvents.ON_TOKEN_USAGE, data: payload });
   };
+  const governedSteps = new Set();
+  const attachOperation = async (call) => {
+    const record = await getGovernedMCPCall?.(call);
+    if (!record) return false;
+    call.governedMCP = projectMCPCall(record);
+    call.args = record.arguments;
+    return true;
+  };
+
   const handlers = {
     [GraphEvents.CHAT_MODEL_END]: new ModelEndHandler(
       collectedUsage,
@@ -356,6 +370,11 @@ function getDefaultHandlers({
        * @param {GraphRunnableConfig['configurable']} [metadata] The runnable metadata.
        */
       handle: async (event, data, metadata) => {
+        if (getGovernedMCPCall && data?.stepDetails.type === StepTypes.TOOL_CALLS) {
+          for (const call of data.stepDetails.tool_calls ?? []) {
+            if (await attachOperation(call)) governedSteps.add(data.id);
+          }
+        }
         aggregateContent({ event, data });
         if (data?.stepDetails.type === StepTypes.TOOL_CALLS) {
           await emitEvent(res, streamId, { event, data });
@@ -385,6 +404,7 @@ function getDefaultHandlers({
        * @param {GraphRunnableConfig['configurable']} [metadata] The runnable metadata.
        */
       handle: async (event, data, metadata) => {
+        if (data?.delta.type === StepTypes.TOOL_CALLS && governedSteps.has(data.id)) return;
         aggregateContent({ event, data });
         if (data?.delta.type === StepTypes.TOOL_CALLS) {
           await emitEvent(res, streamId, { event, data });
@@ -403,6 +423,7 @@ function getDefaultHandlers({
        * @param {GraphRunnableConfig['configurable']} [metadata] The runnable metadata.
        */
       handle: async (event, data, metadata) => {
+        await attachOperation(data?.result?.tool_call);
         aggregateContent({ event, data });
         if (data?.result != null) {
           await emitEvent(res, streamId, { event, data });
@@ -448,7 +469,11 @@ function getDefaultHandlers({
   };
 
   if (toolExecuteOptions) {
-    handlers[GraphEvents.ON_TOOL_EXECUTE] = createToolExecuteHandler(toolExecuteOptions);
+    const execute = createToolExecuteHandler(toolExecuteOptions);
+    handlers[GraphEvents.ON_TOOL_EXECUTE] = {
+      handle: (event, data) =>
+        execute.handle(event, hasGovernedMCPTools?.() ? { ...data, onResult: undefined } : data),
+    };
   }
 
   handlers[GraphEvents.ON_SUBAGENT_UPDATE] = {

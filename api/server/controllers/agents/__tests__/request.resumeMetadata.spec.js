@@ -11,6 +11,8 @@ const mockLogger = {
 const mockGenerationJobManager = {
   getJob: jest.fn(),
   createJob: jest.fn(),
+  bindGeneration: jest.fn(),
+  withGenerationContext: (callback) => callback(),
   emitDone: jest.fn(),
   emitChunk: jest.fn(),
   emitError: jest.fn(),
@@ -96,6 +98,7 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').createApprovalRetryEvent(...args),
   getViolationInfo: jest.fn(),
   buildMessageFiles: jest.fn(() => []),
+  isGovernancePilotEnabled: () => false,
   resolveTitleTiming: jest.fn(() => 'immediate'),
   GenerationJobManager: mockGenerationJobManager,
   getReferencedQuotes: jest.fn((quotes) => {
@@ -191,6 +194,8 @@ describe('ResumableAgentController resume metadata', () => {
     mockGetMessages.mockResolvedValue([]);
     mockGenerationJobManager.createJob.mockResolvedValue({
       createdAt: 1000,
+      generationId: 'generation-1',
+      isCurrent: async () => true,
       readyPromise: Promise.resolve(),
       abortController: new AbortController(),
       emitter: { on: jest.fn() },
@@ -198,7 +203,10 @@ describe('ResumableAgentController resume metadata', () => {
     mockGenerationJobManager.getResumeState.mockResolvedValue(null);
     mockGenerationJobManager.updateMetadata.mockResolvedValue(undefined);
     mockGenerationJobManager.emitError.mockResolvedValue(undefined);
-    mockGenerationJobManager.getJob.mockResolvedValue({ createdAt: 1000 });
+    mockGenerationJobManager.getJob.mockResolvedValue({
+      createdAt: 1000,
+      generationId: 'generation-1',
+    });
     mockGenerationJobManager.emitDone.mockResolvedValue(undefined);
     mockSaveMessage.mockResolvedValue({});
   });
@@ -322,6 +330,7 @@ describe('ResumableAgentController resume metadata', () => {
       conversationId,
       'user-123',
       conversationId,
+      undefined,
     );
   });
 
@@ -785,7 +794,11 @@ describe('ResumableAgentController resume metadata', () => {
         requestMessage: expect.objectContaining({ text: userMessage.text }),
       }),
     );
-    expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(conversationId);
+    expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
+      conversationId,
+      undefined,
+      'generation-1',
+    );
   });
 
   describe('title timing for a new conversation', () => {

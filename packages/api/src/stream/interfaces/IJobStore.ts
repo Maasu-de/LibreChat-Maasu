@@ -1,5 +1,12 @@
 import type { StandardGraph } from '@librechat/agents';
-import type { Agents } from 'librechat-data-provider';
+import type { MCPCallRecord } from '~/governance/operation';
+import type { Agents, MCPCallStatus } from 'librechat-data-provider';
+import type { ServerSentEvent } from '~/types';
+
+export interface PersistedChunk {
+  cursor: string;
+  event: ServerSentEvent;
+}
 
 /**
  * Job status enum
@@ -15,6 +22,11 @@ export interface SerializableJobData {
   tenantId?: string;
   status: JobStatus;
   createdAt: number;
+  generationId?: string;
+  stopping?: boolean;
+  governedProcess?: string;
+  governedCalls?: Record<string, MCPCallRecord>;
+  governedMCP?: boolean;
   completedAt?: number;
   conversationId?: string;
   error?: string;
@@ -33,7 +45,7 @@ export interface SerializableJobData {
   /** Response message ID for reconnection */
   responseMessageId?: string;
 
-  /** Whether the user-message created event has been emitted */
+  /** Whether userMessage came from the created event and can be replayed as such */
   createdEventEmitted?: boolean;
 
   /** Sender name for UI display */
@@ -62,6 +74,15 @@ export interface SerializableJobData {
   iconURL?: string;
   model?: string;
   promptTokens?: number;
+}
+
+export interface JobVersion {
+  generationId?: string;
+  stopping?: boolean;
+}
+
+export interface CreatedJobData extends SerializableJobData {
+  replacedGenerationId?: string;
 }
 
 /**
@@ -136,6 +157,7 @@ export interface UsageMetadata {
  * for token spending and message saving without storing callbacks
  */
 export interface AbortResult {
+  mcpResponseManaged?: boolean;
   /** Whether the abort was successful */
   success: boolean;
   /** The job data at time of abort */
@@ -188,7 +210,7 @@ export interface ResumeState {
  */
 export interface IJobStore {
   /** Initialize the store (e.g., connect to Redis, start cleanup intervals) */
-  initialize(): Promise<void>;
+  initialize(onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>): Promise<void>;
 
   /** Create a new job */
   createJob(
@@ -196,16 +218,34 @@ export interface IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
-  ): Promise<SerializableJobData>;
+    governedResponseId?: string,
+  ): Promise<CreatedJobData>;
 
   /** Get a job by streamId (streamId === conversationId) */
   getJob(streamId: string): Promise<SerializableJobData | null>;
 
   /** Update job data */
-  updateJob(streamId: string, updates: Partial<SerializableJobData>): Promise<void>;
+  updateJob(
+    streamId: string,
+    updates: Partial<SerializableJobData>,
+    version?: JobVersion,
+  ): Promise<void>;
+
+  /** Write one operation if its generation and previous status still match. */
+  writeMCPCall(
+    streamId: string,
+    version: JobVersion,
+    record: MCPCallRecord,
+    expected: MCPCallStatus | undefined,
+    processId: string,
+    expiresAt?: number,
+  ): Promise<boolean>;
+
+  /** Stop authorizing work for this generation before delivering the abort signal. */
+  markStopping(streamId: string, generationId: string): Promise<boolean>;
 
   /** Delete a job */
-  deleteJob(streamId: string): Promise<void>;
+  deleteJob(streamId: string, version?: JobVersion): Promise<void>;
 
   /** Check if job exists */
   hasJob(streamId: string): Promise<boolean>;
@@ -226,7 +266,7 @@ export interface IJobStore {
    *
    * @param streamId - The stream identifier
    */
-  recordActivity?(streamId: string): void;
+  recordActivity?(streamId: string, version?: JobVersion): void;
 
   /** Get total job count */
   getJobCount(): Promise<number>;
@@ -262,7 +302,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param graph - The StandardGraph instance
    */
-  setGraph(streamId: string, graph: StandardGraph): void;
+  setGraph(streamId: string, graph: StandardGraph, version?: JobVersion): void;
 
   /**
    * Set content parts reference for a job.
@@ -273,7 +313,11 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param contentParts - The content parts array
    */
-  setContentParts(streamId: string, contentParts: Agents.MessageContentComplex[]): void;
+  setContentParts(
+    streamId: string,
+    contentParts: Agents.MessageContentComplex[],
+    version?: JobVersion,
+  ): void;
 
   /**
    * Get aggregated content for a job.
@@ -284,9 +328,16 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @returns Content parts or null if not available
    */
-  getContentParts(streamId: string): Promise<{
+  getContentParts(
+    streamId: string,
+    version?: JobVersion,
+  ): Promise<{
     content: Agents.MessageContentComplex[];
+    contentPartIndexes?: number[];
   } | null>;
+
+  /** Read a generation's persisted chunks in order, excluding the supplied cursor. */
+  readChunks?(streamId: string, version: JobVersion, after?: string): Promise<PersistedChunk[]>;
 
   /**
    * Get run steps for a job (for resume state).
@@ -297,7 +348,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @returns Run steps or empty array
    */
-  getRunSteps(streamId: string): Promise<Agents.RunStep[]>;
+  getRunSteps(streamId: string, version?: JobVersion): Promise<Agents.RunStep[]>;
 
   /**
    * Append a streaming chunk for later reconstruction.
@@ -308,7 +359,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param event - The SSE event to append
    */
-  appendChunk(streamId: string, event: unknown): Promise<void>;
+  appendChunk(streamId: string, event: unknown, version?: JobVersion): Promise<string | void>;
 
   /**
    * Clear all content state for a job.
@@ -316,7 +367,7 @@ export interface IJobStore {
    *
    * @param streamId - The stream identifier
    */
-  clearContentState(streamId: string): void;
+  clearContentState(streamId: string, version?: JobVersion): void;
 
   /**
    * Save run steps to persistent storage.
@@ -326,7 +377,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param runSteps - Run steps to save
    */
-  saveRunSteps?(streamId: string, runSteps: Agents.RunStep[]): Promise<void>;
+  saveRunSteps?(streamId: string, runSteps: Agents.RunStep[], version?: JobVersion): Promise<void>;
 
   /**
    * Set collected usage reference for a job.
@@ -335,7 +386,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @param collectedUsage - Array of usage metadata from all models
    */
-  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[]): void;
+  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[], version?: JobVersion): void;
 
   /**
    * Get collected usage for a job.
@@ -343,7 +394,7 @@ export interface IJobStore {
    * @param streamId - The stream identifier
    * @returns Array of usage metadata or empty array
    */
-  getCollectedUsage(streamId: string): UsageMetadata[];
+  getCollectedUsage(streamId: string, version?: JobVersion): UsageMetadata[];
 }
 
 /**
@@ -355,14 +406,14 @@ export interface IEventTransport {
   subscribe(
     streamId: string,
     handlers: {
-      onChunk: (event: unknown) => void;
+      onChunk: (event: unknown, cursor?: string) => void;
       onDone?: (event: unknown) => void;
       onError?: (error: string) => void;
     },
   ): { unsubscribe: () => void; ready?: Promise<void> };
 
   /** Publish a chunk event - returns Promise in Redis mode for ordered delivery */
-  emitChunk(streamId: string, event: unknown): void | Promise<void>;
+  emitChunk(streamId: string, event: unknown, cursor?: string): void | Promise<void>;
 
   /** Publish a done event - returns Promise in Redis mode for ordered delivery */
   emitDone(streamId: string, event: unknown): void | Promise<void>;
@@ -376,14 +427,14 @@ export interface IEventTransport {
    * generating Replica A receives signal and stops.
    * Optional - only implemented in Redis transport.
    */
-  emitAbort?(streamId: string): void;
+  emitAbort?(streamId: string, generationId?: string): void;
 
   /**
    * Register callback for abort signals from any replica (Redis mode).
    * Called when abort is triggered from any replica.
    * Optional - only implemented in Redis transport.
    */
-  onAbort?(streamId: string, callback: () => void): void;
+  onAbort?(streamId: string, callback: (generationId?: string) => void): void | Promise<void>;
 
   /** Get subscriber count for a stream */
   getSubscriberCount(streamId: string): number;
@@ -401,7 +452,14 @@ export interface IEventTransport {
    *   above are live chunks that arrived during the async GET window and are preserved.
    *   When 0/undefined (cross-replica), all pending entries are treated as live.
    */
-  syncReorderBuffer?(streamId: string, earlyReplayCount?: number): void | Promise<void>;
+  syncReorderBuffer?(
+    streamId: string,
+    earlyReplayCount?: number,
+    subscriptionSequence?: number,
+  ): void | Promise<void>;
+
+  /** Capture the next sequence before subscribing so later publishes cannot move the floor. */
+  getSequence?(streamId: string): Promise<number>;
 
   /** Cleanup transport resources for a specific stream */
   cleanup(streamId: string): void;

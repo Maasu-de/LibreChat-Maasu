@@ -1,4 +1,101 @@
 export type GovernanceDecision = 'ALLOW' | 'WARN' | 'MASK' | 'BLOCK';
+export const MCP_APPROVAL_HEADER = 'X-LibreChat-MCP-Approval';
+
+export type MCPApprovalStage = 'MCP_ARGUMENTS' | 'MCP_RESULT';
+export type MCPApprovalReason = 'TOOL_CONFIRMATION' | 'DATA_PROTECTION_WARN';
+export type MCPApprovalDecision = 'APPROVE' | 'REJECT' | 'CANCEL';
+export interface MCPApprovalConfirmation {
+  required: true;
+  reasons: MCPApprovalReason[];
+}
+
+export interface MCPApprovalResolutionRequest {
+  approval_id: string;
+  token: string;
+  decision: MCPApprovalDecision;
+}
+
+export interface MCPUnsupportedApproval {
+  status: 'UNSUPPORTED';
+  stage: MCPApprovalStage;
+  confirmation: MCPApprovalConfirmation;
+}
+
+export type MCPApprovalResolution =
+  | { approval_id: string; status: 'INVALID' }
+  | {
+      approval_id: string;
+      stage: MCPApprovalStage;
+      status: 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'EXPIRED';
+    };
+
+export interface MCPPendingApproval {
+  status: 'PENDING';
+  approval_id: string;
+  token: string;
+  expires_at: number;
+  stage: MCPApprovalStage;
+  confirmation: MCPApprovalConfirmation;
+}
+
+export interface MCPApprovalView extends MCPPendingApproval {
+  connection: { id: string; name: string };
+  tool: { id: string; name: string };
+  model?: { model_id: string; tier: string };
+  payload: string;
+}
+
+export type MCPCallStatus =
+  | MCPApprovalResolution['status']
+  | MCPUnsupportedApproval['status']
+  | 'PENDING'
+  | 'DISPATCHED'
+  | 'SUCCEEDED'
+  | 'NOT_EXECUTED'
+  | 'DENIED'
+  | 'UNAVAILABLE'
+  | 'FAILED'
+  | 'OUTCOME_UNKNOWN';
+
+export type MCPResultApprovalStatus = 'PENDING' | MCPApprovalResolution['status'];
+
+export interface MCPCallProjection {
+  operationId: string;
+  status: MCPCallStatus;
+  arguments: string;
+  stage?: MCPApprovalStage;
+  resultApprovalStatus?: MCPResultApprovalStatus;
+}
+
+export function isTerminalMCPCall(status: MCPCallStatus): boolean {
+  return status !== 'PENDING' && status !== 'APPROVED' && status !== 'DISPATCHED';
+}
+
+export function mergeMCPCallProjection(
+  previous: MCPCallProjection | undefined,
+  incoming: MCPCallProjection | undefined,
+): MCPCallProjection | undefined {
+  if (!previous || (incoming && incoming.operationId !== previous.operationId)) return incoming;
+  if (!incoming) return previous;
+  const execution =
+    isTerminalMCPCall(previous.status) ||
+    (previous.status === 'DISPATCHED' && !isTerminalMCPCall(incoming.status)) ||
+    (previous.status === 'APPROVED' && incoming.status === 'PENDING')
+      ? previous
+      : incoming;
+  const resultApprovalStatus =
+    previous.resultApprovalStatus && previous.resultApprovalStatus !== 'PENDING'
+      ? previous.resultApprovalStatus
+      : (incoming.resultApprovalStatus ?? previous.resultApprovalStatus);
+  return execution.resultApprovalStatus === resultApprovalStatus
+    ? execution
+    : { ...execution, resultApprovalStatus };
+}
+
+export interface MCPApprovalLookup {
+  approval: MCPApprovalView | null;
+  operation?: MCPCallProjection;
+}
 
 export interface GovernanceFinding {
   location: string;

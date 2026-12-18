@@ -6,14 +6,15 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   request,
   Constants,
+  ContentTypes,
   QueryKeys,
-  ErrorTypes,
   StepEvents,
   apiBaseUrl,
   GOVERNANCE_ENDPOINT,
   UsageEvents,
   createPayload,
-  ViolationTypes,
+  MCP_APPROVAL_HEADER,
+  mergeMCPCallProjection,
   removeNullishValues,
 } from 'librechat-data-provider';
 import type {
@@ -24,10 +25,16 @@ import type {
   TConversation,
   EventSubmission,
   TStartupConfig,
+  MCPApprovalLookup,
 } from 'librechat-data-provider';
 import type { EventHandlerParams } from './useEventHandlers';
+import type { MutableRefObject } from 'react';
 import type { TResData, TPendingDlpReview } from '~/common';
-import type { ActiveJobsResponse } from '~/data-provider';
+import type {
+  AbortStreamCompletion,
+  AbortStreamResponse,
+  ActiveJobsResponse,
+} from '~/data-provider';
 import {
   clearAllDrafts,
   removeConvoFromAllQueries,
@@ -48,19 +55,34 @@ import {
 } from '~/data-provider';
 import { useApplyAgentTemplate } from '~/hooks/Agents/useApplyModelSpecAgents';
 import { useAuthContext } from '~/hooks/AuthContext';
+import useLocalize from '~/hooks/useLocalize';
 import useUsageHandler from './useUsageHandler';
+import type { ResumeSubmission } from './resume';
+import {
+  findFinalizedMCPResponse,
+  getGovernedResumeResponseId,
+  restoreResumeContent,
+} from './resume';
 import store from '~/store';
 
 type ChatHelpers = Pick<
   EventHandlerParams,
   'setMessages' | 'getMessages' | 'setConversation' | 'setIsSubmitting' | 'newConversation'
->;
+> & {
+  abortCompletion?: MutableRefObject<AbortStreamCompletion | null>;
+};
 
-const getStreamStartFailureData = (errorData?: Record<string, unknown>): TResData =>
+type StreamFinalEvent = NonNullable<AbortStreamResponse['finalEvent']> & {
+  dlpReview?: TPendingDlpReview['result'];
+  dlpRetryReviewId?: string;
+};
+
+const getStreamStartFailureData = (
+  errorData?: Record<string, unknown>,
+  fallback = 'Error connecting to server, try refreshing the page.',
+): TResData =>
   ({
-    text: errorData
-      ? JSON.stringify(errorData)
-      : 'Error connecting to server, try refreshing the page.',
+    text: errorData ? JSON.stringify(errorData) : fallback,
     metadata: markStreamStartFailedMetadata(),
   }) as unknown as TResData;
 
@@ -68,6 +90,9 @@ const MAX_RETRIES = 5;
 const START_GENERATION_NETWORK_RETRIES = 3;
 const START_GENERATION_READINESS_TIMEOUT_MS = 120000;
 const SERVER_NOT_READY_CODE = 'SERVER_NOT_READY';
+const MCP_HISTORY_RETRY_DELAYS = [0, 150, 350, 700, 1400, 2800];
+
+type StartedGeneration = { streamId: string; responseMessageId?: string };
 
 type StartGenerationError = {
   code?: string;
@@ -293,6 +318,7 @@ const buildResumeEventSubmission = (
   currentSubmission: TSubmission,
   currentUserMessage: TMessage,
   resumeState?: Agents.ResumeState | null,
+  content?: TMessage['content'],
 ): EventSubmission => {
   if (!resumeState) {
     return { ...currentSubmission, userMessage: currentUserMessage } as EventSubmission;
@@ -321,9 +347,7 @@ const buildResumeEventSubmission = (
     messageId: responseMessageId,
     parentMessageId: userMessage.messageId,
     conversationId,
-    content:
-      resumeState.aggregatedContent ??
-      (currentSubmission.initialResponse as TMessage | undefined)?.content,
+    content: content ?? currentSubmission.initialResponse?.content,
     sender: resumeState.sender ?? currentSubmission.initialResponse?.sender,
     iconURL: preferDefinedString(currentSubmission.initialResponse?.iconURL, resumeState.iconURL),
     model: preferDefinedString(currentSubmission.initialResponse?.model, resumeState.model),
@@ -332,6 +356,8 @@ const buildResumeEventSubmission = (
 
   return {
     ...currentSubmission,
+    /** Snapshot content already uses server indexes, including on an edited submission. */
+    ...(content != null && { editedContent: undefined }),
     conversation: {
       ...currentSubmission.conversation,
       conversationId,
@@ -346,20 +372,23 @@ const mergeResumeMessages = (
   userMessage: TMessage,
   responseMessage: TMessage,
 ): TMessage[] => {
-  const nextMessages = [...messages];
-  const userIndex = nextMessages.findIndex(
-    (message) => message.messageId === userMessage.messageId,
-  );
-  const responseIndex = nextMessages.findIndex(
-    (message) => message.messageId === responseMessage.messageId,
-  );
-
-  if (userIndex >= 0) {
-    nextMessages[userIndex] = { ...nextMessages[userIndex], ...userMessage };
-  }
-
-  if (responseIndex >= 0) {
-    nextMessages[responseIndex] = { ...nextMessages[responseIndex], ...responseMessage };
+  const nextMessages: TMessage[] = [];
+  let userIndex = -1;
+  let responseIndex = -1;
+  for (const message of messages) {
+    if (message.messageId === userMessage.messageId) {
+      if (userIndex < 0) {
+        userIndex = nextMessages.length;
+        nextMessages.push({ ...message, ...userMessage });
+      }
+    } else if (message.messageId === responseMessage.messageId) {
+      if (responseIndex < 0) {
+        responseIndex = nextMessages.length;
+        nextMessages.push({ ...message, ...responseMessage });
+      }
+    } else {
+      nextMessages.push(message);
+    }
   }
 
   if (userIndex >= 0 && responseIndex >= 0) {
@@ -397,13 +426,15 @@ export default function useResumableSSE(
   runIndex = 0,
   onGovernedMCPRejected?: (reason: 'history' | 'comparison', text: string) => void,
 ) {
+  const localize = useLocalize();
   const queryClient = useQueryClient();
   const applyAgentTemplate = useApplyAgentTemplate();
   const setActiveRunId = useSetRecoilState(store.activeRunFamily(runIndex));
 
-  const { token, isAuthenticated } = useAuthContext();
+  const { token, isAuthenticated, user } = useAuthContext();
   const { setMessages, getMessages, setConversation, setIsSubmitting, newConversation } =
     chatHelpers;
+  const { abortCompletion } = chatHelpers;
 
   /**
    * Optimistically add a job ID to the active jobs cache.
@@ -546,10 +577,19 @@ export default function useResumableSSE(
    * @param isResume - If true, adds ?resume=true to trigger sync event from server
    */
   const subscribeToStream = useCallback(
-    (currentStreamId: string, currentSubmission: TSubmission, isResume = false) => {
+    (
+      currentStreamId: string,
+      currentSubmission: TSubmission,
+      isResume = false,
+      governedResponseId?: string,
+    ) => {
       let { userMessage } = currentSubmission;
       let textIndex: number | null = null;
       let finalReceived = false;
+      let createdResponseMessageId = governedResponseId;
+      let verifiedPromptId: string | undefined;
+      let reconciliation: Promise<boolean> | undefined;
+      let closing = false;
       const preCreatedStepEvents: Array<Parameters<typeof stepHandler>[0]> = [];
       const replayPreCreatedStepEvents = () => {
         if (preCreatedStepEvents.length === 0) {
@@ -563,7 +603,10 @@ export default function useResumableSSE(
       };
 
       const baseUrl = `${apiBaseUrl()}/api/agents/chat/stream/${encodeURIComponent(currentStreamId)}`;
-      const url = isResume ? `${baseUrl}?resume=true` : baseUrl;
+      const params = new URLSearchParams();
+      if (isResume) params.set('resume', 'true');
+      if (governedResponseId) params.set('responseMessageId', governedResponseId);
+      const url = params.size ? `${baseUrl}?${params}` : baseUrl;
       console.log('[ResumableSSE] Subscribing to stream:', url, { isResume });
 
       const sse = new SSE(url, {
@@ -571,8 +614,210 @@ export default function useResumableSSE(
         method: 'GET',
       });
       sseRef.current = sse;
+      const completion = abortCompletion?.current;
+      const refreshActiveJob = () => {
+        if (createdResponseMessageId) {
+          void queryClient.invalidateQueries({ queryKey: [QueryKeys.activeJobs] });
+        } else {
+          removeActiveJob(currentStreamId);
+        }
+      };
+
+      const handleFinal = (data: StreamFinalEvent) => {
+        if (finalReceived || sseRef.current !== sse) return;
+        finalReceived = true;
+        if (reconnectTimeoutRef.current) {
+          clearTimeout(reconnectTimeoutRef.current);
+          reconnectTimeoutRef.current = null;
+        }
+        reconnectAttemptRef.current = 0;
+        console.log('[ResumableSSE] Received FINAL event', {
+          aborted: data.aborted,
+          conversationId: data.conversation?.conversationId,
+          hasResponseMessage: !!data.responseMessage,
+        });
+        clearAllDrafts(currentSubmission.conversation?.conversationId);
+        if (optimisticStreamIdsRef.current.has(currentStreamId)) {
+          clearAllDrafts(Constants.NEW_CONVO);
+        }
+        try {
+          if (
+            isResume &&
+            createdResponseMessageId === data.responseMessage?.messageId &&
+            createdResponseMessageId != null &&
+            !data.runMessages &&
+            data.requestMessage?.isCreatedByUser === true &&
+            data.responseMessage?.isCreatedByUser === false &&
+            data.requestMessage.conversationId === currentStreamId &&
+            data.responseMessage.conversationId === currentStreamId &&
+            data.requestMessage.messageId === data.responseMessage.parentMessageId
+          ) {
+            data = {
+              ...data,
+              runMessages: mergeResumeMessages(
+                getMessages() ?? currentSubmission.messages,
+                data.requestMessage,
+                data.responseMessage,
+              ),
+            };
+          }
+          finalHandler(data, currentSubmission as EventSubmission);
+          if (data.dlpReview != null) {
+            /** An unsent first message leaves the chat new, not on its stream's optimistic ID. */
+            const conversationId = isInitialNewConversationSubmission(currentSubmission)
+              ? null
+              : (currentSubmission.conversation?.conversationId ?? null);
+            setDlpReview({
+              result: data.dlpReview,
+              text: data.requestMessage?.text ?? userMessage.text,
+              conversationId,
+              manualSkills: data.requestMessage?.manualSkills ?? currentSubmission.manualSkills,
+              files: userMessage.files,
+              addedConvo: currentSubmission.addedConvo,
+            });
+          } else {
+            const unsent = data.earlyAbort === true;
+            setDlpReview(settleSentDlpReview({ retryReviewId: data.dlpRetryReviewId, unsent }));
+            /** A sent turn leaves no review that could still restore or delete its files. */
+            if (!unsent && data.dlpRetryReviewId == null) {
+              setSubmittedFiles(null);
+            }
+          }
+          finalizeUsage(data, { ...currentSubmission, userMessage });
+        } catch {
+          console.error('[ResumableSSE] Error in finalHandler', { currentStreamId });
+          setIsSubmitting(false);
+          setShowStopButton(false);
+        }
+        // Clear handler maps on stream completion to prevent memory leaks
+        clearStepMaps();
+        refreshActiveJob();
+        (startupConfig?.balance?.enabled ?? false) && balanceQuery.refetch();
+        sse.close();
+        setStreamId(null);
+        optimisticStreamIdsRef.current.delete(currentStreamId);
+        createdStreamIdsRef.current.delete(currentStreamId);
+      };
+
+      const reconcileTerminalResponse = async (responseMessageId: string) => {
+        const stillSubscribed = () => !finalReceived && sseRef.current === sse;
+        const applyResponse = (responseMessage: TMessage) => {
+          const responseParent = responseMessage.parentMessageId;
+          const prompt = { ...userMessage, messageId: responseParent ?? userMessage.messageId };
+          const messages = (getMessages() ?? []).filter(
+            (message) =>
+              (message.messageId !== userMessage.messageId ||
+                message.messageId === prompt.messageId) &&
+              (message.messageId !== currentSubmission.initialResponse?.messageId ||
+                message.messageId === responseMessageId),
+          );
+          handleFinal({
+            final: true,
+            conversation: { conversationId: currentStreamId },
+            requestMessage: prompt,
+            responseMessage,
+            runMessages: mergeResumeMessages(messages, prompt, responseMessage),
+          });
+        };
+
+        for (const delay of MCP_HISTORY_RETRY_DELAYS) {
+          if (delay) await waitForRetryDelay(delay);
+          if (!stillSubscribed()) return true;
+          try {
+            const response = await findFinalizedMCPResponse(
+              currentStreamId,
+              responseMessageId,
+              verifiedPromptId,
+            );
+            if (response) {
+              applyResponse(response);
+              return true;
+            }
+          } catch {
+            // The terminal write may still be queued behind a disconnect snapshot.
+          }
+        }
+
+        if (!stillSubscribed()) return true;
+        const initial = currentSubmission.initialResponse;
+        const known =
+          getMessages()?.find((message) => message.messageId === responseMessageId) ??
+          (initial?.messageId === responseMessageId ? initial : undefined);
+        const content = (known?.content ?? []).map((part) => {
+          if (
+            part?.type !== ContentTypes.TOOL_CALL ||
+            !part.tool_call ||
+            !('governedMCP' in part.tool_call)
+          )
+            return part;
+          const operation = part.tool_call.governedMCP;
+          if (!operation) return part;
+          const verified = queryClient.getQueryData<MCPApprovalLookup>([
+            QueryKeys.mcpApproval,
+            user?.id,
+            currentStreamId,
+            responseMessageId,
+            operation.operationId,
+          ])?.operation;
+          return {
+            ...part,
+            tool_call: {
+              ...part.tool_call,
+              governedMCP: mergeMCPCallProjection(operation, verified),
+            },
+          };
+        });
+        applyResponse({
+          ...known,
+          text: known?.text ?? '',
+          messageId: responseMessageId,
+          parentMessageId: userMessage.messageId,
+          conversationId: currentStreamId,
+          content: [
+            ...content,
+            { type: ContentTypes.TEXT, text: localize('com_ui_mcp_tool_retry_warning') },
+          ],
+          unfinished: true,
+          isCreatedByUser: false,
+        });
+        return true;
+      };
+
+      const reconcile = () => {
+        if (!createdResponseMessageId) return;
+        reconciliation ??= reconcileTerminalResponse(createdResponseMessageId);
+        return reconciliation;
+      };
+
+      const bindResponse = (responseMessageId?: string) => {
+        createdResponseMessageId ??= responseMessageId;
+        if (completion) {
+          completion.streamId = currentStreamId;
+          completion.responseMessageId = createdResponseMessageId;
+        }
+      };
+      bindResponse(governedResponseId);
+      if (completion) {
+        completion.apply = async (result) => {
+          if (finalReceived || sseRef.current !== sse) return true;
+          const finalEvent = result?.finalEvent;
+          if (
+            result?.aborted === currentStreamId &&
+            finalEvent &&
+            (finalEvent.earlyAbort ||
+              !createdResponseMessageId ||
+              (finalEvent.responseMessage?.messageId === createdResponseMessageId &&
+                finalEvent.responseMessage.conversationId === currentStreamId))
+          ) {
+            handleFinal(finalEvent);
+            return true;
+          }
+          return (await reconcile()) ?? false;
+        };
+      }
 
       sse.addEventListener('open', () => {
+        if (finalReceived || sseRef.current !== sse) return;
         console.log('[ResumableSSE] Stream connected');
         setAbortScroll(false);
         // Restore UI state on successful connection (including reconnection)
@@ -582,72 +827,39 @@ export default function useResumableSSE(
       });
 
       sse.addEventListener('message', (e: MessageEvent) => {
+        if (finalReceived || sseRef.current !== sse) return;
         try {
           const data = JSON.parse(e.data);
 
           if (data.final != null) {
-            finalReceived = true;
-            if (reconnectTimeoutRef.current) {
-              clearTimeout(reconnectTimeoutRef.current);
-              reconnectTimeoutRef.current = null;
+            if (
+              createdResponseMessageId &&
+              data.responseMessage &&
+              (data.responseMessage.messageId !== createdResponseMessageId ||
+                data.responseMessage.conversationId !== currentStreamId)
+            ) {
+              void reconcile();
+              return;
             }
-            reconnectAttemptRef.current = 0;
-            console.log('[ResumableSSE] Received FINAL event', {
-              aborted: data.aborted,
-              conversationId: data.conversation?.conversationId,
-              hasResponseMessage: !!data.responseMessage,
-            });
-            clearAllDrafts(currentSubmission.conversation?.conversationId);
-            if (optimisticStreamIdsRef.current.has(currentStreamId)) {
-              clearAllDrafts(Constants.NEW_CONVO);
-            }
-            try {
-              finalHandler(data, currentSubmission as EventSubmission);
-              if (data.dlpReview != null) {
-                /** An unsent first message leaves the chat new, not on its stream's optimistic ID. */
-                const conversationId = isInitialNewConversationSubmission(currentSubmission)
-                  ? null
-                  : (currentSubmission.conversation?.conversationId ?? null);
-                setDlpReview({
-                  result: data.dlpReview,
-                  text: data.requestMessage?.text ?? userMessage.text,
-                  conversationId,
-                  manualSkills: data.requestMessage?.manualSkills ?? currentSubmission.manualSkills,
-                  files: userMessage.files,
-                  addedConvo: currentSubmission.addedConvo,
-                });
-              } else {
-                const unsent = data.earlyAbort === true;
-                setDlpReview(settleSentDlpReview({ retryReviewId: data.dlpRetryReviewId, unsent }));
-                /** A sent turn leaves no review that could still restore or delete its files. */
-                if (!unsent && data.dlpRetryReviewId == null) {
-                  setSubmittedFiles(null);
-                }
-              }
-              finalizeUsage(data, { ...currentSubmission, userMessage });
-            } catch (error) {
-              console.error('[ResumableSSE] Error in finalHandler:', error);
-              setIsSubmitting(false);
-              setShowStopButton(false);
-            }
-            // Clear handler maps on stream completion to prevent memory leaks
-            clearStepMaps();
-            // Optimistically remove from active jobs
-            removeActiveJob(currentStreamId);
-            (startupConfig?.balance?.enabled ?? false) && balanceQuery.refetch();
-            sse.close();
-            setStreamId(null);
-            optimisticStreamIdsRef.current.delete(currentStreamId);
-            createdStreamIdsRef.current.delete(currentStreamId);
+            handleFinal(data);
             return;
           }
 
           if (data.created != null) {
+            if (
+              createdResponseMessageId &&
+              data.responseMessageId &&
+              createdResponseMessageId !== data.responseMessageId
+            ) {
+              void reconcile();
+              return;
+            }
             console.log('[ResumableSSE] Received CREATED event', {
               messageId: data.message?.messageId,
               conversationId: data.message?.conversationId,
             });
             createdStreamIdsRef.current.add(currentStreamId);
+            verifiedPromptId = data.message?.messageId;
             setDlpReview(settleSentDlpReview());
             const runId = v4();
             setActiveRunId(runId);
@@ -660,6 +872,7 @@ export default function useResumableSSE(
               initialResponse: currentSubmission.initialResponse as TMessage,
               userMessage,
               isRegenerate: currentSubmission.isRegenerate,
+              responseMessageId: data.responseMessageId,
             });
             currentSubmission = {
               ...currentSubmission,
@@ -721,12 +934,29 @@ export default function useResumableSSE(
               pendingEvents: data.pendingEvents?.length ?? 0,
             });
 
+            const snapshot = data.resumeState as Agents.ResumeState | undefined;
+            const snapshotContent = restoreResumeContent(snapshot);
+            if (
+              createdResponseMessageId &&
+              snapshot?.responseMessageId &&
+              snapshot.responseMessageId !== createdResponseMessageId
+            ) {
+              void reconcile();
+              return;
+            }
+            bindResponse(getGovernedResumeResponseId(snapshot, snapshotContent));
+            if (snapshot?.createdEventEmitted === true) {
+              createdStreamIdsRef.current.add(currentStreamId);
+              verifiedPromptId = snapshot.userMessage?.messageId;
+              setDlpReview(settleSentDlpReview());
+            }
             const runId = v4();
             setActiveRunId(runId);
             const resumeSubmission = buildResumeEventSubmission(
               currentSubmission,
               userMessage,
-              data.resumeState,
+              snapshot,
+              snapshotContent,
             );
             currentSubmission = resumeSubmission;
             submissionRef.current = resumeSubmission;
@@ -754,10 +984,7 @@ export default function useResumableSSE(
              *  countTrailingOutputChars only counts output at the very end (0
              *  when paused at a tool call), so a snapshot's budget is never
              *  double-counted. */
-            seedLive(
-              countTrailingOutputChars(data.resumeState?.aggregatedContent),
-              resumeSubmission,
-            );
+            seedLive(countTrailingOutputChars(snapshotContent), resumeSubmission);
 
             if (data.resumeState?.runSteps) {
               for (const runStep of data.resumeState.runSteps) {
@@ -765,7 +992,11 @@ export default function useResumableSSE(
               }
             }
 
-            if (data.resumeState?.aggregatedContent && userMessage?.messageId) {
+            if (
+              snapshotContent &&
+              userMessage?.messageId &&
+              (snapshot?.createdEventEmitted !== false || snapshotContent.length > 0)
+            ) {
               const messages = getMessages() ?? [];
               const userMsgId = userMessage.messageId;
               const serverResponseId = data.resumeState.responseMessageId;
@@ -774,7 +1005,7 @@ export default function useResumableSSE(
               if (serverResponseId) {
                 responseIdx = messages.findIndex((m) => m.messageId === serverResponseId);
               }
-              if (responseIdx < 0) {
+              if (responseIdx < 0 && !createdResponseMessageId) {
                 responseIdx = messages.findIndex(
                   (m) =>
                     !m.isCreatedByUser &&
@@ -795,7 +1026,7 @@ export default function useResumableSSE(
                 const oldContent = messages[responseIdx]?.content;
                 const responseMessage = {
                   ...messages[responseIdx],
-                  content: data.resumeState.aggregatedContent,
+                  content: snapshotContent,
                   iconURL: preferDefinedString(
                     messages[responseIdx]?.iconURL,
                     data.resumeState.iconURL,
@@ -819,7 +1050,7 @@ export default function useResumableSSE(
                   parentMessageId: userMsgId,
                   conversationId: currentSubmission.conversation?.conversationId ?? '',
                   text: '',
-                  content: data.resumeState.aggregatedContent,
+                  content: snapshotContent,
                   isCreatedByUser: false,
                   iconURL: data.resumeState.iconURL,
                   model: data.resumeState.model,
@@ -860,6 +1091,8 @@ export default function useResumableSSE(
               for (const pendingEvent of data.pendingEvents) {
                 if (pendingEvent.event === 'title') {
                   titleHandler(pendingEvent);
+                } else if (pendingEvent.event === 'attachment' && pendingEvent.data) {
+                  attachmentHandler({ data: pendingEvent.data, submission: resumeSubmission });
                 } else if (pendingEvent.event === UsageEvents.ON_CONTEXT_USAGE) {
                   contextHandler(pendingEvent.data, resumeSubmission);
                 } else if (pendingEvent.event === UsageEvents.ON_TOKEN_USAGE) {
@@ -908,23 +1141,24 @@ export default function useResumableSSE(
             tapContent(text, { ...currentSubmission, userMessage });
             messageHandler(text, { ...currentSubmission, userMessage, initialResponse });
           }
-        } catch (error) {
-          console.error('[ResumableSSE] Error processing message:', error);
+        } catch {
+          console.error('[ResumableSSE] Error processing message', { currentStreamId });
         }
       });
 
       /**
        * Error event handler - handles BOTH:
        * 1. HTTP-level errors (responseCode present) - 404, 401, network failures
-       * 2. Server-sent error events (event: error with data) - known errors like ViolationTypes/ErrorTypes
+       * 2. Server-sent error events (event: error with data)
        *
        * Order matters: check responseCode first since HTTP errors may also include data
        */
-      sse.addEventListener('error', async (e: MessageEvent) => {
-        /* @ts-ignore - sse.js types don't expose responseCode */
+      const handleStreamError = async (
+        e: Pick<MessageEvent, 'data'> & { responseCode?: number },
+      ) => {
         const responseCode = e.responseCode;
 
-        if (finalReceived) {
+        if (finalReceived || sseRef.current !== sse) {
           console.log('[ResumableSSE] Ignoring transport error after FINAL event', {
             responseCode,
             hasData: !!e.data,
@@ -937,10 +1171,11 @@ export default function useResumableSSE(
         // 404 → job completed & was cleaned up; messages are persisted in DB.
         // Invalidate cache once so react-query refetches instead of showing an error.
         if (responseCode === 404) {
+          if (await reconcile()) return;
           const convoId = currentSubmission.conversation?.conversationId;
           console.log('[ResumableSSE] Stream 404, invalidating messages for:', convoId);
           sse.close();
-          removeActiveJob(currentStreamId);
+          refreshActiveJob();
           /** Terminal: drop any in-flight live estimate so the gauge doesn't
            *  keep counting stale streamed output after the stream ends */
           resetLive({ ...currentSubmission, userMessage });
@@ -989,15 +1224,28 @@ export default function useResumableSSE(
 
         /**
          * Server-sent error event (event: error with data) - no responseCode.
-         * These are known errors (ErrorTypes, ViolationTypes) that should be displayed to user.
+         * These may contain a typed error to display to the user.
          * Only check e.data if there's no HTTP responseCode, since HTTP errors may also have body data.
          * Note: responseCode === 0 means transport failure (connection dropped) - treat as network error,
          * not a server-sent error payload. Use `== null` to only match undefined/null (no HTTP status).
          */
         if (responseCode == null && e.data) {
-          console.log('[ResumableSSE] Server-sent error event received:', e.data);
+          let errorData: {
+            error?: string;
+            message?: string;
+            beforeMCPOperations?: boolean;
+          } | null = null;
+          try {
+            errorData = JSON.parse(e.data);
+          } catch {
+            // Preserve unstructured server errors through the normal error handler.
+          }
+          if (errorData?.beforeMCPOperations !== true && (await reconcile())) return;
+          if (finalReceived || sseRef.current !== sse) return;
+          finalReceived = true;
+          console.log('[ResumableSSE] Server-sent error event received', { currentStreamId });
           sse.close();
-          removeActiveJob(currentStreamId);
+          refreshActiveJob();
           resetLive({ ...currentSubmission, userMessage });
           if (
             !createdStreamIdsRef.current.has(currentStreamId) &&
@@ -1006,40 +1254,10 @@ export default function useResumableSSE(
             removeConvoFromAllQueries(queryClient, currentStreamId);
           }
 
-          try {
-            const errorData = JSON.parse(e.data);
-            const errorString = errorData.error ?? errorData.message ?? JSON.stringify(errorData);
-
-            // Check if it's a known error type (ViolationTypes or ErrorTypes)
-            let isKnownError = false;
-            try {
-              const parsed =
-                typeof errorString === 'string' ? JSON.parse(errorString) : errorString;
-              const errorType = parsed?.type ?? parsed?.code;
-              if (errorType) {
-                const violationValues = Object.values(ViolationTypes) as string[];
-                const errorTypeValues = Object.values(ErrorTypes) as string[];
-                isKnownError =
-                  violationValues.includes(errorType) || errorTypeValues.includes(errorType);
-              }
-            } catch {
-              // Not JSON or parsing failed - treat as generic error
-            }
-
-            console.log('[ResumableSSE] Error type check:', { isKnownError, errorString });
-
-            // Display the error to user via errorHandler
-            errorHandler({
-              data: { text: errorString } as unknown as Parameters<typeof errorHandler>[0]['data'],
-              submission: currentSubmission as EventSubmission,
-            });
-          } catch (parseError) {
-            console.error('[ResumableSSE] Failed to parse server error:', parseError);
-            errorHandler({
-              data: { text: e.data } as unknown as Parameters<typeof errorHandler>[0]['data'],
-              submission: currentSubmission as EventSubmission,
-            });
-          }
+          errorHandler({
+            data: { text: errorData?.error ?? errorData?.message ?? e.data } as unknown as TResData,
+            submission: currentSubmission as EventSubmission,
+          });
 
           setIsSubmitting(false);
           setShowStopButton(false);
@@ -1070,7 +1288,12 @@ export default function useResumableSSE(
           reconnectTimeoutRef.current = setTimeout(() => {
             if (submissionRef.current) {
               // Reconnect with isResume=true to get sync event with any missed content
-              subscribeToStream(currentStreamId, submissionRef.current, true);
+              subscribeToStream(
+                currentStreamId,
+                submissionRef.current,
+                true,
+                createdResponseMessageId,
+              );
             }
           }, delay);
 
@@ -1080,13 +1303,13 @@ export default function useResumableSSE(
           setShowStopButton(true);
         } else {
           console.error('[ResumableSSE] Max reconnect attempts reached');
+          if (await reconcile()) return;
           sse.close();
           errorHandler({ data: undefined, submission: currentSubmission as EventSubmission });
           /** Terminal: clear the in-flight live estimate like the other
            *  stop-reconnecting paths so the gauge doesn't show stale tokens */
           resetLive({ ...currentSubmission, userMessage });
-          // Optimistically remove from active jobs on max retries
-          removeActiveJob(currentStreamId);
+          refreshActiveJob();
           if (
             !createdStreamIdsRef.current.has(currentStreamId) &&
             optimisticStreamIdsRef.current.has(currentStreamId)
@@ -1099,6 +1322,20 @@ export default function useResumableSSE(
           optimisticStreamIdsRef.current.delete(currentStreamId);
           createdStreamIdsRef.current.delete(currentStreamId);
         }
+      };
+      sse.addEventListener('error', handleStreamError);
+
+      sse.addEventListener('readystatechange', (e: { readyState: number }) => {
+        if (
+          e.readyState === SSE.CLOSED &&
+          createdResponseMessageId &&
+          !closing &&
+          !finalReceived &&
+          !reconciliation &&
+          reconnectAttemptRef.current === 0
+        ) {
+          void handleStreamError({ data: undefined, responseCode: 0 });
+        }
       });
 
       /**
@@ -1107,6 +1344,7 @@ export default function useResumableSSE(
        * Only reset state if we're NOT in a reconnection cycle.
        */
       sse.addEventListener('abort', () => {
+        closing = true;
         // If we're in a reconnection cycle, don't reset state
         // (error handler will set up the reconnect timeout)
         if (reconnectAttemptRef.current > 0) {
@@ -1159,6 +1397,8 @@ export default function useResumableSSE(
     },
     [
       token,
+      user?.id,
+      abortCompletion,
       setAbortScroll,
       setActiveRunId,
       setShowStopButton,
@@ -1190,6 +1430,7 @@ export default function useResumableSSE(
       backfillUsage,
       resetLive,
       seedLive,
+      localize,
     ],
   );
 
@@ -1200,7 +1441,10 @@ export default function useResumableSSE(
    * Readiness retries honor Retry-After until cleanup or the readiness window expires.
    */
   const startGeneration = useCallback(
-    async (currentSubmission: TSubmission, signal?: AbortSignal): Promise<string | null> => {
+    async (
+      currentSubmission: TSubmission,
+      signal?: AbortSignal,
+    ): Promise<StartedGeneration | null> => {
       const payloadData = createPayload(currentSubmission);
       let { payload } = payloadData;
       payload = removeNullishValues(payload) as TPayload;
@@ -1208,6 +1452,9 @@ export default function useResumableSSE(
       clearStepMaps();
 
       const url = payloadData.server;
+      const hasGovernedMCP = Boolean(
+        payload.endpoint === GOVERNANCE_ENDPOINT && payload.ephemeralAgent?.mcp?.length,
+      );
 
       let lastError: unknown = null;
       let requestAttempts = 0;
@@ -1219,12 +1466,12 @@ export default function useResumableSSE(
         requestAttempts += 1;
         try {
           // Use request.post which handles auth token refresh via axios interceptors
-          const data = (await request.post(url, payload)) as { streamId: string };
-          if (signal?.aborted) {
-            return null;
-          }
+          const started = hasGovernedMCP
+            ? request.post(url, payload, { headers: { [MCP_APPROVAL_HEADER]: 'v1' } })
+            : request.post(url, payload);
+          const data = (await started) as StartedGeneration;
           console.log('[ResumableSSE] Generation started:', { streamId: data.streamId });
-          return data.streamId;
+          return data;
         } catch (error) {
           if (signal?.aborted) {
             return null;
@@ -1235,7 +1482,9 @@ export default function useResumableSSE(
           const isServerNotReady = isServerNotReadyError(error);
           const remainingReadinessMs = readinessDeadline - Date.now();
           const shouldRetryNetwork =
-            isNetworkError && networkAttempts < START_GENERATION_NETWORK_RETRIES - 1;
+            !hasGovernedMCP &&
+            isNetworkError &&
+            networkAttempts < START_GENERATION_NETWORK_RETRIES - 1;
           const shouldRetryServerNotReady = isServerNotReady && remainingReadinessMs > 0;
 
           if (shouldRetryNetwork || shouldRetryServerNotReady) {
@@ -1269,7 +1518,10 @@ export default function useResumableSSE(
         return null;
       }
 
-      console.error('[ResumableSSE] Error starting generation:', lastError);
+      console.error(
+        '[ResumableSSE] Error starting generation',
+        toStartGenerationError(lastError)?.code,
+      );
 
       const axiosError = lastError as { response?: { data?: Record<string, unknown> } };
       const errorData = axiosError?.response?.data;
@@ -1283,7 +1535,12 @@ export default function useResumableSSE(
         );
       } else {
         errorHandler({
-          data: getStreamStartFailureData(errorData),
+          data: getStreamStartFailureData(
+            errorData,
+            hasGovernedMCP && isRetryableNetworkError(lastError)
+              ? localize('com_ui_mcp_start_unconfirmed')
+              : undefined,
+          ),
           submission: currentSubmission as EventSubmission,
         });
       }
@@ -1295,6 +1552,7 @@ export default function useResumableSSE(
     [
       clearStepMaps,
       errorHandler,
+      localize,
       onGovernedMCPRejected,
       setMessages,
       setIsSubmitting,
@@ -1322,7 +1580,7 @@ export default function useResumableSSE(
       return;
     }
 
-    const resumeStreamId = (submission as TSubmission & { resumeStreamId?: string }).resumeStreamId;
+    const { resumeStreamId, governedResponseId } = submission as Partial<ResumeSubmission>;
     console.log('[ResumableSSE] Effect triggered', {
       conversationId: submission.conversation?.conversationId,
       hasResumeStreamId: !!resumeStreamId,
@@ -1331,6 +1589,15 @@ export default function useResumableSSE(
     });
 
     submissionRef.current = submission;
+    let resolveReady = () => {};
+    const completion: AbortStreamCompletion = {
+      streamId: resumeStreamId,
+      responseMessageId: governedResponseId,
+      ready: new Promise<void>((resolve) => {
+        resolveReady = resolve;
+      }),
+    };
+    if (abortCompletion) abortCompletion.current = completion;
     const startController = new AbortController();
     const { signal } = startController;
 
@@ -1351,15 +1618,19 @@ export default function useResumableSSE(
         setStreamId(resumeStreamId);
         // Optimistically add to active jobs (in case it's not already there)
         addActiveJob(resumeStreamId);
-        subscribeToStream(resumeStreamId, submission, true); // isResume=true
+        subscribeToStream(resumeStreamId, submission, true, governedResponseId);
       } else {
         // New generation: start and then subscribe
         console.log('[ResumableSSE] Starting NEW generation');
-        const newStreamId = await startGeneration(submission, signal);
+        const startedGeneration = await startGeneration(submission, signal);
+        // A Stop already awaiting this POST still needs the originating identity after navigation.
+        completion.streamId = startedGeneration?.streamId;
+        completion.responseMessageId = startedGeneration?.responseMessageId;
         if (signal.aborted) {
           return;
         }
-        if (newStreamId) {
+        if (startedGeneration?.streamId) {
+          const { streamId: newStreamId, responseMessageId } = startedGeneration;
           setStreamId(newStreamId);
           // Optimistically add to active jobs
           addActiveJob(newStreamId);
@@ -1376,18 +1647,19 @@ export default function useResumableSSE(
             replaceNewConversationUrl(newStreamId);
           }
           submissionRef.current = streamSubmission;
-          subscribeToStream(newStreamId, streamSubmission);
+          subscribeToStream(newStreamId, streamSubmission, false, responseMessageId);
         } else {
           console.error('[ResumableSSE] Failed to get streamId from startGeneration');
         }
       }
     };
 
-    initStream();
+    void initStream().finally(resolveReady);
 
     return () => {
       console.log('[ResumableSSE] Cleanup - closing SSE, resetting UI state');
       startController.abort();
+      if (abortCompletion?.current === completion) abortCompletion.current = null;
       // Cleanup on unmount/navigation - close connection but DO NOT abort backend
       // Reset UI state so it doesn't leak to other conversations
       // If user returns to this conversation, useResumeOnLoad will restore the state

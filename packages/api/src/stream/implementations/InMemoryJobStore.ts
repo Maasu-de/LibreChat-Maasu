@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
 import type { StandardGraph } from '@librechat/agents';
-import type { Agents } from 'librechat-data-provider';
+import type { MCPCallRecord } from '~/governance/operation';
+import type { Agents, MCPCallStatus } from 'librechat-data-provider';
 import type {
+  CreatedJobData,
   SerializableJobData,
   UsageMetadata,
   IJobStore,
   JobStatus,
+  JobVersion,
 } from '~/stream/interfaces/IJobStore';
 
 /**
@@ -30,6 +34,7 @@ interface ContentState {
 export class InMemoryJobStore implements IJobStore {
   private jobs = new Map<string, SerializableJobData>();
   private contentState = new Map<string, ContentState>();
+  private onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>;
   private cleanupInterval: NodeJS.Timeout | null = null;
 
   /** Maps userId -> Set of streamIds (conversationIds) for active jobs */
@@ -69,13 +74,18 @@ export class InMemoryJobStore implements IJobStore {
     }
   }
 
-  async initialize(): Promise<void> {
+  async initialize(
+    onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>,
+  ): Promise<void> {
+    this.onRunningJobRemoval = onRunningJobRemoval;
     if (this.cleanupInterval) {
       return;
     }
 
     this.cleanupInterval = setInterval(() => {
-      this.cleanup();
+      this.cleanup().catch((error) => {
+        logger.error('[InMemoryJobStore] Cleanup failed:', error);
+      });
     }, 60000);
 
     if (this.cleanupInterval.unref) {
@@ -90,22 +100,33 @@ export class InMemoryJobStore implements IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
-  ): Promise<SerializableJobData> {
-    if (this.jobs.size >= this.maxJobs) {
+    governedResponseId?: string,
+  ): Promise<CreatedJobData> {
+    if (!this.jobs.has(streamId) && this.jobs.size >= this.maxJobs) {
       await this.evictOldest();
     }
 
+    const previous = this.jobs.get(streamId);
+    if (
+      previous &&
+      (previous.userId !== userId || (previous.tenantId && previous.tenantId !== tenantId))
+    ) {
+      throw new Error('Generation job owner mismatch');
+    }
     const job: SerializableJobData = {
       streamId,
       userId,
       ...(tenantId && { tenantId }),
       status: 'running',
       createdAt: Date.now(),
+      generationId: randomUUID(),
       conversationId,
+      ...(governedResponseId && { governedMCP: true, responseMessageId: governedResponseId }),
       syncSent: false,
     };
 
     this.jobs.set(streamId, job);
+    this.contentState.delete(streamId);
     // Clear any prior activity timestamp so a replacement reusing this streamId
     // (the controller handles job replacement) falls back to the fresh createdAt
     // and isn't reaped on the previous generation's stale last-activity time.
@@ -122,22 +143,91 @@ export class InMemoryJobStore implements IJobStore {
 
     logger.debug(`[InMemoryJobStore] Created job: ${streamId}`);
 
-    return job;
+    return {
+      ...job,
+      replacedGenerationId: previous?.status === 'running' ? previous.generationId : undefined,
+    };
   }
 
   async getJob(streamId: string): Promise<SerializableJobData | null> {
-    return this.jobs.get(streamId) ?? null;
+    const job = this.jobs.get(streamId);
+    return job ? { ...job } : null;
   }
 
-  async updateJob(streamId: string, updates: Partial<SerializableJobData>): Promise<void> {
+  private matchesVersion(job: SerializableJobData | undefined, version?: JobVersion): boolean {
+    return (
+      !!job &&
+      (!version ||
+        (job.generationId === version.generationId &&
+          (version.stopping == null || !!job.stopping === version.stopping)))
+    );
+  }
+
+  async updateJob(
+    streamId: string,
+    updates: Partial<SerializableJobData>,
+    version?: JobVersion,
+  ): Promise<void> {
     const job = this.jobs.get(streamId);
-    if (!job) {
+    if (!job || !this.matchesVersion(job, version)) {
       return;
     }
     Object.assign(job, updates);
   }
 
-  async deleteJob(streamId: string): Promise<void> {
+  async writeMCPCall(
+    streamId: string,
+    version: JobVersion,
+    record: MCPCallRecord,
+    expected: MCPCallStatus | undefined,
+    processId: string,
+    expiresAt?: number,
+  ): Promise<boolean> {
+    const job = this.jobs.get(streamId);
+    if (!job || !this.matchesVersion(job, version) || job.status !== 'running') return false;
+    if (job.error && expected == null) return false;
+    if (expiresAt != null && expiresAt <= Date.now()) return false;
+    const old = job.governedCalls?.[record.operationId];
+    if (old?.status !== expected) return false;
+    if (old?.claimed && !record.claimed) return false;
+    if (old?.status === record.status && (old.claimed || old.status === 'SUCCEEDED')) {
+      const result = record.resultApprovalStatus;
+      if (
+        old.status !== 'SUCCEEDED' ||
+        !result ||
+        (result === 'PENDING'
+          ? old.resultApprovalStatus != null
+          : old.resultApprovalStatus !== 'PENDING')
+      )
+        return false;
+    }
+    job.governedProcess ??= processId;
+    job.governedCalls = { ...job.governedCalls, [record.operationId]: record };
+    return true;
+  }
+
+  async markStopping(streamId: string, generationId: string): Promise<boolean> {
+    const job = this.jobs.get(streamId);
+    if (
+      job?.generationId !== generationId ||
+      job.status !== 'running' ||
+      job.stopping ||
+      job.finalEvent ||
+      job.error
+    ) {
+      return false;
+    }
+    job.stopping = true;
+    return true;
+  }
+
+  async deleteJob(streamId: string, version?: JobVersion): Promise<void> {
+    const job = this.jobs.get(streamId);
+    if (!job || !this.matchesVersion(job, version)) return;
+    const userKey = job.tenantId ? `${job.tenantId}:${job.userId}` : job.userId;
+    const userJobs = this.userJobMap.get(userKey);
+    userJobs?.delete(streamId);
+    if (userJobs?.size === 0) this.userJobMap.delete(userKey);
     this.jobs.delete(streamId);
     this.contentState.delete(streamId);
     this.lastActivity.delete(streamId);
@@ -149,8 +239,8 @@ export class InMemoryJobStore implements IJobStore {
    * stale-job failsafe in cleanup() reaps on inactivity rather than total age,
    * mirroring RedisJobStore refreshing the running TTL on each appendChunk.
    */
-  recordActivity(streamId: string): void {
-    if (this.jobs.has(streamId)) {
+  recordActivity(streamId: string, version?: JobVersion): void {
+    if (this.matchesVersion(this.jobs.get(streamId), version)) {
       this.lastActivity.set(streamId, Date.now());
     }
   }
@@ -171,7 +261,7 @@ export class InMemoryJobStore implements IJobStore {
 
   async cleanup(): Promise<number> {
     const now = Date.now();
-    const toDelete: string[] = [];
+    const toDelete: SerializableJobData[] = [];
     let staleRunning = 0;
 
     for (const [streamId, job] of this.jobs) {
@@ -179,7 +269,7 @@ export class InMemoryJobStore implements IJobStore {
       if (isFinished && job.completedAt) {
         // TTL of 0 means immediate cleanup, otherwise wait for TTL to expire
         if (this.ttlAfterComplete === 0 || now - job.completedAt > this.ttlAfterComplete) {
-          toDelete.push(streamId);
+          toDelete.push(job);
         }
       } else if (this.staleJobTimeout > 0 && job.status === 'running') {
         // Failsafe: reap jobs stuck in "running" with no generation activity for
@@ -190,25 +280,14 @@ export class InMemoryJobStore implements IJobStore {
         // mirroring RedisJobStore refreshing the running TTL on each chunk.
         const lastActive = this.lastActivity.get(streamId) ?? job.createdAt;
         if (now - lastActive > this.staleJobTimeout) {
-          toDelete.push(streamId);
+          toDelete.push(job);
           staleRunning++;
         }
       }
     }
 
-    for (const id of toDelete) {
-      const job = this.jobs.get(id);
-      if (job) {
-        const userKey = job.tenantId ? `${job.tenantId}:${job.userId}` : job.userId;
-        const userJobs = this.userJobMap.get(userKey);
-        if (userJobs) {
-          userJobs.delete(id);
-          if (userJobs.size === 0) {
-            this.userJobMap.delete(userKey);
-          }
-        }
-      }
-      await this.deleteJob(id);
+    for (const job of toDelete) {
+      await this.removeExpiredJob(job);
     }
 
     if (staleRunning > 0) {
@@ -225,31 +304,25 @@ export class InMemoryJobStore implements IJobStore {
   }
 
   private async evictOldest(): Promise<void> {
-    let oldestId: string | null = null;
+    let oldest: SerializableJobData | undefined;
     let oldestTime = Infinity;
 
-    for (const [streamId, job] of this.jobs) {
+    for (const job of this.jobs.values()) {
       if (job.createdAt < oldestTime) {
         oldestTime = job.createdAt;
-        oldestId = streamId;
+        oldest = job;
       }
     }
 
-    if (oldestId) {
-      logger.warn(`[InMemoryJobStore] Evicting oldest job: ${oldestId}`);
-      const job = this.jobs.get(oldestId);
-      if (job) {
-        const userKey = job.tenantId ? `${job.tenantId}:${job.userId}` : job.userId;
-        const userJobs = this.userJobMap.get(userKey);
-        if (userJobs) {
-          userJobs.delete(oldestId);
-          if (userJobs.size === 0) {
-            this.userJobMap.delete(userKey);
-          }
-        }
-      }
-      await this.deleteJob(oldestId);
+    if (oldest) {
+      logger.warn(`[InMemoryJobStore] Evicting oldest job: ${oldest.streamId}`);
+      await this.removeExpiredJob(oldest);
     }
+  }
+
+  private async removeExpiredJob(job: SerializableJobData): Promise<void> {
+    if (job.status === 'running' && (await this.onRunningJobRemoval?.(job))) return;
+    await this.deleteJob(job.streamId, job);
   }
 
   /** Get job count (for monitoring) */
@@ -318,7 +391,8 @@ export class InMemoryJobStore implements IJobStore {
    * Set the graph reference for a job.
    * Uses WeakRef to allow garbage collection when graph is no longer needed.
    */
-  setGraph(streamId: string, graph: StandardGraph): void {
+  setGraph(streamId: string, graph: StandardGraph, version?: JobVersion): void {
+    if (version && !this.matchesVersion(this.jobs.get(streamId), version)) return;
     const existing = this.contentState.get(streamId);
     if (existing) {
       existing.graphRef = new WeakRef(graph);
@@ -334,7 +408,12 @@ export class InMemoryJobStore implements IJobStore {
   /**
    * Set content parts reference for a job.
    */
-  setContentParts(streamId: string, contentParts: Agents.MessageContentComplex[]): void {
+  setContentParts(
+    streamId: string,
+    contentParts: Agents.MessageContentComplex[],
+    version?: JobVersion,
+  ): void {
+    if (version && !this.matchesVersion(this.jobs.get(streamId), version)) return;
     const existing = this.contentState.get(streamId);
     if (existing) {
       existing.contentParts = contentParts;
@@ -346,7 +425,8 @@ export class InMemoryJobStore implements IJobStore {
   /**
    * Set collected usage reference for a job.
    */
-  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[]): void {
+  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[], version?: JobVersion): void {
+    if (version && !this.matchesVersion(this.jobs.get(streamId), version)) return;
     const existing = this.contentState.get(streamId);
     if (existing) {
       existing.collectedUsage = collectedUsage;
@@ -358,7 +438,8 @@ export class InMemoryJobStore implements IJobStore {
   /**
    * Get collected usage for a job.
    */
-  getCollectedUsage(streamId: string): UsageMetadata[] {
+  getCollectedUsage(streamId: string, version?: JobVersion): UsageMetadata[] {
+    if (version && !this.matchesVersion(this.jobs.get(streamId), version)) return [];
     const state = this.contentState.get(streamId);
     return state?.collectedUsage ?? [];
   }
@@ -367,9 +448,13 @@ export class InMemoryJobStore implements IJobStore {
    * Get content parts for a job.
    * Returns live content from stored reference.
    */
-  async getContentParts(streamId: string): Promise<{
+  async getContentParts(
+    streamId: string,
+    version?: JobVersion,
+  ): Promise<{
     content: Agents.MessageContentComplex[];
   } | null> {
+    if (version && !this.matchesVersion(this.jobs.get(streamId), version)) return null;
     const state = this.contentState.get(streamId);
     if (!state?.contentParts) {
       return null;
@@ -383,7 +468,8 @@ export class InMemoryJobStore implements IJobStore {
    * Get run steps for a job from graph.contentData.
    * Uses WeakRef - may return empty if graph has been GC'd.
    */
-  async getRunSteps(streamId: string): Promise<Agents.RunStep[]> {
+  async getRunSteps(streamId: string, version?: JobVersion): Promise<Agents.RunStep[]> {
+    if (version && !this.matchesVersion(this.jobs.get(streamId), version)) return [];
     const state = this.contentState.get(streamId);
     if (!state?.graphRef) {
       return [];
@@ -404,7 +490,8 @@ export class InMemoryJobStore implements IJobStore {
   /**
    * Clear content state for a job.
    */
-  clearContentState(streamId: string): void {
+  clearContentState(streamId: string, version?: JobVersion): void {
+    if (version && !this.matchesVersion(this.jobs.get(streamId), version)) return;
     this.contentState.delete(streamId);
   }
 }

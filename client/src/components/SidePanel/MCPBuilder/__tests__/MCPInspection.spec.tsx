@@ -6,7 +6,12 @@ import type { MCPGovernanceDefinitions, MCPInspectionResponse } from 'librechat-
 import { mcpServerDefinitionsKey, refreshMCPServerDefinitions } from '~/data-provider/MCP';
 import MCPInspection from '../MCPInspection';
 
-jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
+jest.mock('~/hooks', () => ({
+  useLocalize: () => {
+    const localize = jest.requireActual('~/hooks/useLocalize').default();
+    return (key: string) => (key === 'com_ui_mcp_tool_unavailable' ? localize(key) : key);
+  },
+}));
 jest.mock('librechat-data-provider', () => {
   const original = jest.requireActual('librechat-data-provider');
   return {
@@ -149,7 +154,7 @@ it.each([
   expect(screen.getByText('com_ui_mcp_tool_definition_changed').parentElement).toHaveTextContent(
     'lookup',
   );
-  expect(screen.getByText('com_ui_mcp_tool_unavailable').parentElement).toHaveTextContent(
+  expect(screen.getByText('Unavailable in the latest inspection').parentElement).toHaveTextContent(
     'removed',
   );
   expect(screen.getByText(/"outputSchema"/)).toHaveTextContent('result');
@@ -259,7 +264,7 @@ it('keeps the failure visible while showing the saved unavailable tools', async 
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('com_ui_mcp_server_connection_failed');
   expect(await screen.findByText('com_ui_mcp_inspection_saved')).toBeInTheDocument();
-  expect(screen.getByText('com_ui_mcp_tool_unavailable').parentElement).toHaveTextContent(
+  expect(screen.getByText('Unavailable in the latest inspection').parentElement).toHaveTextContent(
     'removed',
   );
   expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
@@ -305,13 +310,13 @@ it('shows refreshed availability in the open panel without inspecting again', as
   renderInspection(client);
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_inspect' }));
   expect(await screen.findByText('lookup')).toBeInTheDocument();
-  expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
+  expect(screen.queryByText('Unavailable in the latest inspection')).not.toBeInTheDocument();
   const inspectCalls = jest.mocked(dataService.inspectMCPServer).mock.calls.length;
 
   await act(async () => {
     await refreshMCPServerDefinitions(client, 'remote');
   });
-  expect(await screen.findByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+  expect(await screen.findByText('Unavailable in the latest inspection')).toBeInTheDocument();
   expect(dataService.inspectMCPServer).toHaveBeenCalledTimes(inspectCalls);
 });
 
@@ -381,21 +386,21 @@ it.each(['cached', 'in-flight'] as const)(
     }
     await waitFor(() => expect(client.getQueryState(key)?.status).toBe('error'));
     expect(screen.getByText('com_ui_mcp_inspection_success')).toBeInTheDocument();
-    expect(screen.getByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+    expect(screen.getByText('Unavailable in the latest inspection')).toBeInTheDocument();
 
     read.mockResolvedValueOnce(cached);
     await act(async () => {
       await refreshMCPServerDefinitions(client, 'remote');
     });
     await waitFor(() =>
-      expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument(),
+      expect(screen.queryByText('Unavailable in the latest inspection')).not.toBeInTheDocument(),
     );
 
     read.mockRejectedValueOnce(new Error('Definitions read unavailable again'));
     await act(async () => {
       await refreshMCPServerDefinitions(client, 'remote');
     });
-    expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
+    expect(screen.queryByText('Unavailable in the latest inspection')).not.toBeInTheDocument();
   },
 );
 
@@ -427,11 +432,11 @@ it('opens and hides saved changed and unavailable definitions without a live ins
   renderInspection();
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_view_saved_definitions' }));
   expect(await screen.findByText('com_ui_mcp_connection_definition_changed')).toBeInTheDocument();
-  expect(screen.getByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+  expect(screen.getByText('Unavailable in the latest inspection')).toBeInTheDocument();
   expect(screen.queryByText('com_ui_mcp_inspection_success')).not.toBeInTheDocument();
   expect(dataService.inspectMCPServer).toHaveBeenCalledTimes(requests);
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_mcp_hide_saved_definitions' }));
-  expect(screen.queryByText('com_ui_mcp_tool_unavailable')).not.toBeInTheDocument();
+  expect(screen.queryByText('Unavailable in the latest inspection')).not.toBeInTheDocument();
 });
 
 it.each(['inspection response', 'first definitions read'] as const)(
@@ -496,7 +501,7 @@ it.each(['inspection response', 'first definitions read'] as const)(
       await refreshMCPServerDefinitions(client, 'remote');
       finishDelayedResponse();
     });
-    expect(await screen.findByText('com_ui_mcp_tool_unavailable')).toBeInTheDocument();
+    expect(await screen.findByText('Unavailable in the latest inspection')).toBeInTheDocument();
     expect(client.getQueryData(key)).toEqual(refreshed);
   },
 );

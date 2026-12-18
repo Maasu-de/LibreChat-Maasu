@@ -425,6 +425,54 @@ describe('Message Operations', () => {
     });
   });
 
+  it('retires only the deleted reply marker in the current tenant without reordering its prompt', async () => {
+    const { deleteMessage } = createMessageMethods(mongoose);
+    const conversationId = uuidv4();
+    const user = mockCtx.userId;
+    const parentMessageId = uuidv4();
+    const responseMessageId = uuidv4();
+    const deleted = { responseMessageId, generationId: uuidv4() };
+    const sibling = { responseMessageId: uuidv4(), generationId: uuidv4() };
+    const scope = { conversationId, user };
+    const seed = (tenantId: string) =>
+      tenantStorage.run({ tenantId }, async () => {
+        const parent = await Message.create({
+          ...scope,
+          messageId: parentMessageId,
+          isCreatedByUser: true,
+          governedMCPResponses: [deleted, sibling],
+        });
+        await Message.create({
+          ...scope,
+          parentMessageId,
+          messageId: responseMessageId,
+          isCreatedByUser: false,
+        });
+        return parent.updatedAt;
+      });
+    const initialTimestamp = await seed('tenant-one');
+    await seed('tenant-two');
+    await waitForTimestampTick();
+
+    await tenantStorage.run({ tenantId: 'tenant-one' }, async () => {
+      await deleteMessage(user, conversationId, responseMessageId);
+      await deleteMessage(user, conversationId, responseMessageId);
+      const parent = await Message.findOne({ ...scope, messageId: parentMessageId })
+        .select('+governedMCPResponses')
+        .lean();
+      expect(parent?.governedMCPResponses).toEqual([sibling]);
+      expect(parent?.updatedAt).toEqual(initialTimestamp);
+      expect(await Message.countDocuments({ ...scope, messageId: responseMessageId })).toBe(0);
+    });
+    await tenantStorage.run({ tenantId: 'tenant-two' }, async () => {
+      const parent = await Message.findOne({ ...scope, messageId: parentMessageId })
+        .select('+governedMCPResponses')
+        .lean();
+      expect(parent?.governedMCPResponses).toEqual([deleted, sibling]);
+      expect(await Message.countDocuments({ ...scope, messageId: responseMessageId })).toBe(1);
+    });
+  });
+
   describe('Conversation Hijacking Prevention', () => {
     it("should not allow editing a message in another user's conversation", async () => {
       const victimConversationId = uuidv4();

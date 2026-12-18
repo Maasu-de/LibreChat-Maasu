@@ -1429,7 +1429,7 @@ export function createRequestDlpFetch(
   }
   const { text, dlpReviewId } = req.body ?? {};
   req.governanceDlpSent ??= false;
-  const governedFetch = createGovernanceAgentFetch(
+  const fetchCompletion = createGovernanceAgentFetch(
     req,
     createGovernanceDlpFetch({
       userId: req.user?.id ?? '',
@@ -1459,6 +1459,12 @@ export function createRequestDlpFetch(
       onApproved: (review) => setDlpMasked(req, review),
     }),
   );
+  const governedFetch: GovernanceFetch = async (input, init) => {
+    const response = await fetchCompletion(input, init);
+    return req.projectMCPProposals && isDlpChatCompletionsUrl(input)
+      ? req.projectMCPProposals(response)
+      : response;
+  };
   sideCallFetches.set(governedFetch, createRequestDlpFetch(req, fetch, false));
   return governedFetch;
 }

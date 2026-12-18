@@ -153,7 +153,6 @@ a conversation. Check both regular and admin accounts; unsupported feature APIs
 must return 403 even when invoked directly. No live-provider calls are required
 by the regression tests.
 
-
 ## MCP schema comparison
 
 MCP Connections compares tool input and output schemas that use JSON Schema
@@ -207,7 +206,6 @@ creation, update, deletion, addition, and removal payloads, quarantine replay,
 and preservation of the original mutation IDs and occurrence times.
 
 ### Delivery worker and replay
-
 
 MongoDB must support transactions (replica set). A group mutation and its outbox
 event commit atomically; the request returns without contacting the Gateway.
@@ -281,7 +279,6 @@ warning for unresolved references. Older events without a kind remain unspecifie
 Deploy the Gateway that accepts this optional field before the updated LibreChat
 producer; older Gateway versions reject unknown audit fields.
 
-
 An unresolved source identifier is not a verified person: one alias can grant
 membership to multiple accounts under different issuers. Its marker deliberately
 does not claim a link to one future account. Strict correlation across account
@@ -308,3 +305,123 @@ ID and conversation ID. Governed saves check it to prevent a delayed generation
 from recreating deleted history. Retain these markers for the lifetime of the
 governed chat database. There is no expiration, because pending saves have no
 enforced maximum age.
+
+## Inline MCP approval
+
+When a tool needs confirmation, its inline card shows the connection, tool,
+and expandable JSON for the full governed payload. Approve and run releases
+that call in the active agent turn after the server verifies current policy
+and definitions. Reject completes the call as rejected. Stop cancels the
+run and closes its pending calls. The Stop response and the final stream event
+carry the same checked content, so either can update the live chat. Stopped
+responses preserve newer streamed text and each settled call's verified
+outcome. A call that reached dispatch without a confirmed
+result shows an unknown outcome and warns that retrying may repeat the
+operation. Starting a replacement turn in the same
+conversation cancels approvals and closes stream attachments for the replaced
+generation. The replacement starts with its own replay state. Stop and committed
+deletion still reach the generating replica after the browser disconnects.
+Single-conversation deletion and Delete all stop the active generations for
+the conversations deleted by that transaction. An unknown provider
+outcome stops further dispatch for that turn and cancels any waiting sibling
+approvals. Dispatch also stops if the approval expires during verification.
+Each card covers one call and one delivery
+stage. Result approval covers sending an already obtained result to the
+named model and tier. Data Protection supplies Warn decisions to the approval
+lifecycle separately.
+
+Clients advertise support with `X-LibreChat-MCP-Approval: v1` when starting
+a chat or a direct tool call. The header opts into the protocol. A client
+that omits it receives a structured `UNSUPPORTED` outcome with the stage and
+reasons if approval is required. The direct approval routes accept authenticated
+non-browser clients and apply the existing user rate limit to tool calls.
+A direct tool call that requires approval returns HTTP 409 with either
+`UNSUPPORTED` or `PENDING`. The latter includes
+an approval with the exact inspectable JSON payload and its expiry. Send the
+decision for that ID and token to `POST /api/agents/tools/mcp-approvals/resolve`.
+A successful direct approval returns the tool result in that response.
+Other decisions return `REJECTED`, `CANCELLED`, or `EXPIRED`. Unknown,
+mismatched, and consumed approvals return HTTP 409 with `INVALID`.
+After a run cancels a pending approval, the original caller may receive
+`CANCELLED` once using its original token before expiry. A cancellation
+response has no tool result. If the
+current policy or provider definition precludes dispatch, the direct call
+returns the existing governed denial outcome. An uncertain provider outcome
+returns the existing retry warning.
+
+Each governed proposal receives a server-generated operation ID scoped to its
+generation. The existing tool step carries that ID. The authenticated
+`GET /api/agents/tools/mcp-approvals/pending` endpoint takes the conversation,
+assistant message and server operation ID (the `toolCallId` query parameter).
+It returns the operation's exact governed arguments and checked execution status,
+plus a pending approval when available. An onward-result approval is tracked
+independently and remains actionable after execution succeeds. Approving it
+authorizes transfer to the bound model and never reruns the tool.
+Tokens are only returned by the
+authenticated, non-cacheable approval endpoint. Model-provided IDs are
+checked before dispatch. IDs over 128 UTF-16 code units are unsupported, and
+repeated IDs within one generation cannot dispatch again. Identical ID metadata
+repeated for the same streamed call is accepted. Conflicting IDs for that call
+prevent dispatch. Each rejected
+proposal retains its own addressable operation record.
+
+A decision accepted before expiry may dispatch within the latency of writing the
+dispatch record, even if that write is acknowledged just after the deadline.
+
+The supported production configuration for governed MCP approvals is one
+LibreChat instance with in-memory generation jobs. A reload can recover
+pending cards while the original job is alive. An in-memory attachment also
+restores pending cards when another tab consumed the initial stream replay.
+In Redis mode a new stream replays persisted events for its generation, and a
+resumed stream delivers events after its snapshot before switching to live
+delivery. Resume snapshots
+preserve content positions and authoritative message IDs.
+
+The generation job store holds one record for each governed operation, even
+when confirmation is disabled. Live polling, group summaries, resume, Stop and
+history use the same checked status and exact arguments. A completed sibling
+can show its status before the rest of the batch finishes. The ordinary tool
+steps deliver the results. Existing history without an operation projection
+keeps the ordinary tool display, including provider JSON with status fields.
+
+Orderly timeout and capacity cleanup use the same finalization as Stop. They
+invalidate pending approvals and preserve checked outcomes and saved results.
+A dispatched call whose result is unavailable is marked as outcome unknown.
+
+Governed chat reserves prompt and assistant response IDs on the server and uses
+the same conversation for the job, approval lookup, saved messages and restart
+recovery. Governed requests cannot override the prompt or conversation IDs.
+Deleting an assistant reply retires its recovery marker.
+
+If Stop or the stream cannot deliver a governed terminal response, the browser
+briefly checks authenticated history for the finalized reply with the reserved
+message ID in that conversation. Stop waits for the start acknowledgement to get
+that identity, even if the user navigates away after clicking Stop. When history
+contains a partial reply for a generation that has ended, the browser checks
+for the exact finalized reply. A resumed stream keeps the reserved reply ID
+even before its first tool proposal, so a late Stop cannot cancel a replacement
+generation.
+If the finalized reply is unavailable, the browser keeps verified outcomes and
+warns the user to check before retrying. When the server confirms an error ended
+the generation before any tool proposal was admitted, the browser displays the
+server error directly.
+
+When startup finds an unfinished turn whose saved prompt had governed tools
+available, it keeps the saved results and terminal outcomes. Unresolved calls
+show outcome unknown. The response includes an interruption warning even if
+the job is gone, the assistant message was missing, or a later tool batch was
+never saved. The warning may appear even if the run never used a tool. The
+operation cannot resume or replay. The approval service expires any decisions
+still held by the interrupted process.
+
+A Redis job interrupted before its first operation was recorded may appear
+active until its job expires. Additional recovery for independent Redis
+expiry and coordination across application replicas are deferred. An unmapped
+proposal makes no provider call and has no connection audit event. Mapped
+calls still record non-execution outcomes with metadata only.
+After an ambiguous network error when starting a governed chat, the browser
+avoids automatic resubmission. Check the conversation before starting another
+operation.
+
+The test-only execution gate stays in place while argument and result
+protection is integrated.

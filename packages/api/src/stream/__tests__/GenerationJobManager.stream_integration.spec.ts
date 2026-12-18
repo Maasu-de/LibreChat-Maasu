@@ -1,4 +1,5 @@
 /* eslint jest/no-standalone-expect: ["error", { "additionalTestBlockFunctions": ["testRedis"] }] */
+/* eslint jest/expect-expect: ["warn", { "assertFunctionNames": ["expect", "checkCreatedEvent"] }] */
 import type { Redis, Cluster } from 'ioredis';
 import type { ServerSentEvent, StreamEvent, CreatedEvent } from '~/types';
 import {
@@ -111,6 +112,45 @@ describe('GenerationJobManager Integration Tests', () => {
     manager.initialize();
     return manager;
   }
+
+  testRedis('fences replaced and stopping generations across Redis replicas', async () => {
+    const firstReplica = createRedisManager();
+    const secondReplica = createRedisManager();
+    const streamId = 'approval-generation-replacement';
+    try {
+      const first = await firstReplica.createJob(streamId, 'user-1', streamId);
+      await expect(secondReplica.createJob(streamId, 'user-2', streamId)).rejects.toThrow(
+        'Generation job owner mismatch',
+      );
+      expect(await first.isCurrent()).toBe(true);
+      const closed = Promise.withResolvers<void>();
+      first.abortController.signal.addEventListener('abort', () => closed.resolve(), {
+        once: true,
+      });
+      const subscription = await firstReplica.subscribe(streamId, () => {});
+      try {
+        const replacement = await secondReplica.createJob(streamId, 'user-1', streamId);
+        expect(replacement.generationId).not.toBe(first.generationId);
+        await closed.promise;
+        expect(await first.isCurrent()).toBe(false);
+        expect(await replacement.isCurrent()).toBe(true);
+        await firstReplica.completeJob(streamId, undefined, first.generationId);
+        expect(await replacement.isCurrent()).toBe(true);
+        expect(await firstReplica.getJobStore().markStopping(streamId, first.generationId!)).toBe(
+          false,
+        );
+        expect(
+          await firstReplica.getJobStore().markStopping(streamId, replacement.generationId!),
+        ).toBe(true);
+        expect(await replacement.isCurrent()).toBe(false);
+      } finally {
+        subscription?.unsubscribe();
+      }
+    } finally {
+      await firstReplica.destroy();
+      await secondReplica.destroy();
+    }
+  });
 
   async function setupDisconnectedStream(
     manager: GenerationJobManagerClass,
@@ -616,6 +656,7 @@ describe('GenerationJobManager Integration Tests', () => {
       const jobStore = services.jobStore;
       const jobData = await jobStore.getJob(streamId);
       expect(jobData?.finalEvent).toBeDefined();
+      expect(await jobStore.markStopping(streamId, jobData!.generationId!)).toBe(false);
 
       const storedFinalEvent = JSON.parse(jobData!.finalEvent!);
       expect(storedFinalEvent.final).toBe(true);
@@ -731,29 +772,17 @@ describe('GenerationJobManager Integration Tests', () => {
         abortSignaled = true;
       });
 
-      // Wait for abort listener to be set up via Redis subscription
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      const replicaB = new GenerationJobManagerClass();
+      replicaB.configure(createStreamServices({ useRedis: true, redisClient: ioredisClient }));
+      expect((await replicaB.abortJob(streamId, { userId: 'user-1' })).success).toBe(true);
 
-      // Simulate "Replica B" emitting abort signal directly via Redis
-      // This is what would happen if abortJob was called on a different replica
-      const subscriber2 = (ioredisClient as unknown as { duplicate: () => unknown }).duplicate();
-      const replicaBTransport = new RedisEventTransport(
-        ioredisClient as never,
-        subscriber2 as never,
-      );
-
-      // Emit abort signal (as if from Replica B)
-      replicaBTransport.emitAbort(streamId);
-
-      // Wait for cross-replica signal propagation
+      // Wait for cross-replica signal propagation.
       await new Promise((resolve) => setTimeout(resolve, 200));
 
-      // Replica A's abort controller should be signaled
       expect(abortSignaled).toBe(true);
       expect(job.abortController.signal.aborted).toBe(true);
 
-      replicaBTransport.destroy();
-      (subscriber2 as { disconnect: () => void }).disconnect();
+      await replicaB.destroy();
       await GenerationJobManager.destroy();
     });
 
@@ -794,6 +823,7 @@ describe('GenerationJobManager Integration Tests', () => {
 
       await replicaAJobStore.createJob(streamId, userId);
       await replicaAJobStore.updateJob(streamId, {
+        createdEventEmitted: true,
         userMessage: {
           messageId: 'msg-123',
           parentMessageId: '00000000-0000-0000-0000-000000000000',
@@ -1621,6 +1651,246 @@ describe('GenerationJobManager Integration Tests', () => {
   });
 
   describe('Atomic subscribeWithResume', () => {
+    async function checkCreatedEvent(
+      writer: GenerationJobManagerClass,
+      reader: GenerationJobManagerClass,
+      resume: boolean,
+      duringAttachment = false,
+    ) {
+      const streamId = 'authoritative-created-event';
+      const placeholder = { messageId: 'placeholder', text: 'Draft' };
+      const event: CreatedEvent = {
+        created: true,
+        streamId,
+        message: { messageId: 'server-id', sender: 'User', isCreatedByUser: true, text: 'Draft' },
+      };
+      const delivered = Promise.withResolvers<ServerSentEvent>();
+      const onChunk = jest.fn(delivered.resolve);
+      const publish = async () => {
+        await writer.updateMetadata(streamId, { responseMessageId: 'server-response-id' });
+        await writer.emitChunk(streamId, event);
+      };
+      try {
+        await writer.createJob(streamId, 'owner');
+        await writer.updateMetadata(streamId, {
+          userMessage: placeholder,
+          responseMessageId: 'placeholder-response',
+        });
+        if (duringAttachment) {
+          const subscribe = reader.subscribe.bind(reader);
+          jest.spyOn(reader, 'subscribe').mockImplementationOnce(async (...args) => {
+            await publish();
+            return subscribe(...args);
+          });
+        }
+        const resumed = resume ? await reader.subscribeWithResume(streamId, onChunk) : null;
+        const subscription =
+          resumed?.subscription ??
+          (await reader.subscribe(streamId, onChunk, undefined, undefined, {
+            replayInitial: true,
+          }));
+        expect(onChunk).not.toHaveBeenCalled();
+        if (duringAttachment) {
+          expect(resumed?.resumeState).toMatchObject({
+            userMessage: { messageId: 'server-id' },
+            responseMessageId: 'server-response-id',
+            createdEventEmitted: true,
+          });
+        } else {
+          if (resumed) {
+            expect(resumed.resumeState).toMatchObject({
+              userMessage: placeholder,
+              createdEventEmitted: false,
+            });
+          }
+          await publish();
+          await expect(delivered.promise).resolves.toEqual(event);
+          expect(onChunk).toHaveBeenCalledTimes(1);
+        }
+        expect((await reader.getResumeState(streamId))?.createdEventEmitted).toBe(true);
+        subscription?.unsubscribe();
+      } finally {
+        if (reader !== writer) await reader.destroy();
+        await writer.destroy();
+      }
+    }
+
+    test.each([false, true])(
+      'delivers created on an early memory attachment (resume: %s)',
+      async (resume) => {
+        const manager = createInMemoryManager();
+        await checkCreatedEvent(manager, manager, resume);
+      },
+    );
+
+    test('includes created during in-memory resume setup', async () => {
+      const manager = createInMemoryManager();
+      await checkCreatedEvent(manager, manager, true, true);
+    });
+
+    testRedis.each([false, true])(
+      'delivers created on an early cross-replica attachment (resume: %s)',
+      async (resume) => {
+        await checkCreatedEvent(createRedisManager(), createRedisManager(), resume);
+      },
+    );
+
+    testRedis('includes created during Redis resume setup', async () => {
+      await checkCreatedEvent(createRedisManager(), createRedisManager(), true, true);
+    });
+
+    testRedis(
+      'retains sparse content positions alongside the Redis snapshot and live step indexes',
+      async () => {
+        const writer = createRedisManager();
+        const reader = createRedisManager();
+        const streamId = 'sparse-resume-content';
+        const step = (index: number, callId?: string): StreamEvent => ({
+          event: 'on_run_step',
+          data: {
+            id: `step-${index}`,
+            runId: 'response',
+            index,
+            stepDetails: callId
+              ? { type: 'tool_calls', tool_calls: [{ id: callId, name: 'lookup', args: '{}' }] }
+              : { type: 'message_creation' },
+          },
+        });
+        try {
+          await writer.createJob(streamId, 'owner');
+          for (const event of [step(0), step(1), step(2, 'first'), step(3), step(4, 'second')]) {
+            await writer.emitChunk(streamId, event);
+          }
+          const live = Promise.withResolvers<ServerSentEvent>();
+          const { subscription, resumeState } = await reader.subscribeWithResume(
+            streamId,
+            live.resolve,
+          );
+          const sparseContent = {
+            aggregatedContent: [
+              expect.objectContaining({ tool_call: expect.objectContaining({ id: 'first' }) }),
+              expect.objectContaining({ tool_call: expect.objectContaining({ id: 'second' }) }),
+            ],
+            contentPartIndexes: [2, 4],
+          };
+          expect(resumeState).toMatchObject(sparseContent);
+          expect(await reader.getResumeState(streamId)).toMatchObject(sparseContent);
+          expect(resumeState?.runSteps.map(({ index }) => index)).toEqual([0, 1, 2, 3, 4]);
+          const nextStep = step(5, 'third');
+          await writer.emitChunk(streamId, nextStep);
+          await expect(live.promise).resolves.toEqual(nextStep);
+          subscription?.unsubscribe();
+        } finally {
+          await reader.destroy();
+          await writer.destroy();
+        }
+      },
+    );
+
+    testRedis('replays gap deltas in order without collapsing identical chunks', async () => {
+      const writer = createRedisManager();
+      const reader = createRedisManager();
+      const streamId = 'resume-delta-boundary';
+      const step = {
+        event: 'on_run_step',
+        data: { id: 'step-1', runId: 'run-1', index: 0, stepDetails: { type: 'message_creation' } },
+      };
+      const delta = (text: string): ServerSentEvent => ({
+        event: 'on_message_delta',
+        data: { id: 'step-1', delta: { content: { type: 'text', text } } },
+      });
+      const subscribe = reader.subscribe.bind(reader);
+      const live = Promise.withResolvers<ServerSentEvent>();
+
+      try {
+        await writer.createJob(streamId, 'owner');
+        await writer.emitChunk(streamId, step);
+        await writer.emitChunk(streamId, delta('before'));
+        jest.spyOn(reader, 'subscribe').mockImplementationOnce(async (...args) => {
+          await writer.emitChunk(streamId, delta(' gap'));
+          await writer.emitChunk(streamId, delta(' gap'));
+          return subscribe(...args);
+        });
+        const { subscription, resumeState, pendingEvents } = await reader.subscribeWithResume(
+          streamId,
+          live.resolve,
+        );
+        expect(resumeState?.runSteps).toEqual([step.data]);
+        expect(resumeState?.aggregatedContent).toEqual([{ type: 'text', text: 'before' }]);
+        expect(pendingEvents).toEqual([delta(' gap'), delta(' gap')]);
+        await writer.emitChunk(streamId, delta(' after'));
+        await expect(live.promise).resolves.toEqual(delta(' after'));
+        subscription?.unsubscribe();
+      } finally {
+        await reader.destroy();
+        await writer.destroy();
+      }
+    });
+
+    testRedis('discards a snapshot if the job is replaced before attachment', async () => {
+      const writer = createRedisManager();
+      const reader = createRedisManager();
+      const streamId = 'replaced-resume-boundary';
+      const subscribe = reader.subscribe.bind(reader);
+      try {
+        const original = await writer.createJob(streamId, 'owner');
+        jest.spyOn(reader, 'subscribe').mockImplementationOnce(async (...args) => {
+          await writer.createJob(streamId, 'owner');
+          await writer.emitChunk(streamId, { event: 'test', data: 'replacement output' });
+          return subscribe(...args);
+        });
+        const onChunk = jest.fn();
+        const onDone = jest.fn();
+        const result = await reader.subscribeWithResume(
+          streamId,
+          onChunk,
+          onDone,
+          undefined,
+          original,
+        );
+        expect(result).toEqual({ subscription: null, resumeState: null, pendingEvents: [] });
+        expect(onChunk).not.toHaveBeenCalled();
+        expect(onDone).not.toHaveBeenCalled();
+      } finally {
+        await reader.destroy();
+        await writer.destroy();
+      }
+    });
+
+    testRedis('delivers Stop after publication while a non-retained job still exists', async () => {
+      const writer = createRedisManager();
+      const reader = createRedisManager();
+      const streamId = 'stop-before-removal';
+      const beforeDelete = Promise.withResolvers<void>();
+      const allowDelete = Promise.withResolvers<void>();
+      const store = writer.getJobStore();
+      const deleteJob = store.deleteJob.bind(store);
+      jest.spyOn(store, 'deleteJob').mockImplementationOnce(async (...args) => {
+        beforeDelete.resolve();
+        await allowDelete.promise;
+        return deleteJob(...args);
+      });
+      await writer.createJob(streamId, 'owner');
+      const oldSubscription = await reader.subscribe(streamId, () => {});
+      oldSubscription?.unsubscribe();
+      const stopped = writer.abortJob(streamId);
+      try {
+        await beforeDelete.promise;
+        const onDone = jest.fn();
+        const result = await reader.subscribeWithResume(streamId, jest.fn(), onDone);
+        expect(result.resumeState).toBeNull();
+        expect(onDone).toHaveBeenCalledTimes(1);
+        expect(onDone).toHaveBeenCalledWith(
+          expect.objectContaining({ final: true, aborted: true }),
+        );
+      } finally {
+        allowDelete.resolve();
+        await stopped;
+        await reader.destroy();
+        await writer.destroy();
+      }
+    });
+
     test('should return empty pendingEvents for pre-snapshot buffer events (in-memory)', async () => {
       const manager = createInMemoryManager();
       const streamId = `atomic-drain-${Date.now()}`;
@@ -1732,6 +2002,9 @@ describe('GenerationJobManager Integration Tests', () => {
       const finalEvent = { final: true, responseMessage: { text: 'Done' } } as ServerSentEvent;
       await manager.createJob(streamId, 'user-1');
       await manager.emitDone(streamId, finalEvent);
+      const jobStore = manager.getJobStore();
+      const job = await jobStore.getJob(streamId);
+      expect(await jobStore.markStopping(streamId, job!.generationId!)).toBe(false);
       await manager.completeJob(streamId);
 
       const doneEvents: ServerSentEvent[] = [];
@@ -2059,10 +2332,6 @@ describe('GenerationJobManager Integration Tests', () => {
       const streamId = `cross-live-${Date.now()}`;
       await replicaA.createJob(streamId, 'user-1');
 
-      const replicaBJobStore = new RedisJobStore(ioredisClient!);
-      await replicaBJobStore.initialize();
-      await replicaBJobStore.createJob(streamId, 'user-1');
-
       const receivedOnB: unknown[] = [];
       const subB = await replicaB.subscribe(streamId, (event: unknown) => receivedOnB.push(event));
 
@@ -2083,7 +2352,6 @@ describe('GenerationJobManager Integration Tests', () => {
       }
 
       subB?.unsubscribe();
-      replicaBJobStore.destroy();
       await replicaA.destroy();
       await replicaB.destroy();
     });
@@ -2108,10 +2376,6 @@ describe('GenerationJobManager Integration Tests', () => {
       const streamId = `cross-seq-safe-${Date.now()}`;
 
       await replicaA.createJob(streamId, 'user-1');
-      const replicaBJobStore = new RedisJobStore(ioredisClient!);
-      await replicaBJobStore.initialize();
-      await replicaBJobStore.createJob(streamId, 'user-1');
-
       const receivedOnB: unknown[] = [];
       const subB = await replicaB.subscribe(streamId, (event: unknown) => receivedOnB.push(event));
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -2162,7 +2426,6 @@ describe('GenerationJobManager Integration Tests', () => {
 
       subA?.unsubscribe();
       subB?.unsubscribe();
-      replicaBJobStore.destroy();
       await replicaA.destroy();
       await replicaB.destroy();
     });
@@ -2201,10 +2464,6 @@ describe('GenerationJobManager Integration Tests', () => {
       replicaB.configure(servicesB);
       replicaB.initialize();
 
-      const replicaBJobStore = new RedisJobStore(ioredisClient!);
-      await replicaBJobStore.initialize();
-      await replicaBJobStore.createJob(streamId, 'user-1');
-
       const receivedOnB: unknown[] = [];
       const subB = await replicaB.subscribe(streamId, (event: unknown) => receivedOnB.push(event));
 
@@ -2226,7 +2485,6 @@ describe('GenerationJobManager Integration Tests', () => {
 
       subA?.unsubscribe();
       subB?.unsubscribe();
-      replicaBJobStore.destroy();
       await replicaA.destroy();
       await replicaB.destroy();
     });

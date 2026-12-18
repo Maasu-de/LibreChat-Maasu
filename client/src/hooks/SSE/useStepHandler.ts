@@ -1,6 +1,7 @@
 import { useCallback, useRef } from 'react';
 import { useRecoilCallback } from 'recoil';
 import {
+  mergeMCPCallProjection,
   Constants,
   StepTypes,
   StepEvents,
@@ -428,6 +429,10 @@ export default function useStepHandler({
     } else if (contentType === ContentTypes.TOOL_CALL && 'tool_call' in contentPart) {
       const existingContent = updatedContent[index] as Agents.ToolCallContent | undefined;
       const existingToolCall = existingContent?.tool_call;
+      const operation = mergeMCPCallProjection(
+        existingToolCall?.governedMCP,
+        contentPart.tool_call.governedMCP,
+      );
       const toolCallArgs = (contentPart.tool_call as Agents.ToolCall).args;
       /** When args are a valid object, they are likely already invoked */
       let args =
@@ -447,7 +452,8 @@ export default function useStepHandler({
       const newToolCall: Agents.ToolCall & PartMetadata = {
         id,
         name,
-        args,
+        args: operation?.arguments ?? args,
+        ...(operation && { governedMCP: operation }),
         type: ToolCallTypes.TOOL_CALL,
         auth: contentPart.tool_call.auth,
         expires_at: contentPart.tool_call.expires_at,
@@ -694,6 +700,7 @@ export default function useStepHandler({
                 name: toolCall.name ?? '',
                 args: toolCall.args,
                 id: toolCallId,
+                governedMCP: toolCall.governedMCP,
               },
             };
 

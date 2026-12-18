@@ -1,14 +1,18 @@
 import { renderHook, act, waitFor } from '@testing-library/react';
 import {
   Constants,
+  ContentTypes,
   GOVERNANCE_ENDPOINT,
   LocalStorageKeys,
+  MCP_APPROVAL_HEADER,
   QueryKeys,
   StepEvents,
+  dataService,
   request,
 } from 'librechat-data-provider';
 import type { TMessage, TSubmission } from 'librechat-data-provider';
 import type { TPendingDlpReview } from '~/common';
+import type { AbortStreamCompletion } from '~/data-provider';
 
 type SSEEventListener = (e: Partial<MessageEvent> & { responseCode?: number }) => void;
 
@@ -24,7 +28,7 @@ interface MockSSEInstance {
 const mockSSEInstances: MockSSEInstance[] = [];
 
 jest.mock('sse.js', () => ({
-  SSE: jest.fn().mockImplementation(() => {
+  SSE: jest.fn((_url: string, options: { headers: Record<string, string> }) => {
     const listeners: Record<string, SSEEventListener> = {};
     const instance: MockSSEInstance = {
       addEventListener: jest.fn((event: string, cb: SSEEventListener) => {
@@ -32,7 +36,7 @@ jest.mock('sse.js', () => ({
       }),
       stream: jest.fn(),
       close: jest.fn(),
-      headers: {},
+      headers: options.headers,
       _listeners: listeners,
       _emit: (event, data = {}) => listeners[event]?.(data as MessageEvent),
     };
@@ -120,6 +124,11 @@ jest.mock('~/hooks/AuthContext', () => ({
   useAuthContext: () => ({ token: 'test-token', isAuthenticated: true }),
 }));
 
+jest.mock('~/hooks/useLocalize', () => ({
+  __esModule: true,
+  default: () => String,
+}));
+
 jest.mock('~/data-provider', () => ({
   startupConfigKey: () => ['startupConfig'],
   useGetStartupConfig: () => ({ data: { balance: { enabled: false } } }),
@@ -135,6 +144,7 @@ jest.mock('~/hooks/Agents/useApplyModelSpecAgents', () => ({
 const mockErrorHandler = jest.fn();
 const mockFinalHandler = jest.fn();
 const mockCreatedHandler = jest.fn();
+const mockAttachmentHandler = jest.fn();
 const mockStepHandler = jest.fn();
 const mockTitleHandler = jest.fn();
 const mockSetIsSubmitting = jest.fn();
@@ -149,7 +159,7 @@ jest.mock('~/hooks/SSE/useEventHandlers', () => {
       errorHandler: mockErrorHandler,
       finalHandler: mockFinalHandler,
       createdHandler: mockCreatedHandler,
-      attachmentHandler: jest.fn(),
+      attachmentHandler: mockAttachmentHandler,
       stepHandler: mockStepHandler,
       titleHandler: mockTitleHandler,
       contentHandler: jest.fn(),
@@ -167,12 +177,17 @@ jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
   return {
     ...actual,
-    createPayload: jest.fn(() => ({
-      payload: { model: 'gpt-4o' },
+    createPayload: jest.fn((submission: TSubmission) => ({
+      payload: {
+        model: 'gpt-4o',
+        endpoint: submission.endpointOption.endpoint,
+        ephemeralAgent: submission.ephemeralAgent,
+      },
       server: '/api/agents/chat',
     })),
     removeNullishValues: jest.fn((v: unknown) => v),
     apiBaseUrl: jest.fn(() => ''),
+    dataService: { ...actual.dataService, getFinalizedMCPResponse: jest.fn() },
     request: {
       post: jest.fn().mockResolvedValue({ streamId: 'stream-123' }),
       refreshToken: jest.fn(),
@@ -182,12 +197,14 @@ jest.mock('librechat-data-provider', () => {
 });
 
 import useResumableSSE from '~/hooks/SSE/useResumableSSE';
+import useSSE from '~/hooks/SSE/useSSE';
 
 const CONV_ID = 'conv-abc-123';
 
 type PartialSubmission = {
   conversation: { conversationId?: string; endpoint?: string };
   ephemeralAgent: TSubmission['ephemeralAgent'];
+  editedContent: TSubmission['editedContent'];
   userMessage: Record<string, unknown>;
   messages: TMessage[];
   isTemporary: boolean;
@@ -257,6 +274,43 @@ const advanceRetryTimer = async (ms: number) => {
   await flushMicrotasks();
 };
 
+describe('useSSE authentication retry', () => {
+  it.each([
+    { endpoint: GOVERNANCE_ENDPOINT, mcp: ['records'], capability: 'v1' },
+    { endpoint: GOVERNANCE_ENDPOINT, mcp: [], capability: undefined },
+    { endpoint: 'assistants', mcp: ['records'], capability: undefined },
+  ])(
+    'preserves the approval capability for $endpoint with MCP selection $mcp',
+    async ({ endpoint, mcp, capability }) => {
+      jest.mocked(request.refreshToken).mockResolvedValueOnce({
+        token: 'refreshed-token',
+        user: {
+          id: 'user-1',
+          username: 'tester',
+          name: 'Tester',
+          email: 'tester@example.test',
+          avatar: '',
+          role: 'USER',
+          provider: 'openid',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      });
+      const submission = buildSubmission({ endpointOption: { endpoint }, ephemeralAgent: { mcp } });
+      const chatHelpers = buildChatHelpers();
+      renderHook(() => useSSE(submission, chatHelpers));
+      const sse = getLastSSE();
+      expect(sse.headers[MCP_APPROVAL_HEADER]).toBe(capability);
+
+      await act(async () => sse._emit('error', { responseCode: 401 }));
+
+      expect(sse.headers[MCP_APPROVAL_HEADER]).toBe(capability);
+      expect(sse.headers.Authorization).toBe('Bearer refreshed-token');
+      expect(sse.stream).toHaveBeenCalledTimes(2);
+    },
+  );
+});
+
 describe('useResumableSSE - 404 error path', () => {
   beforeEach(() => {
     mockSSEInstances.length = 0;
@@ -291,6 +345,219 @@ describe('useResumableSSE - 404 error path', () => {
     localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}${conversationId}`, 'draft text');
     localStorage.setItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`, '[]');
   };
+
+  it.each(
+    ['Stop without a final response', 'stream 404', 'stream error'].flatMap((termination) =>
+      [false, true].map((resumed) => ({ termination, resumed })),
+    ),
+  )(
+    'reconciles only the originating finalized reply after $termination (resumed: $resumed)',
+    async ({ termination, resumed }) => {
+      jest.useFakeTimers();
+      const replyId = 'reserved-reply';
+      const response = {
+        ...buildSubmission().initialResponse,
+        messageId: replyId,
+        parentMessageId: 'prompt',
+        conversationId: CONV_ID,
+        text: 'Checked result',
+        isCreatedByUser: false,
+      } as TMessage;
+      const history = jest
+        .mocked(dataService.getFinalizedMCPResponse)
+        .mockResolvedValueOnce([
+          { ...response, messageId: 'different-generation' },
+          { ...response, conversationId: 'different-conversation' },
+        ])
+        .mockResolvedValueOnce([response]);
+      if (!resumed) {
+        jest
+          .mocked(request.post)
+          .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: replyId });
+      }
+      const chatHelpers = {
+        ...buildChatHelpers(),
+        abortCompletion: { current: null as AbortStreamCompletion | null },
+      };
+      const submission = {
+        ...buildSubmission(),
+        ...(resumed && { resumeStreamId: CONV_ID, governedResponseId: replyId }),
+      };
+      try {
+        renderHook(() => useResumableSSE(submission, chatHelpers));
+        await flushMicrotasks();
+        expect(chatHelpers.abortCompletion.current).toMatchObject({
+          streamId: CONV_ID,
+          responseMessageId: replyId,
+        });
+        const event =
+          termination === 'stream 404'
+            ? { responseCode: 404 }
+            : { data: JSON.stringify({ error: 'Generation replaced' }) };
+        await act(async () => {
+          if (termination === 'Stop without a final response') {
+            void chatHelpers.abortCompletion.current?.apply?.();
+          } else {
+            getLastSSE()._emit('error', event);
+          }
+        });
+        await flushMicrotasks();
+        expect(mockFinalHandler).not.toHaveBeenCalled();
+        expect(mockErrorHandler).not.toHaveBeenCalled();
+        await advanceRetryTimer(150);
+        expect(history).toHaveBeenCalledTimes(2);
+        expect(history).toHaveBeenLastCalledWith(CONV_ID, replyId, expect.any(AbortSignal));
+        expect(mockFinalHandler).toHaveBeenCalledTimes(1);
+        expect(mockFinalHandler).toHaveBeenCalledWith(
+          expect.objectContaining({ responseMessage: response }),
+          expect.any(Object),
+        );
+      } finally {
+        history.mockReset();
+      }
+    },
+  );
+
+  it.each([
+    JSON.stringify({ code: 'budget_exceeded', scope: 'group' }),
+    JSON.stringify({ code: 'budget_exceeded', scope: 'tenant' }),
+    'Failed to start generation',
+  ])('preserves a server-confirmed pre-proposal error %s', async (error) => {
+    jest
+      .mocked(request.post)
+      .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: 'reserved-reply' });
+    renderHook(() => useResumableSSE(buildSubmission(), buildChatHelpers()));
+    await flushMicrotasks();
+    await act(async () => {
+      getLastSSE()._emit('error', { data: JSON.stringify({ error, beforeMCPOperations: true }) });
+    });
+    expect(dataService.getFinalizedMCPResponse).not.toHaveBeenCalled();
+    expect(mockFinalHandler).not.toHaveBeenCalled();
+    expect(mockErrorHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { text: error } }),
+    );
+  });
+
+  it.each(['SUCCEEDED', 'REJECTED', 'CANCELLED'] as const)(
+    'replaces the partial with one %s reply when a resumed stream delivers its final event',
+    async (status) => {
+      const original = buildSubmission();
+      const prompt = original.userMessage as TMessage;
+      const partial = {
+        ...original.initialResponse,
+        parentMessageId: prompt.messageId,
+        unfinished: true,
+      } as TMessage;
+      const response = {
+        ...partial,
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'operation',
+              governedMCP: {
+                operationId: 'operation',
+                arguments: '{}',
+                status,
+              },
+            },
+          },
+        ],
+      } as TMessage;
+      const chatHelpers = buildChatHelpers();
+      chatHelpers.getMessages.mockReturnValue([prompt, partial, prompt, partial]);
+      const submission = {
+        ...original,
+        initialResponse: partial,
+        messages: [prompt, partial],
+        resumeStreamId: CONV_ID,
+        governedResponseId: partial.messageId,
+      };
+      renderHook(() => useResumableSSE(submission, chatHelpers));
+      await flushMicrotasks();
+
+      await act(async () => {
+        getLastSSE()._emit('message', {
+          data: JSON.stringify({
+            final: true,
+            conversation: { conversationId: CONV_ID },
+            requestMessage: prompt,
+            responseMessage: response,
+          }),
+        });
+      });
+      expect(mockFinalHandler).toHaveBeenCalledTimes(1);
+      expect(mockFinalHandler).toHaveBeenCalledWith(
+        expect.objectContaining({ runMessages: [prompt, response] }),
+        expect.any(Object),
+      );
+      expect(dataService.getFinalizedMCPResponse).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retains checked poll outcomes and warns when the finalized reply is unavailable', async () => {
+    jest.useFakeTimers();
+    const replyId = 'reserved-reply';
+    const message = {
+      ...buildSubmission().initialResponse,
+      messageId: replyId,
+      parentMessageId: 'msg-1',
+      conversationId: CONV_ID,
+      content: [
+        {
+          type: ContentTypes.TOOL_CALL,
+          tool_call: {
+            governedMCP: { operationId: 'operation', status: 'PENDING', arguments: '{}' },
+          },
+        },
+      ],
+    } as TMessage;
+    mockGetQueryData.mockImplementation((key: string[]) =>
+      key[0] === QueryKeys.mcpApproval
+        ? { operation: { operationId: 'operation', status: 'SUCCEEDED', arguments: '{}' } }
+        : undefined,
+    );
+    const history = jest.mocked(dataService.getFinalizedMCPResponse).mockResolvedValue([]);
+    jest
+      .mocked(request.post)
+      .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: replyId });
+    const submission = buildSubmission();
+    try {
+      renderHook(() =>
+        useResumableSSE(submission, {
+          ...buildChatHelpers(),
+          getMessages: () => [message],
+        }),
+      );
+      await flushMicrotasks();
+      await act(async () => {
+        getLastSSE()._emit('error', { data: JSON.stringify({ error: 'Generation replaced' }) });
+      });
+      await flushMicrotasks();
+      for (const delay of [150, 350, 700, 1400, 2800]) await advanceRetryTimer(delay);
+      expect(mockErrorHandler).not.toHaveBeenCalled();
+      expect(mockFinalHandler).toHaveBeenCalledWith(
+        expect.objectContaining({
+          responseMessage: expect.objectContaining({
+            messageId: replyId,
+            content: [
+              {
+                type: ContentTypes.TOOL_CALL,
+                tool_call: {
+                  governedMCP: { operationId: 'operation', status: 'SUCCEEDED', arguments: '{}' },
+                },
+              },
+              { type: ContentTypes.TEXT, text: 'com_ui_mcp_tool_retry_warning' },
+            ],
+          }),
+        }),
+        expect.any(Object),
+      );
+    } finally {
+      history.mockReset();
+      mockGetQueryData.mockReset();
+    }
+  });
 
   it('uses the original governed composer when assigning its optimistic conversation', async () => {
     mockGetQueryData.mockImplementationOnce(() => ({ governanceMCPExecutionEnabled: true }));
@@ -966,7 +1233,10 @@ describe('useResumableSSE - 404 error path', () => {
     }
     (request.post as jest.Mock).mockResolvedValueOnce({ streamId: 'stream-ready' });
 
-    const submission = buildSubmission();
+    const submission = buildSubmission({
+      endpointOption: { endpoint: GOVERNANCE_ENDPOINT },
+      ephemeralAgent: { mcp: ['records'] },
+    });
     const chatHelpers = buildChatHelpers();
 
     const { unmount } = renderHook(() => useResumableSSE(submission, chatHelpers));
@@ -978,12 +1248,46 @@ describe('useResumableSSE - 404 error path', () => {
     }
 
     expect(request.post).toHaveBeenCalledTimes(10);
+    expect(request.post).toHaveBeenLastCalledWith(expect.any(String), expect.any(Object), {
+      headers: { [MCP_APPROVAL_HEADER]: 'v1' },
+    });
     expect(mockSSEInstances).toHaveLength(1);
     expect(mockSSEInstances[0].stream).toHaveBeenCalledTimes(1);
     expect(mockErrorHandler).not.toHaveBeenCalled();
     unmount();
     jest.useRealTimers();
   });
+
+  it.each([true, false])(
+    'retries a lost start response only for text chat (tools = %s)',
+    async (tools) => {
+      jest.useFakeTimers();
+      (request.post as jest.Mock)
+        .mockRejectedValueOnce(Object.assign(new Error('Connection lost'), { code: 'ERR_NETWORK' }))
+        .mockResolvedValueOnce({ streamId: 'next-stream' });
+      const submission = buildSubmission({
+        endpointOption: { endpoint: GOVERNANCE_ENDPOINT },
+        ...(tools && { ephemeralAgent: { mcp: ['records'] } }),
+      });
+      const { unmount } = renderHook(() => useResumableSSE(submission, buildChatHelpers()));
+
+      await flushMicrotasks();
+      await advanceRetryTimer(1000);
+
+      expect(request.post).toHaveBeenCalledTimes(tools ? 1 : 2);
+      expect(mockSSEInstances).toHaveLength(tools ? 0 : 1);
+      if (tools) {
+        expect(mockErrorHandler).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ text: 'com_ui_mcp_start_unconfirmed' }),
+          }),
+        );
+      } else {
+        expect(mockErrorHandler).not.toHaveBeenCalled();
+      }
+      unmount();
+    },
+  );
 
   it('cancels startup readiness retries on cleanup before opening a stream', async () => {
     jest.useFakeTimers();
@@ -1132,6 +1436,42 @@ describe('useResumableSSE - 404 error path', () => {
     unmount();
   });
 
+  it('delivers attachments and tool steps captured after the resume snapshot', async () => {
+    const submission = buildSubmission();
+    const { unmount } = renderHook(() => useResumableSSE(submission, buildChatHelpers()));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const attachment = { file_id: 'output-1', tool_call_id: 'call-1' };
+    const step = {
+      event: StepEvents.ON_RUN_STEP,
+      data: {
+        id: 'step-1',
+        runId: 'response-1',
+        index: 0,
+        stepDetails: { type: 'tool_calls', tool_calls: [{ id: 'call-1', name: 'lookup' }] },
+      },
+    };
+    await act(async () => {
+      getLastSSE()._emit('message', {
+        data: JSON.stringify({
+          sync: true,
+          resumeState: { runSteps: [], responseMessageId: 'response-1' },
+          pendingEvents: [step, { event: 'attachment', data: attachment }],
+        }),
+      });
+    });
+
+    expect(mockStepHandler).toHaveBeenCalledTimes(1);
+    expect(mockStepHandler).toHaveBeenCalledWith(step, expect.anything());
+    expect(mockAttachmentHandler).toHaveBeenCalledWith({
+      data: attachment,
+      submission: expect.anything(),
+    });
+    unmount();
+  });
+
   it('anchors preliminary OAuth replay events to the response message from resume state sync', async () => {
     const submission = buildSubmission({
       userMessage: {
@@ -1251,7 +1591,11 @@ describe('useResumableSSE - 404 error path', () => {
       ...buildSubmission({
         conversation: { conversationId: CONV_ID },
         userMessage: originalUser,
-        initialResponse: originalResponse,
+        initialResponse: {
+          ...originalResponse,
+          content: [{ type: 'text', text: 'Edited prefix' }],
+        },
+        editedContent: { index: 0, type: ContentTypes.TEXT, text: 'Edited prefix' },
       }),
       resumeStreamId: CONV_ID,
     } as TSubmission & { resumeStreamId: string };
@@ -1282,6 +1626,8 @@ describe('useResumableSSE - 404 error path', () => {
                 },
               },
             ],
+            contentPartIndexes: [2],
+            createdEventEmitted: true,
             responseMessageId: 'follow-up-response',
             conversationId: CONV_ID,
             iconURL: 'https://example.com/spec-icon.png',
@@ -1293,6 +1639,7 @@ describe('useResumableSSE - 404 error path', () => {
               text: 'Follow-up prompt',
             },
           },
+          pendingEvents: [{ event: StepEvents.ON_RUN_STEP_COMPLETED, data: { result: {} } }],
         }),
       });
     });
@@ -1319,6 +1666,13 @@ describe('useResumableSSE - 404 error path', () => {
         iconURL: 'https://example.com/spec-icon.png',
         model: 'gpt-4.1',
       }),
+    );
+    expect(lastMessages[3].content).toHaveLength(3);
+    expect(lastMessages[3].content[0]).toBeUndefined();
+    expect(lastMessages[3].content[2].tool_call.id).toBe('call-oauth');
+    expect(mockStepHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ event: StepEvents.ON_RUN_STEP_COMPLETED }),
+      expect.objectContaining({ editedContent: undefined }),
     );
 
     unmount();
@@ -1752,6 +2106,53 @@ describe('useResumableSSE - approved DLP review on its way', () => {
     (request.post as jest.Mock).mockReset();
     (request.post as jest.Mock).mockResolvedValue({ streamId: 'stream-123' });
   });
+
+  it.each([false, true])(
+    'settles review only after authoritative resume metadata or created (recorded: %s)',
+    async (createdEventEmitted) => {
+      const submission = {
+        ...buildSubmission({ conversation: { conversationId: CONV_ID } }),
+        resumeStreamId: CONV_ID,
+      };
+      const { sse, unmount } = await openStream(submission);
+      await act(async () => {
+        sse._emit('message', {
+          data: JSON.stringify({
+            sync: true,
+            resumeState: {
+              runSteps: [],
+              aggregatedContent: [],
+              createdEventEmitted,
+              userMessage: { messageId: createdEventEmitted ? 'authoritative' : 'preliminary' },
+              conversationId: CONV_ID,
+            },
+          }),
+        });
+      });
+      if (createdEventEmitted) {
+        expect(settle(sendingReview)).toBeNull();
+      } else {
+        expect(mockSetDlpReview).not.toHaveBeenCalled();
+        await act(async () => {
+          sse._emit('message', {
+            data: JSON.stringify({
+              created: true,
+              message: { messageId: 'authoritative', conversationId: CONV_ID },
+            }),
+          });
+        });
+        expect(settle(sendingReview)).toBeNull();
+        expect(mockCreatedHandler).toHaveBeenLastCalledWith(
+          expect.objectContaining({ created: true }),
+          expect.objectContaining({
+            userMessage: expect.objectContaining({ messageId: 'authoritative' }),
+            initialResponse: expect.objectContaining({ parentMessageId: 'authoritative' }),
+          }),
+        );
+      }
+      unmount();
+    },
+  );
 
   it('reopens the review when the server kept it to be sent again', async () => {
     const { sse, unmount } = await openStream();

@@ -1,6 +1,7 @@
 import type { EventEmitter } from 'events';
 import type { Agents } from 'librechat-data-provider';
 import type { ServerSentEvent } from '~/types';
+import type { JobVersion, SerializableJobData } from '~/stream/interfaces/IJobStore';
 
 export interface GenerationJobMetadata {
   userId: string;
@@ -10,6 +11,8 @@ export interface GenerationJobMetadata {
   userMessage?: Agents.UserMessageMeta;
   /** Response message ID for tracking */
   responseMessageId?: string;
+  /** The response ID is reserved when the governed generation is created. */
+  governedMCP?: boolean;
   /** Sender label for the response (e.g., "GPT-4.1", "Claude") */
   sender?: string;
   /** Endpoint identifier for abort handling */
@@ -29,6 +32,8 @@ export interface GenerationJob {
   emitter: EventEmitter;
   status: GenerationJobStatus;
   createdAt: number;
+  generationId?: string;
+  isCurrent: () => Promise<boolean>;
   completedAt?: number;
   abortController: AbortController;
   error?: string;
@@ -56,6 +61,14 @@ export interface SubscribeOptions {
    * Use for resume connections after a sync event has been sent.
    */
   skipBufferReplay?: boolean;
+  version?: JobVersion;
+  /** A fresh SSE client needs the persisted prefix, including on another replica. */
+  replayInitial?: boolean;
+  chunkCursor?: string;
+  createdInSnapshot?: boolean;
+  operationsInSnapshot?: ReadonlySet<string>;
+  earlyBufferOffset?: number;
+  onAttached?: (current: SerializableJobData | null, terminal: boolean) => void;
 }
 
 /** Result of an atomic subscribe-with-resume operation */
@@ -65,7 +78,7 @@ export interface SubscribeWithResumeResult {
   /**
    * Events that arrived between the resume snapshot and the subscribe call.
    * In-memory mode: drained from earlyEventBuffer (only place they exist).
-   * Redis mode: empty — chunks are persisted to the store and appear in aggregatedContent on next resume.
+   * Redis mode: replayed from the job's persisted chunk stream.
    */
   pendingEvents: ServerSentEvent[];
 }

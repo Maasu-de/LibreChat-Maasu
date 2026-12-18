@@ -41,6 +41,12 @@ const buildQuery = (params: Record<string, unknown>): string => {
 };
 
 export const health = () => `${BASE_URL}/health`;
+export const pendingMCPApproval = (location: {
+  conversationId: string;
+  messageId: string;
+  toolCallId: string;
+}) => `${BASE_URL}/api/agents/tools/mcp-approvals/pending${buildQuery(location)}`;
+export const decideMCPApproval = () => `${BASE_URL}/api/agents/tools/mcp-approvals/resolve`;
 /** Served by the governance SSO gateway (nginx), not by LibreChat */
 export const gatewaySession = () => `${BASE_URL}/_sso/session`;
 export const governanceHealth = () => `${BASE_URL}/api/governance/health`;
