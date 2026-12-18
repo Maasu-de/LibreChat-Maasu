@@ -5952,6 +5952,177 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     }, 85000);
 
     if (mode === 'in-memory') {
+      it.each([false, true])(
+        'keeps an unrelated assistant reply intact when the request supplies its ID (same conversation: %s)',
+        async (sameConversation) => {
+          toolCallsPerTurn = 2;
+          const existing = await seedConversation();
+          const oldResponseId = randomUUID();
+          await models.Message.create({
+            user: caller.id,
+            conversationId: existing.conversationId,
+            messageId: oldResponseId,
+            parentMessageId: existing.parentMessageId,
+            isCreatedByUser: false,
+            text: 'Unrelated finished response',
+          });
+          const target = '**/api/agents/chat/' + encodeURIComponent(GOVERNANCE_ENDPOINT);
+          let supplied = false;
+          await page.route(target, (route) => {
+            const body = route.request().postDataJSON();
+            supplied = true;
+            return route.continue({
+              postData: {
+                ...body,
+                ...(sameConversation && { conversationId: existing.conversationId }),
+                responseMessageId: oldResponseId,
+              },
+            });
+          });
+          const conversationId = await submit();
+          expect(supplied).toBe(true);
+          expect(conversationId === existing.conversationId).toBe(sameConversation);
+          await pending(2);
+          await choose(0, 'Approve and run');
+          await status(/^Completed/);
+          if (sameConversation) {
+            await page.goto('about:blank');
+            await expectBrowser
+              .poll(() => models.Message.countDocuments({ conversationId, unfinished: true }))
+              .toBe(1);
+          }
+          const port = app.port;
+          await app.closeApp(true);
+          app = await browserApp(mode, port);
+          await page.goto(app.base + '/c/' + conversationId);
+          const recovered = await models.Message.findOne({
+            user: caller.id,
+            conversationId,
+            isCreatedByUser: false,
+            messageId: { $ne: oldResponseId },
+          }).lean();
+          expect(recovered?.text).toContain('Check its outcome before retrying');
+          expect(await models.Message.findOne({ messageId: oldResponseId }).lean()).toMatchObject({
+            conversationId: existing.conversationId,
+            parentMessageId: existing.parentMessageId,
+            text: 'Unrelated finished response',
+          });
+          expect(dispatchedArguments).toEqual([{ index: 0 }]);
+        },
+        65000,
+      );
+
+      it.each([false, true])(
+        'keeps streamed text when stopping after disconnect (confirmation: %s)',
+        async (confirmation) => {
+          currentPolicy.connections[connectionId].tools[lookupId].require_confirmation =
+            confirmation;
+          const result = Promise.withResolvers();
+          const finishModel = Promise.withResolvers();
+          if (!confirmation) {
+            onToolCall = async () => {
+              await result.promise;
+              return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+            };
+          }
+          onModelStream = async () => {
+            if (lastModelRequest.messages.some(({ role }) => role === 'tool')) {
+              await finishModel.promise;
+            }
+          };
+          try {
+            const conversationId = await submit();
+            if (confirmation) await pending(1);
+            else await expectBrowser.poll(() => calls.length).toBe(1);
+            await page.goto('about:blank');
+            await settledHistory(conversationId, [[confirmation ? 'PENDING' : 'DISPATCHED', {}]]);
+            await page.goto(app.base + '/c/' + conversationId);
+            if (confirmation) {
+              await pending(1);
+              await choose(null, 'Approve and run');
+            } else {
+              result.resolve();
+            }
+            await status(/^Finished$/);
+            await page.getByRole('button', { name: 'Stop generating' }).click();
+            await page.reload();
+            await status(/^Finished$/);
+            await settledHistory(conversationId, [['SUCCEEDED', {}]]);
+            const saved = await models.Message.findOne({
+              conversationId,
+              isCreatedByUser: false,
+            }).lean();
+            expect(saved.content.find((part) => part.tool_call)?.tool_call?.output).toBe(
+              'synthetic-tool-result',
+            );
+            expect(calls).toHaveLength(1);
+          } finally {
+            result.resolve();
+            finishModel.resolve();
+          }
+        },
+        65000,
+      );
+
+      it('finalizes an already saved partial after deleting its prompt', async () => {
+        const conversationId = await submit();
+        await pending(1);
+        await page.goto('about:blank');
+        await settledHistory(conversationId, [['PENDING', {}]]);
+        const partial = await models.Message.findOne({
+          conversationId,
+          isCreatedByUser: false,
+        }).lean();
+        await page.goto(app.base + '/c/' + conversationId);
+        await pending(1);
+        await toolClient()
+          .delete('/messages/' + conversationId + '/' + partial.parentMessageId)
+          .expect(204);
+        const stopped = page.waitForResponse((res) => res.url().endsWith('/api/agents/chat/abort'));
+        await page.getByRole('button', { name: 'Stop generating' }).click();
+        expect((await stopped).ok()).toBe(true);
+        await settledHistory(conversationId, [['CANCELLED', {}]]);
+        const { body } = await toolClient()
+          .get('/messages')
+          .query({ conversationId, messageId: partial.messageId })
+          .expect(200);
+        expect(body.messages[0]?.content[0]?.tool_call?.governedMCP?.status).toBe('CANCELLED');
+        expect(calls).toHaveLength(0);
+      }, 65000);
+
+      it.each(['Approve and run', 'Reject'])(
+        'honors assistant deletion after %s across restarts',
+        async (decision) => {
+          const conversationId = await submit();
+          await pending(1);
+          await choose(null, decision);
+          await status(/^Finished$/);
+          const assistant = { conversationId, isCreatedByUser: false };
+          await expectBrowser
+            .poll(() =>
+              models.Message.countDocuments({
+                ...assistant,
+                finalizedMCPGeneration: { $exists: true },
+                unfinished: { $ne: true },
+              }),
+            )
+            .toBe(1);
+          const saved = await models.Message.findOne(assistant).lean();
+          await toolClient()
+            .delete('/messages/' + conversationId + '/' + saved.messageId)
+            .expect(204);
+          expect(await models.Message.countDocuments(assistant)).toBe(0);
+          const port = app.port;
+          await app.closeApp(true);
+          app = await browserApp(mode, port);
+          await page.goto(app.base + '/c/' + conversationId);
+          await expectBrowser(messages().getByText('Look up a record')).toBeVisible();
+          expect(await models.Message.countDocuments(assistant)).toBe(0);
+          expect(calls).toHaveLength(decision === 'Reject' ? 0 : 1);
+        },
+        65000,
+      );
+
       it.each(['Approve and run', 'Reject'])(
         'orders a delayed disconnect save before %s completes',
         async (decision) => {
