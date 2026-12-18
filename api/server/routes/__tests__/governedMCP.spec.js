@@ -6050,6 +6050,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
           const stopped = page.waitForResponse((response) =>
             response.url().endsWith('/chat/abort'),
           );
+          void stopped.catch(() => {});
           await submit({ waitForNavigation: false });
           const { streamId, responseMessageId } = await startSent.promise;
           expect(streamId).not.toBe(firstConversation);
@@ -6057,7 +6058,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
           expect(stops).toHaveLength(0);
           const findApproval = () =>
             [...pendingApprovals.values()].find(
-              ({ binding }) => binding.conversation_id === streamId,
+              ({ binding }) => binding.call.conversation_id === streamId,
             )?.pending;
           await expectBrowser.poll(() => !!findApproval()).toBe(true);
           const { approval_id, token } = findApproval();
@@ -6076,6 +6077,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
             },
           );
           expect(await laterApproval.json()).toMatchObject({ status: 'CANCELLED' });
+          await settledHistory(streamId, [['CANCELLED', toolArguments]]);
           expect(calls).toHaveLength(0);
           page = firstPage;
           await pending(1);
