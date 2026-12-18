@@ -7,10 +7,12 @@ import {
   MCP_APPROVAL_HEADER,
   QueryKeys,
   StepEvents,
+  dataService,
   request,
 } from 'librechat-data-provider';
 import type { TMessage, TSubmission } from 'librechat-data-provider';
 import type { TPendingDlpReview } from '~/common';
+import type { AbortStreamCompletion } from '~/data-provider';
 
 type SSEEventListener = (e: Partial<MessageEvent> & { responseCode?: number }) => void;
 
@@ -185,6 +187,7 @@ jest.mock('librechat-data-provider', () => {
     })),
     removeNullishValues: jest.fn((v: unknown) => v),
     apiBaseUrl: jest.fn(() => ''),
+    dataService: { ...actual.dataService, getFinalizedMCPResponse: jest.fn() },
     request: {
       post: jest.fn().mockResolvedValue({ streamId: 'stream-123' }),
       refreshToken: jest.fn(),
@@ -342,6 +345,129 @@ describe('useResumableSSE - 404 error path', () => {
     localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}${conversationId}`, 'draft text');
     localStorage.setItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`, '[]');
   };
+
+  it.each(['Stop without a final response', 'stream 404', 'stream error'])(
+    'reconciles only the originating finalized reply after %s',
+    async (termination) => {
+      jest.useFakeTimers();
+      const replyId = 'reserved-reply';
+      const response = {
+        ...buildSubmission().initialResponse,
+        messageId: replyId,
+        parentMessageId: 'prompt',
+        conversationId: CONV_ID,
+        text: 'Checked result',
+        isCreatedByUser: false,
+      } as TMessage;
+      const history = jest
+        .mocked(dataService.getFinalizedMCPResponse)
+        .mockResolvedValueOnce([
+          { ...response, messageId: 'different-generation' },
+          { ...response, conversationId: 'different-conversation' },
+        ])
+        .mockResolvedValueOnce([response]);
+      jest
+        .mocked(request.post)
+        .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: replyId });
+      const chatHelpers = {
+        ...buildChatHelpers(),
+        abortCompletion: { current: null as AbortStreamCompletion | null },
+      };
+      const submission = buildSubmission();
+      try {
+        renderHook(() => useResumableSSE(submission, chatHelpers));
+        await flushMicrotasks();
+        const event =
+          termination === 'stream 404'
+            ? { responseCode: 404 }
+            : { data: JSON.stringify({ error: 'Generation replaced' }) };
+        await act(async () => {
+          if (termination === 'Stop without a final response') {
+            void chatHelpers.abortCompletion.current?.apply?.();
+          } else {
+            getLastSSE()._emit('error', event);
+          }
+        });
+        await flushMicrotasks();
+        expect(mockFinalHandler).not.toHaveBeenCalled();
+        expect(mockErrorHandler).not.toHaveBeenCalled();
+        await advanceRetryTimer(150);
+        expect(history).toHaveBeenCalledTimes(2);
+        expect(history).toHaveBeenLastCalledWith(CONV_ID, replyId, expect.any(AbortSignal));
+        expect(mockFinalHandler).toHaveBeenCalledTimes(1);
+        expect(mockFinalHandler).toHaveBeenCalledWith(
+          expect.objectContaining({ responseMessage: response }),
+          expect.any(Object),
+        );
+      } finally {
+        history.mockReset();
+      }
+    },
+  );
+
+  it('retains checked poll outcomes and warns when the finalized reply is unavailable', async () => {
+    jest.useFakeTimers();
+    const replyId = 'reserved-reply';
+    const message = {
+      ...buildSubmission().initialResponse,
+      messageId: replyId,
+      parentMessageId: 'msg-1',
+      conversationId: CONV_ID,
+      content: [
+        {
+          type: ContentTypes.TOOL_CALL,
+          tool_call: {
+            governedMCP: { operationId: 'operation', status: 'PENDING', arguments: '{}' },
+          },
+        },
+      ],
+    } as TMessage;
+    mockGetQueryData.mockImplementation((key: string[]) =>
+      key[0] === QueryKeys.mcpApproval
+        ? { operation: { operationId: 'operation', status: 'SUCCEEDED', arguments: '{}' } }
+        : undefined,
+    );
+    const history = jest.mocked(dataService.getFinalizedMCPResponse).mockResolvedValue([]);
+    jest
+      .mocked(request.post)
+      .mockResolvedValueOnce({ streamId: CONV_ID, responseMessageId: replyId });
+    const submission = buildSubmission();
+    try {
+      renderHook(() =>
+        useResumableSSE(submission, {
+          ...buildChatHelpers(),
+          getMessages: () => [message],
+        }),
+      );
+      await flushMicrotasks();
+      await act(async () => {
+        getLastSSE()._emit('error', { data: JSON.stringify({ error: 'Generation replaced' }) });
+      });
+      await flushMicrotasks();
+      for (const delay of [150, 350, 700, 1400, 2800]) await advanceRetryTimer(delay);
+      expect(mockErrorHandler).not.toHaveBeenCalled();
+      expect(mockFinalHandler).toHaveBeenCalledWith(
+        expect.objectContaining({
+          responseMessage: expect.objectContaining({
+            messageId: replyId,
+            content: [
+              {
+                type: ContentTypes.TOOL_CALL,
+                tool_call: {
+                  governedMCP: { operationId: 'operation', status: 'SUCCEEDED', arguments: '{}' },
+                },
+              },
+              { type: ContentTypes.TEXT, text: 'com_ui_mcp_tool_retry_warning' },
+            ],
+          }),
+        }),
+        expect.any(Object),
+      );
+    } finally {
+      history.mockReset();
+      mockGetQueryData.mockReset();
+    }
+  });
 
   it('uses the original governed composer when assigning its optimistic conversation', async () => {
     mockGetQueryData.mockImplementationOnce(() => ({ governanceMCPExecutionEnabled: true }));

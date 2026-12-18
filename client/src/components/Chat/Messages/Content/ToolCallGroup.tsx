@@ -284,6 +284,8 @@ export default function ToolCallGroup({
   let groupLabel = localize('com_ui_used_n_tools', { 0: String(count) });
   if (allSubagents) {
     groupLabel = getSubagentLabel();
+  } else if (!isSubmitting && toolMetadata.some((meta) => meta?.operation && !meta.hasOutput)) {
+    groupLabel = localize('com_ui_mcp_tool_group_unknown');
   } else if (toolMetadata.some((meta) => meta?.operation?.resultApprovalStatus === 'PENDING')) {
     groupLabel = localize('com_ui_mcp_tool_group_pending', { 0: String(count) });
   } else if (incompleteCount > 0) {

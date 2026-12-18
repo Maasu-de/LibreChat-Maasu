@@ -992,6 +992,8 @@
   "com_ui_mcp_tool_not_executed": "Skipped {{0}}",
   "com_ui_mcp_tool_failed": "{{0}} failed",
   "com_ui_mcp_tool_outcome_unknown": "Outcome unknown for {{0}}",
+  "com_ui_mcp_tool_outcome_unverified": "Could not confirm the outcome for {{0}}",
+  "com_ui_mcp_tool_group_unknown": "Some tool outcomes could not be confirmed",
   "com_ui_mcp_result_withheld": "Result withheld for {{0}}",
   "com_ui_mcp_tool_group_incomplete": "{{0}} tool calls · {{1}} did not complete",
   "com_ui_mcp_tool_group_pending": "{{0}} tool calls",

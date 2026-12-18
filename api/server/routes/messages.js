@@ -313,8 +313,18 @@ router.post('/:conversationId', validateMessageReq, async (req, res) => {
 router.get('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
   try {
     const { conversationId, messageId } = req.params;
+    const finalizedMCP = req.query.finalizedMCP === 'true';
+    if (finalizedMCP) res.set('Cache-Control', 'no-store');
     const message = await db.getMessages(
-      { conversationId, messageId, user: req.user.id },
+      {
+        conversationId,
+        messageId,
+        user: req.user.id,
+        ...(finalizedMCP && {
+          isCreatedByUser: false,
+          finalizedMCPGeneration: { $exists: true },
+        }),
+      },
       '-_id -__v -user',
     );
     if (!message) {

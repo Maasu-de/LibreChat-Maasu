@@ -66,6 +66,7 @@ function renderUseResumeOnLoad({
   submission = null,
   conversationId = CONVERSATION_ID,
   messagesLoaded = true,
+  boundConversationId,
   onSubmission,
   siblingIndexParentId,
   onSiblingIndex,
@@ -75,6 +76,7 @@ function renderUseResumeOnLoad({
   submission?: TSubmission | null;
   conversationId?: string;
   messagesLoaded?: boolean;
+  boundConversationId?: string;
   onSubmission?: (submission: TSubmission | null) => void;
   siblingIndexParentId?: string;
   onSiblingIndex?: (siblingIndex: number) => void;
@@ -108,9 +110,12 @@ function renderUseResumeOnLoad({
 
   return {
     getMessages,
-    ...renderHook(() => useResumeOnLoad(conversationId, getMessages, 0, messagesLoaded), {
-      wrapper,
-    }),
+    ...renderHook(
+      () => useResumeOnLoad(conversationId, getMessages, 0, messagesLoaded, boundConversationId),
+      {
+        wrapper,
+      },
+    ),
   };
 }
 
@@ -137,6 +142,22 @@ describe('useResumeOnLoad', () => {
 
     expect(mockUseStreamStatus).toHaveBeenCalledWith(CONVERSATION_ID, false);
   });
+
+  it.each([
+    [CONVERSATION_ID, false],
+    [STALE_CONVERSATION_ID, true],
+  ])(
+    'uses the bound reply when deciding whether to resume into %s',
+    (boundConversationId, enabled) => {
+      renderUseResumeOnLoad({
+        submission: buildSubmission(null),
+        messages: [buildUserMessage(CONVERSATION_ID, 'server-assigned-prompt')],
+        boundConversationId,
+      });
+
+      expect(mockUseStreamStatus).toHaveBeenCalledWith(CONVERSATION_ID, enabled);
+    },
+  );
 
   it('checks for resume when the active submission belongs to a different conversation', () => {
     renderUseResumeOnLoad({

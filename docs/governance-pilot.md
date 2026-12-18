@@ -386,9 +386,16 @@ Orderly timeout and capacity cleanup use the same finalization as Stop. They
 invalidate pending approvals and preserve checked outcomes and saved results.
 A dispatched call whose result is unavailable is marked as outcome unknown.
 
-Each generation with governed tools reserves its own assistant response ID,
-including when the request refers to a previous reply for history. Deleting
-an assistant reply retires its recovery marker.
+Governed chat reserves prompt and assistant response IDs on the server and uses
+the same conversation for the job, approval lookup, saved messages and restart
+recovery. Governed requests cannot override the prompt or conversation IDs.
+Deleting an assistant reply retires its recovery marker.
+
+If Stop or the stream cannot deliver a governed terminal response, the browser
+briefly checks authenticated history for the finalized reply with the reserved
+message ID in that conversation. A stale Stop cannot cancel the replacement
+generation. If the finalized reply is unavailable, the browser keeps verified
+outcomes and warns the user to check before retrying.
 
 When startup finds an unfinished turn whose saved prompt had governed tools
 available, it keeps the saved results and terminal outcomes. Unresolved calls

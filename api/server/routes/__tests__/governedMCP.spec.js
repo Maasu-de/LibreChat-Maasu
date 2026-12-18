@@ -1195,6 +1195,17 @@ it('invalidates an older turn when another tab starts a turn in the same convers
   const secondCard = await waitForApproval(second);
   expect((await locate(first)).body.approval).toBeNull();
   expect((await decide(firstCard, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
+  const authenticated = (request) =>
+    authenticateDirect(request, caller).set(
+      'User-Agent',
+      'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+    );
+  await authenticated(directApplicationClient().post('/api/agents/chat/abort'))
+    .send({ streamId: conversationId, responseMessageId: first.messageId })
+    .expect(404);
+  await authenticated(directApplicationClient().get(`/api/agents/chat/stream/${conversationId}`))
+    .query({ resume: 'true', responseMessageId: first.messageId })
+    .expect(404);
   expect((await locate(second)).body.approval.approval_id).toBe(secondCard.approval_id);
   expect((await GenerationJobManager.abortJob(conversationId)).success).toBe(true);
   expect((await decide(secondCard, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
@@ -5447,7 +5458,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     }, 50).unref();
   }
 
-  async function browserApp(mode, port) {
+  async function browserApp(mode, port, keepCompleted = true) {
     if (!port) {
       const reservation = http.createServer();
       port = Number(new URL(await listen(reservation)).port);
@@ -5498,7 +5509,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         REDIS_URI: uri,
         REDIS_KEY_PREFIX_VAR: '',
         REDIS_KEY_PREFIX: redisPrefix,
-        STREAM_KEEP_COMPLETED_JOBS: 'true',
+        STREAM_KEEP_COMPLETED_JOBS: String(keepCompleted),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -5561,20 +5572,18 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     const messages = () => page.getByTestId('messages-view');
     const approval = () => page.getByRole('region', { name: 'Awaiting approval' });
     const status = async (label) => {
-      const item = messages().getByText(label).first();
-      const group = messages()
-        .getByRole('button', { name: /(?:^\d+ tool calls|^Used \d+ tools)/ })
+      const item = messages().getByText(label).filter({ visible: true }).first();
+      const collapsed = messages()
+        .getByRole('button', {
+          name: /(?:^\d+ tool calls|^Used \d+ tools)/,
+          expanded: false,
+        })
         .first();
       await expectBrowser
         .poll(
           async () => {
             if (await item.isVisible()) return true;
-            if (
-              (await group.isVisible()) &&
-              (await group.getAttribute('aria-expanded')) === 'false'
-            ) {
-              await group.click();
-            }
+            if (await collapsed.isVisible()) await collapsed.click();
             return item.isVisible();
           },
           { timeout: 15000, message: 'Expected tool status ' + label },
@@ -5587,16 +5596,8 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     const card = (index) =>
       approval().filter({ hasText: new RegExp('"index": ' + index + '\\s*}') });
     const choose = async (index, action) => {
-      const item = approval().nth(0);
-      if (index == null) {
-        await item.getByRole('button', { name: action }).click();
-        return;
-      }
-      for (const panel of await approval().all()) {
-        const details = panel.locator('details');
-        if ((await details.getAttribute('open')) == null) await details.locator('summary').click();
-      }
-      await card(index).getByRole('button', { name: action }).click();
+      const item = index == null ? approval().first() : card(index);
+      await item.getByRole('button', { name: action }).click();
     };
 
     async function submit() {
@@ -5672,6 +5673,10 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await submit();
       await pending(1);
       expect(calls).toHaveLength(0);
+      await approval().locator('summary').click();
+      await expectBrowser(approval().locator('pre')).toHaveText(
+        JSON.stringify(toolArguments, null, 2),
+      );
       await choose(null, 'Approve and run');
       await status(/^Finished$/);
       expect(dispatchedArguments).toEqual([toolArguments]);
@@ -5801,6 +5806,204 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         release.resolve();
       }
     });
+
+    if (mode === 'in-memory') {
+      it.each(['another tab', 'timeout', 'replacement'])(
+        'reconciles a mixed batch in the originating tab after %s',
+        async (termination) => {
+          await app.closeApp();
+          app = await browserApp(mode, undefined, false);
+          const primary = await browserClient(browser, app);
+          page = primary.page;
+          const resumeEvents = [];
+          page.on('console', (message) => {
+            if (message.text().startsWith('[ResumeOnLoad]')) resumeEvents.push(message.text());
+          });
+          const secondary = await primary.context.newPage();
+          const token = jwt.sign({ id: caller.id }, process.env.JWT_SECRET);
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            'User-Agent': await page.evaluate(() => navigator.userAgent),
+          };
+          const chat = app.base + '/api/agents/chat/' + encodeURIComponent(GOVERNANCE_ENDPOINT);
+          const release = Promise.withResolvers();
+          const dispatched = Promise.withResolvers();
+          const holdFinal = path.join(app.configDir, 'hold-final');
+          modelToolPlan = (completed) => {
+            if (completed === 0) return [{ id: 'earlier-call', args: { index: 4 } }];
+            if (completed === 1) {
+              return [0, 1, 2, 3].map((index) => ({ id: 'batch-' + index, args: { index } }));
+            }
+            return [];
+          };
+          onToolCall = async () => {
+            if (dispatchedArguments.at(-1)?.index === 2) {
+              dispatched.resolve();
+              await release.promise;
+            }
+            return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+          };
+
+          try {
+            const started = page.waitForRequest(
+              (request) => request.url() === chat && request.method() === 'POST',
+            );
+            const conversationId = await submit();
+            const payload = (await started).postDataJSON();
+            await pending(1);
+            await choose(null, 'Approve and run');
+            await pending(4);
+            await choose(0, 'Approve and run');
+            await status(/^Completed/);
+            await choose(1, 'Reject');
+            await status(/^Rejected/);
+            await choose(2, 'Approve and run');
+            await dispatched.promise;
+            await pending(1);
+            const [prompt] = await models.Message.find({ conversationId, isCreatedByUser: true })
+              .select('+governedMCPResponses')
+              .lean();
+            const replyId = prompt.governedMCPResponses[0].responseMessageId;
+            const historyURL = `${app.base}/api/messages/${conversationId}/${replyId}?finalizedMCP=true`;
+            const reconciled = page.waitForResponse((res) => res.url() === historyURL && res.ok());
+            void reconciled.catch(() => {});
+
+            if (termination === 'replacement') {
+              modelToolPlan = () => [];
+              const replacement = await secondary.request.post(chat, {
+                headers,
+                data: { ...payload, conversationId, text: 'Replacement turn' },
+              });
+              expect(replacement.ok()).toBe(true);
+              expect(await replacement.text()).toContain('"status":"started"');
+            } else {
+              writeFileSync(holdFinal, '');
+              if (termination === 'timeout') {
+                writeFileSync(path.join(app.configDir, 'cleanup-job'), conversationId);
+                await expectBrowser
+                  .poll(() => existsSync(path.join(app.configDir, 'cleanup-finished')))
+                  .toBe(true);
+              } else {
+                await secondary.goto(app.base + '/c/' + conversationId);
+                const otherStop = secondary.waitForResponse((res) =>
+                  res.url().endsWith('/api/agents/chat/abort'),
+                );
+                await secondary.getByRole('button', { name: 'Stop generating' }).click();
+                expect(await (await otherStop).json()).toMatchObject({
+                  success: true,
+                  aborted: conversationId,
+                });
+              }
+              const redundant = page.waitForResponse((res) =>
+                res.url().endsWith('/api/agents/chat/abort'),
+              );
+              await page.getByRole('button', { name: 'Stop generating' }).click();
+              expect((await redundant).status()).toBe(404);
+            }
+
+            const [saved] = await (await reconciled).json();
+            expect(saved.messageId).toBe(replyId);
+            expect(
+              saved.content
+                .filter((part) => part.tool_call)
+                .map(({ tool_call: call }) => call.governedMCP.status),
+            ).toEqual(['SUCCEEDED', 'SUCCEEDED', 'REJECTED', 'OUTCOME_UNKNOWN', 'CANCELLED']);
+            expect(
+              saved.content.find((part) => part.tool_call?.governedMCP.status === 'SUCCEEDED')
+                .tool_call.output,
+            ).toBe('synthetic-tool-result');
+            try {
+              await status(/^Outcome unknown for/);
+              await status(/^Cancelled/);
+              await status(/^Rejected/);
+              await status(/^Completed/);
+            } catch (error) {
+              throw new Error(
+                `${error.message}\nRendered conversation:\n${await messages().innerText()}\n${resumeEvents.slice(-8).join('\n')}`,
+              );
+            }
+            await expectBrowser(
+              messages().getByText(/Check its outcome before retrying/),
+            ).toBeVisible();
+            expect(dispatchedArguments).toEqual([{ index: 4 }, { index: 0 }, { index: 2 }]);
+          } finally {
+            rmSync(holdFinal, { force: true });
+            release.resolve();
+          }
+        },
+        65000,
+      );
+
+      it.each([
+        ['overrideUserMessageId', 'prompt', '__0', false],
+        ['overrideUserMessageId', 'reply', '__0', false],
+        ['overrideUserMessageId', 'reply', '', true],
+        ['overrideConvoId', 'conversation', '__0', false],
+      ])(
+        'rejects conflicting %s for a %s with suffix %s (same conversation: %s)',
+        async (field, target, suffix, sameConversation) => {
+          const existing = await seedConversation();
+          const replyId = randomUUID();
+          const generationId = randomUUID();
+          await require('~/models').markGovernedMCPResponse(
+            caller.id,
+            existing.conversationId,
+            existing.parentMessageId,
+            {
+              responseMessageId: replyId,
+              generationId,
+            },
+          );
+          await models.Message.create({
+            user: caller.id,
+            conversationId: existing.conversationId,
+            messageId: replyId,
+            parentMessageId: existing.parentMessageId,
+            isCreatedByUser: false,
+            text: 'Existing assistant reply',
+          });
+          const ids = {
+            prompt: existing.parentMessageId,
+            reply: replyId,
+            conversation: existing.conversationId,
+          };
+          const chat = '/api/agents/chat/' + encodeURIComponent(GOVERNANCE_ENDPOINT);
+          await page.route('**' + chat, (route) =>
+            route.continue({
+              postData: {
+                ...route.request().postDataJSON(),
+                ...(sameConversation && { conversationId: existing.conversationId }),
+                [field]: ids[target] + suffix,
+              },
+            }),
+          );
+          await page.getByRole('button', { name: 'MCP Servers' }).click();
+          await page.getByRole('menuitemcheckbox', { name: /records/i }).click();
+          await page.keyboard.press('Escape');
+          const rejected = page.waitForResponse((res) => new URL(res.url()).pathname === chat);
+          const input = page.locator('#prompt-textarea');
+          await input.fill('Look up a record');
+          await input.press('Enter');
+          expect((await rejected).status()).toBe(403);
+          await pending(0);
+          expect(modelRequests).toHaveLength(0);
+          expect(calls).toHaveLength(0);
+          const original = await models.Message.findOne({ messageId: existing.parentMessageId })
+            .select('+governedMCPResponses')
+            .lean();
+          expect(original).toMatchObject({
+            conversationId: existing.conversationId,
+            governedMCPResponses: [{ responseMessageId: replyId, generationId }],
+          });
+          expect(await models.Message.findOne({ messageId: replyId }).lean()).toMatchObject({
+            conversationId: existing.conversationId,
+            isCreatedByUser: false,
+            text: 'Existing assistant reply',
+          });
+        },
+        65000,
+      );
+    }
 
     const restartCases =
       mode === 'Redis' ? [{ expired: false }, { expired: true }] : [{ expired: false }];

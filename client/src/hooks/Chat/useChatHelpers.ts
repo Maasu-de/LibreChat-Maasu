@@ -3,7 +3,7 @@ import { QueryKeys, isAssistantsEndpoint } from 'librechat-data-provider';
 import { useQueryClient } from '@tanstack/react-query';
 import { useRecoilState, useSetRecoilState } from 'recoil';
 import type { TMessage } from 'librechat-data-provider';
-import type { AbortStreamResponse, ActiveJobsResponse } from '~/data-provider';
+import type { AbortStreamCompletion, ActiveJobsResponse } from '~/data-provider';
 import useChatFunctions from '~/hooks/Chat/useChatFunctions';
 import { useAbortStreamMutation } from '~/data-provider';
 import useNewConvo from '~/hooks/useNewConvo';
@@ -19,7 +19,7 @@ export default function useChatHelpers(index = 0, paramId?: string) {
 
   const queryClient = useQueryClient();
   const abortMutation = useAbortStreamMutation();
-  const abortCompletion = useRef<{ apply?: (result: AbortStreamResponse) => void } | null>(null);
+  const abortCompletion = useRef<AbortStreamCompletion | null>(null);
 
   const { newConversation } = useNewConvo(index);
   const { useCreateConversationAtom } = store;
@@ -152,18 +152,29 @@ export default function useChatHelpers(index = 0, paramId?: string) {
       }));
 
       const completion = abortCompletion.current;
+      const responseMessageId = completion?.responseMessageId;
       try {
         console.log('[useChatHelpers] Calling abort mutation for:', conversationId);
-        const result = await abortMutation.mutateAsync({ conversationId });
+        const result = await abortMutation.mutateAsync({
+          conversationId,
+          ...(responseMessageId && { responseMessageId, streamId: completion?.streamId }),
+        });
         console.log('[useChatHelpers] Abort mutation succeeded');
-        if (abortCompletion.current === completion) {
-          completion?.apply?.(result);
-        }
+        if (abortCompletion.current !== completion) return;
+        if (await completion?.apply?.(result)) return;
       } catch (error) {
         console.error('[useChatHelpers] Abort failed:', error);
-      } finally {
-        if (abortCompletion.current === completion) clearAllSubmissions();
+        if (responseMessageId) {
+          if (
+            abortCompletion.current === completion &&
+            (error as { response?: { status?: number } })?.response?.status === 404
+          ) {
+            await completion?.apply?.();
+          }
+          return;
+        }
       }
+      if (abortCompletion.current === completion) clearAllSubmissions();
     } else {
       // For assistants endpoints, just clear submissions (existing behavior)
       console.log('[useChatHelpers] Assistants endpoint, just clearing submissions');

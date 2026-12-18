@@ -220,12 +220,17 @@ export default function ToolCall({
   const display = (current?: MCPCallProjection) => {
     const status = current?.status;
     const finished = status ? isTerminalMCPCall(status) : false;
+    const unverified = current && !finished && !isSubmitting;
     const runningProgress = status ? Math.min(animatedProgress, 0.99) : animatedProgress;
-    const progress = finished ? 1 : runningProgress;
+    const progress = finished || unverified ? 1 : runningProgress;
     const showCancelled = status
       ? finished && status !== 'SUCCEEDED'
       : cancelled || (errorState && !output);
-    const label = current && localize(getMCPCallLabel(current), { 0: function_name });
+    const label =
+      current &&
+      localize(unverified ? 'com_ui_mcp_tool_outcome_unverified' : getMCPCallLabel(current), {
+        0: function_name,
+      });
     const finishedText = label || getFinishedText();
     const inProgressText =
       label ||
@@ -277,7 +282,7 @@ export default function ToolCall({
             )}
           </div>
         </div>
-        {status === 'OUTCOME_UNKNOWN' && (
+        {(status === 'OUTCOME_UNKNOWN' || unverified) && (
           <p role="status" className="text-xs text-text-warning">
             {localize('com_ui_mcp_tool_retry_warning')}
           </p>

@@ -2,6 +2,7 @@ const express = require('express');
 const {
   isEnabled,
   GenerationJobManager,
+  isGovernancePilotEnabled,
   isGovernanceMCPApprovalRoute,
   hasPersistableAbortContent,
   buildAbortedResponseMetadata,
@@ -68,6 +69,7 @@ router.use((req, res, next) =>
 router.get('/chat/stream/:streamId', async (req, res) => {
   const { streamId } = req.params;
   const isResume = req.query.resume === 'true';
+  const responseMessageId = req.query.responseMessageId;
 
   const job = await GenerationJobManager.getJob(streamId);
   if (!job) {
@@ -83,6 +85,9 @@ router.get('/chat/stream/:streamId', async (req, res) => {
 
   if (hasTenantMismatch(job, req.user)) {
     return res.status(403).json({ error: 'Unauthorized' });
+  }
+  if (responseMessageId != null && job.metadata.responseMessageId !== responseMessageId) {
+    return res.status(404).json({ error: 'Stream not found' });
   }
 
   const streamTelemetry = createSseStreamTelemetry({ req, res, streamId, isResume });
@@ -237,7 +242,7 @@ router.post('/chat/abort', async (req, res) => {
   logger.debug(`[AgentStream] Method: ${req.method}, Path: ${req.path}`);
   logger.debug(`[AgentStream] Body:`, req.body);
 
-  const { streamId, conversationId, abortKey } = req.body;
+  const { streamId, conversationId, abortKey, responseMessageId } = req.body;
   const userId = req.user?.id;
 
   // streamId === conversationId, so try any of the provided IDs
@@ -248,7 +253,12 @@ router.post('/chat/abort', async (req, res) => {
 
   // Fallback: if job not found and we have a userId, look up active jobs for user
   // This handles the case where frontend sends "new" but job was created with a UUID
-  if (!job && userId) {
+  if (
+    !job &&
+    userId &&
+    responseMessageId == null &&
+    (!jobStreamId || !isGovernancePilotEnabled())
+  ) {
     logger.debug(`[AgentStream] Job not found by ID, checking active jobs for user: ${userId}`);
     const activeJobIds = await GenerationJobManager.getActiveJobIdsForUser(
       userId,
@@ -272,6 +282,9 @@ router.post('/chat/abort', async (req, res) => {
 
     if (hasTenantMismatch(job, req.user)) {
       return res.status(403).json({ error: 'Unauthorized' });
+    }
+    if (responseMessageId != null && job.metadata.responseMessageId !== responseMessageId) {
+      return res.status(404).json({ error: 'Job not found', streamId: jobStreamId });
     }
 
     logger.debug(`[AgentStream] Job found, aborting: ${jobStreamId}`);
@@ -341,11 +354,12 @@ router.post('/chat/abort', async (req, res) => {
       }
     }
 
-    if (abortResult.mcpResponseManaged) res.set('Cache-Control', 'no-store');
+    const includeFinal = abortResult.mcpResponseManaged || responseMessageId != null;
+    if (includeFinal) res.set('Cache-Control', 'no-store');
     return res.json({
       success: true,
       aborted: jobStreamId,
-      ...(abortResult.mcpResponseManaged && { finalEvent: abortResult.finalEvent }),
+      ...(includeFinal && { finalEvent: abortResult.finalEvent }),
     });
   }
 

@@ -5,7 +5,7 @@ import type { TMessage, TConversation, TSubmission, Agents } from 'librechat-dat
 import type { StreamStatusResponse } from '~/data-provider';
 import { getBranchSiblingIndexesForTarget } from '~/utils';
 import { useStreamStatus } from '~/data-provider';
-import { restoreResumeContent } from './resume';
+import { hasGovernedMCPContent, restoreResumeContent } from './resume';
 import store from '~/store';
 
 function hasSubmissionUserMessage(
@@ -96,6 +96,8 @@ function buildSubmissionFromResumeState(
   const userMessageData = resumeState.userMessage;
   const responseMessageId =
     resumeState.responseMessageId ?? `${userMessageData?.messageId ?? 'resume'}_`;
+  const content = restoreResumeContent(resumeState);
+  const governed = hasGovernedMCPContent(content);
 
   // Try to find existing user message in the messages array (from database)
   const existingUserMessage = messages.find(
@@ -106,7 +108,8 @@ function buildSubmissionFromResumeState(
   const existingResponseMessage = messages.find(
     (m) =>
       !m.isCreatedByUser &&
-      (m.messageId === responseMessageId || m.parentMessageId === userMessageData?.messageId),
+      (m.messageId === responseMessageId ||
+        (!governed && m.parentMessageId === userMessageData?.messageId)),
   );
 
   // Create or use existing user message
@@ -137,7 +140,7 @@ function buildSubmissionFromResumeState(
     conversationId,
     text: '',
     // aggregatedContent is authoritative - it reflects actual job state
-    content: restoreResumeContent(resumeState) ?? [],
+    content: content ?? [],
     isCreatedByUser: false,
     role: 'assistant',
     sender: existingResponseMessage?.sender ?? resumeState.sender,
@@ -180,6 +183,7 @@ export default function useResumeOnLoad(
   getMessages: () => TMessage[] | undefined,
   runIndex = 0,
   messagesLoaded = true,
+  boundConversationId?: string,
 ) {
   const setSubmission = useSetRecoilState(store.submissionByIndex(runIndex));
   const currentSubmission = useRecoilValue(store.submissionByIndex(runIndex));
@@ -215,7 +219,10 @@ export default function useResumeOnLoad(
     submissionConvoId == null &&
     hasSubmissionUserMessage(currentSubmission, loadedMessages, conversationId);
   const hasActiveSubmissionForThisConvo =
-    !!currentSubmission && (hasExplicitSubmissionMatch || hasHydratedMessageMatch);
+    !!currentSubmission &&
+    (hasExplicitSubmissionMatch ||
+      hasHydratedMessageMatch ||
+      (!!conversationId && boundConversationId === conversationId));
   const hasStaleSubmissionForDifferentConvo =
     !!currentSubmission && submissionConvoId != null && submissionConvoId !== conversationId;
 

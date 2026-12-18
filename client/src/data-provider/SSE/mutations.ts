@@ -7,6 +7,8 @@ export interface AbortStreamParams {
   streamId?: string;
   /** The conversation ID to abort (backend will look up the job) */
   conversationId?: string;
+  /** The reserved governed reply ID, when bound to a particular generation. */
+  responseMessageId?: string;
 }
 
 export interface AbortStreamResponse {
@@ -14,6 +16,12 @@ export interface AbortStreamResponse {
   aborted?: string;
   error?: string;
   finalEvent?: TFinalResData & { aborted?: boolean; earlyAbort?: boolean };
+}
+
+export interface AbortStreamCompletion {
+  streamId?: string;
+  responseMessageId?: string;
+  apply?: (result?: AbortStreamResponse) => Promise<boolean>;
 }
 
 /**
