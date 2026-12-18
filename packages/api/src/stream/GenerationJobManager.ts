@@ -835,19 +835,19 @@ class GenerationJobManagerClass {
     mode?: 'restart' | 'cleanup',
   ): Promise<AbortResult> {
     const recover = mode === 'restart';
-    const jobData = await this.jobStore.getJob(streamId);
+    const initialJob = await this.jobStore.getJob(streamId);
     if (
-      !jobData ||
-      jobData.status !== 'running' ||
-      jobData.finalEvent ||
-      jobData.error ||
+      !initialJob ||
+      initialJob.status !== 'running' ||
+      initialJob.finalEvent ||
+      initialJob.error ||
       (owner &&
-        (jobData.userId !== owner.userId ||
-          (jobData.tenantId != null && jobData.tenantId !== owner.tenantId) ||
-          ('generationId' in owner && jobData.generationId !== owner.generationId))) ||
-      (jobData.generationId &&
-        !(recover && jobData.stopping) &&
-        !(await this.jobStore.markStopping(streamId, jobData.generationId)))
+        (initialJob.userId !== owner.userId ||
+          (initialJob.tenantId != null && initialJob.tenantId !== owner.tenantId) ||
+          ('generationId' in owner && initialJob.generationId !== owner.generationId))) ||
+      (initialJob.generationId &&
+        !(recover && initialJob.stopping) &&
+        !(await this.jobStore.markStopping(streamId, initialJob.generationId)))
     ) {
       if (!owner) {
         logger.warn(`[GenerationJobManager] Cannot abort - job not found: ${streamId}`);
@@ -862,25 +862,33 @@ class GenerationJobManagerClass {
         collectedUsage: [],
       };
     }
-    const version = { generationId: jobData.generationId, stopping: !!jobData.generationId };
+    const version = { generationId: initialJob.generationId, stopping: !!initialJob.generationId };
     const key = generationKey(streamId, version.generationId);
     const runtime = this.runtimeState.get(key);
 
     this.eventTransport.emitAbort?.(key, version.generationId);
     runtime?.abortController.abort();
-    const projected = await this.queueResponseSave(runtime, async () => {
-      const records = recover ? jobData.governedCalls : await this.stopMCPCalls(jobData, version);
+    const { jobData, projected } = await this.queueResponseSave(runtime, async () => {
+      const records = recover
+        ? initialJob.governedCalls
+        : await this.stopMCPCalls(initialJob, version);
       const result = await this.jobStore.getContentParts(streamId, version);
-      if (!this.matchesJob(await this.jobStore.getJob(streamId), version)) return [];
+      const current = await this.jobStore.getJob(streamId);
+      if (!current || !this.matchesJob(current, version)) {
+        return { jobData: initialJob, projected: [] };
+      }
       const storedContent = result?.content ?? [];
       const savedContent = await this.persistStoppedMCPResponse(
-        jobData,
+        current,
         version,
         records,
         storedContent,
         recover,
       );
-      return savedContent ?? projectMCPContent(storedContent, records, true);
+      return {
+        jobData: current,
+        projected: savedContent ?? projectMCPContent(storedContent, records, true),
+      };
     });
     const abortContent = filterPersistableAbortContent(projected);
     const shouldPersistAbortContent = abortContent.length > 0;

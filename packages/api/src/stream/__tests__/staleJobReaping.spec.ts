@@ -254,6 +254,53 @@ describe('GenerationJobManager - generation abort on reaping', () => {
     },
   );
 
+  it('uses the admitted response identity when the first operation arrives as Stop starts', async () => {
+    const { GenerationJobManagerClass } = await import('../GenerationJobManager');
+    const { InMemoryJobStore } = await import('../implementations/InMemoryJobStore');
+    const { InMemoryEventTransport } = await import('../implementations/InMemoryEventTransport');
+    const manager = new GenerationJobManagerClass();
+    const store = new InMemoryJobStore();
+    const persistMCPPartial = jest.fn();
+    manager.configure({
+      jobStore: store,
+      eventTransport: new InMemoryEventTransport(),
+      persistMCPPartial,
+    });
+    manager.initialize();
+
+    try {
+      const streamId = 'conversation';
+      const { generationId } = await manager.createJob(streamId, 'user');
+      await manager.updateMetadata(streamId, { responseMessageId: 'preliminary' });
+      const stop = store.markStopping.bind(store);
+      jest.spyOn(store, 'markStopping').mockImplementationOnce(async (id, generationId) => {
+        await manager.updateMetadata(id, { responseMessageId: 'reserved' });
+        await manager.proposeMCPCall(id, generationId, {
+          operationId: 'operation',
+          toolName: 'lookup',
+          status: 'PENDING',
+          arguments: '{}',
+        });
+        return stop(id, generationId);
+      });
+      const result = await manager.abortJob(streamId, { userId: 'user', generationId });
+      expect(result.mcpResponseManaged).toBe(true);
+      expect(result.finalEvent).toMatchObject({
+        responseMessage: {
+          messageId: 'reserved',
+          content: [{ tool_call: { governedMCP: { status: 'CANCELLED' } } }],
+        },
+      });
+      expect(persistMCPPartial).toHaveBeenCalledWith(
+        expect.objectContaining({ responseMessageId: 'reserved' }),
+        [],
+        false,
+      );
+    } finally {
+      await manager.destroy();
+    }
+  });
+
   it('sends a terminal error to a still-connected client when its job is reaped', async () => {
     const { GenerationJobManagerClass } = await import('../GenerationJobManager');
     const { InMemoryJobStore } = await import('../implementations/InMemoryJobStore');
