@@ -1,94 +1,140 @@
 import { runAsSystem, tenantStorage } from '@librechat/data-schemas';
 import type { createMethods } from '@librechat/data-schemas';
 import type { SerializableJobData } from '~/stream/interfaces/IJobStore';
-import type { Agents } from 'librechat-data-provider';
-import { ContentTypes, isTerminalMCPCall } from 'librechat-data-provider';
+import type { Agents, TMessageContentParts } from 'librechat-data-provider';
+import { ContentTypes, isTerminalMCPCall, parseTextParts } from 'librechat-data-provider';
+import { filterPersistableAbortContent } from '~/stream/abortContent';
+import { buildAbortedResponseMetadata } from '~/agents/usage';
 import { projectMCPContent, unknownMCPOutcomeMessage } from './operation';
 
 type MessageMethods = Pick<
   ReturnType<typeof createMethods>,
-  'getMessages' | 'updateMessage' | 'saveMessage'
+  'getMessages' | 'getConvo' | 'updateMessage' | 'saveMessage'
+>;
+
+type ResponseJob = Pick<
+  SerializableJobData,
+  | 'responseMessageId'
+  | 'conversationId'
+  | 'userId'
+  | 'tenantId'
+  | 'governedCalls'
+  | 'generationId'
+  | 'userMessage'
+  | 'sender'
+  | 'endpoint'
+  | 'iconURL'
+  | 'model'
+  | 'tokenUsage'
+  | 'contextUsage'
 >;
 
 export function createMCPPartialWriter(
   messages: MessageMethods,
 ): (
-  job: SerializableJobData,
+  job: ResponseJob,
   content: Agents.MessageContentComplex[],
   interrupted?: boolean,
 ) => Promise<Agents.MessageContentComplex[] | undefined> {
   return async (job, content, interrupted = false) => {
-    const { responseMessageId, conversationId, userId, tenantId, governedCalls } = job;
-    if (!responseMessageId || !conversationId || !governedCalls) return;
+    const { responseMessageId, conversationId, userId, tenantId, governedCalls, generationId } =
+      job;
+    const parentMessageId = job.userMessage?.messageId;
+    if (!responseMessageId || !conversationId || !parentMessageId || !governedCalls) return;
     return tenantStorage.run({ tenantId, userId }, async () => {
-      const [saved] = await messages.getMessages({
-        messageId: responseMessageId,
+      const [saved] = await messages.getMessages(
+        { messageId: responseMessageId, user: userId },
+        '+finalizedMCPGeneration',
+      );
+      if (
+        saved &&
+        (saved.isCreatedByUser ||
+          saved.conversationId !== conversationId ||
+          saved.parentMessageId !== parentMessageId)
+      )
+        return;
+      const existing = (saved?.content ?? []) as Agents.MessageContentComplex[];
+      if (saved && (!saved.unfinished || saved.finalizedMCPGeneration === generationId)) {
+        return existing;
+      }
+      if (existing.length === 0 && saved?.text) {
+        existing.push({ type: ContentTypes.TEXT, text: saved.text });
+      }
+      const [parent] = await messages.getMessages({
+        messageId: parentMessageId,
         conversationId,
         user: userId,
-        isCreatedByUser: false,
+        isCreatedByUser: true,
       });
+      if (!parent || (parent.expiredAt && parent.expiredAt.getTime() <= Date.now())) return;
+      if (!(await messages.getConvo(userId, conversationId))) return;
+
+      let stopped: Agents.MessageContentComplex[];
       if (interrupted) {
-        const existing = (saved?.content ?? []) as Agents.MessageContentComplex[];
         const records = Object.fromEntries(
           Object.entries(governedCalls).map(([id, record]) => [
             id,
             { ...record, status: 'OUTCOME_UNKNOWN' as const, resultApprovalStatus: undefined },
           ]),
         );
-        const stopped = projectMCPContent(interruptMCPContent(existing), records, true);
-        if (saved) {
-          await messages.updateMessage(userId, { messageId: responseMessageId, content: stopped });
-          return stopped;
-        }
-        const parentMessageId = job.userMessage?.messageId;
-        if (!parentMessageId) return;
-        const [parent] = await messages.getMessages({
-          messageId: parentMessageId,
-          conversationId,
-          user: userId,
-          isCreatedByUser: true,
-        });
-        if (!parent) return;
-        const notice: Agents.MessageContentComplex[] = [
-          { type: ContentTypes.TEXT, text: unknownMCPOutcomeMessage },
-          ...stopped,
-        ];
-        const created = await messages.saveMessage(
-          { userId },
-          {
-            messageId: responseMessageId,
-            conversationId,
-            parentMessageId,
-            content: notice,
-            text: unknownMCPOutcomeMessage,
-            sender: job.sender ?? 'AI',
-            endpoint: job.endpoint,
-            iconURL: job.iconURL,
-            model: job.model,
-            isCreatedByUser: false,
-            unfinished: true,
-            isTemporary: parent.isTemporary,
-            expiredAt: parent.expiredAt,
-          },
+        stopped = withInterruptionNotice(
+          projectMCPContent(interruptMCPContent(existing), records, true),
         );
-        return created ? notice : undefined;
+      } else {
+        stopped = projectMCPContent(
+          existing.length
+            ? existing
+            : (filterPersistableAbortContent(content) as Agents.MessageContentComplex[]),
+          governedCalls,
+          true,
+          content,
+        );
       }
-      if (!saved) return;
-      const existing = (saved.content ?? []) as Agents.MessageContentComplex[];
-      const stopped = projectMCPContent(
-        existing.length ? existing : content,
-        governedCalls,
-        true,
-        content,
+      const text = parseTextParts(stopped as TMessageContentParts[]);
+      const metadata = interrupted ? undefined : buildAbortedResponseMetadata(job);
+      if (saved) {
+        await messages.updateMessage(userId, {
+          messageId: responseMessageId,
+          content: stopped,
+          text,
+          finalizedMCPGeneration: generationId,
+          ...(metadata && { metadata }),
+        });
+        return stopped;
+      }
+      const created = await messages.saveMessage(
+        { userId },
+        {
+          messageId: responseMessageId,
+          conversationId,
+          parentMessageId,
+          content: stopped,
+          text,
+          sender: job.sender ?? 'AI',
+          endpoint: job.endpoint ?? parent.endpoint,
+          iconURL: job.iconURL ?? parent.iconURL,
+          model: job.model ?? parent.model,
+          isCreatedByUser: false,
+          metadata,
+          unfinished: true,
+          isTemporary: parent.isTemporary,
+          expiredAt: parent.expiredAt,
+        },
+        { finalizedMCPGeneration: generationId },
       );
-      await messages.updateMessage(userId, {
-        messageId: responseMessageId,
-        content: stopped,
-        unfinished: true,
-      });
-      return stopped;
+      return created ? stopped : undefined;
     });
   };
+}
+
+function withInterruptionNotice(
+  content: Agents.MessageContentComplex[],
+): Agents.MessageContentComplex[] {
+  return content.some(
+    (part) => part?.type === ContentTypes.TEXT && part.text === unknownMCPOutcomeMessage,
+  )
+    ? content
+    : [...content, { type: ContentTypes.TEXT, text: unknownMCPOutcomeMessage }];
 }
 
 function interruptMCPContent(
@@ -109,9 +155,41 @@ function interruptMCPContent(
 }
 
 /** Before traffic resumes, settle saved projections whose operation records are gone. */
-export async function recoverSavedMCPHistory(
-  messages: Pick<MessageMethods, 'getMessages' | 'updateMessage'>,
-): Promise<void> {
+export async function recoverSavedMCPHistory(messages: MessageMethods): Promise<void> {
+  const persist = createMCPPartialWriter(messages);
+  const prompts = await runAsSystem(() =>
+    messages.getMessages(
+      { isCreatedByUser: true, 'governedMCPResponses.0': { $exists: true } },
+      'messageId user tenantId conversationId +governedMCPResponses',
+      { sort: false },
+    ),
+  );
+  for (const prompt of prompts) {
+    const userId = prompt.user?.toString();
+    if (!userId || !prompt.messageId || !prompt.conversationId) continue;
+    const generations = new Map(
+      prompt.governedMCPResponses?.map(({ responseMessageId, generationId }) => [
+        responseMessageId,
+        generationId,
+      ]),
+    );
+    for (const [responseMessageId, generationId] of generations) {
+      await persist(
+        {
+          conversationId: prompt.conversationId,
+          userId,
+          tenantId: prompt.tenantId,
+          userMessage: { messageId: prompt.messageId },
+          responseMessageId,
+          generationId,
+          governedCalls: {},
+        },
+        [],
+        true,
+      );
+    }
+  }
+
   const partial = await runAsSystem(() =>
     messages.getMessages(
       {

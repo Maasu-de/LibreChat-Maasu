@@ -48,6 +48,7 @@ const {
   cacheConfig,
   auditSkippedMCPCall,
   createStreamServices,
+  recoverSavedMCPHistory,
   storeGovernanceMCPOAuth,
 } = require('@librechat/api');
 
@@ -434,7 +435,7 @@ function serveGovernanceFixture() {
                 ? `call_lookup_${completedToolCalls.length + index}`
                 : firstToolCallId),
             function: {
-              name: modelToolId,
+              name: plan?.[index]?.name ?? modelToolId,
               arguments: JSON.stringify(
                 plan?.[index]?.args ?? (toolCallsPerTurn > 1 ? { index } : toolArguments),
               ),
@@ -875,9 +876,21 @@ async function runGovernedChat(
   const job = await GenerationJobManager.createJob(streamId, user.id, streamId);
   req.governanceGeneration = job;
   req.isGovernanceGenerationCurrent = job.isCurrent;
+  const userMessageId = randomUUID();
   await GenerationJobManager.updateMetadata(streamId, {
     responseMessageId: client.responseMessageId,
+    userMessage: { messageId: userMessageId },
   });
+  await client.saveMessageToDatabase(
+    {
+      messageId: userMessageId,
+      conversationId: streamId,
+      text: req.body.text,
+      isCreatedByUser: true,
+    },
+    client.getSaveOptions(),
+    user.id,
+  );
   onStart?.({ conversationId: streamId, messageId: client.responseMessageId });
   try {
     await client.chatCompletion({
@@ -970,6 +983,84 @@ it('audits a governed proposal rejected by the tool input schema without an atte
   expect(calls).toHaveLength(0);
   await expectSkippedAudit(governedMCP.operationId);
   expect(JSON.stringify(deliveries)).not.toContain(toolArguments.account);
+});
+
+it('leaves an unmapped proposal unexecuted without attributing it to a connection', async () => {
+  modelToolPlan = (completed) =>
+    completed === 0 ? [{ id: 'unmapped-call', name: 'unknown_tool', args: {} }] : [];
+  const chat = await runGovernedChat();
+  expect(chat.testContent.find((part) => part?.tool_call)?.tool_call?.governedMCP?.status).toBe(
+    'NOT_EXECUTED',
+  );
+  expect(calls).toHaveLength(0);
+  await flushGovernanceGroupAudit();
+  expect(deliveries).toHaveLength(0);
+});
+
+it('recovers only the marked response owned by the original user and conversation', async () => {
+  const db = createMethods(mongoose);
+  const { conversationId, parentMessageId } = await seedConversation();
+  const unrelated = randomUUID();
+  const missing = randomUUID();
+  const finished = randomUUID();
+  const legacy = randomUUID();
+  const expired = randomUUID();
+  const generation = (responseMessageId) => ({ responseMessageId, generationId: randomUUID() });
+  const unrelatedParent = randomUUID();
+  await models.Message.insertMany([
+    {
+      user: caller.id,
+      conversationId,
+      messageId: unrelated,
+      parentMessageId: unrelatedParent,
+      unfinished: true,
+    },
+    { user: caller.id, conversationId, messageId: finished, parentMessageId, text: 'Finished' },
+    { user: caller.id, conversationId, messageId: legacy, parentMessageId, unfinished: true },
+    { user: other.id, conversationId, messageId: missing, parentMessageId, text: 'Another user' },
+    {
+      user: caller.id,
+      conversationId,
+      messageId: randomUUID(),
+      isCreatedByUser: true,
+      isTemporary: true,
+      expiredAt: new Date(Date.now() - 1000),
+      governedMCPResponses: [generation(expired)],
+    },
+    {
+      user: caller.id,
+      conversationId: randomUUID(),
+      messageId: randomUUID(),
+      isCreatedByUser: true,
+      governedMCPResponses: [generation(unrelated)],
+    },
+  ]);
+  for (const id of [unrelated, finished, missing]) {
+    await db.markGovernedMCPResponse(caller.id, conversationId, parentMessageId, generation(id));
+  }
+
+  await recoverSavedMCPHistory(db);
+  await recoverSavedMCPHistory(db);
+
+  const saved = await models.Message.find({
+    user: caller.id,
+    conversationId,
+    isCreatedByUser: false,
+  }).lean();
+  expect(saved).toHaveLength(4);
+  expect(saved.find(({ messageId }) => messageId === unrelated).parentMessageId).toBe(
+    unrelatedParent,
+  );
+  expect(saved.find(({ messageId }) => messageId === finished).text).toBe('Finished');
+  expect(saved.find(({ messageId }) => messageId === legacy).content ?? []).toHaveLength(0);
+  expect(saved.find(({ messageId }) => messageId === missing)).toMatchObject({
+    parentMessageId,
+    content: [{ type: 'text', text: expect.stringContaining('Check its outcome before retrying') }],
+  });
+  expect(await models.Message.countDocuments({ messageId: expired })).toBe(0);
+  expect((await models.Message.findOne({ user: other.id, messageId: missing })).text).toBe(
+    'Another user',
+  );
 });
 
 const approvalPath = '/agents/tools/mcp-approvals';
@@ -5162,7 +5253,7 @@ it.each(['direct', 'chat'])(
 if (process.env.GOVERNED_BROWSER_BINARY) {
   const { chromium, expect: expectBrowser } = require('@playwright/test');
   const { spawn } = require('node:child_process');
-  const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+  const { existsSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
   const { tmpdir } = require('node:os');
   const path = require('node:path');
 
@@ -5239,6 +5330,39 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     }
   }
 
+  function installBrowserSaveControls(configDir) {
+    const { existsSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
+    const path = require('node:path');
+    require('module-alias')({ base: path.resolve('api') });
+    const db = require('./api/models');
+    const { GenerationJobManager } = require('@librechat/api');
+    const flag = (name) => path.join(configDir, name);
+    const saveMessage = db.saveMessage;
+    db.saveMessage = async (ctx, message, metadata) => {
+      let pause;
+      if (metadata?.governedMCPResponse) pause = ['hold-prompt', 'prompt-held'];
+      if (metadata?.context?.endsWith('partial response on disconnect'))
+        pause = ['hold-save', 'save-held'];
+      if (pause && existsSync(flag(pause[0]))) {
+        writeFileSync(flag(pause[1]), '');
+        while (existsSync(flag(pause[0]))) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+      return saveMessage(ctx, message, metadata);
+    };
+    setInterval(async () => {
+      const request = flag('cleanup-job');
+      if (!existsSync(request)) return;
+      const streamId = readFileSync(request, 'utf8');
+      unlinkSync(request);
+      const store = GenerationJobManager.getJobStore();
+      store.lastActivity.set(streamId, Date.now() - 21 * 60 * 1000);
+      await store.cleanup();
+      writeFileSync(flag('cleanup-finished'), '');
+    }, 50).unref();
+  }
+
   async function browserApp(mode, port) {
     if (!port) {
       const reservation = http.createServer();
@@ -5261,6 +5385,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     );
     const uri = process.env.GOVERNED_TEST_REDIS_URI;
     const script = `(${installResultApproval})(${JSON.stringify(currentPolicy.policy)});
+      (${installBrowserSaveControls})(${JSON.stringify(configDir)});
       require('./api/server/index.js');`;
     const child = spawn(process.execPath, ['-e', script], {
       cwd: root,
@@ -5311,7 +5436,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
     for (let i = 0; i < 140; i++) {
       if (child.exitCode != null || child.signalCode != null) break;
       if ((await fetch(base + '/readyz').catch(() => undefined))?.ok) {
-        return { base, port, closeApp, getLog: () => log };
+        return { base, port, closeApp, configDir, getLog: () => log };
       }
       await pause(250);
     }
@@ -5435,6 +5560,29 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       browser = undefined;
       app = undefined;
     }, 25000);
+
+    if (mode === 'in-memory') {
+      it('waits for the marked user message before admitting a proposal', async () => {
+        currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = false;
+        const hold = path.join(app.configDir, 'hold-prompt');
+        writeFileSync(hold, '');
+        let conversationId;
+        try {
+          conversationId = await submit();
+          await expectBrowser
+            .poll(() => existsSync(path.join(app.configDir, 'prompt-held')))
+            .toBe(true);
+          await expectBrowser.poll(() => modelRequests.length).toBeGreaterThan(0);
+          expect(await models.Message.countDocuments({ conversationId })).toBe(0);
+          expect(calls).toHaveLength(0);
+        } finally {
+          rmSync(hold, { force: true });
+        }
+        await status(/^Finished$/);
+        await settledHistory(conversationId, [['SUCCEEDED', {}]]);
+        expect(dispatchedArguments).toEqual([{}]);
+      }, 65000);
+    }
 
     it('approves and resumes the original call', async () => {
       await submit();
@@ -5649,36 +5797,229 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       expect(dispatchedArguments).toEqual([{ index: 0 }]);
     }, 65000);
 
-    if (mode === 'Redis') {
-      it('saves an interruption notice when there was no assistant message before restart', async () => {
-        toolCallsPerTurn = 2;
-        const conversationId = await submit();
-        await pending(2);
-        await choose(0, 'Approve and run');
-        await status(/^Completed/);
-        const assistant = { conversationId, isCreatedByUser: false };
-        expect(await models.Message.countDocuments(assistant)).toBe(0);
-        const port = app.port;
-        await app.closeApp(true);
-        expect(await models.Message.countDocuments(assistant)).toBe(0);
+    it('saves one interruption notice without a saved assistant response', async () => {
+      toolCallsPerTurn = 2;
+      const conversationId = await submit();
+      await pending(2);
+      await choose(0, 'Approve and run');
+      await status(/^Completed/);
+      const assistant = { conversationId, isCreatedByUser: false };
+      expect(await models.Message.countDocuments(assistant)).toBe(0);
+      const port = app.port;
+      await app.closeApp(true);
+      expect(await models.Message.countDocuments(assistant)).toBe(0);
+      if (mode === 'Redis') {
         await withBrowserJobStore(async (store) => {
           expect((await store.getJob(conversationId))?.status).toBe('running');
         });
+      }
+      for (let restart = 0; restart < 2; restart++) {
         app = await browserApp(mode, port);
         await page.goto(app.base + '/c/' + conversationId);
-        await status(/^Outcome unknown for/);
-        await pending(0);
-        await settledHistory(conversationId, [
-          ['OUTCOME_UNKNOWN', { index: 0 }],
-          ['OUTCOME_UNKNOWN', { index: 1 }],
-        ]);
         await expectBrowser(
           messages()
             .getByText(/Check its outcome before retrying/)
-            .first(),
+            .last(),
         ).toBeVisible();
+        await pending(0);
+        await settledHistory(
+          conversationId,
+          mode === 'Redis'
+            ? [
+                ['OUTCOME_UNKNOWN', { index: 0 }],
+                ['OUTCOME_UNKNOWN', { index: 1 }],
+              ]
+            : [],
+        );
+        const saved = await models.Message.find(assistant).lean();
+        expect(saved).toHaveLength(1);
+        expect(
+          saved[0].content.filter((part) =>
+            part.text?.includes('Check its outcome before retrying'),
+          ),
+        ).toHaveLength(1);
         expect(dispatchedArguments).toEqual([{ index: 0 }]);
-      }, 65000);
+        if (restart === 0) await app.closeApp(true);
+      }
+    }, 85000);
+
+    if (mode === 'in-memory') {
+      it.each(['Approve and run', 'Reject'])(
+        'orders a delayed disconnect save before %s completes',
+        async (decision) => {
+          const hold = path.join(app.configDir, 'hold-save');
+          const conversationId = await submit();
+          await pending(1);
+          writeFileSync(hold, '');
+          try {
+            await page.goto('about:blank');
+            await expectBrowser
+              .poll(() => existsSync(path.join(app.configDir, 'save-held')))
+              .toBe(true);
+            await page.goto(app.base + '/c/' + conversationId);
+            await pending(1);
+            await choose(null, decision);
+            await expectBrowser
+              .poll(() => modelRequests.at(-1)?.messages?.some(({ role }) => role === 'tool'))
+              .toBe(true);
+            expect(
+              await models.Message.countDocuments({ conversationId, isCreatedByUser: false }),
+            ).toBe(0);
+          } finally {
+            rmSync(hold, { force: true });
+          }
+          await status(/^Finished$/);
+          await page.reload();
+          const approved = decision === 'Approve and run';
+          await status(approved ? /^Completed/ : /^Rejected/);
+          await settledHistory(conversationId, [[approved ? 'SUCCEEDED' : 'REJECTED', {}]]);
+          const saved = await models.Message.findOne({
+            conversationId,
+            isCreatedByUser: false,
+          }).lean();
+          if (approved) {
+            expect(saved.content.find((part) => part.tool_call)?.tool_call?.output).toBe(
+              'synthetic-tool-result',
+            );
+          }
+          expect(dispatchedArguments).toEqual(approved ? [{}] : []);
+        },
+        65000,
+      );
+
+      it('keeps the first saved result and warns about a later tool batch missing from history', async () => {
+        const nextModelTurn = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const plan = new Map([
+          [0, [{ id: 'first', args: { index: 0 } }]],
+          [
+            1,
+            [
+              { id: 'second', args: { index: 1 } },
+              { id: 'third', args: { index: 2 } },
+            ],
+          ],
+        ]);
+        modelToolPlan = (completed) => plan.get(completed) ?? [];
+        beforeModelChunk = async () => {
+          if (!lastModelRequest.messages.some(({ role }) => role === 'tool')) return;
+          nextModelTurn.resolve();
+          await release.promise;
+        };
+        const conversationId = await submit();
+        try {
+          await pending(1);
+          await choose(0, 'Approve and run');
+          await nextModelTurn.promise;
+          await page.goto('about:blank');
+          await settledHistory(conversationId, [['SUCCEEDED', { index: 0 }]]);
+          await page.goto(app.base + '/c/' + conversationId);
+        } finally {
+          release.resolve();
+        }
+        await pending(2);
+        await choose(1, 'Approve and run');
+        await status(/^Completed/);
+        await pending(1);
+        await expectBrowser.poll(() => dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
+        const port = app.port;
+        for (let restart = 0; restart < 2; restart++) {
+          await app.closeApp(true);
+          app = await browserApp(mode, port);
+          await page.goto(app.base + '/c/' + conversationId);
+          await expectBrowser(
+            messages().getByText(/Check its outcome before retrying/),
+          ).toBeVisible();
+          await pending(0);
+          await settledHistory(conversationId, [['SUCCEEDED', { index: 0 }]]);
+          const saved = await models.Message.findOne({
+            conversationId,
+            isCreatedByUser: false,
+          }).lean();
+          expect(saved.content.find((part) => part.tool_call)?.tool_call?.output).toBe(
+            'synthetic-tool-result',
+          );
+          expect(
+            saved.content.filter((part) =>
+              part.text?.includes('Check its outcome before retrying'),
+            ),
+          ).toHaveLength(1);
+          expect(dispatchedArguments).toEqual([{ index: 0 }, { index: 1 }]);
+        }
+      }, 85000);
+
+      it.each([false, true])(
+        'finalizes saved history on orderly timeout (with a completed call: %s)',
+        async (completed) => {
+          const plan = new Map([[0, [{ id: 'first', args: { index: 0 } }]]]);
+          if (completed) {
+            plan.set(1, [
+              { id: 'second', args: { index: 1 } },
+              { id: 'third', args: { index: 2 } },
+            ]);
+          }
+          modelToolPlan = (count) => plan.get(count) ?? [];
+          const conversationId = await submit();
+          await pending(1);
+          if (completed) {
+            await choose(0, 'Approve and run');
+            await pending(2);
+            await choose(1, 'Approve and run');
+            await expectBrowser
+              .poll(() => dispatchedArguments)
+              .toEqual([{ index: 0 }, { index: 1 }]);
+            await pending(1);
+          }
+          await expectBrowser.poll(() => pendingApprovals.size).toBe(1);
+          const [{ pending: card }] = [...pendingApprovals.values()];
+          await page.goto('about:blank');
+          await settledHistory(
+            conversationId,
+            completed
+              ? [
+                  ['SUCCEEDED', { index: 0 }],
+                  ['SUCCEEDED', { index: 1 }],
+                  ['PENDING', { index: 2 }],
+                ]
+              : [['PENDING', { index: 0 }]],
+          );
+          writeFileSync(path.join(app.configDir, 'cleanup-job'), conversationId);
+          await expectBrowser
+            .poll(() => existsSync(path.join(app.configDir, 'cleanup-finished')))
+            .toBe(true);
+          const resolved = await authenticateDirect(
+            request(app.base).post('/api' + approvalPath + '/resolve'),
+            caller,
+          )
+            .send({ approval_id: card.approval_id, token: card.token, decision: 'APPROVE' })
+            .expect(200);
+          expect(resolved.body.status).toBe('CANCELLED');
+          await page.goto(app.base + '/c/' + conversationId);
+          await status(/^Cancelled/);
+          await pending(0);
+          await settledHistory(
+            conversationId,
+            completed
+              ? [
+                  ['SUCCEEDED', { index: 0 }],
+                  ['SUCCEEDED', { index: 1 }],
+                  ['CANCELLED', { index: 2 }],
+                ]
+              : [['CANCELLED', { index: 0 }]],
+          );
+          const saved = await models.Message.findOne({
+            conversationId,
+            isCreatedByUser: false,
+          }).lean();
+          if (completed) {
+            expect(saved.content.find((part) => part.tool_call)?.tool_call?.output).toBe(
+              'synthetic-tool-result',
+            );
+          }
+          expect(dispatchedArguments).toEqual(completed ? [{ index: 0 }, { index: 1 }] : []);
+        },
+        65000,
+      );
     }
 
     it('keeps each duplicate model ID occurrence separate in one batch and the next model turn', async () => {

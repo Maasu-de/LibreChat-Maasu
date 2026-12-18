@@ -22,6 +22,13 @@ interface MessageTextStatsOptions {
   limit?: number;
 }
 
+type GovernedMCPResponse = NonNullable<IMessage['governedMCPResponses']>[number];
+type SaveMessageMetadata = {
+  context?: string;
+  governedMCPResponse?: GovernedMCPResponse;
+  finalizedMCPGeneration?: string;
+};
+
 export interface MessageTextStats {
   messageId: string;
   textBytes: number;
@@ -35,8 +42,14 @@ export interface MessageMethods {
   saveMessage(
     ctx: { userId: string; isTemporary?: boolean; interfaceConfig?: AppConfig['interfaceConfig'] },
     params: Partial<IMessage> & { newMessageId?: string },
-    metadata?: { context?: string },
+    metadata?: SaveMessageMetadata,
   ): Promise<IMessage | null | undefined>;
+  markGovernedMCPResponse(
+    user: string,
+    conversationId: string,
+    messageId: string,
+    response: GovernedMCPResponse,
+  ): Promise<boolean>;
   bulkSaveMessages(
     messages: Array<Partial<IMessage>>,
     overrideTimestamp?: boolean,
@@ -138,7 +151,7 @@ export function createMessageMethods(
       interfaceConfig?: AppConfig['interfaceConfig'];
     },
     params: Partial<IMessage> & { newMessageId?: string },
-    metadata?: { context?: string },
+    metadata?: SaveMessageMetadata,
   ) {
     if (!userId) {
       throw new Error('User not authenticated');
@@ -159,6 +172,12 @@ export function createMessageMethods(
         user: userId,
         messageId: params.newMessageId || params.messageId,
       };
+
+      delete update.governedMCPResponses;
+      delete update.finalizedMCPGeneration;
+      if (metadata?.finalizedMCPGeneration) {
+        update.finalizedMCPGeneration = metadata.finalizedMCPGeneration;
+      }
 
       if (interfaceConfig?.retentionMode === RetentionMode.ALL) {
         if (typeof isTemporary === 'boolean') {
@@ -192,9 +211,11 @@ export function createMessageMethods(
         logger.info(`---\`saveMessage\` context: ${metadata?.context}`);
         update.tokenCount = 0;
       }
+      const marker = metadata?.governedMCPResponse;
+      const write = marker ? { $set: update, $addToSet: { governedMCPResponses: marker } } : update;
       const message = coordinateConversationDeletion?.()
-        ? await saveCoordinatedMessage(userId, conversationId, params.messageId, update)
-        : await Message.findOneAndUpdate({ messageId: params.messageId, user: userId }, update, {
+        ? await saveCoordinatedMessage(userId, conversationId, params.messageId, write)
+        : await Message.findOneAndUpdate({ messageId: params.messageId, user: userId }, write, {
             upsert: true,
             new: true,
           });
@@ -220,6 +241,7 @@ export function createMessageMethods(
 
       const mongoErr = err as { code?: number; message?: string };
       if (mongoErr.code === 11000 && mongoErr.message?.includes('duplicate key error')) {
+        if (metadata?.governedMCPResponse) throw err;
         logger.warn(`Duplicate messageId detected: ${params.messageId}. Continuing execution.`);
 
         try {
@@ -246,6 +268,20 @@ export function createMessageMethods(
     }
   }
 
+  async function markGovernedMCPResponse(
+    user: string,
+    conversationId: string,
+    messageId: string,
+    response: GovernedMCPResponse,
+  ): Promise<boolean> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const result = await Message.updateOne(
+      { user, conversationId, messageId, isCreatedByUser: true },
+      { $addToSet: { governedMCPResponses: response } },
+    );
+    return result.matchedCount === 1;
+  }
+
   /**
    * Saves multiple messages in bulk.
    */
@@ -255,14 +291,16 @@ export function createMessageMethods(
   ) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      const bulkOps = messages.map((message) => ({
-        updateOne: {
-          filter: { messageId: message.messageId },
-          update: message,
-          timestamps: !overrideTimestamp,
-          upsert: true,
-        },
-      }));
+      const bulkOps = messages.map(
+        ({ governedMCPResponses: _markers, finalizedMCPGeneration: _finalized, ...message }) => ({
+          updateOne: {
+            filter: { messageId: message.messageId },
+            update: message,
+            timestamps: !overrideTimestamp,
+            upsert: true,
+          },
+        }),
+      );
       const result = await tenantSafeBulkWrite(Message, bulkOps);
       return result;
     } catch (err) {
@@ -632,6 +670,7 @@ export function createMessageMethods(
 
   return {
     saveMessage,
+    markGovernedMCPResponse,
     bulkSaveMessages,
     recordMessage,
     updateMessageText,

@@ -38,6 +38,7 @@ const {
   sweepOrphanedPreviews,
   getRoleByName,
   getMessages,
+  getConvo,
   saveMessage,
   updateMessage,
   seedDatabase,
@@ -89,7 +90,12 @@ const configureGenerationStreams = () => {
     ...streamServices,
     cleanupOnComplete: !isEnabled(process.env.STREAM_KEEP_COMPLETED_JOBS),
     ...(isGovernancePilotEnabled() && {
-      persistMCPPartial: createMCPPartialWriter({ getMessages, saveMessage, updateMessage }),
+      persistMCPPartial: createMCPPartialWriter({
+        getMessages,
+        getConvo,
+        saveMessage,
+        updateMessage,
+      }),
     }),
   });
   GenerationJobManager.initialize();
@@ -305,7 +311,7 @@ const startServer = async () => {
   configureGenerationStreams();
   if (isGovernancePilotEnabled()) {
     await GenerationJobManager.recoverInterruptedMCPJobs();
-    await recoverSavedMCPHistory({ getMessages, updateMessage });
+    await recoverSavedMCPHistory({ getMessages, getConvo, saveMessage, updateMessage });
   }
 
   const server = app.listen(port, host, async (err) => {

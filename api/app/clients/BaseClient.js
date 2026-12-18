@@ -683,6 +683,8 @@ class BaseClient {
           });
         }
       });
+    } else if (this.options.req?.governanceMCPTools) {
+      onDlpSent(this.options.req, () => this.markGovernedMCPPrompt(userMessage));
     }
 
     const balanceConfig = getBalanceConfig(appConfig);
@@ -923,7 +925,7 @@ class BaseClient {
    * @param {Partial<TConversation>} endpointOptions
    * @param {string | null} user
    */
-  async saveMessageToDatabase(message, endpointOptions, user = null) {
+  async saveMessageToDatabase(message, endpointOptions, user = null, governanceMetadata) {
     // Snapshot options before any await; disposeClient may set client.options = null
     // while this method is suspended at an I/O boundary, but the local reference
     // remains valid (disposeClient nulls the property, not the object itself).
@@ -952,7 +954,10 @@ class BaseClient {
         user,
         ...(hasAddedConvo && { addedConvo: true }),
       },
-      { context: 'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage' },
+      {
+        context: 'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage',
+        ...governanceMetadata,
+      },
     );
 
     if (this.skipSaveConvo) {

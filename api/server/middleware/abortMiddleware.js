@@ -169,15 +169,17 @@ async function abortMessage(req, res) {
     );
   }
 
-  await db.saveMessage(
-    {
-      userId: req?.user?.id,
-      isTemporary: req?.body?.isTemporary,
-      interfaceConfig: req?.config?.interfaceConfig,
-    },
-    { ...responseMessage, user: userId },
-    { context: 'api/server/middleware/abortMiddleware.js' },
-  );
+  if (!abortResult.mcpResponseManaged) {
+    await db.saveMessage(
+      {
+        userId: req?.user?.id,
+        isTemporary: req?.body?.isTemporary,
+        interfaceConfig: req?.config?.interfaceConfig,
+      },
+      { ...responseMessage, user: userId },
+      { context: 'api/server/middleware/abortMiddleware.js' },
+    );
+  }
 
   // Get conversation for title
   const conversation = await db.getConvo(userId, conversationId);

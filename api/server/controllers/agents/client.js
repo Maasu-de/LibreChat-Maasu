@@ -892,17 +892,51 @@ class AgentClient extends BaseClient {
     }
   }
 
+  getGovernedMCPResponse() {
+    const req = this.options?.req;
+    if (!req?.governanceMCPTools) return;
+    return {
+      responseMessageId: this.responseMessageId,
+      generationId: req.governanceGeneration.generationId,
+    };
+  }
+
+  markGovernedMCPPrompt(message) {
+    this.options.req.governedMCPPromptSaved = db
+      .markGovernedMCPResponse(
+        this.user,
+        message.conversationId,
+        message.messageId,
+        this.getGovernedMCPResponse(),
+      )
+      .catch(() => false);
+  }
+
   async saveMessageToDatabase(message, endpointOptions, user = null) {
     const req = this.options?.req;
-    const job = !message.isCreatedByUser && req?.governanceMCPTools && req.governanceGeneration;
+    const job = req?.governanceMCPTools && req.governanceGeneration;
     if (!job) return super.saveMessageToDatabase(message, endpointOptions, user);
+    if (message.isCreatedByUser) {
+      const saved = super.saveMessageToDatabase(message, endpointOptions, user, {
+        governedMCPResponse: this.getGovernedMCPResponse(),
+      });
+      req.governedMCPPromptSaved = saved
+        .then(
+          async ({ message, conversation }) =>
+            !!message && !!(conversation ?? (await db.getConvo(user, message.conversationId))),
+        )
+        .catch(() => false);
+      return saved;
+    }
     return GenerationJobManager.saveMCPResponse(job.streamId, job.generationId, async () => {
       const content = await GenerationJobManager.projectMCPResponse(
         job.streamId,
         job.generationId,
         message.content ?? [],
       );
-      return super.saveMessageToDatabase({ ...message, content }, endpointOptions, user);
+      return super.saveMessageToDatabase({ ...message, content }, endpointOptions, user, {
+        finalizedMCPGeneration: job.generationId,
+      });
     });
   }
 

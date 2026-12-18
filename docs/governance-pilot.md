@@ -366,8 +366,8 @@ proposal retains its own addressable operation record.
 A decision accepted before expiry may dispatch within the latency of writing the
 dispatch record, even if that write is acknowledged just after the deadline.
 
-Governed MCP approvals support one LibreChat instance. Multiple Redis-backed
-application replicas are unsupported for this lifecycle. A reload can recover
+The supported production configuration for governed MCP approvals is one
+LibreChat instance with in-memory generation jobs. A reload can recover
 pending cards while the original job is alive. In Redis mode a new stream
 replays persisted events for its generation, and a resumed stream delivers
 events after its snapshot before switching to live delivery. Resume snapshots
@@ -380,15 +380,23 @@ can show its status before the rest of the batch finishes. The ordinary tool
 steps deliver the results. Existing history without an operation projection
 keeps the ordinary tool display, including provider JSON with status fields.
 
-On restart, interrupted governed operations cannot resume or consume their
-approvals. Only terminal execution outcomes already in the saved assistant
-message are kept. Other known operations show outcome unknown and the retry
-warning, regardless of the last status in Redis. If the Redis job survives and
-the conversation has only a saved prompt, startup creates a minimal assistant
-message with the interruption warning. In-memory jobs leave no recovery metadata
-if there is no saved assistant message. A Redis job that stopped before the
-first governed operation record was written may appear active until job expiry.
-The Gateway expires any remaining approvals held by the lost process.
+Orderly timeout and capacity cleanup use the same finalization as Stop. They
+invalidate pending approvals and preserve checked outcomes and saved results.
+A dispatched call whose result is unavailable is marked as outcome unknown.
+
+When startup finds an unfinished turn whose saved prompt had governed tools
+available, it keeps the saved results and terminal outcomes. Unresolved calls
+show outcome unknown. The response includes an interruption warning even if
+the job is gone, the assistant message was missing, or a later tool batch was
+never saved. The warning may appear even if the run never used a tool. The
+operation cannot resume or replay. The approval service expires any decisions
+still held by the interrupted process.
+
+A Redis job interrupted before its first operation was recorded may appear
+active until its job expires. Additional recovery for independent Redis
+expiry and coordination across application replicas are deferred. An unmapped
+proposal makes no provider call and has no connection audit event. Mapped
+calls still record non-execution outcomes with metadata only.
 After an ambiguous network error when starting a governed chat, the browser
 avoids automatic resubmission. Check the conversation before starting another
 operation.

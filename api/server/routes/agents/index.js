@@ -294,6 +294,7 @@ router.post('/chat/abort', async (req, res) => {
     // Only save if we have a valid responseMessageId (skip early aborts before generation started)
     if (
       abortResult.success &&
+      !abortResult.mcpResponseManaged &&
       abortResult.jobData?.userMessage?.messageId &&
       abortResult.jobData?.responseMessageId &&
       hasPersistableAbortContent(abortResult.content)

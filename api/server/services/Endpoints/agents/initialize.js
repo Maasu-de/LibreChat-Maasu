@@ -409,7 +409,10 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
         });
       };
       req.projectMCPProposals = createMCPProposals(
-        (record) => {
+        async (record) => {
+          if (!(await req.governedMCPPromptSaved)) {
+            throw new Error('Could not save the user message for the governed MCP generation');
+          }
           const { streamId, generationId } = req.governanceGeneration;
           GenerationJobManager.registerMCPNonExecutionAudit(streamId, generationId, auditSkipped);
           return GenerationJobManager.proposeMCPCall(streamId, generationId, record);
