@@ -514,9 +514,7 @@ export const useDeleteConversationMutation = (
         await queryClient.cancelQueries([QueryKeys.archivedConversations]);
         // could store old state if needed for rollback
       },
-      onError: () => {
-        // TODO: CHECK THIS, no-op; restore if needed
-      },
+      onError: (error, vars, context) => options?.onError?.(error, vars, context),
       onSuccess: (data, vars, context) => {
         const deletedConversation = vars.conversationId
           ? queryClient.getQueryData<t.TConversation>([QueryKeys.conversation, vars.conversationId])
