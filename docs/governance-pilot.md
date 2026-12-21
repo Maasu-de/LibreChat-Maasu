@@ -396,9 +396,11 @@ Deleting an assistant reply retires its recovery marker.
 If Stop or the stream cannot deliver a governed terminal response, the browser
 briefly checks authenticated history for the finalized reply with the reserved
 message ID in that conversation. Stop waits for the start acknowledgement to get
-that identity, even if the user navigates away after clicking Stop. When history
-contains a partial reply for a generation that has ended, the browser checks
-for the exact finalized reply. A resumed stream keeps the reserved reply ID
+that identity, even if the user navigates away after clicking Stop. On reload,
+the browser uses the reserved response ID from status or the saved prompt to
+check for the exact finalized reply. This also covers a missing reply, a
+text-only partial, and a partial whose visible tool calls have already settled.
+A resumed stream keeps the reserved reply ID
 even before its first tool proposal, so a late Stop cannot cancel a replacement
 generation.
 If the finalized reply is unavailable, the browser keeps verified outcomes and

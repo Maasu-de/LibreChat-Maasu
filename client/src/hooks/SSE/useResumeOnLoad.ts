@@ -12,11 +12,14 @@ import type { StreamStatusResponse } from '~/data-provider';
 import type { ResumeSubmission } from './resume';
 import { getBranchSiblingIndexesForTarget } from '~/utils';
 import { useStreamStatus } from '~/data-provider';
+import useLocalize from '~/hooks/useLocalize';
 import {
-  findFinalizedMCPResponse,
   getGovernedResumeResponseId,
+  hasGovernedMCPContent,
   hasUnresolvedMCPContent,
+  reconcileMCPResponse,
   restoreResumeContent,
+  withMCPRetryWarning,
 } from './resume';
 import store from '~/store';
 
@@ -93,6 +96,71 @@ function getResumeBranchTargetMessageId(
 
 function preferDefinedString(value?: string | null, fallback?: string): string | undefined {
   return value != null && value !== '' ? value : fallback;
+}
+
+function needsFinalizedResponse(message: TMessage): boolean {
+  return (
+    !message.finalizedMCP &&
+    (message.unfinished === true || hasUnresolvedMCPContent(message.content))
+  );
+}
+
+function getTerminalTargets(
+  messages: TMessage[],
+  conversationId: string,
+  status: StreamStatusResponse,
+) {
+  const state = status.resumeState;
+  const activeId = status.active ? state?.responseMessageId : undefined;
+  if (state?.conversationId && state.conversationId !== conversationId) {
+    return [];
+  }
+  const isActiveReplyUnknown = status.active && !activeId;
+
+  const byId = new Map(
+    messages
+      .filter((message) => message.conversationId === conversationId)
+      .map((message) => [message.messageId, message]),
+  );
+  const targets = new Map<
+    string,
+    { id: string; parentId: string; partial?: TMessage; warn: boolean }
+  >();
+  const add = (id: string, parentId: string, warn: boolean) => {
+    const partial = byId.get(id);
+    if (
+      id === activeId ||
+      (partial &&
+        (partial.isCreatedByUser ||
+          partial.parentMessageId !== parentId ||
+          !needsFinalizedResponse(partial)))
+    )
+      return;
+    targets.set(id, { id, parentId, partial, warn: warn && !isActiveReplyUnknown });
+  };
+
+  for (const message of byId.values()) {
+    if (message.isCreatedByUser) {
+      for (const id of message.governedMCPResponseIds ?? []) {
+        add(id, message.messageId, true);
+      }
+    } else if (message.parentMessageId && hasGovernedMCPContent(message.content)) {
+      add(message.messageId, message.parentMessageId, true);
+    }
+  }
+
+  const terminalContent = status.active ? undefined : restoreResumeContent(state);
+  const terminalId = !status.active
+    ? getGovernedResumeResponseId(state, terminalContent)
+    : undefined;
+  const parentId = state?.userMessage?.messageId ?? targets.get(terminalId ?? '')?.parentId;
+  if (terminalId && parentId && (byId.get(parentId)?.isCreatedByUser || byId.has(terminalId))) {
+    const knownOperation =
+      hasGovernedMCPContent(byId.get(terminalId)?.content) ||
+      hasGovernedMCPContent(terminalContent);
+    add(terminalId, parentId, status.status !== 'error' || knownOperation);
+  }
+  return targets.values();
 }
 
 /**
@@ -199,6 +267,7 @@ export default function useResumeOnLoad(
   boundConversationId?: string,
 ) {
   const queryClient = useQueryClient();
+  const localize = useLocalize();
   const setSubmission = useSetRecoilState(store.submissionByIndex(runIndex));
   const currentSubmission = useRecoilValue(store.submissionByIndex(runIndex));
   const currentConversation = useRecoilValue(store.conversationByIndex(runIndex));
@@ -328,38 +397,56 @@ export default function useResumeOnLoad(
     }
 
     const messages = getMessages() ?? [];
-    const activeResponseId = streamStatus.active
-      ? streamStatus.resumeState?.responseMessageId
-      : undefined;
-    if (!streamStatus.active || activeResponseId) {
-      for (const partial of messages) {
-        if (
-          partial.conversationId !== conversationId ||
-          partial.isCreatedByUser ||
-          partial.messageId === activeResponseId ||
-          !hasUnresolvedMCPContent(partial.content)
-        )
-          continue;
+    for (const { id, parentId, partial, warn } of getTerminalTargets(
+      messages,
+      conversationId,
+      streamStatus,
+    )) {
+      const key = [QueryKeys.messages, conversationId];
+      void reconcileMCPResponse(conversationId, id, parentId, { retry: warn }).then((response) => {
+        if (!response && !warn) return;
+        queryClient.setQueryData<TMessage[]>(key, (cached) => {
+          if (!cached) return cached;
+          const index = cached.findIndex((message) => message.messageId === id);
+          const current = cached[index];
+          if (current) {
+            if (
+              current.conversationId !== conversationId ||
+              current.parentMessageId !== parentId ||
+              current.isCreatedByUser ||
+              !needsFinalizedResponse(current)
+            )
+              return cached;
+          } else if (
+            partial ||
+            !cached.some(
+              (message) =>
+                message.messageId === parentId &&
+                message.isCreatedByUser &&
+                message.conversationId === conversationId,
+            )
+          ) {
+            return cached;
+          }
 
-        void findFinalizedMCPResponse(conversationId, partial.messageId, partial.parentMessageId)
-          .then((response) => {
-            if (!response) return;
-            queryClient.setQueryData<TMessage[]>([QueryKeys.messages, conversationId], (messages) =>
-              messages?.map((message) =>
-                message.messageId === response.messageId &&
-                message.conversationId === response.conversationId &&
-                message.parentMessageId === response.parentMessageId &&
-                message.isCreatedByUser === false &&
-                hasUnresolvedMCPContent(message.content)
-                  ? { ...message, ...response }
-                  : message,
-              ),
-            );
-          })
-          .catch(() => {
-            // Keep the saved projection if the exact finalized response is unavailable.
-          });
-      }
+          const next: TMessage = response ?? {
+            ...current,
+            messageId: id,
+            parentMessageId: parentId,
+            conversationId,
+            text: current?.text ?? '',
+            isCreatedByUser: false,
+            unfinished: true,
+            content: withMCPRetryWarning(
+              current?.content,
+              current?.text,
+              localize('com_ui_mcp_tool_retry_warning'),
+            ),
+          };
+          if (!current) return [...cached, next];
+          return cached.map((message, i) => (i === index ? { ...current, ...next } : message));
+        });
+      });
     }
 
     if (!streamStatus.active || !streamStatus.streamId) {
@@ -421,6 +508,7 @@ export default function useResumeOnLoad(
     isFetching,
     streamStatus,
     getMessages,
+    localize,
     queryClient,
     setSubmission,
     restoreResumeBranch,

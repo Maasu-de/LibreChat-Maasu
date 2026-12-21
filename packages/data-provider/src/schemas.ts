@@ -769,6 +769,10 @@ export const tMessageSchema = z.object({
     .default(() => new Date().toISOString()),
   current: z.boolean().optional(),
   unfinished: z.boolean().optional(),
+  /** Reserved assistant reply IDs projected from saved prompt markers. */
+  governedMCPResponseIds: z.array(z.string()).optional(),
+  /** The saved governed projection is terminal, even if chat generation was interrupted. */
+  finalizedMCP: z.literal(true).optional(),
   searchResult: z.boolean().optional(),
   finish_reason: z.string().optional(),
   /* assistant */

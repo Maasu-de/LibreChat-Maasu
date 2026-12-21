@@ -40,7 +40,7 @@ export function hasUnresolvedMCPContent(content?: TMessage['content']): boolean 
   );
 }
 
-export async function findFinalizedMCPResponse(
+async function findFinalizedMCPResponse(
   conversationId: string,
   responseMessageId: string,
   parentMessageId?: string | null,
@@ -50,13 +50,55 @@ export async function findFinalizedMCPResponse(
     responseMessageId,
     AbortSignal.timeout(2000),
   );
-  return history.find(
+  const response = history.find(
     (message) =>
       message.conversationId === conversationId &&
       message.messageId === responseMessageId &&
       (!parentMessageId || message.parentMessageId === parentMessageId) &&
       message.isCreatedByUser === false,
   );
+  return response && { ...response, finalizedMCP: true };
+}
+
+const MCP_HISTORY_RETRY_DELAYS = [0, 150, 350, 700, 1400, 2800];
+
+export async function reconcileMCPResponse(
+  conversationId: string,
+  responseMessageId: string,
+  parentMessageId: string | null | undefined,
+  {
+    shouldContinue = () => true,
+    retry = true,
+  }: { shouldContinue?: () => boolean; retry?: boolean } = {},
+): Promise<TMessage | undefined> {
+  for (const delay of retry ? MCP_HISTORY_RETRY_DELAYS : [0]) {
+    if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    if (!shouldContinue()) return;
+    try {
+      const response = await findFinalizedMCPResponse(
+        conversationId,
+        responseMessageId,
+        parentMessageId,
+      );
+      if (response && shouldContinue()) return response;
+    } catch {
+      // The terminal response may still be waiting for a disconnect save.
+    }
+  }
+}
+
+export function withMCPRetryWarning(
+  content: TMessage['content'],
+  text: string | undefined,
+  warning: string,
+): NonNullable<TMessage['content']> {
+  const textParts: NonNullable<TMessage['content']> = text
+    ? [{ type: ContentTypes.TEXT, text }]
+    : [];
+  const parts = content?.length ? content : textParts;
+  return parts.some((part) => part?.type === ContentTypes.TEXT && part.text === warning)
+    ? parts
+    : [...parts, { type: ContentTypes.TEXT, text: warning }];
 }
 
 export function restoreResumeContent(state?: Agents.ResumeState | null): TMessage['content'] {

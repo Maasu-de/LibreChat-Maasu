@@ -409,7 +409,7 @@ describe('useResumableSSE - 404 error path', () => {
         expect(history).toHaveBeenLastCalledWith(CONV_ID, replyId, expect.any(AbortSignal));
         expect(mockFinalHandler).toHaveBeenCalledTimes(1);
         expect(mockFinalHandler).toHaveBeenCalledWith(
-          expect.objectContaining({ responseMessage: response }),
+          expect.objectContaining({ responseMessage: { ...response, finalizedMCP: true } }),
           expect.any(Object),
         );
       } finally {
@@ -494,6 +494,51 @@ describe('useResumableSSE - 404 error path', () => {
       expect(dataService.getFinalizedMCPResponse).not.toHaveBeenCalled();
     },
   );
+
+  it('keeps reconciled governed history when a resumed ordinary generation finishes', async () => {
+    const original = buildSubmission();
+    const userMessage = { ...original.userMessage, conversationId: CONV_ID, isCreatedByUser: true };
+    const initialResponse = {
+      ...original.initialResponse,
+      messageId: 'replacement-reply',
+      conversationId: CONV_ID,
+      parentMessageId: userMessage.messageId,
+      isCreatedByUser: false,
+    } as TMessage;
+    const checked = {
+      ...initialResponse,
+      messageId: 'previous-reply',
+      finalizedMCP: true as const,
+    };
+    const chatHelpers = buildChatHelpers();
+    const submission = {
+      ...original,
+      userMessage,
+      initialResponse,
+      messages: [userMessage, initialResponse],
+      resumeStreamId: CONV_ID,
+    };
+    renderHook(() => useResumableSSE(submission, chatHelpers));
+    await flushMicrotasks();
+    chatHelpers.getMessages.mockReturnValue([userMessage, initialResponse, checked]);
+    const responseMessage = { ...initialResponse, text: 'Replacement complete' };
+
+    await act(async () => {
+      getLastSSE()._emit('message', {
+        data: JSON.stringify({
+          final: true,
+          conversation: { conversationId: CONV_ID },
+          requestMessage: userMessage,
+          responseMessage,
+        }),
+      });
+    });
+
+    expect(mockFinalHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ runMessages: [userMessage, responseMessage, checked] }),
+      expect.any(Object),
+    );
+  });
 
   it('retains checked poll outcomes and warns when the finalized reply is unavailable', async () => {
     jest.useFakeTimers();

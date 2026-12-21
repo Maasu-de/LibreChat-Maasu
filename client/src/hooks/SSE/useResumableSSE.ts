@@ -59,9 +59,10 @@ import useLocalize from '~/hooks/useLocalize';
 import useUsageHandler from './useUsageHandler';
 import type { ResumeSubmission } from './resume';
 import {
-  findFinalizedMCPResponse,
+  reconcileMCPResponse,
   getGovernedResumeResponseId,
   restoreResumeContent,
+  withMCPRetryWarning,
 } from './resume';
 import store from '~/store';
 
@@ -90,7 +91,6 @@ const MAX_RETRIES = 5;
 const START_GENERATION_NETWORK_RETRIES = 3;
 const START_GENERATION_READINESS_TIMEOUT_MS = 120000;
 const SERVER_NOT_READY_CODE = 'SERVER_NOT_READY';
-const MCP_HISTORY_RETRY_DELAYS = [0, 150, 350, 700, 1400, 2800];
 
 type StartedGeneration = { streamId: string; responseMessageId?: string };
 
@@ -641,10 +641,17 @@ export default function useResumableSSE(
           clearAllDrafts(Constants.NEW_CONVO);
         }
         try {
+          const resumedMessages = isResume ? getMessages() : undefined;
+          const hasCheckedHistory = resumedMessages?.some(
+            (message) => message.finalizedMCP && message.conversationId === currentStreamId,
+          );
+          const expectedResponseId =
+            createdResponseMessageId ??
+            (hasCheckedHistory ? currentSubmission.initialResponse?.messageId : undefined);
           if (
             isResume &&
-            createdResponseMessageId === data.responseMessage?.messageId &&
-            createdResponseMessageId != null &&
+            expectedResponseId === data.responseMessage?.messageId &&
+            expectedResponseId != null &&
             !data.runMessages &&
             data.requestMessage?.isCreatedByUser === true &&
             data.responseMessage?.isCreatedByUser === false &&
@@ -655,7 +662,7 @@ export default function useResumableSSE(
             data = {
               ...data,
               runMessages: mergeResumeMessages(
-                getMessages() ?? currentSubmission.messages,
+                resumedMessages ?? currentSubmission.messages,
                 data.requestMessage,
                 data.responseMessage,
               ),
@@ -720,25 +727,17 @@ export default function useResumableSSE(
           });
         };
 
-        for (const delay of MCP_HISTORY_RETRY_DELAYS) {
-          if (delay) await waitForRetryDelay(delay);
-          if (!stillSubscribed()) return true;
-          try {
-            const response = await findFinalizedMCPResponse(
-              currentStreamId,
-              responseMessageId,
-              verifiedPromptId,
-            );
-            if (response) {
-              applyResponse(response);
-              return true;
-            }
-          } catch {
-            // The terminal write may still be queued behind a disconnect snapshot.
-          }
-        }
-
+        const response = await reconcileMCPResponse(
+          currentStreamId,
+          responseMessageId,
+          verifiedPromptId,
+          { shouldContinue: stillSubscribed },
+        );
         if (!stillSubscribed()) return true;
+        if (response) {
+          applyResponse(response);
+          return true;
+        }
         const initial = currentSubmission.initialResponse;
         const known =
           getMessages()?.find((message) => message.messageId === responseMessageId) ??
@@ -773,10 +772,11 @@ export default function useResumableSSE(
           messageId: responseMessageId,
           parentMessageId: userMessage.messageId,
           conversationId: currentStreamId,
-          content: [
-            ...content,
-            { type: ContentTypes.TEXT, text: localize('com_ui_mcp_tool_retry_warning') },
-          ],
+          content: withMCPRetryWarning(
+            content,
+            known?.text,
+            localize('com_ui_mcp_tool_retry_warning'),
+          ),
           unfinished: true,
           isCreatedByUser: false,
         });

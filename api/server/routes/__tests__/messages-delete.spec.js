@@ -251,15 +251,42 @@ describe('message route conversation ownership filters', () => {
   });
 
   it('should filter conversation message reads by authenticated user', async () => {
-    getMessages.mockResolvedValue([{ messageId: 'message-1', conversationId: 'convo-1' }]);
+    const messages = [{ messageId: 'message-1', conversationId: 'convo-1' }];
+    getMessages.mockResolvedValue(messages);
 
     const response = await request(app).get('/api/messages/convo-1');
 
     expect(response.status).toBe(200);
+    expect(response.body).toEqual(messages);
     expect(getMessages).toHaveBeenCalledWith(
       { conversationId: 'convo-1', user: authenticatedUserId },
-      '-_id -__v -user',
+      '-_id -__v -user +governedMCPResponses +finalizedMCPGeneration',
     );
+  });
+
+  it('returns governed reply IDs and terminal evidence without internal generation markers', async () => {
+    const prompt = { conversationId: 'convo-1', messageId: 'prompt', isCreatedByUser: true };
+    const reply = {
+      conversationId: 'convo-1',
+      messageId: 'reply',
+      parentMessageId: 'prompt',
+      isCreatedByUser: false,
+      unfinished: true,
+    };
+    getMessages.mockResolvedValue([
+      {
+        ...prompt,
+        governedMCPResponses: [{ generationId: 'generation', responseMessageId: 'reply' }],
+      },
+      { ...reply, finalizedMCPGeneration: 'generation' },
+    ]);
+
+    const response = await request(app).get('/api/messages/convo-1').expect(200);
+
+    expect(response.body).toEqual([
+      { ...prompt, governedMCPResponseIds: ['reply'] },
+      { ...reply, finalizedMCP: true },
+    ]);
   });
 
   it('should filter single message reads by authenticated user', async () => {

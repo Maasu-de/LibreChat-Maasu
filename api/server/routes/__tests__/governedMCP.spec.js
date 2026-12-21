@@ -6240,6 +6240,140 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         65000,
       );
 
+      it.each([
+        ['settled calls', true, 'Stop'],
+        ['only the prompt', true, 'Stop'],
+        ['only the prompt', false, 'Stop'],
+        ['only text', false, 'cleanup'],
+      ])(
+        'refreshes history with %s after %s retained-job setting and %s',
+        async (shape, keepCompleted, termination) => {
+          await app.closeApp();
+          app = await browserApp(mode, undefined, keepCompleted);
+          const primary = await browserClient(browser, app);
+          const reader = await primary.context.newPage();
+          page = primary.page;
+          const nextProposal = Promise.withResolvers();
+          const providerEntered = Promise.withResolvers();
+          const releaseProvider = Promise.withResolvers();
+          const statusHeld = Promise.withResolvers();
+          const releaseStatus = Promise.withResolvers();
+          const settled = shape === 'settled calls';
+          const textOnly = shape === 'only text';
+          modelToolPlan = (completed) => {
+            if (settled && completed === 0) return [{ id: 'first-call', args: { index: 0 } }];
+            if (completed === (settled ? 1 : 0)) return [{ id: 'held-call', args: { index: 1 } }];
+            return [];
+          };
+          beforeModelChunk = async (res, chunk) => {
+            if (chunk.choices[0].delta.tool_calls[0].id !== 'held-call') return;
+            if (textOnly) {
+              const delta = { role: 'assistant', content: 'Checking available records' };
+              res.write(
+                `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`,
+              );
+            }
+            if (settled || textOnly) await nextProposal.promise;
+          };
+          onToolCall = async () => {
+            if (dispatchedArguments.at(-1)?.index === 1) {
+              providerEntered.resolve();
+              await releaseProvider.promise;
+            }
+            return { content: [{ type: 'text', text: 'synthetic-tool-result' }] };
+          };
+
+          try {
+            const conversationId = await submit();
+            if (settled) {
+              await pending(1);
+              await choose(0, 'Approve and run');
+              await status(/^Completed/);
+            } else if (textOnly) {
+              await expectBrowser(messages().getByText('Checking available records')).toBeVisible();
+            }
+            if (settled || textOnly) {
+              await page.goto('about:blank');
+              await settledHistory(conversationId, settled ? [['SUCCEEDED', { index: 0 }]] : []);
+              await page.goto(app.base + '/c/' + conversationId);
+              nextProposal.resolve();
+            }
+            await pending(1);
+            await choose(1, 'Approve and run');
+            await providerEntered.promise;
+
+            await reader.route(`**/api/agents/chat/status/${conversationId}`, async (route) => {
+              statusHeld.resolve();
+              await releaseStatus.promise;
+              await route.continue();
+            });
+            const historyURL = `${app.base}/api/messages/${conversationId}`;
+            const loaded = reader.waitForResponse((res) => res.url() === historyURL && res.ok());
+            await reader.goto(app.base + '/c/' + conversationId);
+            const loadedMessages = await (await loaded).json();
+            await statusHeld.promise;
+            const prompt = loadedMessages.find((message) => message.isCreatedByUser);
+            expect(prompt.governedMCPResponseIds).toHaveLength(1);
+            expect(prompt).not.toHaveProperty('governedMCPResponses');
+            const [replyId] = prompt.governedMCPResponseIds;
+            const partial = loadedMessages.find((message) => message.messageId === replyId);
+            const loadedOutcomes = partial?.content
+              ?.filter((part) => part.tool_call)
+              .map((part) => part.tool_call.governedMCP.status);
+            if (settled) expect(loadedOutcomes).toEqual(['SUCCEEDED']);
+            if (textOnly) expect(loadedOutcomes).toEqual([]);
+            if (!settled && !textOnly) expect(partial).toBeUndefined();
+
+            if (termination === 'cleanup') {
+              writeFileSync(path.join(app.configDir, 'cleanup-job'), conversationId);
+              await expectBrowser
+                .poll(() => existsSync(path.join(app.configDir, 'cleanup-finished')))
+                .toBe(true);
+            } else {
+              const stopped = page.waitForResponse((res) =>
+                res.url().endsWith('/api/agents/chat/abort'),
+              );
+              await page.getByRole('button', { name: 'Stop generating' }).click();
+              expect((await stopped).ok()).toBe(true);
+            }
+            await settledHistory(conversationId, [
+              ...(settled ? [['SUCCEEDED', { index: 0 }]] : []),
+              ['OUTCOME_UNKNOWN', { index: 1 }],
+            ]);
+            const finalized = reader.waitForResponse(
+              (res) => res.url() === `${historyURL}/${replyId}?finalizedMCP=true` && res.ok(),
+            );
+            void finalized.catch(() => {});
+            releaseStatus.resolve();
+            const [reply] = await (await finalized).json();
+            expect(reply.parentMessageId).toBe(prompt.messageId);
+            page = reader;
+            await status(/^Outcome unknown for/);
+            await expectBrowser(
+              messages().getByText(/Check its outcome before retrying/),
+            ).toBeVisible();
+            await expectBrowser(
+              page.getByRole('button', { name: 'Previous sibling message' }),
+            ).toHaveCount(0);
+            if (settled) {
+              await status(/^Completed/);
+              expect(
+                reply.content.find((part) => part.tool_call?.governedMCP.status === 'SUCCEEDED')
+                  ?.tool_call.output,
+              ).toBe('synthetic-tool-result');
+            }
+            expect(dispatchedArguments).toEqual(
+              settled ? [{ index: 0 }, { index: 1 }] : [{ index: 1 }],
+            );
+          } finally {
+            nextProposal.resolve();
+            releaseStatus.resolve();
+            releaseProvider.resolve();
+          }
+        },
+        65000,
+      );
+
       it.each(['group', 'tenant'])(
         'displays a model refusal for the %s budget without reconciling',
         async (scope) => {
