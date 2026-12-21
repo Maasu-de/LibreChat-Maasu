@@ -18,6 +18,10 @@ function firstConversation(page: Page): Locator {
   return page.getByTestId('convo-item').first();
 }
 
+function conversationByTitle(page: Page, title: string): Locator {
+  return page.getByTestId('convo-item').filter({ hasText: title });
+}
+
 async function createConversation(page: Page, label: string) {
   await page.goto(NEW_CHAT_PATH, { timeout: 10000 });
   await selectMockEndpoint(page, MOCK_ENDPOINTS[0]);
@@ -70,18 +74,19 @@ test.describe('single conversation deletion failures', () => {
     await createConversation(page, title);
     const conversation = firstConversation(page);
     await renameConversation(page, conversation, title);
+    const titledConversation = conversationByTitle(page, title);
     const deleteRequests = await rejectFirstConversationDeletion(page);
 
-    await openConversationMenu(conversation);
+    await openConversationMenu(titledConversation);
     await page.getByRole('menuitem', { name: 'Delete' }).click();
     const dialog = page.getByRole('dialog', { name: 'Delete chat?' });
 
     await dialog.getByRole('button', { name: 'Delete' }).click();
     await expect(page.getByText(deletionError)).toHaveCount(1);
-    await expect(conversation).toContainText(title);
+    await expect(titledConversation).toContainText(title);
 
     await dialog.getByRole('button', { name: 'Delete' }).click();
-    await expect(conversation).toHaveCount(0);
+    await expect(titledConversation).toHaveCount(0);
     await expect(page.getByText(deletionError)).toHaveCount(1);
     expect(deleteRequests()).toBe(2);
   });
@@ -91,18 +96,19 @@ test.describe('single conversation deletion failures', () => {
     await createConversation(page, title);
     const conversation = firstConversation(page);
     await renameConversation(page, conversation, title);
+    const titledConversation = conversationByTitle(page, title);
     const deleteRequests = await rejectFirstConversationDeletion(page);
 
     await page.keyboard.down('Shift');
-    await conversation.hover();
-    const deleteButton = conversation.getByRole('button', { name: 'Delete' });
+    await titledConversation.hover();
+    const deleteButton = titledConversation.getByRole('button', { name: 'Delete' });
 
     await deleteButton.click();
     await expect(page.getByText(deletionError)).toHaveCount(1);
-    await expect(conversation).toContainText(title);
+    await expect(titledConversation).toContainText(title);
 
     await deleteButton.click();
-    await expect(conversation).toHaveCount(0);
+    await expect(titledConversation).toHaveCount(0);
     await expect(page.getByText(deletionError)).toHaveCount(1);
     expect(deleteRequests()).toBe(2);
     await page.keyboard.up('Shift');
@@ -113,10 +119,11 @@ test.describe('single conversation deletion failures', () => {
     await createConversation(page, title);
     const conversation = firstConversation(page);
     await renameConversation(page, conversation, title);
+    const titledConversation = conversationByTitle(page, title);
 
-    await openConversationMenu(conversation);
+    await openConversationMenu(titledConversation);
     await page.getByRole('menuitem', { name: 'Archive' }).click();
-    await expect(conversation).toHaveCount(0);
+    await expect(titledConversation).toHaveCount(0);
 
     await page.getByTestId('nav-user').click();
     await page.getByRole('menuitem', { name: 'Archived Chats' }).click();
