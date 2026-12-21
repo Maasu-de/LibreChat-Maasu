@@ -4,6 +4,7 @@ import { useSetRecoilState, useRecoilValue, useRecoilCallback } from 'recoil';
 import {
   Constants,
   QueryKeys,
+  dataService,
   tMessageSchema,
   isAssistantsEndpoint,
 } from 'librechat-data-provider';
@@ -102,6 +103,21 @@ function needsFinalizedResponse(message: TMessage): boolean {
   return (
     !message.finalizedMCP &&
     (message.unfinished === true || hasUnresolvedMCPContent(message.content))
+  );
+}
+
+function hasRecoveryMarker(
+  messages: TMessage[],
+  conversationId: string,
+  id: string,
+  parentId: string,
+) {
+  return messages.some(
+    (message) =>
+      message.conversationId === conversationId &&
+      message.messageId === parentId &&
+      message.isCreatedByUser &&
+      message.governedMCPResponseIds?.includes(id),
   );
 }
 
@@ -397,14 +413,34 @@ export default function useResumeOnLoad(
     }
 
     const messages = getMessages() ?? [];
+    let savedHistory: Promise<TMessage[] | undefined> | undefined;
     for (const { id, parentId, partial, warn } of getTerminalTargets(
       messages,
       conversationId,
       streamStatus,
     )) {
       const key = [QueryKeys.messages, conversationId];
-      void reconcileMCPResponse(conversationId, id, parentId, { retry: warn }).then((response) => {
+      const wasMarked = hasRecoveryMarker(messages, conversationId, id, parentId);
+      const finalized = reconcileMCPResponse(conversationId, id, parentId, { retry: warn });
+      void finalized.then(async (response) => {
         if (!response && !warn) return;
+        let saved: TMessage | undefined;
+        let history: TMessage[] | undefined;
+        if (!response) {
+          // Retained job status can outlive the reply and its recovery marker.
+          savedHistory ??= dataService
+            .getMessagesByConvoId(conversationId, AbortSignal.timeout(2000))
+            .catch(() => undefined);
+          history = await savedHistory;
+          saved = history?.find(
+            (message) =>
+              message.conversationId === conversationId &&
+              message.messageId === id &&
+              message.parentMessageId === parentId &&
+              message.isCreatedByUser === false,
+          );
+          if (saved && !needsFinalizedResponse(saved)) response = saved;
+        }
         queryClient.setQueryData<TMessage[]>(key, (cached) => {
           if (!cached) return cached;
           const index = cached.findIndex((message) => message.messageId === id);
@@ -423,23 +459,31 @@ export default function useResumeOnLoad(
               (message) =>
                 message.messageId === parentId &&
                 message.isCreatedByUser &&
-                message.conversationId === conversationId,
+                message.conversationId === conversationId &&
+                (!wasMarked || message.governedMCPResponseIds?.includes(id)),
             )
           ) {
             return cached;
           }
 
+          if (!response && !saved) {
+            const marked = hasRecoveryMarker(history ?? cached, conversationId, id, parentId);
+            if (!marked && history) return current ? cached.filter((_, i) => i !== index) : cached;
+            if (!marked && !current) return cached;
+          }
+
+          const known = current ?? saved;
           const next: TMessage = response ?? {
-            ...current,
+            ...known,
             messageId: id,
             parentMessageId: parentId,
             conversationId,
-            text: current?.text ?? '',
+            text: known?.text ?? '',
             isCreatedByUser: false,
             unfinished: true,
             content: withMCPRetryWarning(
-              current?.content,
-              current?.text,
+              known?.content,
+              known?.text,
               localize('com_ui_mcp_tool_retry_warning'),
             ),
           };

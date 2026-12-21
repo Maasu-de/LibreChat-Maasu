@@ -6773,7 +6773,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       }, 65000);
 
       it.each(['Approve and run', 'Reject'])(
-        'honors assistant deletion after %s across restarts',
+        'honors assistant deletion after %s across retained-job reloads and restarts',
         async (decision) => {
           const conversationId = await submit();
           await pending(1);
@@ -6790,10 +6790,38 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
             )
             .toBe(1);
           const saved = await models.Message.findOne(assistant).lean();
-          await toolClient()
-            .delete('/messages/' + conversationId + '/' + saved.messageId)
+          const token = jwt.sign({ id: caller.id }, process.env.JWT_SECRET);
+          await request(app.base)
+            .delete('/api/messages/' + conversationId + '/' + saved.messageId)
+            .set('Authorization', `Bearer ${token}`)
             .expect(204);
           expect(await models.Message.countDocuments(assistant)).toBe(0);
+
+          const retainedStatus = page.waitForResponse((res) =>
+            res.url().endsWith('/api/agents/chat/status/' + conversationId),
+          );
+          let historyReads = 0;
+          const refreshedHistory = page.waitForResponse(
+            (res) =>
+              res.url() === `${app.base}/api/messages/${conversationId}` &&
+              res.ok() &&
+              ++historyReads === 2,
+          );
+          await page.reload();
+          expect(await (await retainedStatus).json()).toMatchObject({
+            active: false,
+            status: 'complete',
+            resumeState: { responseMessageId: saved.messageId },
+          });
+          const history = await (await refreshedHistory).json();
+          expect(history.map((message) => message.messageId)).toEqual([saved.parentMessageId]);
+          expect(history[0].governedMCPResponseIds ?? []).not.toContain(saved.messageId);
+          await expectBrowser(messages().getByText('Look up a record')).toBeVisible();
+          await expectBrowser(
+            messages().getByText(/Check its outcome before retrying/),
+          ).toHaveCount(0);
+          await expectBrowser(messages().getByText(/^(Completed|Rejected)/)).toHaveCount(0);
+
           const port = app.port;
           await app.closeApp(true);
           app = await browserApp(mode, port);

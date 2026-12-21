@@ -391,7 +391,10 @@ A dispatched call whose result is unavailable is marked as outcome unknown.
 Governed chat reserves prompt and assistant response IDs on the server and uses
 the same conversation for the job, approval lookup, saved messages and restart
 recovery. Governed requests cannot override the prompt or conversation IDs.
-Deleting an assistant reply retires its recovery marker.
+Deleting an assistant reply retires its recovery marker. On reload, retained
+job status can identify a reply to look up. If the reply is unavailable, the
+browser checks saved history for the reply or its marker before showing an
+interruption warning. A deleted reply stays absent.
 
 If Stop or the stream cannot deliver a governed terminal response, the browser
 briefly checks authenticated history for the finalized reply with the reserved

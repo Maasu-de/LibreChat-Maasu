@@ -22,7 +22,11 @@ jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
   return {
     ...actual,
-    dataService: { ...actual.dataService, getFinalizedMCPResponse: jest.fn() },
+    dataService: {
+      ...actual.dataService,
+      getFinalizedMCPResponse: jest.fn(),
+      getMessagesByConvoId: jest.fn(),
+    },
   };
 });
 
@@ -152,6 +156,7 @@ describe('useResumeOnLoad', () => {
   beforeEach(() => {
     jest.spyOn(console, 'log').mockImplementation(() => undefined);
     jest.mocked(dataService.getFinalizedMCPResponse).mockReset();
+    jest.mocked(dataService.getMessagesByConvoId).mockReset().mockResolvedValue([]);
     mockUseStreamStatus.mockReset();
     mockUseStreamStatus.mockReturnValue({
       data: undefined,
@@ -340,6 +345,7 @@ describe('useResumeOnLoad', () => {
         unfinished: true,
       };
       const history = jest.mocked(dataService.getFinalizedMCPResponse).mockResolvedValue([]);
+      jest.mocked(dataService.getMessagesByConvoId).mockResolvedValue([prompt, partial]);
       mockUseStreamStatus.mockReturnValue({
         data: endedStatus,
         isSuccess: true,
@@ -364,6 +370,100 @@ describe('useResumeOnLoad', () => {
       jest.useRealTimers();
     }
   });
+
+  it.each(['already absent', 'stale marker', 'stale partial'])(
+    'keeps a retired reply out of a retained job reload with %s',
+    async (shape) => {
+      const prompt = buildUserMessage();
+      const siblingId = 'other-reply';
+      const savedPrompt = { ...prompt, governedMCPResponseIds: [siblingId] };
+      const stalePrompt = {
+        ...prompt,
+        governedMCPResponseIds: [siblingId, RESPONSE_MESSAGE_ID],
+      };
+      const sibling: TMessage = {
+        ...buildAssistantMessage(),
+        messageId: siblingId,
+        finalizedMCP: true,
+      };
+      const partial = { ...buildAssistantMessage(), text: 'Older partial', unfinished: true };
+      const loaded: TMessage[] = [shape === 'already absent' ? savedPrompt : stalePrompt, sibling];
+      if (shape === 'stale partial') loaded.push(partial);
+      jest.mocked(dataService.getFinalizedMCPResponse).mockResolvedValue([]);
+      const history = jest
+        .mocked(dataService.getMessagesByConvoId)
+        .mockResolvedValue([
+          savedPrompt,
+          sibling,
+          { ...partial, conversationId: STALE_CONVERSATION_ID },
+          { ...stalePrompt, conversationId: STALE_CONVERSATION_ID },
+        ]);
+      mockUseStreamStatus.mockReturnValue({
+        data: endedStatus,
+        isSuccess: true,
+        isFetching: false,
+      });
+
+      jest.useFakeTimers();
+      try {
+        const { queryClient } = renderUseResumeOnLoad({ messages: loaded });
+        for (const delay of [0, 150, 350, 700, 1400, 2800]) {
+          await act(() => jest.advanceTimersByTimeAsync(delay));
+        }
+        expect(history).toHaveBeenCalledTimes(1);
+        expect(queryClient.getQueryData([QueryKeys.messages, CONVERSATION_ID])).toEqual(
+          loaded.slice(0, 2),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  it.each(['marker', 'finalized reply', 'finished legacy reply', 'failed refresh'])(
+    'handles missing terminal history with a %s',
+    async (shape) => {
+      const prompt = buildUserMessage();
+      const marked = { ...prompt, governedMCPResponseIds: [RESPONSE_MESSAGE_ID] };
+      const terminal: TMessage = {
+        ...buildAssistantMessage(),
+        text: 'Checked reply',
+        finalizedMCP: shape === 'finished legacy reply' ? undefined : true,
+        unfinished: shape === 'finalized reply',
+      };
+      jest.mocked(dataService.getFinalizedMCPResponse).mockResolvedValue([]);
+      const history = jest.mocked(dataService.getMessagesByConvoId);
+      if (shape === 'failed refresh') history.mockRejectedValue(new Error('History unavailable'));
+      else history.mockResolvedValue(shape === 'marker' ? [marked] : [prompt, terminal]);
+      mockUseStreamStatus.mockReturnValue({
+        data: endedStatus,
+        isSuccess: true,
+        isFetching: false,
+      });
+
+      jest.useFakeTimers();
+      try {
+        const { queryClient } = renderUseResumeOnLoad({ messages: [prompt] });
+        for (const delay of [0, 150, 350, 700, 1400, 2800]) {
+          await act(() => jest.advanceTimersByTimeAsync(delay));
+        }
+        const messages = queryClient.getQueryData<TMessage[]>([
+          QueryKeys.messages,
+          CONVERSATION_ID,
+        ]);
+        if (shape === 'marker') {
+          expect(messages?.[1]).toMatchObject({
+            messageId: RESPONSE_MESSAGE_ID,
+            content: [{ type: 'text', text: 'com_ui_mcp_tool_retry_warning' }],
+          });
+        } else {
+          expect(messages).toEqual(shape === 'failed refresh' ? [prompt] : [prompt, terminal]);
+        }
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it('keeps an already-finalized interrupted reply even though it is unfinished', () => {
     const prompt = { ...buildUserMessage(), governedMCPResponseIds: [RESPONSE_MESSAGE_ID] };
@@ -391,24 +491,32 @@ describe('useResumeOnLoad', () => {
     expect(queryClient.getQueryData([QueryKeys.messages, CONVERSATION_ID])).toEqual([prompt]);
   });
 
-  it('does not insert a finalized response after its prompt leaves the cache', async () => {
-    const prompt = { ...buildUserMessage(), governedMCPResponseIds: [RESPONSE_MESSAGE_ID] };
-    let releaseHistory: (messages: TMessage[]) => void = () => undefined;
-    const history = jest.mocked(dataService.getFinalizedMCPResponse).mockReturnValue(
-      new Promise((resolve) => {
-        releaseHistory = resolve;
-      }),
-    );
-    mockUseStreamStatus.mockReturnValue({ data: endedStatus, isSuccess: true, isFetching: false });
-    const key = [QueryKeys.messages, CONVERSATION_ID];
-    const { queryClient } = renderUseResumeOnLoad({ messages: [prompt] });
-    expect(history).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      queryClient.setQueryData(key, []);
-      releaseHistory([buildAssistantMessage()]);
-    });
-    expect(queryClient.getQueryData(key)).toEqual([]);
-  });
+  it.each(['prompt', 'marker'])(
+    'ignores a delayed reply after removing its %s',
+    async (removed) => {
+      const prompt = { ...buildUserMessage(), governedMCPResponseIds: [RESPONSE_MESSAGE_ID] };
+      const remaining = removed === 'prompt' ? [] : [buildUserMessage()];
+      let releaseHistory: (messages: TMessage[]) => void = () => undefined;
+      const history = jest.mocked(dataService.getFinalizedMCPResponse).mockReturnValue(
+        new Promise((resolve) => {
+          releaseHistory = resolve;
+        }),
+      );
+      mockUseStreamStatus.mockReturnValue({
+        data: endedStatus,
+        isSuccess: true,
+        isFetching: false,
+      });
+      const key = [QueryKeys.messages, CONVERSATION_ID];
+      const { queryClient } = renderUseResumeOnLoad({ messages: [prompt] });
+      expect(history).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        queryClient.setQueryData(key, remaining);
+        releaseHistory([buildAssistantMessage()]);
+      });
+      expect(queryClient.getQueryData(key)).toEqual(remaining);
+    },
+  );
 
   it('does not check for resume when a null-conversation submission matches a loaded user message', () => {
     renderUseResumeOnLoad({
