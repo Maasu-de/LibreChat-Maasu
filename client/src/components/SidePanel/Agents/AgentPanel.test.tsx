@@ -203,7 +203,7 @@ jest.mock('react-hook-form', () => {
 
 // Import after mocks
 import { dataService } from 'librechat-data-provider';
-import { useGetAgentByIdQuery } from '~/data-provider';
+import { useGetAgentByIdQuery, useGetExpandedAgentByIdQuery } from '~/data-provider';
 import AgentPanel from './AgentPanel';
 
 // Mock useGetAgentByIdQuery
@@ -212,10 +212,7 @@ jest.mock('~/data-provider', () => {
   return {
     ...actual,
     useGetAgentByIdQuery: jest.fn(),
-    useGetExpandedAgentByIdQuery: jest.fn(() => ({
-      data: null,
-      isInitialLoading: false,
-    })),
+    useGetExpandedAgentByIdQuery: jest.fn(),
     useUpdateAgentMutation: actual.useUpdateAgentMutation,
   };
 });
@@ -250,14 +247,16 @@ const mockAgentQuery = (
   mockUseGetAgentByIdQuery: jest.MockedFunction<typeof useGetAgentByIdQuery>,
   agent: Partial<Agent>,
 ) => {
-  mockUseGetAgentByIdQuery.mockReturnValue({
+  const query = {
     data: {
       id: 'agent-123',
       author: 'user-123',
       ...agent,
     } as Agent,
     isInitialLoading: false,
-  } as any);
+  } as ReturnType<typeof useGetAgentByIdQuery>;
+  mockUseGetAgentByIdQuery.mockReturnValue(query);
+  jest.mocked(useGetExpandedAgentByIdQuery).mockReturnValue(query);
 };
 
 const createMockAgent = (overrides: Partial<Agent> = {}): Agent =>
@@ -292,6 +291,20 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
   });
 
   describe('AgentPanel', () => {
+    it('does not submit basic details when the expanded agent is unavailable', async () => {
+      const { mockUseGetAgentByIdQuery, mockUpdateAgent } = setupMocks();
+      mockAgentQuery(mockUseGetAgentByIdQuery, { name: 'Test Agent' });
+      jest.mocked(useGetExpandedAgentByIdQuery).mockReturnValue({
+        data: undefined,
+        isInitialLoading: false,
+        isError: true,
+      } as ReturnType<typeof useGetExpandedAgentByIdQuery>);
+
+      await renderAndSubmitForm();
+
+      expect(mockUpdateAgent).not.toHaveBeenCalled();
+    });
+
     it('should show "no changes" toast when version does not change', async () => {
       const { mockUseGetAgentByIdQuery, mockUpdateAgent } = setupMocks();
 
