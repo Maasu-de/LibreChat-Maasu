@@ -71,6 +71,12 @@ const messageSchema: Schema<IMessage> = new Schema(
       type: Boolean,
       default: false,
     },
+    governedMCPResponses: {
+      type: [{ _id: false, responseMessageId: String, generationId: String }],
+      default: undefined,
+      select: false,
+    },
+    finalizedMCPGeneration: { type: String, select: false },
     error: {
       type: Boolean,
       default: false,

@@ -1,6 +1,11 @@
 import type { AxiosResponse } from 'axios';
 import type { TContextProjectionRequest, TContextUsageEvent } from './types/runs';
-import type { GovernanceModelsConfig } from './types/governance';
+import type {
+  GovernanceModelsConfig,
+  MCPApprovalResolution,
+  MCPApprovalResolutionRequest,
+  MCPApprovalLookup,
+} from './types/governance';
 import type { TFileConfig } from './file-config';
 import type * as t from './types';
 import * as permissions from './accessPermissions';
@@ -19,6 +24,18 @@ import * as r from './roles';
 
 export function testGovernanceConnection(): Promise<q.GovernanceConnectionResponse> {
   return request.get(endpoints.governanceHealth());
+}
+
+export function getPendingMCPApproval(
+  location: Parameters<typeof endpoints.pendingMCPApproval>[0],
+): Promise<MCPApprovalLookup> {
+  return request.get(endpoints.pendingMCPApproval(location));
+}
+
+export function resolveMCPApproval(
+  resolution: MCPApprovalResolutionRequest,
+): Promise<MCPApprovalResolution> {
+  return request.post(endpoints.decideMCPApproval(), resolution);
 }
 
 export function getGovernanceUsage(
@@ -949,14 +966,29 @@ export const branchMessage = async (
   return request.post(endpoints.messagesBranch(), payload);
 };
 
-export function getMessagesByConvoId(conversationId: string): Promise<s.TMessage[]> {
+export function getMessagesByConvoId(
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<s.TMessage[]> {
   if (
     conversationId === config.Constants.NEW_CONVO ||
     conversationId === config.Constants.PENDING_CONVO
   ) {
     return Promise.resolve([]);
   }
-  return request.get(endpoints.messages({ conversationId }));
+  return request.get(endpoints.messages({ conversationId }), signal ? { signal } : undefined);
+}
+
+export function getFinalizedMCPResponse(
+  conversationId: string,
+  messageId: string,
+  signal: AbortSignal,
+): Promise<s.TMessage[]> {
+  const path = endpoints.messages({
+    conversationId: encodeURIComponent(conversationId),
+    messageId: encodeURIComponent(messageId),
+  });
+  return request.get(`${path}?finalizedMCP=true`, { signal });
 }
 
 export function getPrompt(id: string): Promise<{ prompt: t.TPrompt }> {

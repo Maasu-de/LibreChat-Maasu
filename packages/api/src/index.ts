@@ -67,7 +67,17 @@ export * from './governance/servers';
 export * from './governance/connections';
 export * from './governance/tools';
 export * from './governance/access';
-export { GovernedMCPDenial, GovernedMCPExecutionFailure } from './governance/execution';
+export {
+  getGovernedMCPFailureOutput,
+  auditSkippedMCPCall,
+  GovernedMCPDenial,
+  GovernedMCPExecutionFailure,
+} from './governance/execution';
+export {
+  createDirectMCPHandler,
+  decideMCPApproval,
+  readMCPApproval,
+} from './governance/approval-routes';
 export * from './governance/inspection';
 export * from './governance/oauth';
 export * from './mcp/disconnect';
@@ -85,7 +95,10 @@ export {
   getGovernanceMCPOAuthBinding,
   getGovernanceMCPPermissions,
 } from './governance/authorization';
-export { deleteGovernanceConversations } from './governance/deletion';
+export {
+  deleteGovernanceConversations,
+  isGovernanceConversationDeleted,
+} from './governance/deletion';
 export {
   flushGovernanceGroupAudit,
   startGovernanceGroupAuditDelivery,
@@ -120,3 +133,8 @@ export type * from './flow/types';
 export type * from './types';
 
 export { mergeMCPRevocationFailure } from './mcp/revocation';
+
+export { createMCPProposals } from './governance/proposals';
+export { awaitMCPApproval } from './governance/approvals';
+export { projectMCPCall } from './governance/operation';
+export { createMCPPartialWriter, recoverSavedMCPHistory } from './governance/recovery';

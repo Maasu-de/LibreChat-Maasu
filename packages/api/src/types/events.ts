@@ -8,6 +8,7 @@ export type StreamEvent = {
 
 /** Control event emitted when user message is created and generation starts */
 export type CreatedEvent = {
+  responseMessageId?: string;
   created: true;
   message: {
     messageId: string;

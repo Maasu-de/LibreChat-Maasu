@@ -5,7 +5,7 @@ import { CallToolResultSchema, ErrorCode, McpError } from '@modelcontextprotocol
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import type { TokenMethods, IUser } from '@librechat/data-schemas';
 import type { OboTokenResolver, OboTrustChecker } from '~/mcp/oauth/obo';
-import type { MCPApprovalCheck } from '~/governance/execution';
+import type { MCPApprovalPath } from '~/governance/approvals';
 import type { GraphTokenResolver } from '~/utils/graph';
 import type { FlowStateManager } from '~/flow/manager';
 import type { GovernedTool } from '~/governance/tools';
@@ -58,16 +58,11 @@ function createOboToolCallErrorMessage(
  */
 export class MCPManager extends UserConnectionManager {
   private static instance: MCPManager | null;
-  private checkGovernedApproval?: MCPApprovalCheck;
 
   /** Creates and initializes the singleton MCPManager instance */
-  public static async createInstance(
-    configs: t.MCPServers,
-    checkGovernedApproval?: MCPApprovalCheck,
-  ): Promise<MCPManager> {
+  public static async createInstance(configs: t.MCPServers): Promise<MCPManager> {
     if (MCPManager.instance) throw new Error('MCPManager has already been initialized.');
     MCPManager.instance = new MCPManager();
-    MCPManager.instance.checkGovernedApproval = checkGovernedApproval;
     await MCPManager.instance.initialize(configs);
     return MCPManager.instance;
   }
@@ -400,6 +395,11 @@ Please follow these instructions when using tools from the respective MCP server
     governedConnectionId,
     expectedGovernedTool,
     governanceCorrelation,
+    governanceApprovalPath,
+    isRunDispatchAvailable,
+    onUnknownOutcome,
+    operationId,
+    onCallStatus,
   }: {
     user?: IUser;
     serverName: string;
@@ -420,8 +420,16 @@ Please follow these instructions when using tools from the respective MCP server
     oboTokenResolver?: OboTokenResolver;
     oboTrustChecker?: OboTrustChecker;
     governedConnectionId?: string;
-    expectedGovernedTool?: Pick<GovernedTool, 'connectionFingerprint' | 'toolFingerprint'>;
+    expectedGovernedTool?: Pick<
+      GovernedTool,
+      'connectionFingerprint' | 'toolFingerprint' | 'definition'
+    >;
     governanceCorrelation?: { conversationId?: string; runId?: string };
+    governanceApprovalPath?: MCPApprovalPath;
+    isRunDispatchAvailable?: () => Promise<boolean>;
+    onUnknownOutcome?: () => void;
+    operationId?: string;
+    onCallStatus?: Parameters<typeof callGovernedMCPTool>[0]['onCallStatus'];
   }): Promise<t.FormattedToolResponse> {
     if (isGovernancePilotEnabled()) {
       if (
@@ -445,9 +453,13 @@ Please follow these instructions when using tools from the respective MCP server
           tokenMethods,
           flowManager,
           ...governanceCorrelation,
+          approvalPath: governanceApprovalPath,
+          isRunDispatchAvailable,
+          onUnknownOutcome,
+          operationId,
+          onCallStatus,
         },
         (params) => this.getUserConnection(params),
-        this.checkGovernedApproval,
       );
     }
     /** User-specific connection */

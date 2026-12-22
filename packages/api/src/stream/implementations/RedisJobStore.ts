@@ -1,14 +1,20 @@
+import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
-import { createContentAggregator } from '@librechat/agents';
 import type { StandardGraph } from '@librechat/agents';
-import type { Agents } from 'librechat-data-provider';
+import type { MCPCallRecord } from '~/governance/operation';
+import type { Agents, MCPCallStatus } from 'librechat-data-provider';
 import type { Redis, Cluster } from 'ioredis';
 import type {
+  CreatedJobData,
   SerializableJobData,
+  PersistedChunk,
   UsageMetadata,
   IJobStore,
   JobStatus,
+  JobVersion,
 } from '~/stream/interfaces/IJobStore';
+import { aggregateStreamChunks, serializeStreamContent } from '~/stream/content';
+import { generationKey, streamFromGenerationKey } from '~/stream/generation';
 
 /**
  * Key prefixes for Redis storage.
@@ -33,6 +39,23 @@ const KEYS = {
   userJobs: (userId: string, tenantId?: string) =>
     tenantId ? `stream:user:{${tenantId}:${userId}}:jobs` : `stream:user:{${userId}}:jobs`,
 };
+
+/** Metadata and replay keys share a cluster slot. Check their owner within each mutation. */
+const CHECK_VERSION = `if redis.call("EXISTS", KEYS[1]) == 0 then return 0 end
+  if ARGV[1] ~= "*" and (redis.call("HGET", KEYS[1], "generationId") or "") ~= ARGV[1] then
+    return 0
+  end
+  if ARGV[2] ~= "*" and (redis.call("HGET", KEYS[1], "stopping") or "0") ~= ARGV[2] then
+    return 0
+  end`;
+
+function versionArgs(version?: JobVersion): [string, string] {
+  if (!version) return ['*', '*'];
+  return [
+    version.generationId ?? '',
+    version.stopping == null ? '*' : String(Number(version.stopping)),
+  ];
+}
 
 /**
  * Default TTL values in seconds.
@@ -87,6 +110,7 @@ export interface RedisJobStoreOptions {
 
 export class RedisJobStore implements IJobStore {
   private redis: Redis | Cluster;
+  private onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>;
   private cleanupInterval: NodeJS.Timeout | null = null;
   private ttl: typeof DEFAULT_TTL;
 
@@ -123,7 +147,10 @@ export class RedisJobStore implements IJobStore {
     this.isCluster = (redis as Cluster).isCluster === true;
   }
 
-  async initialize(): Promise<void> {
+  async initialize(
+    onRunningJobRemoval?: (job: SerializableJobData) => Promise<boolean>,
+  ): Promise<void> {
+    this.onRunningJobRemoval = onRunningJobRemoval;
     if (this.cleanupInterval) {
       return;
     }
@@ -147,36 +174,63 @@ export class RedisJobStore implements IJobStore {
     userId: string,
     conversationId?: string,
     tenantId?: string,
-  ): Promise<SerializableJobData> {
+    governedResponseId?: string,
+  ): Promise<CreatedJobData> {
     const job: SerializableJobData = {
       streamId,
       userId,
       ...(tenantId && { tenantId }),
       status: 'running',
       createdAt: Date.now(),
+      generationId: randomUUID(),
+      stopping: false,
       conversationId,
+      ...(governedResponseId && { governedMCP: true, responseMessageId: governedResponseId }),
       syncSent: false,
     };
 
     const key = KEYS.job(streamId);
+    const member = generationKey(streamId, job.generationId);
     const userJobsKey = KEYS.userJobs(userId, tenantId);
+    const [created, previousGenerationId, wasRunning] = (await this.redis.eval(
+      `local owner = redis.call("HGET", KEYS[1], "userId")
+        local tenant = redis.call("HGET", KEYS[1], "tenantId")
+        if (owner and owner ~= ARGV[1]) or (tenant and tenant ~= ARGV[2]) then return {0, "", 0} end
+        local generation = redis.call("HGET", KEYS[1], "generationId") or ""
+        local wasRunning = redis.call("HGET", KEYS[1], "status") == "running" and 1 or 0
+        redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
+        redis.call("HSET", KEYS[1], unpack(ARGV, 4))
+        redis.call("EXPIRE", KEYS[1], ARGV[3])
+        return {1, generation, wasRunning}`,
+      3,
+      key,
+      KEYS.chunks(streamId),
+      KEYS.runSteps(streamId),
+      userId,
+      tenantId ?? '',
+      this.ttl.running,
+      ...Object.entries(this.serializeJob(job)).flat(),
+    )) as [number, string, number];
+    if (created !== 1) throw new Error('Generation job owner mismatch');
+
+    if (previousGenerationId) {
+      const replaced = generationKey(streamId, previousGenerationId);
+      this.clearLocalContent(replaced);
+      await this.untrackJob(replaced, userJobsKey);
+    }
 
     // For cluster mode, we can't pipeline keys on different slots
     // The job key uses hash tag {streamId}, runningJobs and userJobs are on different slots
     if (this.isCluster) {
-      await this.redis.hset(key, this.serializeJob(job));
-      await this.redis.expire(key, this.ttl.running);
-      await this.redis.sadd(KEYS.runningJobs, streamId);
-      await this.redis.sadd(userJobsKey, streamId);
+      await this.redis.sadd(KEYS.runningJobs, member);
+      await this.redis.sadd(userJobsKey, member);
       if (this.ttl.userJobsSet > 0) {
         await this.redis.expire(userJobsKey, this.ttl.userJobsSet);
       }
     } else {
       const pipeline = this.redis.pipeline();
-      pipeline.hset(key, this.serializeJob(job));
-      pipeline.expire(key, this.ttl.running);
-      pipeline.sadd(KEYS.runningJobs, streamId);
-      pipeline.sadd(userJobsKey, streamId);
+      pipeline.sadd(KEYS.runningJobs, member);
+      pipeline.sadd(userJobsKey, member);
       if (this.ttl.userJobsSet > 0) {
         pipeline.expire(userJobsKey, this.ttl.userJobsSet);
       }
@@ -184,7 +238,10 @@ export class RedisJobStore implements IJobStore {
     }
 
     logger.debug(`[RedisJobStore] Created job: ${streamId}`);
-    return job;
+    return {
+      ...job,
+      replacedGenerationId: wasRunning && previousGenerationId ? previousGenerationId : undefined,
+    };
   }
 
   async getJob(streamId: string): Promise<SerializableJobData | null> {
@@ -195,110 +252,146 @@ export class RedisJobStore implements IJobStore {
     return this.deserializeJob(data);
   }
 
-  async updateJob(streamId: string, updates: Partial<SerializableJobData>): Promise<void> {
-    const key = KEYS.job(streamId);
+  async updateJob(
+    streamId: string,
+    updates: Partial<SerializableJobData>,
+    version?: JobVersion,
+  ): Promise<void> {
+    const fields = Object.entries(this.serializeJob(updates as SerializableJobData)).flat();
+    if (fields.length === 0) return;
 
-    const serialized = this.serializeJob(updates as SerializableJobData);
-    if (Object.keys(serialized).length === 0) {
+    const terminal =
+      updates.status != null && ['complete', 'error', 'aborted'].includes(updates.status);
+    if (!terminal) {
+      await this.redis.eval(
+        `${CHECK_VERSION}
+          redis.call("HSET", KEYS[1], unpack(ARGV, 3))
+          return 1`,
+        1,
+        KEYS.job(streamId),
+        ...versionArgs(version),
+        ...fields,
+      );
       return;
     }
 
-    const fields = Object.entries(serialized).flat();
+    const job = await this.getJob(streamId);
+    if (!job) return;
     const updated = await this.redis.eval(
-      'if redis.call("EXISTS", KEYS[1]) == 1 then redis.call("HSET", KEYS[1], unpack(ARGV)) return 1 else return 0 end',
-      1,
-      key,
+      `${CHECK_VERSION}
+        redis.call("HSET", KEYS[1], unpack(ARGV, 6))
+        redis.call("EXPIRE", KEYS[1], ARGV[3])
+        for i = 2, 3 do
+          local ttl = ARGV[i + 2]
+          if ttl == "0" then redis.call("DEL", KEYS[i])
+          else redis.call("EXPIRE", KEYS[i], ttl) end
+        end
+        return 1`,
+      3,
+      KEYS.job(streamId),
+      KEYS.chunks(streamId),
+      KEYS.runSteps(streamId),
+      ...versionArgs(version ?? job),
+      this.ttl.completed,
+      this.ttl.chunksAfterComplete,
+      this.ttl.runStepsAfterComplete,
       ...fields,
     );
-
-    if (updated === 0) {
-      return;
-    }
-
-    if (updates.status && ['complete', 'error', 'aborted'].includes(updates.status)) {
-      // Proactively remove from user's job set (requires reading userId from the job hash)
-      const job = await this.getJob(streamId);
-      const userJobsKey = job?.userId ? KEYS.userJobs(job.userId, job.tenantId) : null;
-
-      if (this.isCluster) {
-        await this.redis.expire(key, this.ttl.completed);
-        await this.redis.srem(KEYS.runningJobs, streamId);
-
-        if (this.ttl.chunksAfterComplete === 0) {
-          await this.redis.del(KEYS.chunks(streamId));
-        } else {
-          await this.redis.expire(KEYS.chunks(streamId), this.ttl.chunksAfterComplete);
-        }
-
-        if (this.ttl.runStepsAfterComplete === 0) {
-          await this.redis.del(KEYS.runSteps(streamId));
-        } else {
-          await this.redis.expire(KEYS.runSteps(streamId), this.ttl.runStepsAfterComplete);
-        }
-
-        if (userJobsKey) {
-          await this.redis.srem(userJobsKey, streamId);
-        }
-      } else {
-        const pipeline = this.redis.pipeline();
-        pipeline.expire(key, this.ttl.completed);
-        pipeline.srem(KEYS.runningJobs, streamId);
-
-        if (this.ttl.chunksAfterComplete === 0) {
-          pipeline.del(KEYS.chunks(streamId));
-        } else {
-          pipeline.expire(KEYS.chunks(streamId), this.ttl.chunksAfterComplete);
-        }
-
-        if (this.ttl.runStepsAfterComplete === 0) {
-          pipeline.del(KEYS.runSteps(streamId));
-        } else {
-          pipeline.expire(KEYS.runSteps(streamId), this.ttl.runStepsAfterComplete);
-        }
-
-        if (userJobsKey) {
-          pipeline.srem(userJobsKey, streamId);
-        }
-
-        await pipeline.exec();
-      }
+    if (updated === 1) {
+      const member = generationKey(streamId, job.generationId);
+      this.clearLocalContent(member);
+      await this.untrackJob(member, KEYS.userJobs(job.userId, job.tenantId));
     }
   }
 
-  async deleteJob(streamId: string): Promise<void> {
-    this.localGraphCache.delete(streamId);
-    this.localCollectedUsageCache.delete(streamId);
+  async writeMCPCall(
+    streamId: string,
+    version: JobVersion,
+    record: MCPCallRecord,
+    expected: MCPCallStatus | undefined,
+    processId: string,
+    expiresAt?: number,
+  ): Promise<boolean> {
+    const updated = await this.redis
+      .eval(
+        `${CHECK_VERSION}
+        if redis.call("HGET", KEYS[1], "status") ~= "running" then return 0 end
+        if ARGV[4] == "" and (redis.call("HGET", KEYS[1], "error") or "") ~= "" then return 0 end
+        if ARGV[7] ~= "" then
+          local now = redis.call("TIME")
+          if now[1] * 1000 + math.floor(now[2] / 1000) >= tonumber(ARGV[7]) then return 0 end
+        end
+        local value = redis.call("HGET", KEYS[1], ARGV[3])
+        local old = value and cjson.decode(value)
+        if (old and old.status or "") ~= ARGV[4] then return 0 end
+        local next = cjson.decode(ARGV[6])
+        if old and old.claimed and not next.claimed then return 0 end
+        if old and old.status == next.status and (old.claimed or old.status == "SUCCEEDED") then
+          local result = next.resultApprovalStatus
+          if old.status ~= "SUCCEEDED" or not result then return 0 end
+          if result == "PENDING" and old.resultApprovalStatus then return 0 end
+          if result ~= "PENDING" and old.resultApprovalStatus ~= "PENDING" then return 0 end
+        end
+        redis.call("HSETNX", KEYS[1], "governedProcess", ARGV[5])
+        redis.call("HSET", KEYS[1], ARGV[3], ARGV[6])
+        return 1`,
+        1,
+        KEYS.job(streamId),
+        ...versionArgs(version),
+        'mcp:' + record.operationId,
+        expected ?? '',
+        processId,
+        JSON.stringify(record),
+        expiresAt ?? '',
+      )
+      .catch(() => {
+        throw new Error('Could not persist the governed MCP operation');
+      });
+    return updated === 1;
+  }
+
+  async markStopping(streamId: string, generationId: string): Promise<boolean> {
+    const stopped = await this.redis.eval(
+      `if redis.call("HGET", KEYS[1], "generationId") ~= ARGV[1]
+          or redis.call("HGET", KEYS[1], "status") ~= "running"
+          or (redis.call("HGET", KEYS[1], "finalEvent") or "") ~= ""
+          or (redis.call("HGET", KEYS[1], "error") or "") ~= ""
+          or redis.call("HGET", KEYS[1], "stopping") == "1" then return 0 end
+        redis.call("HSET", KEYS[1], "stopping", "1")
+        return 1`,
+      1,
+      KEYS.job(streamId),
+      generationId,
+    );
+    return stopped === 1;
+  }
+
+  async deleteJob(streamId: string, version?: JobVersion): Promise<void> {
     const job = await this.getJob(streamId);
-    const userJobsKey = job?.userId ? KEYS.userJobs(job.userId, job.tenantId) : null;
-    return this.deleteJobInternal(streamId, userJobsKey);
+    if (!job) return;
+    const deleted = await this.redis.eval(
+      `${CHECK_VERSION}
+        redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
+        return 1`,
+      3,
+      KEYS.job(streamId),
+      KEYS.chunks(streamId),
+      KEYS.runSteps(streamId),
+      ...versionArgs(version ?? job),
+    );
+    if (deleted === 1) {
+      const member = generationKey(streamId, job.generationId);
+      this.clearLocalContent(member);
+      await this.untrackJob(member, KEYS.userJobs(job.userId, job.tenantId));
+      logger.debug(`[RedisJobStore] Deleted job: ${streamId}`);
+    }
   }
 
-  private async deleteJobInternal(streamId: string, userJobsKey: string | null): Promise<void> {
-    this.localGraphCache.delete(streamId);
-    this.localCollectedUsageCache.delete(streamId);
-
-    if (this.isCluster) {
-      const pipeline = this.redis.pipeline();
-      pipeline.del(KEYS.job(streamId));
-      pipeline.del(KEYS.chunks(streamId));
-      pipeline.del(KEYS.runSteps(streamId));
-      await pipeline.exec();
-      await this.redis.srem(KEYS.runningJobs, streamId);
-      if (userJobsKey) {
-        await this.redis.srem(userJobsKey, streamId);
-      }
-    } else {
-      const pipeline = this.redis.pipeline();
-      pipeline.del(KEYS.job(streamId));
-      pipeline.del(KEYS.chunks(streamId));
-      pipeline.del(KEYS.runSteps(streamId));
-      pipeline.srem(KEYS.runningJobs, streamId);
-      if (userJobsKey) {
-        pipeline.srem(userJobsKey, streamId);
-      }
-      await pipeline.exec();
-    }
-    logger.debug(`[RedisJobStore] Deleted job: ${streamId}`);
+  private async untrackJob(member: string, userJobsKey: string): Promise<void> {
+    await Promise.all([
+      this.redis.srem(KEYS.runningJobs, member),
+      this.redis.srem(userJobsKey, member),
+    ]);
   }
 
   async hasJob(streamId: string): Promise<boolean> {
@@ -313,9 +406,10 @@ export class RedisJobStore implements IJobStore {
     }
 
     const jobs: SerializableJobData[] = [];
-    for (const streamId of streamIds) {
+    for (const member of streamIds) {
+      const streamId = streamFromGenerationKey(member);
       const job = await this.getJob(streamId);
-      if (job && job.status === 'running') {
+      if (job?.status === 'running' && generationKey(streamId, job.generationId) === member) {
         jobs.push(job);
       }
     }
@@ -339,14 +433,14 @@ export class RedisJobStore implements IJobStore {
     for (let i = 0; i < streamIds.length; i += BATCH_SIZE) {
       const batch = streamIds.slice(i, i + BATCH_SIZE);
       const results = await Promise.allSettled(
-        batch.map(async (streamId) => {
+        batch.map(async (member) => {
+          const streamId = streamFromGenerationKey(member);
           const job = await this.getJob(streamId);
 
           // Job no longer exists (TTL expired) - remove from set
-          if (!job) {
-            await this.redis.srem(KEYS.runningJobs, streamId);
-            this.localGraphCache.delete(streamId);
-            this.localCollectedUsageCache.delete(streamId);
+          if (!job || member !== generationKey(streamId, job.generationId)) {
+            await this.redis.srem(KEYS.runningJobs, member);
+            this.clearLocalContent(member);
             return 1;
           }
 
@@ -354,20 +448,17 @@ export class RedisJobStore implements IJobStore {
           // Only remove from tracking sets — do NOT delete the job hash, which has
           // its own completedTtl so clients can still poll for final status.
           if (job.status !== 'running') {
-            await this.redis.srem(KEYS.runningJobs, streamId);
-            if (job.userId) {
-              await this.redis.srem(KEYS.userJobs(job.userId, job.tenantId), streamId);
-            }
-            this.localGraphCache.delete(streamId);
-            this.localCollectedUsageCache.delete(streamId);
+            await this.untrackJob(member, KEYS.userJobs(job.userId, job.tenantId));
+            this.clearLocalContent(member);
             return 1;
           }
 
           // Stale running job (failsafe - running for > configured TTL)
           if (now - job.createdAt > this.ttl.running * 1000) {
             logger.warn(`[RedisJobStore] Cleaning up stale job: ${streamId}`);
-            const userJobsKey = job.userId ? KEYS.userJobs(job.userId, job.tenantId) : null;
-            await this.deleteJobInternal(streamId, userJobsKey);
+            if (!(await this.onRunningJobRemoval?.(job))) {
+              await this.deleteJob(streamId, job);
+            }
             return 1;
           }
 
@@ -426,14 +517,20 @@ export class RedisJobStore implements IJobStore {
     const activeIds: string[] = [];
     const staleIds: string[] = [];
 
-    for (const streamId of trackedIds) {
+    for (const member of trackedIds) {
+      const streamId = streamFromGenerationKey(member);
       const job = await this.getJob(streamId);
       // Only include if job exists AND is still running
-      if (job && job.status === 'running') {
+      if (
+        job?.status === 'running' &&
+        job.userId === userId &&
+        job.tenantId === tenantId &&
+        member === generationKey(streamId, job.generationId)
+      ) {
         activeIds.push(streamId);
       } else {
         // Self-healing: job completed/deleted but mapping wasn't cleaned - mark for removal
-        staleIds.push(streamId);
+        staleIds.push(member);
       }
     }
 
@@ -471,8 +568,8 @@ export class RedisJobStore implements IJobStore {
    * @param streamId - The stream identifier
    * @param graph - The graph instance (stored as WeakRef)
    */
-  setGraph(streamId: string, graph: StandardGraph): void {
-    this.localGraphCache.set(streamId, new WeakRef(graph));
+  setGraph(streamId: string, graph: StandardGraph, version?: JobVersion): void {
+    this.localGraphCache.set(generationKey(streamId, version?.generationId), new WeakRef(graph));
   }
 
   /**
@@ -489,16 +586,19 @@ export class RedisJobStore implements IJobStore {
    * This is used for abort handling to spend tokens for all models.
    * Note: Only available on the generating instance; cross-replica abort uses fallback.
    */
-  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[]): void {
-    this.localCollectedUsageCache.set(streamId, collectedUsage);
+  setCollectedUsage(streamId: string, collectedUsage: UsageMetadata[], version?: JobVersion): void {
+    this.localCollectedUsageCache.set(
+      generationKey(streamId, version?.generationId),
+      collectedUsage,
+    );
   }
 
   /**
    * Get collected usage for a job.
    * Only available if this is the generating instance.
    */
-  getCollectedUsage(streamId: string): UsageMetadata[] {
-    return this.localCollectedUsageCache.get(streamId) ?? [];
+  getCollectedUsage(streamId: string, version?: JobVersion): UsageMetadata[] {
+    return this.localCollectedUsageCache.get(generationKey(streamId, version?.generationId)) ?? [];
   }
 
   /**
@@ -511,11 +611,16 @@ export class RedisJobStore implements IJobStore {
    * @param streamId - The stream identifier
    * @returns Content parts array or null if not found
    */
-  async getContentParts(streamId: string): Promise<{
+  async getContentParts(
+    streamId: string,
+    version?: JobVersion,
+  ): Promise<{
     content: Agents.MessageContentComplex[];
+    contentPartIndexes?: number[];
   } | null> {
     // 1. Try local graph cache first (fast path for same-instance reconnect)
-    const graphRef = this.localGraphCache.get(streamId);
+    const member = generationKey(streamId, version?.generationId);
+    const graphRef = this.localGraphCache.get(member);
     if (graphRef) {
       const graph = graphRef.deref();
       if (graph) {
@@ -527,51 +632,17 @@ export class RedisJobStore implements IJobStore {
         }
       } else {
         // WeakRef was collected, remove from cache
-        this.localGraphCache.delete(streamId);
+        this.localGraphCache.delete(member);
       }
     }
 
     // 2. Fall back to Redis chunk reconstruction (cross-instance reconnect)
-    const chunks = await this.getChunks(streamId);
+    const chunks = await this.readChunks(streamId, version);
     if (chunks.length === 0) {
       return null;
     }
 
-    // Use the same content aggregator as live streaming
-    const { contentParts, aggregateContent } = createContentAggregator();
-
-    // Valid event types for content aggregation
-    const validEvents = new Set([
-      'on_run_step',
-      'on_message_delta',
-      'on_reasoning_delta',
-      'on_run_step_delta',
-      'on_run_step_completed',
-      'on_agent_update',
-    ]);
-
-    for (const chunk of chunks) {
-      const event = chunk as { event?: string; data?: unknown };
-      if (!event.event || !event.data || !validEvents.has(event.event)) {
-        continue;
-      }
-
-      // Pass event string directly - GraphEvents values are lowercase strings
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      aggregateContent({ event: event.event as any, data: event.data as any });
-    }
-
-    // Filter out undefined entries
-    const filtered: Agents.MessageContentComplex[] = [];
-    for (const part of contentParts) {
-      if (part !== undefined) {
-        filtered.push(part);
-      }
-    }
-
-    return {
-      content: filtered,
-    };
+    return serializeStreamContent(aggregateStreamChunks(chunks).content);
   }
 
   /**
@@ -583,9 +654,10 @@ export class RedisJobStore implements IJobStore {
    * @param streamId - The stream identifier
    * @returns Run steps array
    */
-  async getRunSteps(streamId: string): Promise<Agents.RunStep[]> {
+  async getRunSteps(streamId: string, version?: JobVersion): Promise<Agents.RunStep[]> {
     // 1. Try local graph cache first (fast path for same-instance reconnect)
-    const graphRef = this.localGraphCache.get(streamId);
+    const member = generationKey(streamId, version?.generationId);
+    const graphRef = this.localGraphCache.get(member);
     if (graphRef) {
       const graph = graphRef.deref();
       if (graph) {
@@ -615,72 +687,103 @@ export class RedisJobStore implements IJobStore {
    * Clear content state for a job.
    * Removes both local cache and Redis data.
    */
-  clearContentState(streamId: string): void {
-    // Clear local caches immediately
-    this.localGraphCache.delete(streamId);
-    this.localCollectedUsageCache.delete(streamId);
-
-    // Fire and forget - async cleanup for Redis
-    this.clearContentStateAsync(streamId).catch((err) => {
-      logger.error(`[RedisJobStore] Failed to clear content state for ${streamId}:`, err);
-    });
+  clearContentState(streamId: string, version?: JobVersion): void {
+    this.clearLocalContent(generationKey(streamId, version?.generationId));
+    this.redis
+      .eval(
+        `${CHECK_VERSION}
+        return redis.call("DEL", KEYS[2], KEYS[3])`,
+        3,
+        KEYS.job(streamId),
+        KEYS.chunks(streamId),
+        KEYS.runSteps(streamId),
+        ...versionArgs(version),
+      )
+      .catch((err) => {
+        logger.error(`[RedisJobStore] Failed to clear content state for ${streamId}:`, err);
+      });
   }
 
-  /**
-   * Clear content state async.
-   */
-  private async clearContentStateAsync(streamId: string): Promise<void> {
-    const pipeline = this.redis.pipeline();
-    pipeline.del(KEYS.chunks(streamId));
-    pipeline.del(KEYS.runSteps(streamId));
-    await pipeline.exec();
+  private clearLocalContent(member: string): void {
+    this.localGraphCache.delete(member);
+    this.localCollectedUsageCache.delete(member);
   }
 
-  /**
-   * Append a streaming chunk to Redis Stream.
-   * Uses XADD for efficient append-only storage.
-   * Sets TTL on first chunk to ensure cleanup if job crashes.
-   */
-  async appendChunk(streamId: string, event: unknown): Promise<void> {
-    const key = KEYS.chunks(streamId);
-    // Pipeline XADD + EXPIRE in a single round-trip.
-    // EXPIRE is O(1) and idempotent — refreshing TTL on every chunk is better than
-    // only setting it once, since the original approach could let the TTL expire
-    // during long-running streams.
-    const pipeline = this.redis.pipeline();
-    pipeline.xadd(key, '*', 'event', JSON.stringify(event));
-    pipeline.expire(key, this.ttl.running);
-    await pipeline.exec();
+  /** Persist a chunk only while the originating generation is still accepting output. */
+  async appendChunk(
+    streamId: string,
+    event: unknown,
+    version?: JobVersion,
+  ): Promise<string | void> {
+    const cursor = await this.redis.eval(
+      `${CHECK_VERSION}
+        local cursor = redis.call("XADD", KEYS[2], "*", "event", ARGV[3])
+        redis.call("EXPIRE", KEYS[2], ARGV[4])
+        return cursor`,
+      2,
+      KEYS.job(streamId),
+      KEYS.chunks(streamId),
+      ...versionArgs(version),
+      JSON.stringify(event),
+      this.ttl.running,
+    );
+    if (typeof cursor === 'string') return cursor;
   }
 
   /**
    * Get all chunks from Redis Stream.
    */
-  private async getChunks(streamId: string): Promise<unknown[]> {
-    const key = KEYS.chunks(streamId);
-    const entries = await this.redis.xrange(key, '-', '+');
+  async readChunks(
+    streamId: string,
+    version?: JobVersion,
+    after?: string,
+  ): Promise<PersistedChunk[]> {
+    const entries = (await this.redis.eval(
+      `${CHECK_VERSION}
+        return redis.call("XRANGE", KEYS[2], ARGV[3], "+")`,
+      2,
+      KEYS.job(streamId),
+      KEYS.chunks(streamId),
+      ...versionArgs(version),
+      after ?? '-',
+    )) as [string, string[]][] | 0;
+    if (entries === 0) return [];
 
-    return entries
-      .map(([, fields]) => {
-        const eventIdx = fields.indexOf('event');
-        if (eventIdx >= 0 && eventIdx + 1 < fields.length) {
-          try {
-            return JSON.parse(fields[eventIdx + 1]);
-          } catch {
-            return null;
-          }
-        }
-        return null;
-      })
-      .filter(Boolean);
+    const chunks: PersistedChunk[] = [];
+    for (const [cursor, fields] of entries) {
+      if (cursor === after) continue;
+      const field = fields.indexOf('event');
+      if (field < 0) continue;
+      const payload = fields[field + 1];
+      if (payload == null) continue;
+      try {
+        const event = JSON.parse(payload) as PersistedChunk['event'] | null;
+        if (event && typeof event === 'object' && 'event' in event) chunks.push({ cursor, event });
+      } catch {
+        /* ignore malformed entries */
+      }
+    }
+    return chunks;
   }
 
   /**
    * Save run steps for resume state.
    */
-  async saveRunSteps(streamId: string, runSteps: Agents.RunStep[]): Promise<void> {
-    const key = KEYS.runSteps(streamId);
-    await this.redis.set(key, JSON.stringify(runSteps), 'EX', this.ttl.running);
+  async saveRunSteps(
+    streamId: string,
+    runSteps: Agents.RunStep[],
+    version?: JobVersion,
+  ): Promise<void> {
+    await this.redis.eval(
+      `${CHECK_VERSION}
+        return redis.call("SET", KEYS[2], ARGV[3], "EX", ARGV[4])`,
+      2,
+      KEYS.job(streamId),
+      KEYS.runSteps(streamId),
+      ...versionArgs(version),
+      JSON.stringify(runSteps),
+      this.ttl.running,
+    );
   }
 
   // ===== Consumer Group Methods =====
@@ -902,12 +1005,30 @@ export class RedisJobStore implements IJobStore {
    * Deserialize job data from Redis hash.
    */
   private deserializeJob(data: Record<string, string>): SerializableJobData {
+    const governedCalls = data.governedProcess
+      ? Object.fromEntries(
+          Object.entries(data)
+            .filter(([field]) => field.startsWith('mcp:'))
+            .map(([field, value]) => {
+              try {
+                return [field.slice(4), JSON.parse(value) as MCPCallRecord] as const;
+              } catch {
+                throw new Error('Could not read the governed MCP operation');
+              }
+            }),
+        )
+      : undefined;
     return {
+      governedCalls,
+      governedProcess: data.governedProcess,
+      governedMCP: data.governedMCP === '1' ? true : undefined,
       streamId: data.streamId,
       userId: data.userId,
       tenantId: data.tenantId || undefined,
       status: data.status as JobStatus,
       createdAt: parseInt(data.createdAt, 10),
+      generationId: data.generationId || undefined,
+      stopping: data.stopping === '1',
       completedAt: data.completedAt ? parseInt(data.completedAt, 10) : undefined,
       conversationId: data.conversationId || undefined,
       error: data.error || undefined,

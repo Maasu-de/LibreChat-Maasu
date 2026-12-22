@@ -32,9 +32,11 @@ jest.mock('@librechat/data-schemas', () => ({
 jest.mock('@librechat/api', () => ({
   countTokens: jest.fn().mockResolvedValue(100),
   isEnabled: jest.fn().mockReturnValue(false),
+  isGovernancePilotEnabled: jest.fn().mockReturnValue(false),
   sendEvent: jest.fn(),
   GenerationJobManager: {
     abortJob: jest.fn(),
+    getJob: jest.fn(),
   },
   recordCollectedUsage: mockRecordCollectedUsage,
   sanitizeMessageForTransmit: jest.fn((msg) => msg),
@@ -75,7 +77,8 @@ jest.mock('./abortRun', () => ({
 
 const { logger } = require('@librechat/data-schemas');
 const { sendError } = require('~/server/middleware/error');
-const { handleAbortError, spendCollectedUsage } = require('./abortMiddleware');
+const { GenerationJobManager, isGovernancePilotEnabled } = require('@librechat/api');
+const { handleAbort, handleAbortError, spendCollectedUsage } = require('./abortMiddleware');
 
 const buildAbortRequest = () => ({
   body: {
@@ -84,6 +87,41 @@ const buildAbortRequest = () => ({
   user: {
     id: 'user-123',
   },
+});
+
+describe('legacy abort requests for governed replies', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    isGovernancePilotEnabled.mockReturnValue(true);
+    GenerationJobManager.getJob.mockResolvedValue({
+      generationId: 'current-generation',
+      metadata: { governedMCP: true, responseMessageId: 'current-reply' },
+    });
+    GenerationJobManager.abortJob.mockResolvedValue({ success: false });
+  });
+
+  afterEach(() => isGovernancePilotEnabled.mockReturnValue(false));
+
+  it.each([undefined, 'older-reply', 'current-reply'])(
+    'only attempts to stop the matched generation for reply %s',
+    async (responseMessageId) => {
+      const req = buildAbortRequest();
+      req.body.abortKey = 'conversation:user-123';
+      req.body.responseMessageId = responseMessageId;
+      const res = { status: jest.fn().mockReturnThis(), send: jest.fn() };
+      await handleAbort()(req, res);
+
+      if (responseMessageId === 'current-reply') {
+        expect(GenerationJobManager.abortJob).toHaveBeenCalledWith(
+          'conversation',
+          expect.objectContaining({ userId: 'user-123', generationId: 'current-generation' }),
+        );
+      } else {
+        expect(GenerationJobManager.abortJob).not.toHaveBeenCalled();
+      }
+      expect(res.status).toHaveBeenCalledWith(204);
+    },
+  );
 });
 
 describe('abortMiddleware - spendCollectedUsage', () => {

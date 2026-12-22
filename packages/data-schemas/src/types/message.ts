@@ -62,6 +62,8 @@ export interface IMessage extends Document {
   governanceMasks?: { start: number; end: number; category: string; label?: string }[];
   /** Attached files in which the gateway masked values. */
   governanceMaskedFiles?: string[];
+  governedMCPResponses?: { responseMessageId: string; generationId: string }[];
+  finalizedMCPGeneration?: string;
   expiredAt?: Date | null;
   createdAt?: Date;
   updatedAt?: Date;

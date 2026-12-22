@@ -86,7 +86,14 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   // Auto-resume if navigating back to conversation with active job
   // Wait for messages to load before resuming to avoid race condition
-  useResumeOnLoad(conversationId, chatHelpers.getMessages, index, !isLoading);
+  const boundStream = chatHelpers.abortCompletion.current;
+  useResumeOnLoad(
+    conversationId,
+    chatHelpers.getMessages,
+    index,
+    !isLoading,
+    boundStream?.responseMessageId ? boundStream.streamId : undefined,
+  );
 
   let content: JSX.Element | null | undefined;
   const isLandingPage =

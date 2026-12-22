@@ -3,26 +3,35 @@ import { RecoilRoot } from 'recoil';
 import { Tools, Constants } from 'librechat-data-provider';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { useGetStartupConfig, useMCPToolsQuery } from '~/data-provider';
+import { useMCPApproval } from '~/data-provider/MCP/approvals';
 import ToolCall from '../ToolCall';
+import translations from '~/locales/en/translation.json';
 
 // Mock dependencies
 jest.mock('~/hooks', () => ({
-  useLocalize: () => (key: string, values?: any) => {
-    const translations: Record<string, string> = {
-      com_assistants_function_use: `Used ${values?.[0]}`,
-      com_assistants_completed_function: `Completed ${values?.[0]}`,
-      com_assistants_completed_action: `Completed action on ${values?.[0]}`,
-      com_assistants_running_var: `Running ${values?.[0]}`,
-      com_assistants_running_action: 'Running action',
-      com_ui_sign_in_to_domain: `Sign in to ${values?.[0]}`,
-      com_ui_cancelled: 'Cancelled',
-      com_ui_requires_auth: 'Requires authentication',
-      com_assistants_allow_sites_you_trust: 'Only allow sites you trust',
-      com_ui_via_server: `via ${values?.[0]}`,
-      com_ui_tool_failed: 'failed',
-      com_ui_tool_name_mcp: 'MCP tool',
+  useAuthContext: () => ({ user: { id: 'caller' } }),
+  useLocalize: () => {
+    const localize = jest.requireActual('~/hooks/useLocalize').default();
+    return (key: string, values?: any) => {
+      const translations: Record<string, string> = {
+        com_assistants_function_use: `Used ${values?.[0]}`,
+        com_assistants_completed_function: `Completed ${values?.[0]}`,
+        com_assistants_completed_action: `Completed action on ${values?.[0]}`,
+        com_assistants_running_var: `Running ${values?.[0]}`,
+        com_assistants_running_action: 'Running action',
+        com_ui_sign_in_to_domain: `Sign in to ${values?.[0]}`,
+        com_ui_cancelled: 'Cancelled',
+        com_ui_requires_auth: 'Requires authentication',
+        com_assistants_allow_sites_you_trust: 'Only allow sites you trust',
+        com_ui_via_server: `via ${values?.[0]}`,
+        com_ui_tool_failed: 'failed',
+        com_ui_tool_name_mcp: 'MCP tool',
+      };
+      if (key === 'com_ui_mcp_tool_execution_unavailable') {
+        return localize(key, values);
+      }
+      return translations[key] || key;
     };
-    return translations[key] || key;
   },
   useProgress: (initialProgress: number) => (initialProgress >= 1 ? 1 : initialProgress),
   useExpandCollapse: (isExpanded: boolean) => ({
@@ -34,6 +43,8 @@ jest.mock('~/hooks', () => ({
     ref: { current: null },
   }),
 }));
+
+jest.mock('~/data-provider/MCP/approvals', () => ({ useMCPApproval: jest.fn() }));
 
 jest.mock('~/hooks/MCP', () => ({
   useMCPIconMap: () => new Map(),
@@ -125,6 +136,36 @@ describe('ToolCall', () => {
   });
 
   describe('governed MCP tool labels', () => {
+    it.each([
+      ['REJECTED', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_rejected'],
+      ['EXPIRED', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_expired'],
+      ['CANCELLED', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_cancelled'],
+      ['INVALID', 'MCP_ARGUMENTS', 'com_ui_mcp_tool_invalid'],
+      ['REJECTED', 'MCP_RESULT', 'com_ui_mcp_result_withheld'],
+    ] as const)(
+      'renders a polled %s %s outcome without waiting for tool output',
+      (status, stage, label) => {
+        jest.mocked(useMCPApproval).mockReturnValue({
+          approval: undefined,
+          operation: { operationId: 'waiting-step', status, stage, arguments: '{}' },
+          resolve: {} as ReturnType<typeof useMCPApproval>['resolve'],
+        });
+        renderWithRecoil(
+          <ToolCall
+            {...mockProps}
+            name={'a'.repeat(64)}
+            operation={{ operationId: 'waiting-step', status: 'PENDING', arguments: '{}' }}
+            output=""
+            initialProgress={0.1}
+            isSubmitting
+          />,
+        );
+        expect(screen.getByTestId('progress-text')).toHaveTextContent(label);
+        expect(screen.getByText(label, { selector: '.sr-only' })).toBeInTheDocument();
+        expect(screen.queryByText('Running MCP tool', { exact: true })).not.toBeInTheDocument();
+      },
+    );
+
     const toolId = 'a'.repeat(64);
     const enableGovernedMCP = () => {
       (useGetStartupConfig as jest.Mock).mockReturnValue({
@@ -169,6 +210,85 @@ describe('ToolCall', () => {
 
       expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
       expect(screen.queryByText(new RegExp(toolId))).toBeNull();
+    });
+
+    it.each([
+      ['REJECTED', 'com_ui_mcp_tool_rejected'],
+      ['EXPIRED', 'com_ui_mcp_tool_expired'],
+      ['INVALID', 'com_ui_mcp_tool_invalid'],
+      ['CANCELLED', 'com_ui_mcp_tool_cancelled'],
+      ['UNSUPPORTED', 'com_ui_mcp_tool_unsupported'],
+      ['DENIED', 'com_ui_mcp_tool_denied'],
+      ['UNAVAILABLE', 'com_ui_mcp_tool_execution_unavailable'],
+      ['NOT_EXECUTED', 'com_ui_mcp_tool_not_executed'],
+      ['FAILED', 'com_ui_mcp_tool_failed'],
+      ['OUTCOME_UNKNOWN', 'com_ui_mcp_tool_outcome_unknown'],
+    ] as const)('reports %s in live and saved tool details', (status, label) => {
+      enableGovernedMCP();
+      const output = JSON.stringify({ status });
+      const { rerender } = renderWithRecoil(
+        <ToolCall
+          {...mockProps}
+          name={toolId}
+          output={output}
+          operation={{ operationId: 'call', status, arguments: '{}' }}
+          initialProgress={0.3}
+          isSubmitting
+        />,
+      );
+      expect(translations[label]).toContain('{{0}}');
+      const renderedLabel =
+        status === 'UNAVAILABLE' ? 'Could not verify access to MCP tool' : label;
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(renderedLabel);
+      expect(screen.getByText(renderedLabel, { selector: '[aria-live]' })).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('progress-text'));
+      expect(screen.getByTestId('tool-call-info')).toHaveTextContent(status);
+      rerender(
+        <RecoilRoot>
+          <ToolCall
+            {...mockProps}
+            name={toolId}
+            output={output}
+            operation={{ operationId: 'call', status, arguments: '{}' }}
+          />
+        </RecoilRoot>,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(renderedLabel);
+      rerender(
+        <RecoilRoot>
+          <ToolCall {...mockProps} name={toolId} output={output} />
+        </RecoilRoot>,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
+    });
+
+    it('shows a withheld model result and keeps status-shaped provider content as execution output', () => {
+      enableGovernedMCP();
+      const { rerender } = renderWithRecoil(
+        <ToolCall
+          {...mockProps}
+          name={toolId}
+          output='{"status":"REJECTED","stage":"MCP_RESULT"}'
+          operation={{
+            operationId: 'call',
+            status: 'REJECTED',
+            stage: 'MCP_RESULT',
+            arguments: '{}',
+          }}
+        />,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('com_ui_mcp_result_withheld');
+      rerender(
+        <RecoilRoot>
+          <ToolCall
+            {...mockProps}
+            name={toolId}
+            output='{"status":"DENIED"}'
+            operation={{ operationId: 'call', status: 'SUCCEEDED', arguments: '{}' }}
+          />
+        </RecoilRoot>,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent('com_ui_mcp_tool_completed');
     });
   });
 

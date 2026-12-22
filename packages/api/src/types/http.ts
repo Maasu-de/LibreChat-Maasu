@@ -50,6 +50,7 @@ export type ServerRequest = Request<unknown, unknown, RequestBody> & {
   governanceDlpReviewedInstructions?: Set<string>;
   /** Server-resolved LibreChat group IDs used by the governed completion. */
   governanceGroupIds?: string[];
+  projectMCPProposals?: (response: Response) => Promise<Response>;
   governanceMCPTools?: Map<string, GovernedTool>;
   refreshGovernanceMCPTools?: (signal?: AbortSignal) => Promise<GovernedMCPConnections>;
   /** The user message this turn's gateway calls are correlated with. */

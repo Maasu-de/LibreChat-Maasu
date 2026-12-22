@@ -2,6 +2,8 @@ const express = require('express');
 const {
   isEnabled,
   GenerationJobManager,
+  isGovernancePilotEnabled,
+  isGovernanceMCPApprovalRoute,
   hasPersistableAbortContent,
   buildAbortedResponseMetadata,
 } = require('@librechat/api');
@@ -46,7 +48,11 @@ router.use('/v1', openai);
 
 router.use(requireJwtAuth);
 router.use(checkBan);
-router.use(uaParser);
+router.use((req, res, next) =>
+  isGovernanceMCPApprovalRoute(req.method, `/agents${req.path}`)
+    ? next()
+    : uaParser(req, res, next),
+);
 
 /**
  * Stream endpoints - mounted before chatRouter to bypass rate limiters
@@ -63,6 +69,7 @@ router.use(uaParser);
 router.get('/chat/stream/:streamId', async (req, res) => {
   const { streamId } = req.params;
   const isResume = req.query.resume === 'true';
+  const responseMessageId = req.query.responseMessageId;
 
   const job = await GenerationJobManager.getJob(streamId);
   if (!job) {
@@ -78,6 +85,9 @@ router.get('/chat/stream/:streamId', async (req, res) => {
 
   if (hasTenantMismatch(job, req.user)) {
     return res.status(403).json({ error: 'Unauthorized' });
+  }
+  if (responseMessageId != null && job.metadata.responseMessageId !== responseMessageId) {
+    return res.status(404).json({ error: 'Stream not found' });
   }
 
   const streamTelemetry = createSseStreamTelemetry({ req, res, streamId, isResume });
@@ -113,10 +123,24 @@ router.get('/chat/stream/:streamId', async (req, res) => {
     res.end();
   };
 
-  const onError = (error) => {
-    if (!res.writableEnded) {
+  const onError = async (error) => {
+    let beforeMCPOperations = false;
+    if (job.metadata.governedMCP) {
+      const ended = await GenerationJobManager.getJobStore()
+        .getJob(streamId)
+        .catch(() => null);
+      beforeMCPOperations =
+        ended != null &&
+        ended.generationId === job.generationId &&
+        ended.error === error &&
+        !ended.governedCalls;
+    }
+    if (!res.destroyed && !res.writableEnded) {
       streamTelemetry.recordErrorEventEmitted();
-      writeEvent({ error }, { eventName: 'error' });
+      writeEvent(
+        { error, ...(beforeMCPOperations && { beforeMCPOperations }) },
+        { eventName: 'error' },
+      );
       res.end();
     }
   };
@@ -125,12 +149,12 @@ router.get('/chat/stream/:streamId', async (req, res) => {
 
   if (isResume) {
     const { subscription, resumeState, pendingEvents } =
-      await GenerationJobManager.subscribeWithResume(streamId, writeEvent, onDone, onError);
+      await GenerationJobManager.subscribeWithResume(streamId, writeEvent, onDone, onError, job);
 
     if (!res.writableEnded) {
       if (resumeState) {
         writeEvent({ sync: true, resumeState, pendingEvents });
-        GenerationJobManager.markSyncSent(streamId);
+        GenerationJobManager.markSyncSent(streamId, job);
         logger.debug(
           `[AgentStream] Sent sync event for ${streamId} with ${resumeState.runSteps.length} run steps, ${pendingEvents.length} pending events`,
         );
@@ -146,7 +170,10 @@ router.get('/chat/stream/:streamId', async (req, res) => {
 
     result = subscription;
   } else {
-    result = await GenerationJobManager.subscribe(streamId, writeEvent, onDone, onError);
+    result = await GenerationJobManager.subscribe(streamId, writeEvent, onDone, onError, {
+      version: job,
+      replayInitial: true,
+    });
   }
 
   if (!result) {
@@ -155,7 +182,11 @@ router.get('/chat/stream/:streamId', async (req, res) => {
     return;
   }
 
-  req.on('close', () => {
+  if (res.destroyed || res.writableEnded) {
+    result.unsubscribe();
+    return;
+  }
+  res.once('close', () => {
     logger.debug(`[AgentStream] Client disconnected from ${streamId}`);
     result.unsubscribe();
   });
@@ -201,7 +232,17 @@ router.get('/chat/status/:conversationId', async (req, res) => {
 
   // Get resume state which contains aggregatedContent
   // Avoid calling both getStreamInfo and getResumeState (both fetch content)
-  const resumeState = await GenerationJobManager.getResumeState(conversationId);
+  const resumeState =
+    (await GenerationJobManager.getResumeState(conversationId, job)) ??
+    (job.metadata.governedMCP
+      ? {
+          runSteps: [],
+          governedMCP: true,
+          conversationId,
+          userMessage: job.metadata.userMessage,
+          responseMessageId: job.metadata.responseMessageId,
+        }
+      : null);
   const isActive = job.status === 'running';
 
   res.json({
@@ -225,18 +266,19 @@ router.post('/chat/abort', async (req, res) => {
   logger.debug(`[AgentStream] Method: ${req.method}, Path: ${req.path}`);
   logger.debug(`[AgentStream] Body:`, req.body);
 
-  const { streamId, conversationId, abortKey } = req.body;
+  const { streamId, conversationId, abortKey, responseMessageId } = req.body;
   const userId = req.user?.id;
+  const abortKeyStreamId = typeof abortKey === 'string' ? abortKey.split(':')[0] : undefined;
 
   // streamId === conversationId, so try any of the provided IDs
   // Skip "new" as it's a placeholder for new conversations, not an actual ID
   let jobStreamId =
-    streamId || (conversationId !== 'new' ? conversationId : null) || abortKey?.split(':')[0];
+    streamId || (conversationId !== 'new' ? conversationId : null) || abortKeyStreamId;
   let job = jobStreamId ? await GenerationJobManager.getJob(jobStreamId) : null;
 
   // Fallback: if job not found and we have a userId, look up active jobs for user
   // This handles the case where frontend sends "new" but job was created with a UUID
-  if (!job && userId) {
+  if (!job && userId && responseMessageId == null && !isGovernancePilotEnabled()) {
     logger.debug(`[AgentStream] Job not found by ID, checking active jobs for user: ${userId}`);
     const activeJobIds = await GenerationJobManager.getActiveJobIdsForUser(
       userId,
@@ -261,9 +303,25 @@ router.post('/chat/abort', async (req, res) => {
     if (hasTenantMismatch(job, req.user)) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
+    if (
+      (job.metadata.governedMCP &&
+        (!responseMessageId ||
+          (conversationId != null && conversationId !== jobStreamId) ||
+          (abortKey != null && abortKeyStreamId !== jobStreamId))) ||
+      (responseMessageId != null && job.metadata.responseMessageId !== responseMessageId)
+    ) {
+      return res.status(404).json({ error: 'Job not found', streamId: jobStreamId });
+    }
 
     logger.debug(`[AgentStream] Job found, aborting: ${jobStreamId}`);
-    const abortResult = await GenerationJobManager.abortJob(jobStreamId);
+    const abortResult = await GenerationJobManager.abortJob(jobStreamId, {
+      userId,
+      tenantId: req.user.tenantId,
+      generationId: job.generationId,
+    });
+    if (!abortResult.success) {
+      return res.status(404).json({ error: 'Job not found', streamId: jobStreamId });
+    }
     logger.debug(`[AgentStream] Job aborted successfully: ${jobStreamId}`, {
       abortResultSuccess: abortResult.success,
       abortResultUserMessageId: abortResult.jobData?.userMessage?.messageId,
@@ -275,6 +333,7 @@ router.post('/chat/abort', async (req, res) => {
     // Only save if we have a valid responseMessageId (skip early aborts before generation started)
     if (
       abortResult.success &&
+      !abortResult.mcpResponseManaged &&
       abortResult.jobData?.userMessage?.messageId &&
       abortResult.jobData?.responseMessageId &&
       hasPersistableAbortContent(abortResult.content)
@@ -321,7 +380,13 @@ router.post('/chat/abort', async (req, res) => {
       }
     }
 
-    return res.json({ success: true, aborted: jobStreamId });
+    const includeFinal = abortResult.mcpResponseManaged || responseMessageId != null;
+    if (includeFinal) res.set('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      aborted: jobStreamId,
+      ...(includeFinal && { finalEvent: abortResult.finalEvent }),
+    });
   }
 
   logger.warn(`[AgentStream] Job not found for streamId: ${jobStreamId}`);

@@ -7,6 +7,8 @@ import {
   UsageEvents,
   StepEvents,
   createPayload,
+  GOVERNANCE_ENDPOINT,
+  MCP_APPROVAL_HEADER,
   removeNullishValues,
 } from 'librechat-data-provider';
 import type { TMessage, TPayload, TSubmission, EventSubmission } from 'librechat-data-provider';
@@ -93,7 +95,12 @@ export default function useSSE(
 
     const sse = new SSE(payloadData.server, {
       payload: JSON.stringify(payload),
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        ...(payload.endpoint === GOVERNANCE_ENDPOINT &&
+          payload.ephemeralAgent?.mcp?.length && { [MCP_APPROVAL_HEADER]: 'v1' }),
+      },
     });
 
     sse.addEventListener('attachment', (e: MessageEvent) => {
@@ -229,7 +236,7 @@ export default function useSSE(
             throw new Error('Token refresh failed.');
           }
           sse.headers = {
-            'Content-Type': 'application/json',
+            ...sse.headers,
             Authorization: `Bearer ${token}`,
           };
 
