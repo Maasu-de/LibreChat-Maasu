@@ -1,5 +1,31 @@
-import { ContentTypes, dataService, isTerminalMCPCall } from 'librechat-data-provider';
-import type { Agents, TMessage, TSubmission } from 'librechat-data-provider';
+import {
+  ContentTypes,
+  dataService,
+  GOVERNANCE_ENDPOINT,
+  isAgentsEndpoint,
+  isEphemeralAgentId,
+  isTerminalMCPCall,
+} from 'librechat-data-provider';
+import type {
+  Agents,
+  TMessage,
+  TPayload,
+  TStartupConfig,
+  TSubmission,
+} from 'librechat-data-provider';
+
+export function isGovernedMCPSubmission(payload: TPayload, config?: TStartupConfig): boolean {
+  if (payload.endpoint === GOVERNANCE_ENDPOINT) {
+    return Boolean(payload.ephemeralAgent?.mcp?.length);
+  }
+  // Shared agent details can omit tools. A lost start may already have dispatched a call.
+  return (
+    config?.governancePilotEnabled === true &&
+    config.governanceMCPExecutionEnabled === true &&
+    isAgentsEndpoint(payload.endpoint) &&
+    !isEphemeralAgentId(payload.agent_id)
+  );
+}
 
 export type ResumeSubmission = TSubmission & {
   resumeStreamId: string;

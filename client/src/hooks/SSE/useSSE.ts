@@ -7,7 +7,6 @@ import {
   UsageEvents,
   StepEvents,
   createPayload,
-  GOVERNANCE_ENDPOINT,
   MCP_APPROVAL_HEADER,
   removeNullishValues,
 } from 'librechat-data-provider';
@@ -18,6 +17,7 @@ import { useGetStartupConfig, useGetUserBalance } from '~/data-provider';
 import { useAuthContext } from '~/hooks/AuthContext';
 import useEventHandlers from './useEventHandlers';
 import useUsageHandler from './useUsageHandler';
+import { isGovernedMCPSubmission } from './resume';
 import { clearAllDrafts } from '~/utils';
 import store from '~/store';
 
@@ -98,8 +98,7 @@ export default function useSSE(
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
-        ...(payload.endpoint === GOVERNANCE_ENDPOINT &&
-          payload.ephemeralAgent?.mcp?.length && { [MCP_APPROVAL_HEADER]: 'v1' }),
+        ...(isGovernedMCPSubmission(payload, startupConfig) && { [MCP_APPROVAL_HEADER]: 'v1' }),
       },
     });
 

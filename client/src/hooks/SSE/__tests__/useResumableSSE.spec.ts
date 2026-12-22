@@ -131,7 +131,13 @@ jest.mock('~/hooks/useLocalize', () => ({
 
 jest.mock('~/data-provider', () => ({
   startupConfigKey: () => ['startupConfig'],
-  useGetStartupConfig: () => ({ data: { balance: { enabled: false } } }),
+  useGetStartupConfig: () => ({
+    data: {
+      balance: { enabled: false },
+      governancePilotEnabled: true,
+      governanceMCPExecutionEnabled: true,
+    },
+  }),
   useGetUserBalance: () => ({ refetch: jest.fn() }),
   queueTitleGeneration: jest.fn(),
   streamStatusQueryKey: (conversationId: string) => ['streamStatus', conversationId],
@@ -180,7 +186,7 @@ jest.mock('librechat-data-provider', () => {
     createPayload: jest.fn((submission: TSubmission) => ({
       payload: {
         model: 'gpt-4o',
-        endpoint: submission.endpointOption.endpoint,
+        ...submission.endpointOption,
         ephemeralAgent: submission.ephemeralAgent,
       },
       server: '/api/agents/chat',
@@ -209,7 +215,7 @@ type PartialSubmission = {
   messages: TMessage[];
   isTemporary: boolean;
   initialResponse: Record<string, unknown>;
-  endpointOption: { endpoint: string };
+  endpointOption: { endpoint: string; agent_id?: string };
 };
 
 const buildSubmission = (overrides: Partial<PartialSubmission> = {}): TSubmission => {
@@ -278,10 +284,11 @@ describe('useSSE authentication retry', () => {
   it.each([
     { endpoint: GOVERNANCE_ENDPOINT, mcp: ['records'], capability: 'v1' },
     { endpoint: GOVERNANCE_ENDPOINT, mcp: [], capability: undefined },
+    { endpoint: 'agents', agent_id: 'agent_saved', mcp: [], capability: 'v1' },
     { endpoint: 'assistants', mcp: ['records'], capability: undefined },
   ])(
     'preserves the approval capability for $endpoint with MCP selection $mcp',
-    async ({ endpoint, mcp, capability }) => {
+    async ({ endpoint, mcp, capability, agent_id }) => {
       jest.mocked(request.refreshToken).mockResolvedValueOnce({
         token: 'refreshed-token',
         user: {
@@ -296,7 +303,10 @@ describe('useSSE authentication retry', () => {
           updatedAt: '2026-01-01T00:00:00.000Z',
         },
       });
-      const submission = buildSubmission({ endpointOption: { endpoint }, ephemeralAgent: { mcp } });
+      const submission = buildSubmission({
+        endpointOption: { endpoint, agent_id },
+        ephemeralAgent: { mcp },
+      });
       const chatHelpers = buildChatHelpers();
       renderHook(() => useSSE(submission, chatHelpers));
       const sse = getLastSSE();
@@ -1303,16 +1313,23 @@ describe('useResumableSSE - 404 error path', () => {
     jest.useRealTimers();
   });
 
-  it.each([true, false])(
-    'retries a lost start response only for text chat (tools = %s)',
-    async (tools) => {
+  it.each([
+    { endpointOption: { endpoint: GOVERNANCE_ENDPOINT }, tools: true },
+    { endpointOption: { endpoint: GOVERNANCE_ENDPOINT }, tools: false },
+    { endpointOption: { endpoint: 'agents', agent_id: 'agent_saved' }, tools: true },
+  ])(
+    'handles a lost start response for $endpointOption.endpoint (tools = $tools)',
+    async ({ endpointOption, tools }) => {
       jest.useFakeTimers();
       (request.post as jest.Mock)
         .mockRejectedValueOnce(Object.assign(new Error('Connection lost'), { code: 'ERR_NETWORK' }))
         .mockResolvedValueOnce({ streamId: 'next-stream' });
       const submission = buildSubmission({
-        endpointOption: { endpoint: GOVERNANCE_ENDPOINT },
-        ...(tools && { ephemeralAgent: { mcp: ['records'] } }),
+        endpointOption,
+        ...(tools &&
+          endpointOption.endpoint === GOVERNANCE_ENDPOINT && {
+            ephemeralAgent: { mcp: ['records'] },
+          }),
       });
       const { unmount } = renderHook(() => useResumableSSE(submission, buildChatHelpers()));
 
@@ -1322,6 +1339,9 @@ describe('useResumableSSE - 404 error path', () => {
       expect(request.post).toHaveBeenCalledTimes(tools ? 1 : 2);
       expect(mockSSEInstances).toHaveLength(tools ? 0 : 1);
       if (tools) {
+        expect(request.post).toHaveBeenCalledWith(expect.any(String), expect.any(Object), {
+          headers: { [MCP_APPROVAL_HEADER]: 'v1' },
+        });
         expect(mockErrorHandler).toHaveBeenCalledWith(
           expect.objectContaining({
             data: expect.objectContaining({ text: 'com_ui_mcp_start_unconfirmed' }),

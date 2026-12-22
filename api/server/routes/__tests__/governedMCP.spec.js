@@ -648,7 +648,13 @@ function toolClient(user = caller) {
   app.use('/messages', messagesRouter);
   app.post('/start', (req, res, next) => {
     req.config = chatConfig();
-    req.body.endpointOption = chatEndpoint();
+    req.body.endpointOption = req.body.agent_id
+      ? {
+          endpoint: 'agents',
+          agent_id: req.body.agent_id,
+          agent: createMethods(mongoose).getAgent({ id: req.body.agent_id }),
+        }
+      : chatEndpoint();
     return AgentController(req, res, next, initializeClient);
   });
   return request(app);
@@ -1343,6 +1349,56 @@ async function startApplicationTurn(conversationId, parentMessageId, suppliedId 
   }
   throw new Error('The chat did not publish its response identity');
 }
+
+it.each(['APPROVE', 'REJECT', 'STOP'])(
+  'binds a Builder-created agent to its acknowledged response for %s',
+  async (decision) => {
+    currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    const builder = await agentBuilder();
+    const { body: agent } = await builder
+      .post('/agents')
+      .send({
+        name: 'Records',
+        provider: GOVERNANCE_ENDPOINT,
+        model: 'test-model',
+        tools: [`mcp:${connectionId}:${lookupId}`],
+      })
+      .expect(201);
+    const suppliedId = randomUUID();
+    const { body } = await toolClient()
+      .post('/start')
+      .set('X-LibreChat-MCP-Approval', 'v1')
+      .send({
+        endpoint: 'agents',
+        agent_id: agent.id,
+        conversationId: 'new',
+        text: 'Look up a record',
+        messageId: randomUUID(),
+        responseMessageId: suppliedId,
+      })
+      .expect(200);
+    const { conversationId, responseMessageId } = body;
+    try {
+      expect(responseMessageId).toEqual(expect.any(String));
+      expect(responseMessageId).not.toBe(suppliedId);
+      const card = await waitForApproval({ conversationId, messageId: responseMessageId });
+      expect(calls).toHaveLength(0);
+      if (decision === 'STOP') {
+        await authenticateDirect(directApplicationClient().post('/api/agents/chat/abort'), caller)
+          .set('User-Agent', 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36')
+          .send({ streamId: conversationId, responseMessageId })
+          .expect(200);
+        expect((await decide(card, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
+      } else {
+        await decide(card, decision).expect(200);
+      }
+      await waitForTurnDisposal(conversationId);
+      expect(calls).toHaveLength(decision === 'APPROVE' ? 1 : 0);
+    } finally {
+      await GenerationJobManager.abortJob(conversationId, { userId: caller.id });
+    }
+  },
+);
 
 async function seedConversation() {
   const conversationId = randomUUID();
