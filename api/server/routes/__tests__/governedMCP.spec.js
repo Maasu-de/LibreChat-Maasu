@@ -36,6 +36,8 @@ const {
   enforceGovernancePilot,
   flushGovernanceGroupAudit,
   GovernedMCPDenial,
+  listAgentMCPTools,
+  canAssignAgentMCPTools,
   Tokenizer,
   getGovernanceMCPOAuthBinding,
   getGovernanceMCPOAuthGeneration,
@@ -51,12 +53,18 @@ jest.mock('~/server/middleware', () => ({
 }));
 
 const { callTool } = require('~/server/controllers/tools');
+const {
+  createAgent,
+  updateAgent,
+  revertAgentVersion,
+  getAgentMCPTools,
+} = require('~/server/controllers/agents/v1');
 const mcpRouter = require('~/server/routes/mcp');
 const { getFlowStateManager } = require('~/config');
 const { getLogStores } = require('~/cache');
 const { CacheKeys } = require('librechat-data-provider');
 const { initializeClient } = require('~/server/services/Endpoints/agents/initialize');
-const { executeGovernedMCP } = require('~/server/services/MCP');
+const { executeGovernedMCP, governedMCPRuntime } = require('~/server/services/MCP');
 
 const models = createModels(mongoose);
 let replica;
@@ -604,15 +612,16 @@ async function runGovernedChat(
   serverName = 'records',
   abortController = new AbortController(),
   user = caller,
+  agentTools,
 ) {
   const req = {
     user,
     governanceGroupIds: [group.id],
     body: {
-      endpoint: GOVERNANCE_ENDPOINT,
+      endpoint: agentTools ? 'agents' : GOVERNANCE_ENDPOINT,
       conversationId: randomUUID(),
       text: 'Look up a record',
-      ephemeralAgent: { mcp: [serverName] },
+      ...(agentTools ? { agent_id: 'agent_shared' } : { ephemeralAgent: { mcp: [serverName] } }),
     },
     config: {
       endpoints: {
@@ -636,13 +645,13 @@ async function runGovernedChat(
     res,
     signal: abortController.signal,
     endpointOption: {
-      endpoint: GOVERNANCE_ENDPOINT,
+      endpoint: req.body.endpoint,
       model_parameters: { model: 'test-model' },
       agent: Promise.resolve({
-        id: Constants.EPHEMERAL_AGENT_ID,
+        id: req.body.agent_id ?? Constants.EPHEMERAL_AGENT_ID,
         provider: GOVERNANCE_ENDPOINT,
         model: 'test-model',
-        tools: [],
+        tools: agentTools ?? [],
         model_parameters: { model: 'test-model' },
       }),
     },
@@ -663,6 +672,84 @@ async function runGovernedChat(
   }
   return req;
 }
+
+it('offers only reviewed agent tools and rechecks additions even with dispatch disabled', async () => {
+  delete process.env.TEST_GOVERNANCE_MCP_EXECUTION;
+  groupsRequired = true;
+  const runtime = () => governedMCPRuntime({ user: caller });
+  const key = `mcp:${connectionId}:${lookupId}`;
+  const tools = currentPolicy.connections[connectionId].tools;
+  tools[lookupId].require_confirmation = true;
+  delete tools[resourceId(connectionId, 'search')];
+  expect(await listAgentMCPTools(runtime())).toEqual([
+    { serverName: 'records', name: 'lookup', pluginKey: key, requireConfirmation: true },
+  ]);
+  expect(await listAgentMCPTools(governedMCPRuntime({ user: other }))).toEqual([]);
+  expect(await canAssignAgentMCPTools(runtime, [key])).toBe(true);
+  expect(
+    await canAssignAgentMCPTools(runtime, [
+      `mcp:${connectionId}:${resourceId(connectionId, 'search')}`,
+    ]),
+  ).toBe(false);
+  description = 'Changed';
+  expect(await canAssignAgentMCPTools(runtime, [key])).toBe(false);
+  outage = true;
+  expect(await canAssignAgentMCPTools(runtime, [key], [key])).toBe(true);
+  expect(calls).toHaveLength(0);
+});
+
+it('validates create, edit and restore against live agent tools without losing blocked keys', async () => {
+  const app = express();
+  app.use(
+    express.json(),
+    (req, _res, next) => {
+      req.user = caller;
+      next();
+    },
+    enforceGovernancePilot,
+  );
+  await createMethods(mongoose).seedDefaultRoles();
+  app.get('/agents/tools/mcp', getAgentMCPTools);
+  app.post('/agents', createAgent);
+  app.patch('/agents/:id', updateAgent);
+  app.post('/agents/:id/revert', revertAgentVersion);
+  const key = `mcp:${connectionId}:${lookupId}`;
+  const body = {
+    name: 'Records',
+    provider: GOVERNANCE_ENDPOINT,
+    model: 'test-model',
+    tools: [key],
+  };
+  await request(app).get('/agents/tools/mcp').expect(200).expect('Cache-Control', 'no-store');
+  const created = await request(app).post('/agents').send(body).expect(201);
+  expect(created.body.tools).toEqual([key]);
+  const path = `/agents/${created.body.id}`;
+  includeLookup = false;
+  await request(app).post('/agents').send(body).expect(403);
+  const edited = await request(app)
+    .patch(path)
+    .send({ name: 'Updated', tools: [key] })
+    .expect(200);
+  expect(edited.body.tools).toEqual([key]);
+  await request(app).patch(path).send({ tools: [] }).expect(200);
+  await request(app)
+    .patch(path)
+    .send({ tools: [key] })
+    .expect(403);
+  await request(app).post(`${path}/revert`).send({ version_index: 0 }).expect(403);
+  expect(calls).toHaveLength(0);
+});
+
+it('limits saved agents to explicit tools available to the executing user', async () => {
+  groupsRequired = true;
+  const keys = [`mcp:${connectionId}:${lookupId}`];
+  await runGovernedChat(undefined, undefined, caller, keys);
+  expect(modelRequests[0].tools.map(({ function: tool }) => tool.name)).toEqual([lookupId]);
+  expect(calls).toHaveLength(1);
+  await runGovernedChat(undefined, undefined, other, keys);
+  expect(lastModelRequest.tools).toBeUndefined();
+  expect(calls).toHaveLength(1);
+});
 
 it('uses the real governed chat initializer and agent graph to dispatch a streamed tool call', async () => {
   const chat = await runGovernedChat();

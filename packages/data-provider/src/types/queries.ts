@@ -116,6 +116,13 @@ export type AllPromptGroupsResponse = t.TPromptGroup[];
 export type ConversationTagsResponse = s.TConversationTag[];
 
 /* MCP Types */
+export type AgentMCPTool = {
+  serverName: string;
+  pluginKey: string;
+  name: string;
+  requireConfirmation: boolean;
+};
+
 export type MCPTool = {
   name: string;
   pluginKey: string;

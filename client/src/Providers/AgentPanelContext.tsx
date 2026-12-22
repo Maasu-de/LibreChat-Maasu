@@ -45,6 +45,7 @@ export function AgentPanelProvider({ children }: { children: React.ReactNode }) 
   const { data: mcpData } = useMCPToolsQuery({
     enabled:
       !isEphemeralAgent(agent_id) &&
+      !startupConfig?.governancePilotEnabled &&
       !isLoading &&
       availableMCPServers != null &&
       availableMCPServers.length > 0,
@@ -57,7 +58,10 @@ export function AgentPanelProvider({ children }: { children: React.ReactNode }) 
   );
 
   const { connectionStatus } = useMCPConnectionStatus({
-    enabled: !isEphemeralAgent(agent_id) && mcpServerNames.length > 0,
+    enabled:
+      !startupConfig?.governancePilotEnabled &&
+      !isEphemeralAgent(agent_id) &&
+      mcpServerNames.length > 0,
   });
   //TODO to refactor when tools come from tool box
   const mcpServersMap = useMemo(() => {

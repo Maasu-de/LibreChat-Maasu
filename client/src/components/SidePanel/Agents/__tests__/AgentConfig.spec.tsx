@@ -1,4 +1,5 @@
 import React from 'react';
+import { dataService } from 'librechat-data-provider';
 import { FormProvider, useForm } from 'react-hook-form';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -8,6 +9,11 @@ import { useLocalize } from '~/hooks';
 import AgentConfig from '../AgentConfig';
 
 let mockGovernancePilot = true;
+
+jest.mock('librechat-data-provider', () => {
+  const actual = jest.requireActual('librechat-data-provider');
+  return { ...actual, dataService: { ...actual.dataService, getAgentMCPTools: jest.fn() } };
+});
 
 jest.mock('~/data-provider', () => ({
   useGetStartupConfig: () => ({ data: { governancePilotEnabled: mockGovernancePilot } }),
@@ -67,6 +73,26 @@ function renderConfig(values: Partial<AgentForm> = {}, onSave = jest.fn()) {
 
 beforeEach(() => {
   mockGovernancePilot = true;
+  jest.mocked(dataService.getAgentMCPTools).mockResolvedValue([]);
+});
+
+it('adds reviewed tools with read-only confirmation and preserves blocked assignments', async () => {
+  const onSave = jest.fn();
+  const blocked = `mcp:${'a'.repeat(24)}:${'b'.repeat(64)}`;
+  const pluginKey = `mcp:${'a'.repeat(24)}:${'c'.repeat(64)}`;
+  jest
+    .mocked(dataService.getAgentMCPTools)
+    .mockResolvedValue([
+      { serverName: 'records', name: 'lookup', pluginKey, requireConfirmation: true },
+    ]);
+  renderConfig({ tools: [blocked] }, onSave);
+  expect(await screen.findByText('com_agents_mcp_confirmation')).toBeInTheDocument();
+  expect(screen.getByText(/com_agents_mcp_blocked/)).toBeInTheDocument();
+  expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+  fireEvent.click(screen.getByRole('checkbox', { name: /lookup/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalled());
+  expect(onSave.mock.calls[0][0].tools).toEqual([blocked, pluginKey]);
 });
 
 it('hides private builder metadata and avatar uploads while preserving existing form values', async () => {
