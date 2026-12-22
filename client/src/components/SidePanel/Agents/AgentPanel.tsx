@@ -235,13 +235,18 @@ export default function AgentPanel() {
     basicAgentQuery.data?._id || '',
   );
 
-  const canEdit = hasPermission(PermissionBits.EDIT);
+  const canEdit = user?.role === SystemRoles.ADMIN || hasPermission(PermissionBits.EDIT);
 
   const expandedAgentQuery = useGetExpandedAgentByIdQuery(current_agent_id ?? '', {
     enabled: !isEphemeralAgent(current_agent_id) && canEdit && !permissionsLoading,
   });
 
-  const agentQuery = canEdit && expandedAgentQuery.data ? expandedAgentQuery : basicAgentQuery;
+  const agentQuery =
+    canEdit && !isEphemeralAgent(current_agent_id) ? expandedAgentQuery : basicAgentQuery;
+  // Basic details omit assignments and cannot safely initialize an edit.
+  const canEditAgent =
+    isEphemeralAgent(current_agent_id) ||
+    (canEdit && expandedAgentQuery.data?.id === current_agent_id);
 
   const models = useMemo(() => modelsQuery.data ?? {}, [modelsQuery.data]);
   const methods = useForm<AgentForm>({
@@ -409,6 +414,7 @@ export default function AgentPanel() {
 
   const onSubmit = useCallback(
     async (data: AgentForm) => {
+      if (!canEditAgent) return;
       const tools = data.tools ?? [];
 
       if (data.execute_code === true) {
@@ -461,7 +467,7 @@ export default function AgentPanel() {
 
       create.mutate({ ...basePayload, model, tools, provider });
     },
-    [agent_id, create, dirtyFields, handleAvatarUpload, update, showToast, localize],
+    [agent_id, canEditAgent, create, dirtyFields, handleAvatarUpload, update, showToast, localize],
   );
 
   const handleSelectAgent = useCallback(() => {
@@ -469,18 +475,6 @@ export default function AgentPanel() {
       onSelectAgent(agent_id);
     }
   }, [agent_id, onSelectAgent]);
-
-  const canEditAgent = useMemo(() => {
-    if (!agentQuery.data?.id) {
-      return true;
-    }
-
-    if (user?.role === SystemRoles.ADMIN) {
-      return true;
-    }
-
-    return canEdit;
-  }, [agentQuery.data?.id, user?.role, canEdit]);
 
   return (
     <FormProvider {...methods}>

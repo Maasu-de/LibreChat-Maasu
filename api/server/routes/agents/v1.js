@@ -63,7 +63,7 @@ router.get(
     requiredPermission: PermissionBits.VIEW,
     resourceIdParam: 'id',
   }),
-  v1.getAgent,
+  (req, res) => v1.getAgent(req, res, false),
 );
 
 /**

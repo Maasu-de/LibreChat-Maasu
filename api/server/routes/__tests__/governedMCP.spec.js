@@ -27,7 +27,13 @@ const {
   UrlElicitationRequiredError,
 } = require('@modelcontextprotocol/sdk/types.js');
 const { createModels, createMethods, encryptV2 } = require('@librechat/data-schemas');
-const { Constants, GOVERNANCE_ENDPOINT } = require('librechat-data-provider');
+const {
+  Constants,
+  GOVERNANCE_ENDPOINT,
+  AccessRoleIds,
+  PrincipalType,
+  ResourceType,
+} = require('librechat-data-provider');
 const {
   OAuthReconnectionManager,
   MCPConnection,
@@ -70,7 +76,9 @@ jest.mock('~/server/middleware', () => ({
     req.originalUrl.startsWith('/api/agents/')
       ? jest.requireActual('~/server/middleware/limiters/toolCallLimiter')(req, res, next)
       : next(),
-  canAccessAgentResource: () => (_req, _res, next) => next(),
+  canAccessAgentResource: jest.requireActual(
+    '~/server/middleware/accessResources/canAccessAgentResource',
+  ).canAccessAgentResource,
   canAccessMCPServerResource: () => (_req, _res, next) => next(),
   createImportLimiters: () => ({
     importIpLimiter: (_req, _res, next) => next(),
@@ -1363,6 +1371,39 @@ async function createRecordsAgent() {
     .expect(201);
   return agent;
 }
+
+it('keeps current and historical MCP assignments out of the VIEW route', async () => {
+  const { grantPermission } = require('~/server/services/PermissionService');
+  const agent = await createRecordsAgent();
+  await grantPermission({
+    principalType: PrincipalType.USER,
+    principalId: other.id,
+    resourceType: ResourceType.AGENT,
+    resourceId: agent._id,
+    accessRoleId: AccessRoleIds.AGENT_VIEWER,
+    grantedBy: caller.id,
+  });
+  const client = directApplicationClient();
+  const path = `/api/agents/${agent.id}`;
+  const read = (user, suffix = '') =>
+    authenticateDirect(client.get(path + suffix), user).set(
+      'User-Agent',
+      'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+    );
+  await read(other, '/expanded').expect(403);
+  const expanded = await read(caller, '/expanded').expect(200);
+  expect(expanded.body.tools).toEqual([`mcp:${connectionId}:${lookupId}`]);
+  const basic = await read(other).expect(200);
+  expect(basic.body).not.toHaveProperty('tools');
+  expect(basic.body).not.toHaveProperty('versions');
+  const builder = await agentBuilder();
+  await builder
+    .patch('/agents/' + agent.id)
+    .send({ tools: [] })
+    .expect(200);
+  const updated = await read(other).expect(200);
+  expect(updated.body).not.toHaveProperty('versions');
+});
 
 it.each(['APPROVE', 'REJECT', 'STOP'])(
   'binds a Builder-created agent to its acknowledged response for %s',
