@@ -86,8 +86,12 @@ const systemTools = {
 const MAX_SEARCH_LEN = 100;
 const escapeRegex = (str = '') => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const getSafeModelParameters = (modelParameters) => {
-  const { useResponsesApi } = modelParameters ?? {};
-  return typeof useResponsesApi === 'boolean' ? { useResponsesApi } : {};
+  const { useResponsesApi, maxContextTokens } = modelParameters ?? {};
+  const limit = typeof maxContextTokens === 'string' ? Number(maxContextTokens) : maxContextTokens;
+  return {
+    ...(typeof useResponsesApi === 'boolean' && { useResponsesApi }),
+    ...(Number.isFinite(limit) && limit > 0 && { maxContextTokens: limit }),
+  };
 };
 const hasEditBit = (permission) => (permission & PermissionBits.EDIT) === PermissionBits.EDIT;
 
@@ -548,7 +552,10 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
     }
 
     if (!expandProperties) {
-      // VIEW permission: Basic agent info only
+      // Chat needs upload capabilities, but VIEW must not expose configured MCP tools.
+      const tools = agent.tools?.filter(
+        (tool) => tool === Tools.file_search || tool === Tools.execute_code,
+      );
       return res.status(200).json({
         _id: agent._id,
         id: agent.id,
@@ -559,6 +566,7 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
         provider: agent.provider,
         model: agent.model,
         model_parameters: getSafeModelParameters(agent.model_parameters),
+        ...(tools?.length && { tools }),
         isPublic: agent.isPublic,
         version: agent.version,
         // Safe metadata
