@@ -1350,20 +1350,25 @@ async function startApplicationTurn(conversationId, parentMessageId, suppliedId 
   throw new Error('The chat did not publish its response identity');
 }
 
+async function createRecordsAgent() {
+  const builder = await agentBuilder();
+  const { body: agent } = await builder
+    .post('/agents')
+    .send({
+      name: 'Records Agent',
+      provider: GOVERNANCE_ENDPOINT,
+      model: 'test-model',
+      tools: [`mcp:${connectionId}:${lookupId}`],
+    })
+    .expect(201);
+  return agent;
+}
+
 it.each(['APPROVE', 'REJECT', 'STOP'])(
   'binds a Builder-created agent to its acknowledged response for %s',
   async (decision) => {
     currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
-    const builder = await agentBuilder();
-    const { body: agent } = await builder
-      .post('/agents')
-      .send({
-        name: 'Records',
-        provider: GOVERNANCE_ENDPOINT,
-        model: 'test-model',
-        tools: [`mcp:${connectionId}:${lookupId}`],
-      })
-      .expect(201);
+    const agent = await createRecordsAgent();
     const suppliedId = randomUUID();
     const { body } = await toolClient()
       .post('/start')
@@ -5908,6 +5913,20 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         expect(dispatchedArguments).toEqual([{}]);
       }, 65000);
     }
+
+    it('shows the approval for a saved agent and runs the tool once', async () => {
+      const agent = await createRecordsAgent();
+      await page.goto(app.base + '/c/new?agent_id=' + agent.id);
+      await page.getByText(agent.name, { exact: true }).first().waitFor({ timeout: 15000 });
+      const input = page.locator('#prompt-textarea');
+      await input.fill('Look up a record');
+      await input.press('Enter');
+      await pending(1);
+      expect(calls).toHaveLength(0);
+      await choose(null, 'Approve and run');
+      await status(/^Finished$/);
+      expect(calls).toHaveLength(1);
+    }, 65000);
 
     it('approves and resumes the original call', async () => {
       await submit();
