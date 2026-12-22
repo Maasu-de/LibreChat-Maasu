@@ -241,12 +241,12 @@ export default function AgentPanel() {
     enabled: !isEphemeralAgent(current_agent_id) && canEdit && !permissionsLoading,
   });
 
-  const agentQuery =
-    canEdit && !isEphemeralAgent(current_agent_id) ? expandedAgentQuery : basicAgentQuery;
-  // Basic details omit assignments and cannot safely initialize an edit.
-  const canEditAgent =
-    isEphemeralAgent(current_agent_id) ||
-    (canEdit && expandedAgentQuery.data?.id === current_agent_id);
+  const agentQuery = canEdit && expandedAgentQuery.data ? expandedAgentQuery : basicAgentQuery;
+  const isNewAgent = isEphemeralAgent(current_agent_id);
+  const canEditAgent = isNewAgent || (canEdit && !expandedAgentQuery.isError);
+  // Basic details omit assignments. Only save edits initialized from the full configuration.
+  const canSaveAgent =
+    isNewAgent || (canEditAgent && expandedAgentQuery.data?.id === current_agent_id);
 
   const models = useMemo(() => modelsQuery.data ?? {}, [modelsQuery.data]);
   const methods = useForm<AgentForm>({
@@ -414,7 +414,7 @@ export default function AgentPanel() {
 
   const onSubmit = useCallback(
     async (data: AgentForm) => {
-      if (!canEditAgent) return;
+      if (!canSaveAgent) return;
       const tools = data.tools ?? [];
 
       if (data.execute_code === true) {
@@ -467,7 +467,7 @@ export default function AgentPanel() {
 
       create.mutate({ ...basePayload, model, tools, provider });
     },
-    [agent_id, canEditAgent, create, dirtyFields, handleAvatarUpload, update, showToast, localize],
+    [agent_id, canSaveAgent, create, dirtyFields, handleAvatarUpload, update, showToast, localize],
   );
 
   const handleSelectAgent = useCallback(() => {
@@ -544,7 +544,7 @@ export default function AgentPanel() {
             <AdvancedPanel />
           )}
         </div>
-        {canEditAgent && !agentQuery.isInitialLoading && (
+        {canSaveAgent && !agentQuery.isInitialLoading && (
           <AgentFooter
             createMutation={create}
             updateMutation={update}
