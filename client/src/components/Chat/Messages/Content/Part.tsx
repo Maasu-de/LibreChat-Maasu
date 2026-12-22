@@ -283,6 +283,7 @@ const Part = memo(function Part({
       return (
         <ToolCall
           args={toolCall.args ?? ''}
+          operation={toolCall.governedMCP}
           name={toolCall.name || ''}
           output={toolCall.output ?? ''}
           initialProgress={toolCall.progress ?? 0.1}

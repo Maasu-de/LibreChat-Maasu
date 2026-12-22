@@ -3,6 +3,12 @@ import { dataService, MutationKeys, PermissionBits, QueryKeys } from 'librechat-
 import type * as t from 'librechat-data-provider';
 import type { QueryClient, UseMutationResult } from '@tanstack/react-query';
 
+function refreshAgentTools(queryClient: QueryClient, tools: t.AgentUpdateParams['tools']) {
+  if (tools?.some((tool) => typeof tool === 'string' && tool.startsWith('mcp:'))) {
+    void queryClient.invalidateQueries({ queryKey: [QueryKeys.mcpTools, 'agent'], exact: true });
+  }
+}
+
 /**
  * AGENTS
  */
@@ -19,7 +25,10 @@ export const useCreateAgentMutation = (
   const queryClient = useQueryClient();
   return useMutation((newAgentData: t.AgentCreateParams) => dataService.createAgent(newAgentData), {
     onMutate: (variables) => options?.onMutate?.(variables),
-    onError: (error, variables, context) => options?.onError?.(error, variables, context),
+    onError: (error, variables, context) => {
+      refreshAgentTools(queryClient, variables.tools);
+      return options?.onError?.(error, variables, context);
+    },
     onSuccess: (newAgent, variables, context) => {
       ((keys: t.AgentListParams[]) => {
         keys.forEach((key) => {
@@ -59,6 +68,7 @@ export const useUpdateAgentMutation = (
     {
       onMutate: (variables) => options?.onMutate?.(variables),
       onError: (error, variables, context) => {
+        refreshAgentTools(queryClient, variables.data.tools);
         return options?.onError?.(error, variables, context);
       },
       onSuccess: (updatedAgent, variables, context) => {

@@ -1,10 +1,27 @@
 import { useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useSetRecoilState, useRecoilValue, useRecoilCallback } from 'recoil';
-import { Constants, tMessageSchema, isAssistantsEndpoint } from 'librechat-data-provider';
+import {
+  Constants,
+  QueryKeys,
+  dataService,
+  tMessageSchema,
+  isAssistantsEndpoint,
+} from 'librechat-data-provider';
 import type { TMessage, TConversation, TSubmission, Agents } from 'librechat-data-provider';
 import type { StreamStatusResponse } from '~/data-provider';
+import type { ResumeSubmission } from './resume';
 import { getBranchSiblingIndexesForTarget } from '~/utils';
 import { useStreamStatus } from '~/data-provider';
+import useLocalize from '~/hooks/useLocalize';
+import {
+  getGovernedResumeResponseId,
+  hasGovernedMCPContent,
+  hasUnresolvedMCPContent,
+  reconcileMCPResponse,
+  restoreResumeContent,
+  withMCPRetryWarning,
+} from './resume';
 import store from '~/store';
 
 function hasSubmissionUserMessage(
@@ -82,6 +99,86 @@ function preferDefinedString(value?: string | null, fallback?: string): string |
   return value != null && value !== '' ? value : fallback;
 }
 
+function needsFinalizedResponse(message: TMessage): boolean {
+  return (
+    !message.finalizedMCP &&
+    (message.unfinished === true || hasUnresolvedMCPContent(message.content))
+  );
+}
+
+function hasRecoveryMarker(
+  messages: TMessage[],
+  conversationId: string,
+  id: string,
+  parentId: string,
+) {
+  return messages.some(
+    (message) =>
+      message.conversationId === conversationId &&
+      message.messageId === parentId &&
+      message.isCreatedByUser &&
+      message.governedMCPResponseIds?.includes(id),
+  );
+}
+
+function getTerminalTargets(
+  messages: TMessage[],
+  conversationId: string,
+  status: StreamStatusResponse,
+) {
+  const state = status.resumeState;
+  const activeId = status.active ? state?.responseMessageId : undefined;
+  if (state?.conversationId && state.conversationId !== conversationId) {
+    return [];
+  }
+  const isActiveReplyUnknown = status.active && !activeId;
+
+  const byId = new Map(
+    messages
+      .filter((message) => message.conversationId === conversationId)
+      .map((message) => [message.messageId, message]),
+  );
+  const targets = new Map<
+    string,
+    { id: string; parentId: string; partial?: TMessage; warn: boolean }
+  >();
+  const add = (id: string, parentId: string, warn: boolean) => {
+    const partial = byId.get(id);
+    if (
+      id === activeId ||
+      (partial &&
+        (partial.isCreatedByUser ||
+          partial.parentMessageId !== parentId ||
+          !needsFinalizedResponse(partial)))
+    )
+      return;
+    targets.set(id, { id, parentId, partial, warn: warn && !isActiveReplyUnknown });
+  };
+
+  for (const message of byId.values()) {
+    if (message.isCreatedByUser) {
+      for (const id of message.governedMCPResponseIds ?? []) {
+        add(id, message.messageId, true);
+      }
+    } else if (message.parentMessageId && hasGovernedMCPContent(message.content)) {
+      add(message.messageId, message.parentMessageId, true);
+    }
+  }
+
+  const terminalContent = status.active ? undefined : restoreResumeContent(state);
+  const terminalId = !status.active
+    ? getGovernedResumeResponseId(state, terminalContent)
+    : undefined;
+  const parentId = state?.userMessage?.messageId ?? targets.get(terminalId ?? '')?.parentId;
+  if (terminalId && parentId && (byId.get(parentId)?.isCreatedByUser || byId.has(terminalId))) {
+    const knownOperation =
+      hasGovernedMCPContent(byId.get(terminalId)?.content) ||
+      hasGovernedMCPContent(terminalContent);
+    add(terminalId, parentId, status.status !== 'error' || knownOperation);
+  }
+  return targets.values();
+}
+
 /**
  * Build a submission object from resume state for reconnected streams.
  * This provides the minimum data needed for useResumableSSE to subscribe.
@@ -91,10 +188,12 @@ function buildSubmissionFromResumeState(
   streamId: string,
   messages: TMessage[],
   conversationId: string,
-): TSubmission {
+): ResumeSubmission {
   const userMessageData = resumeState.userMessage;
   const responseMessageId =
     resumeState.responseMessageId ?? `${userMessageData?.messageId ?? 'resume'}_`;
+  const content = restoreResumeContent(resumeState);
+  const governedResponseId = getGovernedResumeResponseId(resumeState, content);
 
   // Try to find existing user message in the messages array (from database)
   const existingUserMessage = messages.find(
@@ -105,7 +204,8 @@ function buildSubmissionFromResumeState(
   const existingResponseMessage = messages.find(
     (m) =>
       !m.isCreatedByUser &&
-      (m.messageId === responseMessageId || m.parentMessageId === userMessageData?.messageId),
+      (m.messageId === responseMessageId ||
+        (!governedResponseId && m.parentMessageId === userMessageData?.messageId)),
   );
 
   // Create or use existing user message
@@ -136,7 +236,7 @@ function buildSubmissionFromResumeState(
     conversationId,
     text: '',
     // aggregatedContent is authoritative - it reflects actual job state
-    content: (resumeState.aggregatedContent as TMessage['content']) ?? [],
+    content: content ?? [],
     isCreatedByUser: false,
     role: 'assistant',
     sender: existingResponseMessage?.sender ?? resumeState.sender,
@@ -157,10 +257,11 @@ function buildSubmissionFromResumeState(
     conversation,
     isRegenerate: false,
     isTemporary: false,
-    endpointOption: {},
+    endpointOption: { endpoint: conversation.endpoint },
     // Signal to useResumableSSE to subscribe to existing stream instead of starting new
     resumeStreamId: streamId,
-  } as TSubmission & { resumeStreamId: string };
+    governedResponseId,
+  };
 }
 
 /**
@@ -179,7 +280,10 @@ export default function useResumeOnLoad(
   getMessages: () => TMessage[] | undefined,
   runIndex = 0,
   messagesLoaded = true,
+  boundConversationId?: string,
 ) {
+  const queryClient = useQueryClient();
+  const localize = useLocalize();
   const setSubmission = useSetRecoilState(store.submissionByIndex(runIndex));
   const currentSubmission = useRecoilValue(store.submissionByIndex(runIndex));
   const currentConversation = useRecoilValue(store.conversationByIndex(runIndex));
@@ -214,7 +318,10 @@ export default function useResumeOnLoad(
     submissionConvoId == null &&
     hasSubmissionUserMessage(currentSubmission, loadedMessages, conversationId);
   const hasActiveSubmissionForThisConvo =
-    !!currentSubmission && (hasExplicitSubmissionMatch || hasHydratedMessageMatch);
+    !!currentSubmission &&
+    (hasExplicitSubmissionMatch ||
+      hasHydratedMessageMatch ||
+      (!!conversationId && boundConversationId === conversationId));
   const hasStaleSubmissionForDifferentConvo =
     !!currentSubmission && submissionConvoId != null && submissionConvoId !== conversationId;
 
@@ -305,6 +412,87 @@ export default function useResumeOnLoad(
       return;
     }
 
+    const messages = getMessages() ?? [];
+    let savedHistory: Promise<TMessage[] | undefined> | undefined;
+    for (const { id, parentId, partial, warn } of getTerminalTargets(
+      messages,
+      conversationId,
+      streamStatus,
+    )) {
+      const key = [QueryKeys.messages, conversationId];
+      const wasMarked = hasRecoveryMarker(messages, conversationId, id, parentId);
+      const finalized = reconcileMCPResponse(conversationId, id, parentId, { retry: warn });
+      void finalized.then(async (response) => {
+        if (!response && !warn) return;
+        let saved: TMessage | undefined;
+        let history: TMessage[] | undefined;
+        if (!response) {
+          // Retained job status can outlive the reply and its recovery marker.
+          savedHistory ??= dataService
+            .getMessagesByConvoId(conversationId, AbortSignal.timeout(2000))
+            .catch(() => undefined);
+          history = await savedHistory;
+          saved = history?.find(
+            (message) =>
+              message.conversationId === conversationId &&
+              message.messageId === id &&
+              message.parentMessageId === parentId &&
+              message.isCreatedByUser === false,
+          );
+          if (saved && !needsFinalizedResponse(saved)) response = saved;
+        }
+        queryClient.setQueryData<TMessage[]>(key, (cached) => {
+          if (!cached) return cached;
+          const index = cached.findIndex((message) => message.messageId === id);
+          const current = cached[index];
+          if (current) {
+            if (
+              current.conversationId !== conversationId ||
+              current.parentMessageId !== parentId ||
+              current.isCreatedByUser ||
+              !needsFinalizedResponse(current)
+            )
+              return cached;
+          } else if (
+            partial ||
+            !cached.some(
+              (message) =>
+                message.messageId === parentId &&
+                message.isCreatedByUser &&
+                message.conversationId === conversationId &&
+                (!wasMarked || message.governedMCPResponseIds?.includes(id)),
+            )
+          ) {
+            return cached;
+          }
+
+          if (!response && !saved) {
+            const marked = hasRecoveryMarker(history ?? cached, conversationId, id, parentId);
+            if (!marked && history) return current ? cached.filter((_, i) => i !== index) : cached;
+            if (!marked && !current) return cached;
+          }
+
+          const known = current ?? saved;
+          const next: TMessage = response ?? {
+            ...known,
+            messageId: id,
+            parentMessageId: parentId,
+            conversationId,
+            text: known?.text ?? '',
+            isCreatedByUser: false,
+            unfinished: true,
+            content: withMCPRetryWarning(
+              known?.content,
+              known?.text,
+              localize('com_ui_mcp_tool_retry_warning'),
+            ),
+          };
+          if (!current) return [...cached, next];
+          return cached.map((message, i) => (i === index ? { ...current, ...next } : message));
+        });
+      });
+    }
+
     if (!streamStatus.active || !streamStatus.streamId) {
       console.log('[ResumeOnLoad] No active job to resume for:', conversationId);
       processedConvoRef.current = conversationId;
@@ -316,10 +504,9 @@ export default function useResumeOnLoad(
     console.log('[ResumeOnLoad] Found active job, creating submission...', {
       streamId: streamStatus.streamId,
       status: streamStatus.status,
-      resumeState: streamStatus.resumeState,
+      runSteps: streamStatus.resumeState?.runSteps?.length ?? 0,
+      contentParts: streamStatus.resumeState?.aggregatedContent?.length ?? 0,
     });
-
-    const messages = getMessages() || [];
 
     // Build submission from resume state if available
     if (streamStatus.resumeState) {
@@ -350,7 +537,7 @@ export default function useResumeOnLoad(
         endpointOption: {},
         // Signal to useResumableSSE to subscribe to existing stream instead of starting new
         resumeStreamId: streamStatus.streamId,
-      } as TSubmission & { resumeStreamId: string };
+      } as ResumeSubmission;
       setSubmission(submission);
     }
   }, [
@@ -365,6 +552,8 @@ export default function useResumeOnLoad(
     isFetching,
     streamStatus,
     getMessages,
+    localize,
+    queryClient,
     setSubmission,
     restoreResumeBranch,
   ]);

@@ -3,7 +3,7 @@ import { QueryKeys, isAssistantsEndpoint } from 'librechat-data-provider';
 import { useQueryClient } from '@tanstack/react-query';
 import { useRecoilState, useSetRecoilState } from 'recoil';
 import type { TMessage } from 'librechat-data-provider';
-import type { ActiveJobsResponse } from '~/data-provider';
+import type { AbortStreamCompletion, ActiveJobsResponse } from '~/data-provider';
 import useChatFunctions from '~/hooks/Chat/useChatFunctions';
 import { useAbortStreamMutation } from '~/data-provider';
 import useNewConvo from '~/hooks/useNewConvo';
@@ -19,6 +19,7 @@ export default function useChatHelpers(index = 0, paramId?: string) {
 
   const queryClient = useQueryClient();
   const abortMutation = useAbortStreamMutation();
+  const abortCompletion = useRef<AbortStreamCompletion | null>(null);
 
   const { newConversation } = useNewConvo(index);
   const { useCreateConversationAtom } = store;
@@ -145,23 +146,40 @@ export default function useChatHelpers(index = 0, paramId?: string) {
     });
 
     // For non-assistants endpoints (using resumable streams), call abort endpoint first
-    if (conversationId && !isAssistants) {
-      queryClient.setQueryData<ActiveJobsResponse>([QueryKeys.activeJobs], (old) => ({
-        activeJobIds: (old?.activeJobIds ?? []).filter((id) => id !== conversationId),
-      }));
+    if (!isAssistants) {
+      const completion = abortCompletion.current;
+      if (!completion) return;
+      await completion.ready;
+      const { streamId, responseMessageId } = completion;
+      if (!streamId || (!responseMessageId && abortCompletion.current !== completion)) return;
+
+      if (!responseMessageId) {
+        queryClient.setQueryData<ActiveJobsResponse>([QueryKeys.activeJobs], (old) => ({
+          activeJobIds: (old?.activeJobIds ?? []).filter((id) => id !== streamId),
+        }));
+      }
 
       try {
-        console.log('[useChatHelpers] Calling abort mutation for:', conversationId);
-        await abortMutation.mutateAsync({ conversationId });
+        console.log('[useChatHelpers] Calling abort mutation for:', streamId);
+        const result = await abortMutation.mutateAsync({
+          conversationId: streamId,
+          streamId,
+          responseMessageId,
+        });
         console.log('[useChatHelpers] Abort mutation succeeded');
-        // The SSE will receive a `done` event with `aborted: true` and clean up
-        // We still clear submissions as a fallback
-        clearAllSubmissions();
+        if (abortCompletion.current !== completion) return;
+        if (await completion.apply?.(result)) return;
       } catch (error) {
-        console.error('[useChatHelpers] Abort failed:', error);
-        // Fall back to clearing submissions
-        clearAllSubmissions();
+        const status = (error as { response?: { status?: number } })?.response?.status;
+        console.error('[useChatHelpers] Abort failed', { streamId, status });
+        if (responseMessageId) {
+          if (abortCompletion.current === completion && status === 404) {
+            await completion.apply?.();
+          }
+          return;
+        }
       }
+      if (abortCompletion.current === completion) clearAllSubmissions();
     } else {
       // For assistants endpoints, just clear submissions (existing behavior)
       console.log('[useChatHelpers] Assistants endpoint, just clearing submissions');
@@ -220,6 +238,7 @@ export default function useChatHelpers(index = 0, paramId?: string) {
       index,
       regenerate,
       stopGenerating,
+      abortCompletion,
       handleStopGenerating,
       handleRegenerate,
       handleContinue,

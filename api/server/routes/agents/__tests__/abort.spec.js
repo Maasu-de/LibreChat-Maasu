@@ -20,6 +20,7 @@ const mockLogger = {
 const mockGenerationJobManager = {
   getJob: jest.fn(),
   abortJob: jest.fn(),
+  getResumeState: jest.fn(),
   getActiveJobIdsForUser: jest.fn(),
 };
 
@@ -76,6 +77,25 @@ describe('Agent Abort Endpoint', () => {
     jest.clearAllMocks();
   });
 
+  it('retains the governed response ID if the job disappears during the status snapshot', async () => {
+    mockGenerationJobManager.getJob.mockResolvedValueOnce({
+      status: 'running',
+      generationId: 'requested-generation',
+      metadata: {
+        userId: 'test-user-123',
+        governedMCP: true,
+        responseMessageId: 'requested-reply',
+      },
+    });
+    mockGenerationJobManager.getResumeState.mockResolvedValueOnce(null);
+    const response = await request(app).get('/api/agents/chat/status/test-stream');
+    expect(response.body).toMatchObject({
+      active: true,
+      streamId: 'test-stream',
+      resumeState: { governedMCP: true, responseMessageId: 'requested-reply' },
+    });
+  });
+
   describe('POST /chat/abort', () => {
     describe('Authorization', () => {
       it("should return 403 when user tries to abort another user's job", async () => {
@@ -117,7 +137,10 @@ describe('Agent Abort Endpoint', () => {
 
         expect(response.status).toBe(200);
         expect(response.body).toEqual({ success: true, aborted: jobStreamId });
-        expect(mockGenerationJobManager.abortJob).toHaveBeenCalledWith(jobStreamId);
+        expect(mockGenerationJobManager.abortJob).toHaveBeenCalledWith(
+          jobStreamId,
+          expect.objectContaining({ userId: 'test-user-123' }),
+        );
       });
 
       it('should allow abort when job has no userId metadata (backwards compatibility)', async () => {

@@ -1,3 +1,4 @@
+import { generationKey } from '../generation';
 import { StepTypes } from 'librechat-data-provider';
 import type { Agents } from 'librechat-data-provider';
 import type { Redis, Cluster } from 'ioredis';
@@ -20,6 +21,7 @@ jest.spyOn(console, 'log').mockImplementation();
 describe('RedisJobStore Integration Tests', () => {
   let originalEnv: NodeJS.ProcessEnv;
   let ioredisClient: Redis | Cluster | null = null;
+  let closeKeyvClient: (() => Promise<void>) | undefined;
   const testPrefix = 'Stream-Integration-Test';
 
   beforeAll(async () => {
@@ -36,8 +38,13 @@ describe('RedisJobStore Integration Tests', () => {
     jest.resetModules();
 
     // Import Redis client
-    const { ioredisClient: client } = await import('../../cache/redisClients');
-    ioredisClient = client;
+    const redisClients = await import('../../cache/redisClients');
+    ioredisClient = redisClients.ioredisClient;
+    closeKeyvClient = async () => {
+      const { keyvRedisClient, keyvRedisClientReady } = redisClients;
+      await keyvRedisClientReady?.catch(() => {});
+      if (keyvRedisClient && keyvRedisClient.isOpen) await keyvRedisClient.disconnect();
+    };
 
     if (!ioredisClient) {
       console.warn('Redis not available, skipping integration tests');
@@ -63,6 +70,7 @@ describe('RedisJobStore Integration Tests', () => {
   });
 
   afterAll(async () => {
+    await closeKeyvClient?.();
     if (ioredisClient) {
       try {
         // Use quit() to gracefully close - waits for pending commands
@@ -761,7 +769,7 @@ describe('RedisJobStore Integration Tests', () => {
       const staleStreamId = `stale-stream-${Date.now()}`;
 
       // Create a real job
-      await store.createJob(streamId, userId, streamId);
+      const job = await store.createJob(streamId, userId, streamId);
 
       // Manually add a stale entry to the user's job set (simulating orphaned data)
       const userJobsKey = `stream:user:{${userId}}:jobs`;
@@ -769,7 +777,7 @@ describe('RedisJobStore Integration Tests', () => {
 
       // Verify both entries exist in the set
       const beforeCleanup = await ioredisClient.smembers(userJobsKey);
-      expect(beforeCleanup).toContain(streamId);
+      expect(beforeCleanup).toContain(generationKey(streamId, job.generationId));
       expect(beforeCleanup).toContain(staleStreamId);
 
       // Get active jobs - should trigger self-healing
@@ -781,7 +789,7 @@ describe('RedisJobStore Integration Tests', () => {
 
       // Verify stale entry was removed
       const afterCleanup = await ioredisClient.smembers(userJobsKey);
-      expect(afterCleanup).toContain(streamId);
+      expect(afterCleanup).toContain(generationKey(streamId, job.generationId));
       expect(afterCleanup).not.toContain(staleStreamId);
 
       await store.destroy();
@@ -943,7 +951,7 @@ describe('RedisJobStore Integration Tests', () => {
       const userId = `no-ttl-user-${Date.now()}`;
       const streamId = `no-ttl-stream-${Date.now()}`;
 
-      await store.createJob(streamId, userId, streamId);
+      const job = await store.createJob(streamId, userId, streamId);
 
       const userKey = `stream:user:{${userId}}:jobs`;
       // -1 means key exists but has no TTL
@@ -952,7 +960,7 @@ describe('RedisJobStore Integration Tests', () => {
 
       // Verify the set itself still exists and contains the streamId
       const members = await ioredisClient.smembers(userKey);
-      expect(members).toContain(streamId);
+      expect(members).toContain(generationKey(streamId, job.generationId));
 
       await store.destroy();
     });
@@ -1001,19 +1009,19 @@ describe('RedisJobStore Integration Tests', () => {
       const userId = `proactive-srem-user-${Date.now()}`;
       const streamId = `proactive-srem-stream-${Date.now()}`;
 
-      await store.createJob(streamId, userId, streamId);
+      const job = await store.createJob(streamId, userId, streamId);
 
       const userKey = `stream:user:{${userId}}:jobs`;
 
       // Verify the entry exists before update
       let members = await ioredisClient.smembers(userKey);
-      expect(members).toContain(streamId);
+      expect(members).toContain(generationKey(streamId, job.generationId));
 
       await store.updateJob(streamId, { status: 'complete', completedAt: Date.now() });
 
       // Directly check the Redis set — without calling getActiveJobIdsByUser (which self-heals)
       members = await ioredisClient.smembers(userKey);
-      expect(members).not.toContain(streamId);
+      expect(members).not.toContain(generationKey(streamId, job.generationId));
 
       await store.destroy();
     });
@@ -1030,16 +1038,16 @@ describe('RedisJobStore Integration Tests', () => {
       const userId = `srem-aborted-user-${Date.now()}`;
       const streamId = `srem-aborted-stream-${Date.now()}`;
 
-      await store.createJob(streamId, userId, streamId);
+      const job = await store.createJob(streamId, userId, streamId);
 
       const userKey = `stream:user:{${userId}}:jobs`;
       let members = await ioredisClient.smembers(userKey);
-      expect(members).toContain(streamId);
+      expect(members).toContain(generationKey(streamId, job.generationId));
 
       await store.updateJob(streamId, { status: 'aborted', completedAt: Date.now() });
 
       members = await ioredisClient.smembers(userKey);
-      expect(members).not.toContain(streamId);
+      expect(members).not.toContain(generationKey(streamId, job.generationId));
 
       await store.destroy();
     });
@@ -1056,11 +1064,11 @@ describe('RedisJobStore Integration Tests', () => {
       const userId = `srem-error-user-${Date.now()}`;
       const streamId = `srem-error-stream-${Date.now()}`;
 
-      await store.createJob(streamId, userId, streamId);
+      const job = await store.createJob(streamId, userId, streamId);
 
       const userKey = `stream:user:{${userId}}:jobs`;
       let members = await ioredisClient.smembers(userKey);
-      expect(members).toContain(streamId);
+      expect(members).toContain(generationKey(streamId, job.generationId));
 
       await store.updateJob(streamId, {
         status: 'error',
@@ -1069,7 +1077,7 @@ describe('RedisJobStore Integration Tests', () => {
       });
 
       members = await ioredisClient.smembers(userKey);
-      expect(members).not.toContain(streamId);
+      expect(members).not.toContain(generationKey(streamId, job.generationId));
 
       await store.destroy();
     });
@@ -1086,19 +1094,19 @@ describe('RedisJobStore Integration Tests', () => {
       const userId = `delete-srem-user-${Date.now()}`;
       const streamId = `delete-srem-stream-${Date.now()}`;
 
-      await store.createJob(streamId, userId, streamId);
+      const job = await store.createJob(streamId, userId, streamId);
 
       const userKey = `stream:user:{${userId}}:jobs`;
 
       // Verify entry exists
       let members = await ioredisClient.smembers(userKey);
-      expect(members).toContain(streamId);
+      expect(members).toContain(generationKey(streamId, job.generationId));
 
       await store.deleteJob(streamId);
 
       // Directly check the Redis set
       members = await ioredisClient.smembers(userKey);
-      expect(members).not.toContain(streamId);
+      expect(members).not.toContain(generationKey(streamId, job.generationId));
 
       await store.destroy();
     });
@@ -1116,11 +1124,11 @@ describe('RedisJobStore Integration Tests', () => {
       const tenantId = `tenant-${Date.now()}`;
       const streamId = `tenant-stream-${Date.now()}`;
 
-      await store.createJob(streamId, userId, streamId, tenantId);
+      const job = await store.createJob(streamId, userId, streamId, tenantId);
 
       const userKey = `stream:user:{${tenantId}:${userId}}:jobs`;
       const members = await ioredisClient.smembers(userKey);
-      expect(members).toContain(streamId);
+      expect(members).toContain(generationKey(streamId, job.generationId));
 
       const ttl = await ioredisClient.ttl(userKey);
       expect(ttl).toBeGreaterThan(0);

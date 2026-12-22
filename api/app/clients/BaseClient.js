@@ -330,7 +330,10 @@ class BaseClient {
     const conversationId = requestConvoId ?? crypto.randomUUID();
     const parentMessageId = opts.parentMessageId ?? Constants.NO_PARENT;
     const userMessageId =
-      overrideUserMessageId ?? opts.overrideParentMessageId ?? crypto.randomUUID();
+      opts.newUserMessageId ??
+      overrideUserMessageId ??
+      opts.overrideParentMessageId ??
+      crypto.randomUUID();
     let responseMessageId = opts.responseMessageId ?? crypto.randomUUID();
     let head = isEdited ? responseMessageId : parentMessageId;
     this.currentMessages = (await this.loadHistory(conversationId, head)) ?? [];
@@ -346,6 +349,8 @@ class BaseClient {
       responseMessageId = crypto.randomUUID();
     }
 
+    // An edited or continued turn can still use the old response to load its history.
+    responseMessageId = opts.newResponseMessageId ?? responseMessageId;
     this.responseMessageId = responseMessageId;
 
     return {
@@ -423,7 +428,7 @@ class BaseClient {
 
     if (typeof opts?.onStart === 'function') {
       const isNewConvo = !requestConvoId && parentMessageId === Constants.NO_PARENT;
-      opts.onStart(userMessage, responseMessageId, isNewConvo);
+      await opts.onStart(userMessage, responseMessageId, isNewConvo);
     }
 
     return {
@@ -683,6 +688,8 @@ class BaseClient {
           });
         }
       });
+    } else if (this.options.req?.governanceMCPTools) {
+      onDlpSent(this.options.req, () => this.markGovernedMCPPrompt(userMessage));
     }
 
     const balanceConfig = getBalanceConfig(appConfig);
@@ -923,7 +930,7 @@ class BaseClient {
    * @param {Partial<TConversation>} endpointOptions
    * @param {string | null} user
    */
-  async saveMessageToDatabase(message, endpointOptions, user = null) {
+  async saveMessageToDatabase(message, endpointOptions, user = null, governanceMetadata) {
     // Snapshot options before any await; disposeClient may set client.options = null
     // while this method is suspended at an I/O boundary, but the local reference
     // remains valid (disposeClient nulls the property, not the object itself).
@@ -952,7 +959,10 @@ class BaseClient {
         user,
         ...(hasAddedConvo && { addedConvo: true }),
       },
-      { context: 'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage' },
+      {
+        context: 'api/app/clients/BaseClient.js - saveMessageToDatabase #saveMessage',
+        ...governanceMetadata,
+      },
     );
 
     if (this.skipSaveConvo) {

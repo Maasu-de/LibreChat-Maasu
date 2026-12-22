@@ -6,6 +6,8 @@ const {
   isGovernancePilotEnabled,
   loadGovernedMCPConnections,
   GovernedMCPDenial,
+  isGovernanceConversationDeleted,
+  getGovernedMCPFailureOutput,
   GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
@@ -37,6 +39,7 @@ const {
   Constants,
   Permissions,
   PermissionTypes,
+  MCP_APPROVAL_HEADER,
   isAssistantsEndpoint,
 } = require('librechat-data-provider');
 const {
@@ -1131,6 +1134,11 @@ function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, ch
     ...(chat && {
       expectedGovernedTool: chat.tool,
       governanceCorrelation: chat.correlation,
+      governanceApprovalPath: chat.approvalPath,
+      isRunDispatchAvailable: chat.isRunDispatchAvailable,
+      onUnknownOutcome: chat.onUnknownOutcome,
+      operationId: chat.operationId,
+      onCallStatus: chat.onCallStatus,
     }),
   });
 }
@@ -1140,44 +1148,72 @@ function createGovernedMCPTool(req, entry, signal, run) {
   const schema = normalizeJsonSchema(resolveJsonSchemaRefs(definition.inputSchema));
   return tool(
     async (args, config) => {
-      if (run.dispatchPaused) {
-        return [
-          JSON.stringify({
-            status: 'NOT_EXECUTED',
+      const operationId = config?.toolCall?.id;
+      const record = await run.get(operationId);
+      const setStatus = (status, expiresAt) => run.advance(operationId, status, expiresAt);
+      if (
+        !record ||
+        record.status !== 'PENDING' ||
+        record.toolName !== name ||
+        run.dispatch.signal.aborted
+      ) {
+        const status = record?.status === 'UNSUPPORTED' ? 'UNSUPPORTED' : 'NOT_EXECUTED';
+        const output = JSON.stringify({
+          status,
+          ...(run.dispatch.signal.aborted && {
             message:
               'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
           }),
-          undefined,
-        ];
+          ...(status === 'UNSUPPORTED' && {
+            stage: 'MCP_ARGUMENTS',
+            confirmation: { required: true, reasons: ['TOOL_CONFIRMATION'] },
+          }),
+        });
+        if (record?.status === 'PENDING') await setStatus(status);
+        return [output, undefined];
       }
+      if (JSON.stringify(args) !== record.arguments) {
+        const output = JSON.stringify({ status: 'NOT_EXECUTED' });
+        await setStatus('NOT_EXECUTED');
+        return [output, undefined];
+      }
+      if (!(await run.claim(operationId))) {
+        return [JSON.stringify({ status: 'NOT_EXECUTED' }), undefined];
+      }
+      const conversationId = config?.configurable?.thread_id;
+      const messageId = config?.configurable?.requestBody?.messageId;
+      const runId = req.governanceMCPRunId;
+      const isCurrent = async () =>
+        !(await isGovernanceConversationDeleted(req.user.id, conversationId)) &&
+        (await req.isGovernanceGenerationCurrent());
+      const approvalPath =
+        req.get?.(MCP_APPROVAL_HEADER) === 'v1' && conversationId && messageId && runId
+          ? {
+              conversationId,
+              runId,
+              location: { conversationId, messageId, toolCallId: operationId },
+              isCurrent,
+              onResolution: (resolution) => setStatus(resolution.status),
+            }
+          : undefined;
       try {
-        const callSignal =
-          signal && config?.signal
-            ? AbortSignal.any([signal, config.signal])
-            : (signal ?? config?.signal);
+        const callSignal = AbortSignal.any(
+          [run.dispatch.signal, signal, config?.signal].filter(Boolean),
+        );
         return await executeGovernedMCP(req, connectionId, name, args, callSignal, {
           tool: entry,
-          correlation: {
-            conversationId: config?.configurable?.thread_id,
-            runId: req.governanceMCPRunId,
-          },
+          correlation: { conversationId, runId },
+          approvalPath,
+          isRunDispatchAvailable: isCurrent,
+          onUnknownOutcome: () => run.dispatch.abort(),
+          operationId,
+          onCallStatus: setStatus,
         });
       } catch (error) {
-        if (error instanceof GovernedMCPDenial) {
-          return [
-            JSON.stringify(
-              error.approval ?? {
-                status: error.decisionUnavailable ? 'UNAVAILABLE' : 'DENIED',
-              },
-            ),
-            undefined,
-          ];
+        if (!(error instanceof GovernedMCPDenial || error instanceof GovernedMCPExecutionFailure)) {
+          throw error;
         }
-        if (error instanceof GovernedMCPExecutionFailure) {
-          if (error.status === 'OUTCOME_UNKNOWN') run.dispatchPaused = true;
-          return [JSON.stringify({ status: error.status, message: error.message }), undefined];
-        }
-        throw error;
+        return [JSON.stringify(getGovernedMCPFailureOutput(error)), undefined];
       }
     },
     {

@@ -1,15 +1,25 @@
-import { useState, useRef, useMemo, useEffect, useCallback } from 'react';
+import { useState, useRef, useMemo, useEffect, useCallback, useContext } from 'react';
 import { useRecoilValue } from 'recoil';
 import { ChevronDown, Users } from 'lucide-react';
-import { Tools, Constants, ContentTypes, ToolCallTypes } from 'librechat-data-provider';
+import {
+  Tools,
+  Constants,
+  ContentTypes,
+  ToolCallTypes,
+  isTerminalMCPCall,
+  mergeMCPCallProjection,
+} from 'librechat-data-provider';
 import type {
   TAttachment,
   TMessageContentParts,
   Agents,
   FunctionToolCall,
+  MCPCallProjection,
 } from 'librechat-data-provider';
 import type { PartWithIndex } from './ParallelContent';
 import { useLocalize, useExpandCollapse, scheduleMessageContentLayoutReconcile } from '~/hooks';
+import { useMCPOperations } from '~/data-provider/MCP/approvals';
+import { AuthContext } from '~/hooks/AuthContext';
 import { cn, getToolDisplayLabel } from '~/utils';
 import { StackedToolIcons } from './ToolOutput';
 import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
@@ -22,6 +32,7 @@ interface ToolMeta {
   name: string;
   iconName: string;
   hasOutput: boolean;
+  operation?: MCPCallProjection;
 }
 
 function getToolMeta(part: TMessageContentParts): ToolMeta | null {
@@ -44,7 +55,12 @@ function getToolMeta(part: TMessageContentParts): ToolMeta | null {
     const completed = !!tc.output || tc.progress === 1;
     const name = tc.name ?? '';
     const iconName = isBashProgrammaticToolCall(name, tc.args) ? Tools.bash_tool : name;
-    return { name, iconName, hasOutput: completed };
+    return {
+      name,
+      iconName,
+      hasOutput: completed,
+      operation: tc.governedMCP,
+    };
   }
 
   if (toolCall.type === ToolCallTypes.CODE_INTERPRETER) {
@@ -66,7 +82,11 @@ function getToolMeta(part: TMessageContentParts): ToolMeta | null {
 
   if (toolCall.type === ToolCallTypes.FUNCTION && ToolCallTypes.FUNCTION in toolCall) {
     const fn = (toolCall as FunctionToolCall).function;
-    return { name: fn.name, iconName: fn.name, hasOutput: !!fn.output };
+    return {
+      name: fn.name,
+      iconName: fn.name,
+      hasOutput: !!fn.output,
+    };
   }
 
   return null;
@@ -84,6 +104,8 @@ interface ToolCallGroupProps {
   ) => React.ReactNode;
   lastContentIdx: number;
   groupAttachments?: TAttachment[];
+  conversationId?: string | null;
+  messageId?: string;
   initialExpansionState?: ToolCallGroupExpansionState;
   onExpansionChange?: (state: ToolCallGroupExpansionState) => void;
 }
@@ -100,6 +122,8 @@ export default function ToolCallGroup({
   renderPart,
   lastContentIdx,
   groupAttachments,
+  conversationId,
+  messageId,
   initialExpansionState,
   onExpansionChange,
 }: ToolCallGroupProps) {
@@ -109,11 +133,39 @@ export default function ToolCallGroup({
   const cancelLayoutReconcileRef = useRef<(() => void) | null>(null);
   const count = parts.length;
 
-  const toolMetadata = useMemo(() => parts.map((p) => getToolMeta(p.part)), [parts]);
-  const allCompleted = useMemo(
-    () => toolMetadata.every((m) => m?.hasOutput === true),
-    [toolMetadata],
+  const user = useContext(AuthContext)?.user;
+  const rawMetadata = useMemo(() => parts.map((p) => getToolMeta(p.part)), [parts]);
+  const approvalCallIds = useMemo(
+    () =>
+      isSubmitting && conversationId && messageId
+        ? rawMetadata.flatMap((meta) =>
+            meta?.operation &&
+            (meta.operation.status === 'SUCCEEDED' || !isTerminalMCPCall(meta.operation.status))
+              ? [meta.operation.operationId]
+              : [],
+          )
+        : [],
+    [isSubmitting, conversationId, messageId, rawMetadata],
   );
+  const outcomes = useMCPOperations(
+    user?.id,
+    conversationId ?? '',
+    messageId ?? '',
+    approvalCallIds,
+  );
+  const toolMetadata = rawMetadata.map((meta) => {
+    if (!meta?.operation) return meta;
+    const operation =
+      mergeMCPCallProjection(meta.operation, outcomes.get(meta.operation.operationId)) ??
+      meta.operation;
+    return {
+      ...meta,
+      operation,
+      hasOutput:
+        isTerminalMCPCall(operation.status) && operation.resultApprovalStatus !== 'PENDING',
+    };
+  });
+  const allCompleted = toolMetadata.every((m) => m?.hasOutput === true);
   const toolNames = useMemo(() => toolMetadata.map((m) => m?.name ?? ''), [toolMetadata]);
   const getGovernedMCPLabel = useGovernedMCPToolLabels(toolNames.some(isGovernedMCPToolId));
   const iconToolNames = useMemo(() => toolMetadata.map((m) => m?.iconName ?? ''), [toolMetadata]);
@@ -223,14 +275,29 @@ export default function ToolCallGroup({
     subagentsDone
       ? localize('com_ui_ran_n_agents', { 0: String(count) })
       : localize('com_ui_running_n_agents', { 0: String(count) });
-  const groupLabel = allSubagents
-    ? getSubagentLabel()
-    : localize('com_ui_used_n_tools', { 0: String(count) });
+  const incompleteCount = toolMetadata.filter(
+    (meta) =>
+      meta?.operation &&
+      isTerminalMCPCall(meta.operation.status) &&
+      meta.operation.status !== 'SUCCEEDED',
+  ).length;
+  let groupLabel = localize('com_ui_used_n_tools', { 0: String(count) });
+  if (allSubagents) {
+    groupLabel = getSubagentLabel();
+  } else if (!isSubmitting && toolMetadata.some((meta) => meta?.operation && !meta.hasOutput)) {
+    groupLabel = localize('com_ui_mcp_tool_group_unknown');
+  } else if (toolMetadata.some((meta) => meta?.operation?.resultApprovalStatus === 'PENDING')) {
+    groupLabel = localize('com_ui_mcp_tool_group_pending', { 0: String(count) });
+  } else if (incompleteCount > 0) {
+    groupLabel = localize('com_ui_mcp_tool_group_incomplete', {
+      0: String(count),
+      1: String(incompleteCount),
+    });
+  } else if (!allCompleted && toolMetadata.some((meta) => meta?.operation)) {
+    groupLabel = localize('com_ui_mcp_tool_group_pending', { 0: String(count) });
+  }
 
-  const hasActiveToolCall = useMemo(
-    () => isSubmitting && toolMetadata.some((m) => m && !m.hasOutput),
-    [toolMetadata, isSubmitting],
-  );
+  const hasActiveToolCall = isSubmitting && toolMetadata.some((m) => m && !m.hasOutput);
 
   useEffect(() => {
     if (hasActiveToolCall && !userOverride) {

@@ -726,12 +726,20 @@ const updateAgentHandler = async (req, res) => {
       }
     }
 
-    let updatedAgent =
+    const filter =
+      isGovernancePilotEnabled() && hasToolUpdate
+        ? { id, tools: existingAgent.tools ?? null }
+        : { id };
+    const updatedAgent =
       Object.keys(updateData).length > 0
-        ? await db.updateAgent({ id }, updateData, {
+        ? await db.updateAgent(filter, updateData, {
             updatingUserId: req.user.id,
           })
         : existingAgent;
+
+    if (!updatedAgent) {
+      return res.status(409).json({ error: 'Agent tools changed. Reload the agent and retry.' });
+    }
 
     // Add version count to the response
     updatedAgent.version = updatedAgent.versions ? updatedAgent.versions.length : 0;
@@ -1259,7 +1267,8 @@ const revertAgentVersionHandler = async (req, res) => {
       return;
     }
 
-    let updatedAgent = await db.revertAgentVersion({ id }, version_index);
+    const filter = isGovernancePilotEnabled() ? { id, tools: existingAgent.tools ?? null } : { id };
+    let updatedAgent = await db.revertAgentVersion(filter, version_index);
     const revertUpdates = {};
 
     if (!isGovernancePilotEnabled() && updatedAgent.tools?.length) {
@@ -1308,6 +1317,7 @@ const revertAgentVersionHandler = async (req, res) => {
 
     return res.json(updatedAgent);
   } catch (error) {
+    if (error.statusCode === 409) return res.status(409).json({ error: error.message });
     logger.error('[/agents/:id/revert] Error reverting Agent version', error);
     res.status(500).json({ error: error.message });
   }

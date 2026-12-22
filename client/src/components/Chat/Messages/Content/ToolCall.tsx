@@ -5,15 +5,18 @@ import { TriangleAlert } from 'lucide-react';
 import {
   Constants,
   dataService,
+  isTerminalMCPCall,
   actionDelimiter,
   actionDomainSeparator,
 } from 'librechat-data-provider';
-import type { TAttachment } from 'librechat-data-provider';
+import type { MCPCallProjection, TAttachment } from 'librechat-data-provider';
 import { useLocalize, useProgress, useExpandCollapse } from '~/hooks';
 import { ToolIcon, getToolIconType, isError } from './ToolOutput';
 import { useMCPIconMap } from '~/hooks/MCP';
 import { AttachmentGroup } from './Parts';
 import useGovernedMCPToolLabels, { isGovernedMCPToolId } from './useGovernedMCPToolLabels';
+import MCPApproval from './MCPApproval';
+import { getMCPCallLabel } from './mcpOutcome';
 import ToolCallInfo from './ToolCallInfo';
 import ProgressText from './ProgressText';
 import { logger } from '~/utils';
@@ -24,6 +27,7 @@ export default function ToolCall({
   isLast = false,
   isSubmitting,
   name,
+  operation,
   args: _args = '',
   output,
   attachments,
@@ -35,6 +39,7 @@ export default function ToolCall({
   isLast?: boolean;
   isSubmitting: boolean;
   name: string;
+  operation?: MCPCallProjection;
   args: string | Record<string, unknown>;
   output?: string | null;
   attachments?: TAttachment[];
@@ -173,8 +178,7 @@ export default function ToolCall({
     return parsedAuthUrl?.hostname ?? '';
   }, [parsedAuthUrl]);
 
-  const progress = useProgress(initialProgress);
-  const showCancelled = cancelled || (errorState && !output);
+  const animatedProgress = useProgress(initialProgress);
 
   const handleToggleInfo = useCallback(() => {
     setShowInfo((prev) => {
@@ -213,75 +217,106 @@ export default function ToolCall({
     return null;
   }
 
-  return (
-    <>
-      <span className="sr-only" aria-live="polite" aria-atomic="true">
-        {(() => {
-          if (progress < 1 && !showCancelled) {
-            return function_name
-              ? localize('com_assistants_running_var', { 0: function_name })
-              : localize('com_assistants_running_action');
-          }
-          return getFinishedText();
-        })()}
-      </span>
-      <div className="relative my-1.5 flex h-5 shrink-0 items-center gap-2.5">
-        <ProgressText
-          progress={progress}
-          onClick={handleToggleInfo}
-          inProgressText={
-            function_name
-              ? localize('com_assistants_running_var', { 0: function_name })
-              : localize('com_assistants_running_action')
-          }
-          authText={
-            !showCancelled && authDomain.length > 0 ? localize('com_ui_requires_auth') : undefined
-          }
-          finishedText={getFinishedText()}
-          subtitle={subtitle}
-          errorSuffix={errorState && !cancelled ? localize('com_ui_tool_failed') : undefined}
-          icon={
-            <ToolIcon
-              type={toolIconType}
-              iconUrl={mcpIconUrl}
-              isAnimating={progress < 1 && !showCancelled && !errorState}
-            />
-          }
-          hasInput={hasInfo}
-          isExpanded={showInfo}
-          error={showCancelled}
-        />
-      </div>
-      <div style={expandStyle}>
-        <div className="overflow-hidden" ref={expandRef}>
-          {hasInfo && (
-            <div className="my-2 overflow-hidden rounded-lg border border-border-light bg-surface-secondary">
-              <ToolCallInfo input={args ?? ''} output={output} attachments={attachments} />
-            </div>
-          )}
+  const display = (current?: MCPCallProjection) => {
+    const status = current?.status;
+    const finished = status ? isTerminalMCPCall(status) : false;
+    const unverified = current && !finished && !isSubmitting;
+    const runningProgress = status ? Math.min(animatedProgress, 0.99) : animatedProgress;
+    const progress = finished || unverified ? 1 : runningProgress;
+    const showCancelled = status
+      ? finished && status !== 'SUCCEEDED'
+      : cancelled || (errorState && !output);
+    const label =
+      current &&
+      localize(unverified ? 'com_ui_mcp_tool_outcome_unverified' : getMCPCallLabel(current), {
+        0: function_name,
+      });
+    const finishedText = label || getFinishedText();
+    const inProgressText =
+      label ||
+      (function_name
+        ? localize('com_assistants_running_var', { 0: function_name })
+        : localize('com_assistants_running_action'));
+    const input = current?.arguments ?? args ?? '';
+    return (
+      <>
+        <span className="sr-only" aria-live="polite" aria-atomic="true">
+          {(() => {
+            if (progress < 1 && !showCancelled) {
+              return inProgressText;
+            }
+            return finishedText;
+          })()}
+        </span>
+        <div className="relative my-1.5 flex h-5 shrink-0 items-center gap-2.5">
+          <ProgressText
+            progress={progress}
+            onClick={handleToggleInfo}
+            inProgressText={inProgressText}
+            authText={
+              !showCancelled && authDomain.length > 0 ? localize('com_ui_requires_auth') : undefined
+            }
+            finishedText={finishedText}
+            subtitle={subtitle}
+            errorSuffix={
+              errorState && !cancelled && !status ? localize('com_ui_tool_failed') : undefined
+            }
+            icon={
+              <ToolIcon
+                type={toolIconType}
+                iconUrl={mcpIconUrl}
+                isAnimating={progress < 1 && !showCancelled && !errorState}
+              />
+            }
+            hasInput={hasInfo || !!input}
+            isExpanded={showInfo}
+            error={showCancelled}
+          />
         </div>
-      </div>
-      {auth != null && auth && progress < 1 && !showCancelled && (
-        <div className="flex w-full flex-col gap-2.5">
-          <div className="mb-1 mt-2">
-            <Button
-              className="inline-flex items-center justify-center rounded-xl px-4 py-2 text-sm font-medium"
-              variant="default"
-              rel="noopener noreferrer"
-              onClick={handleOAuthClick}
-            >
-              {localize('com_ui_sign_in_to_domain', { 0: authDomain })}
-            </Button>
+        <div style={expandStyle}>
+          <div className="overflow-hidden" ref={expandRef}>
+            {(hasInfo || !!input) && (
+              <div className="my-2 overflow-hidden rounded-lg border border-border-light bg-surface-secondary">
+                <ToolCallInfo input={input} output={output} attachments={attachments} />
+              </div>
+            )}
           </div>
-          <p className="flex items-center text-xs text-text-warning">
-            <TriangleAlert className="mr-1.5 inline-block h-4 w-4" aria-hidden="true" />
-            {localize('com_assistants_allow_sites_you_trust')}
-          </p>
         </div>
-      )}
-      {!hideAttachments && attachments && attachments.length > 0 && (
-        <AttachmentGroup attachments={attachments} />
-      )}
-    </>
-  );
+        {(status === 'OUTCOME_UNKNOWN' || unverified) && (
+          <p role="status" className="text-xs text-text-warning">
+            {localize('com_ui_mcp_tool_retry_warning')}
+          </p>
+        )}
+        {auth != null && auth && progress < 1 && !showCancelled && (
+          <div className="flex w-full flex-col gap-2.5">
+            <div className="mb-1 mt-2">
+              <Button
+                className="inline-flex items-center justify-center rounded-xl px-4 py-2 text-sm font-medium"
+                variant="default"
+                rel="noopener noreferrer"
+                onClick={handleOAuthClick}
+              >
+                {localize('com_ui_sign_in_to_domain', { 0: authDomain })}
+              </Button>
+            </div>
+            <p className="flex items-center text-xs text-text-warning">
+              <TriangleAlert className="mr-1.5 inline-block h-4 w-4" aria-hidden="true" />
+              {localize('com_assistants_allow_sites_you_trust')}
+            </p>
+          </div>
+        )}
+        {!hideAttachments && attachments && attachments.length > 0 && (
+          <AttachmentGroup attachments={attachments} />
+        )}
+      </>
+    );
+  };
+  if (
+    !operation ||
+    !isSubmitting ||
+    (operation.status !== 'SUCCEEDED' && isTerminalMCPCall(operation.status))
+  ) {
+    return display(operation);
+  }
+  return <MCPApproval operation={operation}>{display}</MCPApproval>;
 }

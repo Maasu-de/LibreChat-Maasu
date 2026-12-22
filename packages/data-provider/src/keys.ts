@@ -31,6 +31,7 @@ export enum QueryKeys {
   toolAuth = 'toolAuth',
   toolCalls = 'toolCalls',
   mcpTools = 'mcpTools',
+  mcpApproval = 'mcpApproval',
   mcpConnectionStatus = 'mcpConnectionStatus',
   mcpAuthValues = 'mcpAuthValues',
   agentTools = 'agentTools',
@@ -96,6 +97,7 @@ export const DynamicQueryKeys = {
 } as const;
 
 export enum MutationKeys {
+  resolveMCPApproval = 'resolveMCPApproval',
   testGovernanceConnection = 'testGovernanceConnection',
   createAgentApiKey = 'createAgentApiKey',
   deleteAgentApiKey = 'deleteAgentApiKey',

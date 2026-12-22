@@ -8,6 +8,7 @@ const {
   recordCollectedUsage,
   sanitizeMessageForTransmit,
   buildAbortedResponseMetadata,
+  isGovernancePilotEnabled,
 } = require('@librechat/api');
 const { truncateText, smartTruncateText } = require('~/app/clients/prompts');
 const clearPendingReq = require('~/cache/clearPendingReq');
@@ -100,7 +101,7 @@ async function spendCollectedUsage({
  * Since streamId === conversationId, we can directly abort by conversationId.
  */
 async function abortMessage(req, res) {
-  const { abortKey, endpoint } = req.body;
+  const { abortKey, endpoint, responseMessageId } = req.body;
 
   if (isAssistantsEndpoint(endpoint)) {
     return await abortRun(req, res);
@@ -108,9 +109,24 @@ async function abortMessage(req, res) {
 
   const conversationId = abortKey?.split(':')?.[0] ?? req.user.id;
   const userId = req.user.id;
+  const governed = isGovernancePilotEnabled();
+  const job = governed ? await GenerationJobManager.getJob(conversationId) : undefined;
+  if (
+    governed &&
+    (!job ||
+      (job.metadata.governedMCP &&
+        (!responseMessageId || responseMessageId !== job.metadata.responseMessageId)))
+  ) {
+    if (!res.headersSent) return res.status(204).send();
+    return;
+  }
 
   // Use GenerationJobManager to abort the job (streamId === conversationId)
-  const abortResult = await GenerationJobManager.abortJob(conversationId);
+  const abortResult = await GenerationJobManager.abortJob(conversationId, {
+    userId,
+    tenantId: req.user.tenantId,
+    ...(job && { generationId: job.generationId }),
+  });
 
   if (!abortResult.success) {
     if (!res.headersSent) {
@@ -166,15 +182,17 @@ async function abortMessage(req, res) {
     );
   }
 
-  await db.saveMessage(
-    {
-      userId: req?.user?.id,
-      isTemporary: req?.body?.isTemporary,
-      interfaceConfig: req?.config?.interfaceConfig,
-    },
-    { ...responseMessage, user: userId },
-    { context: 'api/server/middleware/abortMiddleware.js' },
-  );
+  if (!abortResult.mcpResponseManaged) {
+    await db.saveMessage(
+      {
+        userId: req?.user?.id,
+        isTemporary: req?.body?.isTemporary,
+        interfaceConfig: req?.config?.interfaceConfig,
+      },
+      { ...responseMessage, user: userId },
+      { context: 'api/server/middleware/abortMiddleware.js' },
+    );
+  }
 
   // Get conversation for title
   const conversation = await db.getConvo(userId, conversationId);

@@ -278,8 +278,23 @@ router.post('/artifact/:messageId', async (req, res) => {
 router.get('/:conversationId', validateMessageReq, async (req, res) => {
   try {
     const { conversationId } = req.params;
-    const messages = await db.getMessages({ conversationId, user: req.user.id }, '-_id -__v -user');
-    res.status(200).json(messages);
+    const messages = await db.getMessages(
+      { conversationId, user: req.user.id },
+      '-_id -__v -user +governedMCPResponses +finalizedMCPGeneration',
+    );
+    res.status(200).json(
+      messages.map(({ governedMCPResponses, finalizedMCPGeneration, ...message }) => ({
+        ...message,
+        ...(message.isCreatedByUser && governedMCPResponses?.length
+          ? {
+              governedMCPResponseIds: governedMCPResponses.map(
+                ({ responseMessageId }) => responseMessageId,
+              ),
+            }
+          : {}),
+        ...(!message.isCreatedByUser && finalizedMCPGeneration ? { finalizedMCP: true } : {}),
+      })),
+    );
   } catch (error) {
     logger.error('Error fetching messages:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -313,8 +328,18 @@ router.post('/:conversationId', validateMessageReq, async (req, res) => {
 router.get('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
   try {
     const { conversationId, messageId } = req.params;
+    const finalizedMCP = req.query.finalizedMCP === 'true';
+    if (finalizedMCP) res.set('Cache-Control', 'no-store');
     const message = await db.getMessages(
-      { conversationId, messageId, user: req.user.id },
+      {
+        conversationId,
+        messageId,
+        user: req.user.id,
+        ...(finalizedMCP && {
+          isCreatedByUser: false,
+          finalizedMCPGeneration: { $exists: true },
+        }),
+      },
       '-_id -__v -user',
     );
     if (!message) {
@@ -464,7 +489,7 @@ router.put('/:conversationId/:messageId/feedback', validateMessageReq, async (re
 router.delete('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
   try {
     const { conversationId, messageId } = req.params;
-    await db.deleteMessages({ messageId, conversationId, user: req.user.id });
+    await db.deleteMessage(req.user.id, conversationId, messageId);
     res.status(204).send();
   } catch (error) {
     logger.error('Error deleting message:', error);
