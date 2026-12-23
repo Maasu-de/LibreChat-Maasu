@@ -59,12 +59,21 @@ export type MCPCallStatus =
 
 export type MCPResultApprovalStatus = 'PENDING' | MCPApprovalResolution['status'];
 
+export interface MCPResultSource {
+  connectionId: string;
+  toolId: string;
+  connectionFingerprint: string;
+  toolFingerprint: string;
+  format: 'text' | 'json' | 'unsupported';
+}
+
 export interface MCPCallProjection {
   operationId: string;
   status: MCPCallStatus;
   arguments: string;
   stage?: MCPApprovalStage;
   resultApprovalStatus?: MCPResultApprovalStatus;
+  resultSource?: MCPResultSource;
 }
 
 export function isTerminalMCPCall(status: MCPCallStatus): boolean {

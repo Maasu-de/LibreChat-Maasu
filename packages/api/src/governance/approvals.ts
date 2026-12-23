@@ -17,19 +17,19 @@ import { isMCPCallIdentifier } from './operation';
 import { GenerationJobManager } from '~/stream/GenerationJobManager';
 
 type PolicyRef = { id: string; version: number };
-type ToolReceiver = {
+export type ToolReceiver = {
   kind: 'MCP_TOOL';
   connection_id: string;
   tool_id: string;
   connection_fingerprint: string;
   tool_fingerprint: string;
 };
-type ModelReceiver = { kind: 'MODEL'; model_id: string; tier: 'S1' | 'S2' };
-type DeliveryTarget =
+export type ModelReceiver = { kind: 'MODEL'; model_id: string; tier: 'S1' | 'S2' };
+export type DeliveryTarget =
   | { stage: 'MCP_ARGUMENTS'; receiver: ToolReceiver }
   | { stage: 'MCP_RESULT'; source_tool: ToolReceiver; receiver: ModelReceiver };
 
-interface FindingDecision {
+export interface FindingDecision {
   finding: {
     finding_id: string;
     location: string;

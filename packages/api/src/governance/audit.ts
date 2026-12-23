@@ -223,6 +223,7 @@ export async function queueGovernanceMCPAudit(
 
 type MCPExecutionAction =
   | 'mcp.policy.decided'
+  | 'mcp.result.decided'
   | 'mcp.execution.attempted'
   | 'mcp.execution.completed';
 type MCPExecutionOutcome = 'SUCCESS' | 'FAILURE' | 'UNKNOWN' | 'NOT_EXECUTED';
@@ -236,6 +237,19 @@ export interface MCPExecutionDetails {
   run_id?: string;
   denial?: Pick<MCPDispatchDenial, 'reason' | 'resource'>;
   approval_status?: 'INVALID' | 'REJECTED' | 'EXPIRED' | 'CANCELLED';
+  result_transfer?: {
+    model_id: string;
+    tier?: 'S1' | 'S2';
+    status:
+      | 'AUTHORIZED'
+      | 'DENIED'
+      | 'UNAVAILABLE'
+      | 'UNSUPPORTED'
+      | 'CANCELLED'
+      | 'REJECTED'
+      | 'EXPIRED'
+      | 'INVALID';
+  };
 }
 
 interface PendingExecution {
@@ -252,7 +266,7 @@ interface MCPExecutionAudit {
     execution: MCPExecutionDetails,
     outcome?: MCPExecutionOutcome,
   ): void;
-  persistAttempt(): Promise<void>;
+  persist(): Promise<void>;
   flush(): Promise<void>;
 }
 
@@ -307,7 +321,7 @@ export function createGovernanceMCPExecutionAudit(
         },
       });
     },
-    persistAttempt: () => persistMCPExecutionAudit(callId, pending),
+    persist: () => persistMCPExecutionAudit(callId, pending),
     flush: () => flushMCPExecutionAudit(callId, pending),
   };
 }
@@ -340,7 +354,8 @@ async function writeMCPExecutionAudit(callId: string, pending: PendingExecution)
     { writeConcern: { w: 'majority' } },
   );
   pending.events.splice(0, queued.length);
-  if (queued[queued.length - 1]?.payload.action === 'mcp.execution.completed') {
+  const lastAction = queued[queued.length - 1]?.payload.action;
+  if (lastAction === 'mcp.execution.completed' || lastAction === 'mcp.result.decided') {
     pendingExecutions.delete(callId);
   }
 }

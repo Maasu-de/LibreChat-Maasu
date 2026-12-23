@@ -1,6 +1,9 @@
 import { Constants, isEphemeralAgentId } from 'librechat-data-provider';
 import type { IUser, IMessage } from '@librechat/data-schemas';
+import type { Agents } from 'librechat-data-provider';
 import type { RequestHandler, Response } from 'express';
+import type { ServerRequest } from '~/types/http';
+import type { MCPHistoryResult } from './results';
 import {
   GOVERNANCE_ENDPOINT,
   isGovernancePilotEnabled,
@@ -9,6 +12,8 @@ import {
 } from './mode';
 import { isGovernanceAgentConfiguration } from './agents';
 import { isGovernanceMCPApi } from './mcp';
+import { checkMCPHistory } from './results';
+import { isTerminalMCPCall } from 'librechat-data-provider';
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 type Submission = { [key: string]: JsonValue };
@@ -336,6 +341,7 @@ function isGovernanceTextMessage(message: HistoryMessage): boolean {
 function findUnsupportedHistory(
   messages: HistoryMessage[],
   parentMessageId?: string | null,
+  results?: MCPHistoryResult[],
 ): 'tool_result' | 'unsupported' | undefined {
   if (!parentMessageId || parentMessageId === Constants.NO_PARENT) {
     return;
@@ -350,12 +356,34 @@ function findUnsupportedHistory(
     const message = byId.get(currentId);
     if (!message) return 'unsupported';
     if (!isGovernanceTextMessage(message)) {
-      return message.content?.some(
-        (part) =>
-          part != null && typeof part === 'object' && 'type' in part && part.type === 'tool_call',
+      const content = message.content as Agents.MessageContentComplex[] | undefined;
+      const calls = content?.flatMap((part) =>
+        part?.type === 'tool_call' ? [part.tool_call] : [],
+      );
+      if (!calls?.length) return 'unsupported';
+      if (!results) return 'tool_result';
+      if (
+        (message.files?.length && !isGovernanceAttachmentsEnabled()) ||
+        message.attachments?.length ||
+        content?.some((part) => part?.type !== 'tool_call' && part?.type !== 'text')
       )
-        ? 'tool_result'
-        : 'unsupported';
+        return 'unsupported';
+      for (const call of calls.reverse()) {
+        const operation = call?.governedMCP;
+        if (!operation || !isTerminalMCPCall(operation.status)) return 'tool_result';
+        if (operation.status !== 'SUCCEEDED') continue;
+        if (
+          !operation.resultSource ||
+          operation.resultSource.format === 'unsupported' ||
+          typeof call.output !== 'string'
+        )
+          return 'tool_result';
+        results.push({
+          operationId: operation.operationId,
+          source: operation.resultSource,
+          output: call.output,
+        });
+      }
     }
     visited.add(currentId);
     currentId = message.parentMessageId;
@@ -385,23 +413,61 @@ export function createGovernanceHistoryGuard(
       next();
       return;
     }
+    const request = req as ServerRequest;
+    const denyResults = () =>
+      res.status(403).json({
+        type: 'governance_mcp_history_unavailable',
+        message:
+          'Saved tool results cannot be verified for the selected models. Start a new chat or comparison.',
+      });
     try {
       const messages = await getMessages(
         { conversationId: req.body.conversationId, user: (req.user as IUser).id },
         'messageId parentMessageId text content files attachments',
       );
-      const unsupported = findUnsupportedHistory(messages, req.body.parentMessageId);
+      const results = isGovernanceMCPExecutionEnabled() ? [] : undefined;
+      const unsupported = findUnsupportedHistory(messages, req.body.parentMessageId, results);
       if (unsupported === 'tool_result') {
-        res.status(403).json({
-          type: 'governance_mcp_history_unavailable',
-          message:
-            'Saved tool results cannot be verified for the selected models. Start a new chat or comparison.',
-        });
+        denyResults();
         return;
       }
       if (unsupported) {
         deny(res);
         return;
+      }
+      if (results) {
+        request.governanceMCPHistory = results.reverse();
+        if (results.length && request.body.addedConvo) {
+          const models = [request.body.model, request.body.addedConvo.model];
+          if (models.some((model) => typeof model !== 'string' || !model)) {
+            denyResults();
+            return;
+          }
+          const checked = await Promise.all(
+            [...new Set(models as string[])].map(
+              async (model) => [model, await checkMCPHistory(request, model)] as const,
+            ),
+          ).catch(() => undefined);
+          const decisions = checked?.flatMap(([, history]) =>
+            history.map(({ decision }) => decision),
+          );
+          const first = decisions?.[0];
+          if (
+            !checked ||
+            first?.status !== 'AUTHORIZED' ||
+            decisions?.some(
+              (decision) =>
+                decision.status !== 'AUTHORIZED' ||
+                decision.policy.id !== first.policy.id ||
+                decision.policy.version !== first.policy.version ||
+                JSON.stringify(decision.groupIds) !== JSON.stringify(first.groupIds),
+            )
+          ) {
+            denyResults();
+            return;
+          }
+          request.governanceMCPComparedHistory = new Map(checked);
+        }
       }
       next();
     } catch (error) {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { MCPCallStatus } from 'librechat-data-provider';
 import type { MCPCallRecord } from './operation';
-import { isMCPCallIdentifier } from './operation';
+import { isMCPCallIdentifier, mcpArgumentsDigest } from './operation';
 
 interface ToolDelta {
   index: number;
@@ -63,7 +63,14 @@ export function createMCPProposals(
     } else if (duplicate || !validArgs || !isSupportedTool(proposal.name)) {
       status = 'NOT_EXECUTED';
     }
-    await write({ operationId, toolName: proposal.name, arguments: args, status, order: order++ });
+    await write({
+      operationId,
+      toolName: proposal.name,
+      arguments: '{}',
+      status,
+      order: order++,
+      proposedArgumentsDigest: mcpArgumentsDigest(args),
+    });
     return {
       index: proposal.index,
       id: operationId,

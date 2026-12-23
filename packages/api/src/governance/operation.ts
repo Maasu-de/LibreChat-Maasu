@@ -5,10 +5,18 @@ import {
   isTerminalMCPCall,
   mergeMCPCallProjection,
 } from 'librechat-data-provider';
-import type { Agents, MCPCallProjection, MCPCallStatus } from 'librechat-data-provider';
+import { createHash } from 'node:crypto';
+import type {
+  Agents,
+  MCPCallProjection,
+  MCPCallStatus,
+  MCPResultSource,
+} from 'librechat-data-provider';
 
 export const unknownMCPOutcomeMessage =
   'The MCP call was interrupted and may have run. Check its outcome before retrying. Retrying may repeat the operation.';
+export const pausedMCPDispatchMessage: string =
+  'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.';
 
 export const MCP_CALL_ID_MAX = 128;
 
@@ -20,7 +28,12 @@ export interface MCPCallRecord extends MCPCallProjection {
   toolName: string;
   order?: number;
   claimed?: boolean;
+  proposedArgumentsDigest?: string;
+  argumentsChecked?: true;
 }
+
+export const mcpArgumentsDigest = (args: string): string =>
+  createHash('sha256').update(args).digest('hex');
 
 export function projectMCPCall(record: MCPCallRecord): MCPCallProjection {
   return {
@@ -29,12 +42,14 @@ export function projectMCPCall(record: MCPCallRecord): MCPCallProjection {
     arguments: record.arguments,
     ...(record.stage && { stage: record.stage }),
     ...(record.resultApprovalStatus && { resultApprovalStatus: record.resultApprovalStatus }),
+    ...(record.resultSource && { resultSource: record.resultSource }),
   };
 }
 
 export function advanceMCPCall(
   record: MCPCallRecord,
   status: MCPCallStatus,
+  resultSource?: MCPResultSource,
 ): MCPCallRecord | undefined {
   if (isTerminalMCPCall(record.status) || record.status === status) return;
   if (status === 'APPROVED' && record.status !== 'PENDING') return;
@@ -45,7 +60,7 @@ export function advanceMCPCall(
   } else if (status === 'PENDING' || status === 'SUCCEEDED' || status === 'FAILED') {
     return;
   }
-  return { ...record, status };
+  return { ...record, status, ...(resultSource && { resultSource }) };
 }
 
 export function stoppedMCPStatus(status: MCPCallStatus): MCPCallStatus {

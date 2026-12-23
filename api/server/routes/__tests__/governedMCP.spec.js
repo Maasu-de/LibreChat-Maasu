@@ -43,6 +43,8 @@ const {
   PENDING_STALE_MS,
   bindGovernanceMCPOAuthBrowser,
   enforceGovernancePilot,
+  createGovernanceHistoryGuard,
+  createRequestDlpFetch,
   flushGovernanceGroupAudit,
   GovernedMCPDenial,
   listAgentMCPTools,
@@ -166,6 +168,8 @@ let description;
 let instructions;
 let calls;
 let outage;
+let protectionPlan;
+let protectionOutage;
 let groupsRequired;
 let groupDenial;
 let lastModelRequest;
@@ -376,6 +380,71 @@ function serveGovernanceFixture() {
       const snapshot = JSON.stringify(decision);
       await onAccessLookup?.();
       res.end(snapshot);
+      return;
+    }
+    if (url.pathname === '/api/v1/internal/mcp-protection') {
+      const request = await read(req);
+      if (protectionOutage === true || protectionOutage === request.stage) {
+        res.writeHead(503).end();
+        return;
+      }
+      const args = request.stage === 'MCP_ARGUMENTS';
+      const source = args ? request.receiver : request.source_tool;
+      const target = args
+        ? { stage: request.stage, receiver: source }
+        : {
+            stage: request.stage,
+            source_tool: source,
+            receiver: {
+              kind: 'MODEL',
+              model_id: request.model,
+              tier: request.model === 's2-model' ? 'S2' : 'S1',
+            },
+          };
+      const connection = currentPolicy.connections[source.connection_id];
+      const tool = connection?.tools[source.tool_id];
+      const plan = protectionPlan?.(request) ?? {};
+      if (
+        !tool ||
+        tool.reviewed_fingerprint !== source.tool_fingerprint ||
+        connection.reviewed_fingerprint !== source.connection_fingerprint ||
+        plan.action === 'BLOCK'
+      ) {
+        res.end(JSON.stringify({ evaluation: { action: 'BLOCK' }, governed: null }));
+        return;
+      }
+      const reasons = [];
+      if (args && tool.require_confirmation) reasons.push('TOOL_CONFIRMATION');
+      if (plan.action === 'WARN' || plan.warn) reasons.push('DATA_PROTECTION_WARN');
+      const findings = [
+        ...(plan.action === 'MASK' ? [{ action: 'MASK', replacement: '[EMAIL]' }] : []),
+        ...(reasons.includes('DATA_PROTECTION_WARN') ? [{ action: 'WARN' }] : []),
+      ].map((effect, index) => ({
+        finding: {
+          finding_id: '00000000-0000-0000-0000-00000000000' + (index + 1),
+          location: args ? '/arguments/nested/email' : '/result/content/0/text',
+          start: 0,
+          end: 8,
+          source: 'fixture',
+          confidence: 1,
+          category: 'EMAIL_ADDRESS',
+        },
+        effect,
+        provenance: { category: 'EMAIL_ADDRESS', source: 'CATEGORY_DEFAULT' },
+      }));
+      res.end(
+        JSON.stringify({
+          evaluation: {
+            policy: currentPolicy.policy,
+            target,
+            access: { status: 'GRANTED' },
+            action: plan.action ?? 'ALLOW',
+            findings,
+            confirmation: reasons.length ? { required: true, reasons } : { required: false },
+          },
+          governed: plan.governed ?? (args ? request.arguments : request.result),
+        }),
+      );
       return;
     }
     if (url.pathname === '/api/v1/internal/mcp-approvals') {
@@ -591,6 +660,8 @@ beforeEach(async () => {
   calls = [];
   deliveries = [];
   outage = false;
+  protectionPlan = undefined;
+  protectionOutage = false;
   groupsRequired = false;
   groupDenial = undefined;
   lastModelRequest = undefined;
@@ -692,6 +763,51 @@ function authenticateDirect(req, user) {
     .set('Authorization', `Bearer ${jwt.sign({ id: user.id }, process.env.JWT_SECRET)}`);
 }
 
+it.each(['BLOCK', 'WARN', 'MASK', 'UNAVAILABLE'])(
+  'enforces %s at the direct MCP argument boundary',
+  async (action) => {
+    const args = { nested: { email: 'private@example.com', other: [false, 42] } };
+    const governed = { nested: { ...args.nested, email: '[EMAIL]' } };
+    protectionOutage = action === 'UNAVAILABLE' ? 'MCP_ARGUMENTS' : false;
+    protectionPlan = () => ({ action, governed });
+    const response = await direct(caller, 'lookup', args).expect(
+      { BLOCK: 403, WARN: 409, MASK: 200, UNAVAILABLE: 503 }[action],
+    );
+    if (action === 'WARN') {
+      expect(response.body).toEqual({
+        status: 'UNSUPPORTED',
+        stage: 'MCP_ARGUMENTS',
+        confirmation: { required: true, reasons: ['DATA_PROTECTION_WARN'] },
+      });
+    }
+    expect(dispatchedArguments).toEqual(action === 'MASK' ? [governed] : []);
+    await flushGovernanceGroupAudit();
+    expect(JSON.stringify(deliveries)).not.toContain(args.nested.email);
+  },
+);
+
+it.each([undefined, 'http://json-schema.org/draft-07/schema#'])(
+  'denies a mask that invalidates a reviewed input schema (%s)',
+  async (dialect) => {
+    lookupInputSchema = {
+      ...(dialect && { $schema: dialect }),
+      type: 'object',
+      properties: { email: { type: 'string', format: 'email' } },
+      required: ['email'],
+    };
+    const name = `mask_schema_${randomUUID().slice(0, 8)}`;
+    const config = await managedConfig(name, {});
+    await reviewAsCaller(name, config);
+    protectionPlan = () => ({ action: 'MASK', governed: { email: '[EMAIL]' } });
+    await direct(caller, 'lookup', { email: 'private@example.com' }, config.dbId).expect(403);
+    expect(calls).toHaveLength(0);
+    await flushGovernanceGroupAudit();
+    expect(
+      deliveries.some(({ execution }) => execution?.denial?.reason === 'INVALID_ARGUMENTS'),
+    ).toBe(true);
+  },
+);
+
 it('uses typed approval outcomes for a non-browser client through the application routes', async () => {
   currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
   const client = directApplicationClient();
@@ -741,6 +857,23 @@ it('uses typed approval outcomes for a non-browser client through the applicatio
   expect(cardResponse.body.approval.approval_id).toBe(card.approval_id);
   await decide(card, 'REJECT').expect(200);
   await waitForTurnDisposal(conversationId);
+});
+
+it('invalidates a direct argument approval when the governed payload changes', async () => {
+  let masked = '[EMAIL]';
+  protectionPlan = () => ({ action: 'MASK', warn: true, governed: { email: masked } });
+  const client = directApplicationClient();
+  const call = `/api/agents/tools/${encodeURIComponent(`mcp:${connectionId}:${lookupId}`)}/call`;
+  const pending = await authenticateDirect(client.post(call), caller)
+    .set('X-LibreChat-MCP-Approval', 'v1')
+    .send({ email: 'private@example.com' })
+    .expect(409);
+  expect(JSON.parse(pending.body.payload)).toEqual({ email: masked });
+  masked = '[CHANGED]';
+  await authenticateDirect(client.post('/api' + approvalPath + '/resolve'), caller)
+    .send({ approval_id: pending.body.approval_id, token: pending.body.token, decision: 'APPROVE' })
+    .expect(403);
+  expect(dispatchedArguments).toEqual([]);
 });
 
 it('dispatches one direct call and delivers only metadata', async () => {
@@ -921,6 +1054,7 @@ async function runGovernedChat(
   const streamId = client.conversationId;
   const job = await GenerationJobManager.createJob(streamId, user.id, streamId);
   req.governanceGeneration = job;
+  req.governanceMCPResponseId = client.responseMessageId;
   req.isGovernanceGenerationCurrent = job.isCurrent;
   const userMessageId = randomUUID();
   await GenerationJobManager.updateMetadata(streamId, {
@@ -953,6 +1087,146 @@ async function runGovernedChat(
     await GenerationJobManager.completeJob(streamId, undefined, job.generationId);
   }
 }
+
+it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED'])(
+  'enforces %s on the structured result before the model fetch',
+  async (action) => {
+    const raw = 'private@example.com';
+    onToolCall = () =>
+      action === 'UNSUPPORTED'
+        ? { content: [{ type: 'audio', data: 'c2VjcmV0', mimeType: 'audio/wav' }] }
+        : { content: [], structuredContent: { nested: { email: raw } } };
+    protectionOutage = action === 'UNAVAILABLE' ? 'MCP_RESULT' : false;
+    const receiver = jest.fn();
+    protectionPlan = (request) => {
+      if (request.stage === 'MCP_ARGUMENTS') return;
+      receiver(request.model);
+      return {
+        action,
+        ...(action === 'MASK' && {
+          governed: { content: [], structuredContent: { nested: { email: '[EMAIL]' } } },
+        }),
+      };
+    };
+    const chat = await runGovernedChat();
+    const result = lastModelRequest.messages.find(({ role }) => role === 'tool');
+    expect(calls).toHaveLength(1);
+    expect(result.content).toContain(
+      action === 'ALLOW'
+        ? raw
+        : action === 'MASK'
+          ? '[EMAIL]'
+          : action === 'BLOCK'
+            ? 'DENIED'
+            : action === 'WARN'
+              ? 'UNSUPPORTED'
+              : action,
+    );
+    if (action !== 'ALLOW') expect(result.content).not.toContain(raw);
+    expect(result.content).not.toContain('c2VjcmV0');
+    if (action !== 'UNSUPPORTED') {
+      const displayed = chat.testContent.find(({ type }) => type === 'tool_call').tool_call.output;
+      expect(displayed).toContain(raw);
+      expect(displayed).not.toContain('[EMAIL]');
+    }
+    if (!['UNAVAILABLE', 'UNSUPPORTED'].includes(action))
+      expect(receiver).toHaveBeenCalledWith('test-model');
+    await flushGovernanceGroupAudit();
+    expect(JSON.stringify(deliveries)).not.toMatch(/private@example\.com|c2VjcmV0/);
+  },
+);
+
+it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN'])(
+  'checks saved tool results for both comparison receivers before either send (%s)',
+  async (secondAction) => {
+    const operationId = randomUUID();
+    const raw = 'history-sensitive@example.com';
+    const conversationId = randomUUID();
+    const parentMessageId = randomUUID();
+    const refs = currentPolicy.connections[connectionId];
+    const getMessages = async ({ user }) => {
+      expect(user).toBe(caller.id);
+      return [
+        {
+          messageId: parentMessageId,
+          parentMessageId: Constants.NO_PARENT,
+          content: [
+            {
+              type: 'tool_call',
+              tool_call: {
+                output: raw,
+                governedMCP: {
+                  operationId,
+                  status: 'SUCCEEDED',
+                  resultSource: {
+                    connectionId,
+                    toolId: lookupId,
+                    format: 'text',
+                    connectionFingerprint: refs.reviewed_fingerprint,
+                    toolFingerprint: refs.tools[lookupId].reviewed_fingerprint,
+                  },
+                },
+              },
+            },
+          ],
+        },
+      ];
+    };
+    const checked = [];
+    protectionPlan = ({ model }) => {
+      expect(modelRequests).toHaveLength(0);
+      checked.push(model);
+      if (model !== 's2-model') return;
+      return { action: secondAction, governed: { content: [{ type: 'text', text: '[EMAIL]' }] } };
+    };
+    const app = express();
+    app.use(express.json(), (req, res, next) => {
+      req.user = caller;
+      next();
+    });
+    app.post('/compare', createGovernanceHistoryGuard(getMessages), async (req, res, next) => {
+      try {
+        const models = ['test-model', 's2-model'];
+        const replies = await Promise.all(
+          models.map((model, index) => {
+            const send = createRequestDlpFetch(req, fetch, true, index ? 'added' : 'primary');
+            return send(`${gatewayUrl}/v1/chat/completions`, {
+              method: 'POST',
+              headers: { Authorization: 'Bearer synthetic-test-service' },
+              body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Follow up' }] }),
+            });
+          }),
+        );
+        await Promise.all(replies.map((reply) => reply.body?.cancel()));
+        res.sendStatus(replies.every((reply) => reply.ok) ? 200 : 503);
+      } catch (error) {
+        next(error);
+      }
+    });
+    const allowed = secondAction === 'ALLOW' || secondAction === 'MASK';
+    await request(app)
+      .post('/compare')
+      .send({
+        text: 'Follow up',
+        model: 'test-model',
+        addedConvo: { model: 's2-model' },
+        conversationId,
+        parentMessageId,
+      })
+      .expect(allowed ? 200 : 403);
+    expect(checked.sort()).toEqual(['s2-model', 'test-model']);
+    expect(modelRequests).toHaveLength(allowed ? 2 : 0);
+    if (allowed) {
+      for (const body of modelRequests) {
+        expect(body.tools).toBeUndefined();
+        expect(body.messages.find(({ role }) => role === 'tool').content).toBe(
+          body.model === 's2-model' ? '[EMAIL]' : raw,
+        );
+      }
+    }
+    expect(calls).toHaveLength(0);
+  },
+);
 
 it('offers only reviewed agent tools and rechecks additions even with dispatch disabled', async () => {
   delete process.env.TEST_GOVERNANCE_MCP_EXECUTION;
@@ -1110,7 +1384,12 @@ it('uses the real governed chat initializer and agent graph to dispatch a stream
   });
   expect(lastModelRequest.messages.some(({ role }) => role === 'tool')).toBe(true);
   await flushGovernanceGroupAudit();
-  expect(deliveries).toHaveLength(3);
+  expect(deliveries.map(({ action }) => action)).toEqual([
+    'mcp.policy.decided',
+    'mcp.execution.attempted',
+    'mcp.execution.completed',
+    'mcp.result.decided',
+  ]);
   for (const { execution } of deliveries) {
     expect(execution).toMatchObject({
       conversation_id: chat.body.conversationId,
@@ -1144,7 +1423,7 @@ it.each([
   expect(new Set(operations.map(({ operationId }) => operationId)).size).toBe(2);
   expect(operations.map(({ arguments: args }) => JSON.parse(args))).toEqual([
     { index: 0 },
-    { index: 1 },
+    outcome === 'SUCCEEDED' ? { index: 1 } : {},
   ]);
   expect([...dispatchedArguments].sort((a, b) => a.index - b.index)).toEqual(
     outcome === 'SUCCEEDED' ? [{ index: 0 }, { index: 1 }] : [{ index: 0 }],
@@ -5619,76 +5898,6 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const redisPrefix = 'governed-browser-' + randomUUID();
 
-  // Supply the trusted warning evaluation that a result-protection consumer would produce.
-  function installResultApproval(policy) {
-    const { MCPManager, awaitMCPApproval } = require('@librechat/api');
-    const original = MCPManager.prototype.callTool;
-    MCPManager.prototype.callTool = async function (call) {
-      const result = await original.call(this, call);
-      if (!call.toolArguments?.reviewResult) return result;
-      const { expectedGovernedTool: tool } = call;
-      const source_tool = {
-        kind: 'MCP_TOOL',
-        connection_id: call.governedConnectionId,
-        connection_fingerprint: 'sha256:' + tool.connectionFingerprint,
-        tool_id: call.toolName,
-        tool_fingerprint: 'sha256:' + tool.toolFingerprint,
-      };
-      const { resolution } = await awaitMCPApproval({
-        user: call.user,
-        path: call.governanceApprovalPath,
-        callId: call.operationId,
-        evaluation: {
-          policy,
-          target: {
-            stage: 'MCP_RESULT',
-            source_tool,
-            receiver: { kind: 'MODEL', model_id: 'test-model', tier: 'S1' },
-          },
-          access: { status: 'GRANTED' },
-          action: 'WARN',
-          findings: [
-            {
-              finding: {
-                finding_id: require('node:crypto').randomUUID(),
-                location: '/result/content/0/text',
-                category: 'EMAIL_ADDRESS',
-                start: 0,
-                end: 8,
-                confidence: 1,
-                source: 'fixture',
-              },
-              effect: { action: 'WARN' },
-              provenance: { source: 'CATEGORY_DEFAULT', category: 'EMAIL_ADDRESS' },
-            },
-          ],
-          confirmation: { required: true, reasons: ['DATA_PROTECTION_WARN'] },
-        },
-        payload: JSON.stringify(result[0]),
-        identity: {
-          connection: { id: call.governedConnectionId, name: 'records' },
-          tool: { id: call.toolName, name: 'lookup' },
-        },
-        signal: call.options.signal,
-        groupIds: [],
-      });
-      return resolution.status === 'APPROVED'
-        ? result
-        : [JSON.stringify({ status: resolution.status }), undefined];
-    };
-  }
-
-  async function withBrowserJobStore(check) {
-    const redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI, {
-      keyPrefix: redisPrefix + cacheConfig.GLOBAL_PREFIX_SEPARATOR,
-    });
-    try {
-      return await check(new RedisJobStore(redis));
-    } finally {
-      redis.disconnect();
-    }
-  }
-
   function installBrowserSaveControls(configDir) {
     const { existsSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
     const path = require('node:path');
@@ -5763,8 +5972,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       }),
     );
     const uri = process.env.GOVERNED_TEST_REDIS_URI;
-    const script = `(${installResultApproval})(${JSON.stringify(currentPolicy.policy)});
-      (${installBrowserSaveControls})(${JSON.stringify(configDir)});
+    const script = `(${installBrowserSaveControls})(${JSON.stringify(configDir)});
       require('./api/server/index.js');`;
     const child = spawn(process.execPath, ['-e', script], {
       cwd: root,
@@ -5969,6 +6177,31 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       expect(calls).toHaveLength(1);
     }, 65000);
 
+    it('combines argument warning and tool confirmation and dispatches only the masked payload', async () => {
+      toolArguments = { nested: { email: 'private@example.com', other: [false, 42] } };
+      const governed = { nested: { ...toolArguments.nested, email: '[EMAIL]' } };
+      protectionPlan = ({ stage }) =>
+        stage === 'MCP_ARGUMENTS' ? { action: 'MASK', warn: true, governed } : undefined;
+      const conversationId = await submit();
+      await pending(1);
+      expect(calls).toHaveLength(0);
+      await approval().locator('summary').click();
+      await expectBrowser(approval().locator('pre')).toHaveText(JSON.stringify(governed, null, 2));
+      const [pendingApproval] = pendingApprovals.values();
+      expect(pendingApproval.pending.confirmation.reasons).toEqual([
+        'TOOL_CONFIRMATION',
+        'DATA_PROTECTION_WARN',
+      ]);
+      await choose(null, 'Approve and run');
+      await status(/^Finished$/);
+      expect(dispatchedArguments).toEqual([governed]);
+      expect(
+        lastModelRequest.messages.find(({ tool_calls }) => tool_calls).tool_calls[0].function
+          .arguments,
+      ).toBe(JSON.stringify(governed));
+      await settledHistory(conversationId, [['SUCCEEDED', governed]]);
+    }, 65000);
+
     it('approves and resumes the original call', async () => {
       await submit();
       await pending(1);
@@ -5996,7 +6229,8 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       'keeps a result approval reachable after execution and reload (%s)',
       async (decision) => {
         const grouped = decision === 'Reject';
-        toolArguments = { reviewResult: true, index: 0 };
+        toolArguments = { index: 0 };
+        protectionPlan = ({ stage }) => (stage === 'MCP_RESULT' ? { action: 'WARN' } : undefined);
         if (grouped) {
           modelToolPlan = (completed) =>
             completed
@@ -7304,8 +7538,8 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await status(/^Finished$/);
       const expected = [
         ['SUCCEEDED', { index: 0 }],
-        ['NOT_EXECUTED', { index: 1 }],
-        ['NOT_EXECUTED', { index: 2 }],
+        ['NOT_EXECUTED', {}],
+        ['NOT_EXECUTED', {}],
       ];
       await settledHistory(conversationId, expected);
       await page.reload();
@@ -7327,7 +7561,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await choose(1, 'Approve and run');
       await status(/^Finished$/);
       await settledHistory(conversationId, [
-        ['UNSUPPORTED', { index: 0 }],
+        ['UNSUPPORTED', {}],
         ['SUCCEEDED', { index: 1 }],
       ]);
       expect(dispatchedArguments).toEqual([{ index: 1 }]);

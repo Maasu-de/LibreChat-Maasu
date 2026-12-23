@@ -8,6 +8,8 @@ const {
   GovernedMCPDenial,
   isGovernanceConversationDeleted,
   getGovernedMCPFailureOutput,
+  mcpArgumentsDigest,
+  pausedMCPDispatchMessage,
   GovernedMCPExecutionFailure,
   getGovernanceMCPConfigs,
   getGovernanceMCPConnectionStatus,
@@ -1139,6 +1141,7 @@ function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, ch
       onUnknownOutcome: chat.onUnknownOutcome,
       operationId: chat.operationId,
       onCallStatus: chat.onCallStatus,
+      onGovernedArguments: chat.onGovernedArguments,
     }),
   });
 }
@@ -1150,7 +1153,8 @@ function createGovernedMCPTool(req, entry, signal, run) {
     async (args, config) => {
       const operationId = config?.toolCall?.id;
       const record = await run.get(operationId);
-      const setStatus = (status, expiresAt) => run.advance(operationId, status, expiresAt);
+      const setStatus = (status, expiresAt, resultSource) =>
+        run.advance(operationId, status, expiresAt, resultSource);
       if (
         !record ||
         record.status !== 'PENDING' ||
@@ -1161,8 +1165,7 @@ function createGovernedMCPTool(req, entry, signal, run) {
         const output = JSON.stringify({
           status,
           ...(run.dispatch.signal.aborted && {
-            message:
-              'MCP tool calls are paused for this chat run. Retrying may repeat an earlier operation.',
+            message: pausedMCPDispatchMessage,
           }),
           ...(status === 'UNSUPPORTED' && {
             stage: 'MCP_ARGUMENTS',
@@ -1172,7 +1175,7 @@ function createGovernedMCPTool(req, entry, signal, run) {
         if (record?.status === 'PENDING') await setStatus(status);
         return [output, undefined];
       }
-      if (JSON.stringify(args) !== record.arguments) {
+      if (mcpArgumentsDigest(JSON.stringify(args)) !== record.proposedArgumentsDigest) {
         const output = JSON.stringify({ status: 'NOT_EXECUTED' });
         await setStatus('NOT_EXECUTED');
         return [output, undefined];
@@ -1208,6 +1211,7 @@ function createGovernedMCPTool(req, entry, signal, run) {
           onUnknownOutcome: () => run.dispatch.abort(),
           operationId,
           onCallStatus: setStatus,
+          onGovernedArguments: (payload) => run.setArguments(operationId, payload),
         });
       } catch (error) {
         if (!(error instanceof GovernedMCPDenial || error instanceof GovernedMCPExecutionFailure)) {

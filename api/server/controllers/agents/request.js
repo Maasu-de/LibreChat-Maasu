@@ -285,6 +285,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     }
     req.isGovernanceGenerationCurrent = job.isCurrent;
     req.governanceGeneration = job;
+    if (governedMCP) req.governanceMCPResponseId = reservedResponseId;
     req._resumableStreamId = streamId;
     getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
 
