@@ -423,6 +423,7 @@ describe('Governance DLP', () => {
         connectionId: 'b'.repeat(24),
         connectionFingerprint: 'c'.repeat(64),
         toolFingerprint: 'd'.repeat(64),
+        requireConfirmation: false,
         serverName: 'records',
         definition: { name: 'lookup', inputSchema: { type: 'object' } },
       };

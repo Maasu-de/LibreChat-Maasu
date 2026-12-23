@@ -59,6 +59,7 @@ import useLocalize from '~/hooks/useLocalize';
 import useUsageHandler from './useUsageHandler';
 import type { ResumeSubmission } from './resume';
 import {
+  isGovernedMCPSubmission,
   reconcileMCPResponse,
   getGovernedResumeResponseId,
   restoreResumeContent,
@@ -1452,9 +1453,7 @@ export default function useResumableSSE(
       clearStepMaps();
 
       const url = payloadData.server;
-      const hasGovernedMCP = Boolean(
-        payload.endpoint === GOVERNANCE_ENDPOINT && payload.ephemeralAgent?.mcp?.length,
-      );
+      const hasGovernedMCP = isGovernedMCPSubmission(payload, startupConfig);
 
       let lastError: unknown = null;
       let requestAttempts = 0;
@@ -1554,6 +1553,7 @@ export default function useResumableSSE(
       errorHandler,
       localize,
       onGovernedMCPRejected,
+      startupConfig,
       setMessages,
       setIsSubmitting,
       setShowStopButton,

@@ -38,7 +38,7 @@ import FileSearch from './FileSearch';
 import Artifacts from './Artifacts';
 import AgentTool from './AgentTool';
 import CodeForm from './Code/Form';
-import MCPTools from './MCPTools';
+import MCPTools, { GovernedMCPTools } from './MCPTools';
 
 /** A skill lookup only counts as a confirmed miss on 404/403 — deleted or no
  *  longer shared. Transient/network/server errors must not present a valid
@@ -55,7 +55,13 @@ const inputClass = cn(
   removeFocusOutlines,
 );
 
-export default function AgentConfig() {
+export default function AgentConfig({
+  savedTools,
+  mcpToolLabels,
+}: {
+  savedTools?: readonly string[];
+  mcpToolLabels?: Map<string, string>;
+}) {
   const localize = useLocalize();
   const fileMap = useFileMapContext();
   const { data: startupConfig } = useGetStartupConfig();
@@ -389,7 +395,15 @@ export default function AgentConfig() {
           </div>
         )}
         {/* MCP Section */}
-        {availableMCPServers != null && availableMCPServers.length > 0 && (
+        {governancePilot && (
+          <GovernedMCPTools
+            key={agent_id}
+            tools={tools}
+            savedTools={savedTools}
+            toolLabels={mcpToolLabels}
+          />
+        )}
+        {!governancePilot && availableMCPServers != null && availableMCPServers.length > 0 && (
           <MCPTools
             agentId={agent_id}
             mcpServerNames={mcpServerNames}
@@ -672,7 +686,7 @@ export default function AgentConfig() {
         setIsOpen={setShowToolDialog}
         endpoint={EModelEndpoint.agents}
       />
-      {availableMCPServers != null && availableMCPServers.length > 0 && (
+      {!governancePilot && availableMCPServers != null && availableMCPServers.length > 0 && (
         <MCPToolSelectDialog
           agentId={agent_id}
           isOpen={showMCPToolDialog}

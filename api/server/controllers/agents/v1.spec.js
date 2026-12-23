@@ -626,7 +626,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
   });
 
   describe('getAgentHandler', () => {
-    test('should return the safe Responses API flag in the basic VIEW response', async () => {
+    test('returns only safe chat capabilities and model settings in the basic VIEW response', async () => {
       const agent = await Agent.create({
         id: `agent_${uuidv4()}`,
         name: 'Azure Agent',
@@ -634,8 +634,10 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         provider: 'azureOpenAI',
         model: 'gpt-5.5',
         author: mockReq.user.id,
+        tools: ['file_search', 'mcp:connection:lookup', 'execute_code', 'custom_action'],
         model_parameters: {
           useResponsesApi: true,
+          maxContextTokens: 8192,
           temperature: 0.7,
           apiKey: 'secret-value',
         },
@@ -647,7 +649,8 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
       expect(mockRes.status).toHaveBeenCalledWith(200);
       const response = mockRes.json.mock.calls[0][0];
-      expect(response.model_parameters).toEqual({ useResponsesApi: true });
+      expect(response.tools).toEqual(['file_search', 'execute_code']);
+      expect(response.model_parameters).toEqual({ useResponsesApi: true, maxContextTokens: 8192 });
       expect(response.model_parameters.temperature).toBeUndefined();
       expect(response.model_parameters.apiKey).toBeUndefined();
     });

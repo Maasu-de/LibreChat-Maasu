@@ -438,6 +438,9 @@ export const getAvailableTools = (
 
 /* MCP Tools - Decoupled from regular tools */
 
+export const getAgentMCPTools = (): Promise<q.AgentMCPTool[]> =>
+  request.get(endpoints.agents({ path: 'tools/mcp' }));
+
 export const getMCPTools = (
   runtime = false,
   signal?: AbortSignal,

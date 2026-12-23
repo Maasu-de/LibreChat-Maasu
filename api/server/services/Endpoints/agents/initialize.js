@@ -383,21 +383,22 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
     throw new Error(validationResult.error?.message);
   }
 
-  const selectedMCP = req.body?.ephemeralAgent?.mcp;
+  const ephemeral = isEphemeralAgentId(primaryAgent.id);
+  const selectedMCP = ephemeral ? req.body?.ephemeralAgent?.mcp : primaryAgent.tools;
   if (
     isGovernancePilotEnabled() &&
-    isGovernanceMCPExecutionEnabled() &&
-    isEphemeralAgentId(primaryAgent.id) &&
     req.body.addedConvo == null &&
     Array.isArray(selectedMCP) &&
     selectedMCP.length > 0
   ) {
-    const { tools } = await listGovernedMCP(req, selectedMCP, signal);
-    req.refreshGovernanceMCPTools = (fetchSignal) =>
-      listGovernedMCP(req, selectedMCP, fetchSignal ?? signal);
+    const selection = ephemeral ? { serverNames: selectedMCP } : { toolKeys: selectedMCP };
+    const loadSelection = (fetchSignal) => listGovernedMCP(req, selection, fetchSignal ?? signal);
+    const { tools } = await loadSelection(signal);
+    if (isGovernanceMCPExecutionEnabled()) req.refreshGovernanceMCPTools = loadSelection;
+    // An empty selection must not fall back to the legacy loader for saved agents.
+    if (!ephemeral || tools.size > 0) req.governanceMCPTools = tools;
     if (tools.size > 0) {
       req.governanceMCPRunId = randomUUID();
-      req.governanceMCPTools = tools;
       const auditSkipped = async (record) => {
         const tool = tools.get(record.toolName);
         if (!tool) return;
@@ -419,7 +420,7 @@ const initializeClient = async ({ req, res, signal, endpointOption }) => {
         },
         (toolName) => tools.has(toolName),
       );
-      primaryAgent = { ...primaryAgent, tools: [...tools.keys()] };
+      if (ephemeral) primaryAgent = { ...primaryAgent, tools: [...tools.keys()] };
     }
   }
 

@@ -7,7 +7,6 @@ import type { GovernanceFetch } from './dlp';
 import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled } from './mode';
 
 const forbiddenFields = new Set([
-  'tools',
   'tool_resources',
   'tool_options',
   'actions',
@@ -59,6 +58,12 @@ export function isGovernanceAgentConfiguration(value: object): boolean {
     if (key === 'provider') {
       return field === GOVERNANCE_ENDPOINT;
     }
+    if (key === 'tools' && field != null) {
+      return (
+        Array.isArray(field) &&
+        field.every((key) => typeof key === 'string' && /^mcp:[a-f0-9]{24}:[a-f0-9]{64}$/.test(key))
+      );
+    }
     if (forbiddenFields.has(key)) {
       return !populated(field);
     }
@@ -81,7 +86,7 @@ export function assertGovernanceAgent(agent: Agent): void {
     !isEphemeralAgentId(agent.id) &&
     (agent.provider !== GOVERNANCE_ENDPOINT || !isGovernanceAgentConfiguration(agent))
   ) {
-    throw new Error('Only model-only agents using the Governance Gateway are available.');
+    throw new Error('Unsupported Governance Gateway agent configuration.');
   }
 }
 
@@ -103,7 +108,7 @@ export function getGovernanceAgentRestoreError(
   if (restored.provider !== GOVERNANCE_ENDPOINT || !isGovernanceAgentConfiguration(restored)) {
     return {
       status: 403,
-      message: 'Only model-only agent versions using the Governance Gateway can be restored.',
+      message: 'Unsupported Governance Gateway agent version.',
     };
   }
 }

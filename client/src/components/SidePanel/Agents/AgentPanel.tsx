@@ -212,7 +212,7 @@ export const isAvatarUploadOnlyDirty = (
   return result.sawDirty && result.onlyAvatarDirty;
 };
 
-export default function AgentPanel() {
+export default function AgentPanel({ mcpToolLabels }: { mcpToolLabels?: Map<string, string> }) {
   const localize = useLocalize();
   const { user } = useAuthContext();
   const { showToast } = useToastContext();
@@ -235,13 +235,19 @@ export default function AgentPanel() {
     basicAgentQuery.data?._id || '',
   );
 
-  const canEdit = hasPermission(PermissionBits.EDIT);
+  const canEdit = user?.role === SystemRoles.ADMIN || hasPermission(PermissionBits.EDIT);
 
   const expandedAgentQuery = useGetExpandedAgentByIdQuery(current_agent_id ?? '', {
     enabled: !isEphemeralAgent(current_agent_id) && canEdit && !permissionsLoading,
   });
 
   const agentQuery = canEdit && expandedAgentQuery.data ? expandedAgentQuery : basicAgentQuery;
+  const isNewAgent = isEphemeralAgent(current_agent_id);
+  const canEditAgent = isNewAgent || (canEdit && !expandedAgentQuery.isError);
+  // Basic details omit assignments. Only save edits initialized from the full configuration.
+  const canSaveAgent =
+    isNewAgent || (canEditAgent && expandedAgentQuery.data?.id === current_agent_id);
+  const savedTools = !isNewAgent && canSaveAgent ? expandedAgentQuery.data?.tools : undefined;
 
   const models = useMemo(() => modelsQuery.data ?? {}, [modelsQuery.data]);
   const methods = useForm<AgentForm>({
@@ -409,6 +415,7 @@ export default function AgentPanel() {
 
   const onSubmit = useCallback(
     async (data: AgentForm) => {
+      if (!canSaveAgent) return;
       const tools = data.tools ?? [];
 
       if (data.execute_code === true) {
@@ -461,7 +468,7 @@ export default function AgentPanel() {
 
       create.mutate({ ...basePayload, model, tools, provider });
     },
-    [agent_id, create, dirtyFields, handleAvatarUpload, update, showToast, localize],
+    [agent_id, canSaveAgent, create, dirtyFields, handleAvatarUpload, update, showToast, localize],
   );
 
   const handleSelectAgent = useCallback(() => {
@@ -469,18 +476,6 @@ export default function AgentPanel() {
       onSelectAgent(agent_id);
     }
   }, [agent_id, onSelectAgent]);
-
-  const canEditAgent = useMemo(() => {
-    if (!agentQuery.data?.id) {
-      return true;
-    }
-
-    if (user?.role === SystemRoles.ADMIN) {
-      return true;
-    }
-
-    return canEdit;
-  }, [agentQuery.data?.id, user?.role, canEdit]);
 
   return (
     <FormProvider {...methods}>
@@ -544,13 +539,13 @@ export default function AgentPanel() {
             <ModelPanel models={models} providers={providers} setActivePanel={setActivePanel} />
           )}
           {canEditAgent && !agentQuery.isInitialLoading && activePanel === Panel.builder && (
-            <AgentConfig />
+            <AgentConfig savedTools={savedTools} mcpToolLabels={mcpToolLabels} />
           )}
           {canEditAgent && !agentQuery.isInitialLoading && activePanel === Panel.advanced && (
             <AdvancedPanel />
           )}
         </div>
-        {canEditAgent && !agentQuery.isInitialLoading && (
+        {canSaveAgent && !agentQuery.isInitialLoading && (
           <AgentFooter
             createMutation={create}
             updateMutation={update}

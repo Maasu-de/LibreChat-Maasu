@@ -12,6 +12,9 @@ const {
   MAX_AVATAR_REFRESH_AGENTS,
   collectToolResourceFileIds,
   getGovernanceAgentRestoreError,
+  isGovernancePilotEnabled,
+  listAgentMCPTools,
+  canAssignAgentMCPTools,
   convertOcrToContextInPlace,
   stripFileIdsFromToolResources,
 } = require('@librechat/api');
@@ -46,12 +49,33 @@ const { filterFile } = require('~/server/services/Files/process');
 const { getCachedTools } = require('~/server/services/Config');
 const {
   createMCPPermissionContext,
+  governedMCPRuntime,
   resolveConfigServers,
   userCanUseMCPServers,
 } = require('~/server/services/MCP');
 const { getMCPServersRegistry } = require('~/config');
 const { getLogStores } = require('~/cache');
 const db = require('~/models');
+
+async function getAgentMCPTools(req, res) {
+  if (!isGovernancePilotEnabled()) return res.sendStatus(404);
+  res.set('Cache-Control', 'no-store');
+  try {
+    return res.json(await listAgentMCPTools(governedMCPRuntime(req)));
+  } catch {
+    return res.status(503).json({ error: 'MCP policy is unavailable' });
+  }
+}
+
+async function validateAgentTools(req, res, tools, existing) {
+  try {
+    if (await canAssignAgentMCPTools(() => governedMCPRuntime(req), tools, existing)) return true;
+    res.status(403).json({ error: 'One or more MCP tools are unavailable' });
+  } catch {
+    res.status(503).json({ error: 'MCP policy is unavailable' });
+  }
+  return false;
+}
 
 const systemTools = {
   [Tools.execute_code]: true,
@@ -62,8 +86,12 @@ const systemTools = {
 const MAX_SEARCH_LEN = 100;
 const escapeRegex = (str = '') => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const getSafeModelParameters = (modelParameters) => {
-  const { useResponsesApi } = modelParameters ?? {};
-  return typeof useResponsesApi === 'boolean' ? { useResponsesApi } : {};
+  const { useResponsesApi, maxContextTokens } = modelParameters ?? {};
+  const limit = typeof maxContextTokens === 'string' ? Number(maxContextTokens) : maxContextTokens;
+  return {
+    ...(typeof useResponsesApi === 'boolean' && { useResponsesApi }),
+    ...(Number.isFinite(limit) && limit > 0 && { maxContextTokens: limit }),
+  };
 };
 const hasEditBit = (permission) => (permission & PermissionBits.EDIT) === PermissionBits.EDIT;
 
@@ -410,24 +438,26 @@ const createAgentHandler = async (req, res) => {
 
     agentData.id = `agent_${nanoid()}`;
     agentData.author = userId;
-    agentData.tools = [];
-
-    const hasMCPTools = tools.some((t) => t?.includes(Constants.mcp_delimiter));
-    const [availableTools, configServers] = await Promise.all([
-      getCachedTools().then((t) => t ?? {}),
-      hasMCPTools ? resolveConfigServers(req) : Promise.resolve(undefined),
-    ]);
-    const mcpPermissionContext = createMCPPermissionContext(req);
-    agentData.tools = await filterAuthorizedTools({
-      tools,
-      userId,
-      role: req.user.role,
-      user: req.user,
-      mcpPermissionContext,
-      availableTools,
-      configServers,
-    });
-
+    if (isGovernancePilotEnabled()) {
+      if (!(await validateAgentTools(req, res, tools))) return;
+      agentData.tools = tools;
+    } else {
+      const hasMCPTools = tools.some((t) => t?.includes(Constants.mcp_delimiter));
+      const [availableTools, configServers] = await Promise.all([
+        getCachedTools().then((t) => t ?? {}),
+        hasMCPTools ? resolveConfigServers(req) : Promise.resolve(undefined),
+      ]);
+      const mcpPermissionContext = createMCPPermissionContext(req);
+      agentData.tools = await filterAuthorizedTools({
+        tools,
+        userId,
+        role: req.user.role,
+        user: req.user,
+        mcpPermissionContext,
+        availableTools,
+        configServers,
+      });
+    }
     const agent = await db.createAgent(agentData);
 
     try {
@@ -522,7 +552,10 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
     }
 
     if (!expandProperties) {
-      // VIEW permission: Basic agent info only
+      // Chat needs upload capabilities, but VIEW must not expose configured MCP tools.
+      const tools = agent.tools?.filter(
+        (tool) => tool === Tools.file_search || tool === Tools.execute_code,
+      );
       return res.status(200).json({
         _id: agent._id,
         id: agent.id,
@@ -533,6 +566,7 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
         provider: agent.provider,
         model: agent.model,
         model_parameters: getSafeModelParameters(agent.model_parameters),
+        ...(tools?.length && { tools }),
         isPublic: agent.isPublic,
         version: agent.version,
         // Safe metadata
@@ -652,7 +686,11 @@ const updateAgentHandler = async (req, res) => {
     const requestedMCPTools = effectiveTools.filter(isMCPTool);
     const existingMCPTools = existingTools.filter(isMCPTool);
 
-    if (requestedMCPTools.length > 0 || (hasToolUpdate && existingMCPTools.length > 0)) {
+    if (isGovernancePilotEnabled()) {
+      if (hasToolUpdate && !(await validateAgentTools(req, res, updateData.tools, existingTools))) {
+        return;
+      }
+    } else if (requestedMCPTools.length > 0 || (hasToolUpdate && existingMCPTools.length > 0)) {
       const mcpPermissionContext = createMCPPermissionContext(req);
       if (!(await mcpPermissionContext.canUseServers(req.user))) {
         if (editingOwnAgent) {
@@ -696,12 +734,20 @@ const updateAgentHandler = async (req, res) => {
       }
     }
 
-    let updatedAgent =
+    const filter =
+      isGovernancePilotEnabled() && hasToolUpdate
+        ? { id, tools: existingAgent.tools ?? null }
+        : { id };
+    const updatedAgent =
       Object.keys(updateData).length > 0
-        ? await db.updateAgent({ id }, updateData, {
+        ? await db.updateAgent(filter, updateData, {
             updatingUserId: req.user.id,
           })
         : existingAgent;
+
+    if (!updatedAgent) {
+      return res.status(409).json({ error: 'Agent tools changed. Reload the agent and retry.' });
+    }
 
     // Add version count to the response
     updatedAgent.version = updatedAgent.versions ? updatedAgent.versions.length : 0;
@@ -1217,10 +1263,23 @@ const revertAgentVersionHandler = async (req, res) => {
       return res.status(restoreError.status).json({ error: restoreError.message });
     }
 
-    let updatedAgent = await db.revertAgentVersion({ id }, version_index);
+    if (
+      isGovernancePilotEnabled() &&
+      !(await validateAgentTools(
+        req,
+        res,
+        existingAgent.versions[version_index].tools,
+        existingAgent.tools,
+      ))
+    ) {
+      return;
+    }
+
+    const filter = isGovernancePilotEnabled() ? { id, tools: existingAgent.tools ?? null } : { id };
+    let updatedAgent = await db.revertAgentVersion(filter, version_index);
     const revertUpdates = {};
 
-    if (updatedAgent.tools?.length) {
+    if (!isGovernancePilotEnabled() && updatedAgent.tools?.length) {
       const [availableTools, configServers] = await Promise.all([
         getCachedTools().then((t) => t ?? {}),
         resolveConfigServers(req),
@@ -1266,6 +1325,7 @@ const revertAgentVersionHandler = async (req, res) => {
 
     return res.json(updatedAgent);
   } catch (error) {
+    if (error.statusCode === 409) return res.status(409).json({ error: error.message });
     logger.error('[/agents/:id/revert] Error reverting Agent version', error);
     res.status(500).json({ error: error.message });
   }
@@ -1313,6 +1373,7 @@ const getAgentCategories = async (_req, res) => {
   }
 };
 module.exports = {
+  getAgentMCPTools,
   createAgent: createAgentHandler,
   getAgent: getAgentHandler,
   updateAgent: updateAgentHandler,

@@ -1118,8 +1118,8 @@ const governedMCPRuntime = (req) => ({
   tokenMethods: { findToken, createToken, updateToken, deleteTokens },
 });
 
-function listGovernedMCP(req, serverNames, signal) {
-  return loadGovernedMCPConnections({ ...governedMCPRuntime(req), serverNames, signal });
+function listGovernedMCP(req, { serverNames, toolKeys } = {}, signal) {
+  return loadGovernedMCPConnections({ ...governedMCPRuntime(req), serverNames, signal, toolKeys });
 }
 
 function executeGovernedMCP(req, connectionId, toolId, toolArguments, signal, chat) {
@@ -1227,6 +1227,7 @@ function createGovernedMCPTool(req, entry, signal, run) {
 
 module.exports = {
   listGovernedMCP,
+  governedMCPRuntime,
   executeGovernedMCP,
   createGovernedMCPTool,
   createMCPTool,

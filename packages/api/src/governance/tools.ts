@@ -1,4 +1,4 @@
-import type { MCPGovernanceToolDefinition } from 'librechat-data-provider';
+import type { AgentMCPTool, MCPGovernanceToolDefinition } from 'librechat-data-provider';
 import type { IUser, TokenMethods } from '@librechat/data-schemas';
 import type { FlowStateManager } from '~/flow/manager';
 import type { MCPConnection, MCPToolDispatchObservation } from '~/mcp/connection';
@@ -25,6 +25,7 @@ export interface GovernedTool {
   connectionFingerprint: string;
   toolFingerprint: string;
   serverName: string;
+  requireConfirmation: boolean;
   definition: MCPGovernanceToolDefinition;
 }
 
@@ -35,28 +36,68 @@ export interface GovernedMCPConnections {
   groupIds: string[];
 }
 
+type MCPRuntime = {
+  user: IUser;
+  tokenMethods: TokenMethods;
+  flowManager: FlowStateManager<MCPOAuthTokens | null>;
+};
+
+export async function listAgentMCPTools(
+  runtime: MCPRuntime,
+  toolKeys?: string[],
+): Promise<AgentMCPTool[]> {
+  const { tools } = await loadGovernedMCPConnections({ ...runtime, forAssignment: true, toolKeys });
+  return Array.from(
+    tools.values(),
+    ({ serverName, connectionId, name, definition, requireConfirmation }) => ({
+      serverName,
+      pluginKey: `mcp:${connectionId}:${name}`,
+      name: definition.name,
+      requireConfirmation,
+    }),
+  );
+}
+
+export async function canAssignAgentMCPTools(
+  getRuntime: () => MCPRuntime,
+  tools: string[] = [],
+  existing: string[] = [],
+): Promise<boolean> {
+  const previous = new Set(existing);
+  const added = tools.filter((key) => !previous.has(key));
+  if (!added.length) return true;
+  const available = await listAgentMCPTools(getRuntime(), added);
+  const allowed = new Set(available.map(({ pluginKey }) => pluginKey));
+  return added.every((key) => allowed.has(key));
+}
+
 export async function loadGovernedMCPConnections({
   user,
   serverNames,
+  toolKeys,
+  forAssignment,
   signal,
   tokenMethods,
   flowManager,
-}: {
-  user: IUser;
+}: MCPRuntime & {
   serverNames?: string[];
+  toolKeys?: string[];
+  forAssignment?: boolean;
   signal?: AbortSignal;
-  tokenMethods: TokenMethods;
-  flowManager: FlowStateManager<MCPOAuthTokens | null>;
 }): Promise<GovernedMCPConnections> {
   const configs = Object.create(null) as GovernedMCPConnections['configs'];
   const tools = new Map<string, GovernedTool>();
   const reauthorization = new Set<string>();
-  if (!isGovernanceMCPExecutionEnabled()) return { configs, tools, reauthorization, groupIds: [] };
+  if (!forAssignment && !isGovernanceMCPExecutionEnabled()) {
+    return { configs, tools, reauthorization, groupIds: [] };
+  }
   const access = await loadGovernedMCPAccess(user, signal);
   if (!access.policy) return { configs, tools, reauthorization, groupIds: access.groupIds };
   const candidates = await loadGovernedMCPConfigs(access);
   const manager = MCPManager.getInstance();
   const selected = serverNames ? new Set(serverNames) : undefined;
+  const assigned = toolKeys && new Set(toolKeys);
+  const connectionIds = toolKeys && new Set(toolKeys.map((key) => key.split(':')[1]));
   const observed = new Map<
     string,
     { serverName: string; evidence: Extract<MCPToolDispatchObservation, { status: 'verified' }> }
@@ -65,7 +106,13 @@ export async function loadGovernedMCPConnections({
 
   for (const [serverName, serverConfig] of Object.entries(candidates)) {
     const connectionId = serverConfig.dbId;
-    if (!connectionId || (selected && !selected.has(serverName))) continue;
+    if (
+      !connectionId ||
+      (selected && !selected.has(serverName)) ||
+      (connectionIds && !connectionIds.has(connectionId))
+    ) {
+      continue;
+    }
     signal?.throwIfAborted();
     let connection: MCPConnection | undefined;
     const oauth = !serverConfig.apiKey && isOAuthServer(serverConfig);
@@ -102,10 +149,10 @@ export async function loadGovernedMCPConnections({
         continue;
       }
       const eligible = access.connections[connectionId].tools;
-      const observations = await connection.observeToolsForDispatch(
-        (name) => Boolean(eligible[getMCPToolResourceId(connectionId, name)]),
-        signal,
-      );
+      const observations = await connection.observeToolsForDispatch((name) => {
+        const id = getMCPToolResourceId(connectionId, name);
+        return Boolean(eligible[id]) && (!assigned || assigned.has(`mcp:${connectionId}:${id}`));
+      }, signal);
       if (!(observations instanceof Map)) {
         await requireAuthorization();
         continue;
@@ -167,6 +214,7 @@ export async function loadGovernedMCPConnections({
       connectionFingerprint: evidence.connection.fingerprint,
       toolFingerprint: evidence.tool.fingerprint,
       serverName,
+      requireConfirmation: latest.connections[connectionId].tools[id].require_confirmation,
       definition: evidence.tool.definition,
     });
   }

@@ -514,7 +514,12 @@ export function createAgentMethods(
           versions as Record<string, unknown>[],
           actionsHash,
         );
-        if (duplicateVersion && !forceVersion) {
+        // Restoring a version changes the active document without moving the history tail.
+        if (
+          duplicateVersion &&
+          !forceVersion &&
+          isDuplicateVersion(updateData, versionData, [versionData])
+        ) {
           const agentObj = currentAgent.toObject() as IAgent & {
             version?: number;
             versions?: unknown[];
@@ -926,9 +931,15 @@ export function createAgentMethods(
     versionIndex: number,
   ): Promise<IAgent> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
+    const missingAgent = () =>
+      searchParameter.tools !== undefined
+        ? Object.assign(new Error('Agent tools changed. Reload the agent and retry.'), {
+            statusCode: 409,
+          })
+        : new Error('Agent not found');
     const agent = await Agent.findOne(searchParameter);
     if (!agent) {
-      throw new Error('Agent not found');
+      throw missingAgent();
     }
 
     if (!agent.versions || !agent.versions[versionIndex]) {
@@ -962,7 +973,7 @@ export function createAgentMethods(
       new: true,
     }).lean<IAgent>();
     if (!revertedAgent) {
-      throw new Error('Agent not found');
+      throw missingAgent();
     }
     return revertedAgent;
   }

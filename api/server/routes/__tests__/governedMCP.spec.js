@@ -27,7 +27,13 @@ const {
   UrlElicitationRequiredError,
 } = require('@modelcontextprotocol/sdk/types.js');
 const { createModels, createMethods, encryptV2 } = require('@librechat/data-schemas');
-const { Constants, GOVERNANCE_ENDPOINT } = require('librechat-data-provider');
+const {
+  Constants,
+  GOVERNANCE_ENDPOINT,
+  AccessRoleIds,
+  PrincipalType,
+  ResourceType,
+} = require('librechat-data-provider');
 const {
   OAuthReconnectionManager,
   MCPConnection,
@@ -39,6 +45,8 @@ const {
   enforceGovernancePilot,
   flushGovernanceGroupAudit,
   GovernedMCPDenial,
+  listAgentMCPTools,
+  canAssignAgentMCPTools,
   Tokenizer,
   getGovernanceMCPOAuthBinding,
   getGovernanceMCPOAuthGeneration,
@@ -68,7 +76,9 @@ jest.mock('~/server/middleware', () => ({
     req.originalUrl.startsWith('/api/agents/')
       ? jest.requireActual('~/server/middleware/limiters/toolCallLimiter')(req, res, next)
       : next(),
-  canAccessAgentResource: () => (_req, _res, next) => next(),
+  canAccessAgentResource: jest.requireActual(
+    '~/server/middleware/accessResources/canAccessAgentResource',
+  ).canAccessAgentResource,
   canAccessMCPServerResource: () => (_req, _res, next) => next(),
   createImportLimiters: () => ({
     importIpLimiter: (_req, _res, next) => next(),
@@ -86,6 +96,13 @@ jest.mock(
   '~/server/middleware/requireJwtAuth',
   () => (req, res, next) => (req.user ? next() : res.sendStatus(401)),
 );
+
+const {
+  createAgent,
+  updateAgent,
+  revertAgentVersion,
+  getAgentMCPTools,
+} = require('~/server/controllers/agents/v1');
 
 const mockDisposedTurns = new Map();
 jest.mock('~/server/cleanup', () => {
@@ -126,7 +143,11 @@ const { getFlowStateManager } = require('~/config');
 const { getLogStores } = require('~/cache');
 const { CacheKeys } = require('librechat-data-provider');
 const { initializeClient } = require('~/server/services/Endpoints/agents/initialize');
-const { executeGovernedMCP, createGovernedMCPTool } = require('~/server/services/MCP');
+const {
+  executeGovernedMCP,
+  createGovernedMCPTool,
+  governedMCPRuntime,
+} = require('~/server/services/MCP');
 
 const models = createModels(mongoose);
 let replica;
@@ -635,7 +656,13 @@ function toolClient(user = caller) {
   app.use('/messages', messagesRouter);
   app.post('/start', (req, res, next) => {
     req.config = chatConfig();
-    req.body.endpointOption = chatEndpoint();
+    req.body.endpointOption = req.body.agent_id
+      ? {
+          endpoint: 'agents',
+          agent_id: req.body.agent_id,
+          agent: createMethods(mongoose).getAgent({ id: req.body.agent_id }),
+        }
+      : chatEndpoint();
     return AgentController(req, res, next, initializeClient);
   });
   return request(app);
@@ -849,15 +876,15 @@ function chatConfig() {
   };
 }
 
-function chatEndpoint() {
+function chatEndpoint(agentTools) {
   return {
-    endpoint: GOVERNANCE_ENDPOINT,
+    endpoint: agentTools ? 'agents' : GOVERNANCE_ENDPOINT,
     model_parameters: { model: 'test-model' },
     agent: Promise.resolve({
-      id: Constants.EPHEMERAL_AGENT_ID,
+      id: agentTools ? 'agent_shared' : Constants.EPHEMERAL_AGENT_ID,
       provider: GOVERNANCE_ENDPOINT,
       model: 'test-model',
-      tools: [],
+      tools: agentTools ?? [],
       model_parameters: { model: 'test-model' },
     }),
   };
@@ -868,16 +895,17 @@ async function runGovernedChat(
   abortController = new AbortController(),
   user = caller,
   onStart,
+  agentTools,
 ) {
   const req = {
     user,
     get: (name) => (name === 'X-LibreChat-MCP-Approval' && onStart ? 'v1' : undefined),
     governanceGroupIds: [group.id],
     body: {
-      endpoint: GOVERNANCE_ENDPOINT,
+      endpoint: agentTools ? 'agents' : GOVERNANCE_ENDPOINT,
       conversationId: randomUUID(),
       text: 'Look up a record',
-      ephemeralAgent: { mcp: [serverName] },
+      ...(agentTools ? { agent_id: 'agent_shared' } : { ephemeralAgent: { mcp: [serverName] } }),
     },
     config: chatConfig(),
   };
@@ -886,7 +914,7 @@ async function runGovernedChat(
     req,
     res,
     signal: abortController.signal,
-    endpointOption: chatEndpoint(),
+    endpointOption: chatEndpoint(agentTools),
   });
   client.conversationId = req.body.conversationId;
   client.responseMessageId = randomUUID();
@@ -925,6 +953,150 @@ async function runGovernedChat(
     await GenerationJobManager.completeJob(streamId, undefined, job.generationId);
   }
 }
+
+it('offers only reviewed agent tools and rechecks additions even with dispatch disabled', async () => {
+  delete process.env.TEST_GOVERNANCE_MCP_EXECUTION;
+  groupsRequired = true;
+  const runtime = () => governedMCPRuntime({ user: caller });
+  const key = `mcp:${connectionId}:${lookupId}`;
+  const tools = currentPolicy.connections[connectionId].tools;
+  tools[lookupId].require_confirmation = true;
+  delete tools[resourceId(connectionId, 'search')];
+  expect(await listAgentMCPTools(runtime())).toEqual([
+    { serverName: 'records', name: 'lookup', pluginKey: key, requireConfirmation: true },
+  ]);
+  expect(await listAgentMCPTools(governedMCPRuntime({ user: other }))).toEqual([]);
+  expect(await canAssignAgentMCPTools(runtime, [key])).toBe(true);
+  expect(
+    await canAssignAgentMCPTools(runtime, [
+      `mcp:${connectionId}:${resourceId(connectionId, 'search')}`,
+    ]),
+  ).toBe(false);
+  description = 'Changed';
+  expect(await canAssignAgentMCPTools(runtime, [key])).toBe(false);
+  outage = true;
+  expect(await canAssignAgentMCPTools(runtime, [key], [key])).toBe(true);
+  expect(calls).toHaveLength(0);
+});
+
+async function agentBuilder() {
+  const app = express();
+  app.use(
+    express.json(),
+    (req, _res, next) => {
+      req.user = caller;
+      next();
+    },
+    enforceGovernancePilot,
+  );
+  await createMethods(mongoose).seedDefaultRoles();
+  app.get('/agents/tools/mcp', getAgentMCPTools);
+  app.post('/agents', createAgent);
+  app.patch('/agents/:id', updateAgent);
+  app.post('/agents/:id/revert', revertAgentVersion);
+  return request(app);
+}
+
+it.each(['edit', 'restore'])(
+  'rejects a stale %s after a blocked tool is removed',
+  async (action) => {
+    const api = await agentBuilder();
+    const blocked = `mcp:${connectionId}:${lookupId}`;
+    const tools = [blocked, `mcp:${connectionId}:${resourceId(connectionId, 'search')}`];
+    const { body } = await api
+      .post('/agents')
+      .send({
+        name: 'Records',
+        provider: GOVERNANCE_ENDPOINT,
+        model: 'test-model',
+        tools,
+      })
+      .expect(201);
+    const path = `/agents/${body.id}`;
+    await api
+      .patch(path)
+      .send({ tools: [blocked] })
+      .expect(200);
+    includeLookup = false;
+    let removal;
+    onAccessLookup = async () => {
+      onAccessLookup = undefined;
+      removal = await api.patch(path).send({ tools: [] });
+    };
+    const pending =
+      action === 'edit'
+        ? api.patch(path).send({ tools })
+        : api.post(`${path}/revert`).send({ version_index: 0 });
+    await pending.expect(409);
+    expect(removal.status).toBe(200);
+    expect((await models.Agent.findOne({ id: body.id }).lean()).tools).toEqual([]);
+  },
+);
+
+it.each(['description', 'removal'])(
+  'reapplies a blocked-agent %s after restore',
+  async (change) => {
+    const api = await agentBuilder();
+    const tools = [`mcp:${connectionId}:${lookupId}`];
+    const { body } = await api
+      .post('/agents')
+      .send({
+        name: 'Records',
+        description: 'Original',
+        provider: GOVERNANCE_ENDPOINT,
+        model: 'test-model',
+        tools,
+      })
+      .expect(201);
+    const path = `/agents/${body.id}`;
+    const update = change === 'description' ? { description: 'Edited', tools } : { tools: [] };
+    await api.patch(path).send(update).expect(200);
+    await api.post(`${path}/revert`).send({ version_index: 0 }).expect(200);
+    includeLookup = false;
+    await api.patch(path).send(update).expect(200);
+    expect(await models.Agent.findOne({ id: body.id }).lean()).toMatchObject(update);
+  },
+);
+
+it('validates create, edit and restore against live agent tools without losing blocked keys', async () => {
+  const api = await agentBuilder();
+  const key = `mcp:${connectionId}:${lookupId}`;
+  const body = {
+    name: 'Records',
+    provider: GOVERNANCE_ENDPOINT,
+    model: 'test-model',
+    tools: [key],
+  };
+  await api.get('/agents/tools/mcp').expect(200).expect('Cache-Control', 'no-store');
+  const created = await api.post('/agents').send(body).expect(201);
+  expect(created.body.tools).toEqual([key]);
+  const path = `/agents/${created.body.id}`;
+  includeLookup = false;
+  await api.post('/agents').send(body).expect(403);
+  const edited = await api
+    .patch(path)
+    .send({ name: 'Updated', tools: [key] })
+    .expect(200);
+  expect(edited.body.tools).toEqual([key]);
+  await api.patch(path).send({ tools: [] }).expect(200);
+  await api
+    .patch(path)
+    .send({ tools: [key] })
+    .expect(403);
+  await api.post(`${path}/revert`).send({ version_index: 0 }).expect(403);
+  expect(calls).toHaveLength(0);
+});
+
+it('limits saved agents to explicit tools available to the executing user', async () => {
+  groupsRequired = true;
+  const keys = [`mcp:${connectionId}:${lookupId}`];
+  await runGovernedChat(undefined, undefined, caller, undefined, keys);
+  expect(modelRequests[0].tools.map(({ function: tool }) => tool.name)).toEqual([lookupId]);
+  expect(calls).toHaveLength(1);
+  await runGovernedChat(undefined, undefined, other, undefined, keys);
+  expect(lastModelRequest.tools).toBeUndefined();
+  expect(calls).toHaveLength(1);
+});
 
 it('uses the real governed chat initializer and agent graph to dispatch a streamed tool call', async () => {
   const chat = await runGovernedChat();
@@ -1185,6 +1357,94 @@ async function startApplicationTurn(conversationId, parentMessageId, suppliedId 
   }
   throw new Error('The chat did not publish its response identity');
 }
+
+async function createRecordsAgent() {
+  const builder = await agentBuilder();
+  const { body: agent } = await builder
+    .post('/agents')
+    .send({
+      name: 'Records Agent',
+      provider: GOVERNANCE_ENDPOINT,
+      model: 'test-model',
+      tools: [`mcp:${connectionId}:${lookupId}`],
+    })
+    .expect(201);
+  return agent;
+}
+
+it('keeps current and historical MCP assignments out of the VIEW route', async () => {
+  const { grantPermission } = require('~/server/services/PermissionService');
+  const agent = await createRecordsAgent();
+  await grantPermission({
+    principalType: PrincipalType.USER,
+    principalId: other.id,
+    resourceType: ResourceType.AGENT,
+    resourceId: agent._id,
+    accessRoleId: AccessRoleIds.AGENT_VIEWER,
+    grantedBy: caller.id,
+  });
+  const client = directApplicationClient();
+  const path = `/api/agents/${agent.id}`;
+  const read = (user, suffix = '') =>
+    authenticateDirect(client.get(path + suffix), user).set(
+      'User-Agent',
+      'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+    );
+  await read(other, '/expanded').expect(403);
+  const expanded = await read(caller, '/expanded').expect(200);
+  expect(expanded.body.tools).toEqual([`mcp:${connectionId}:${lookupId}`]);
+  const basic = await read(other).expect(200);
+  expect(basic.body).not.toHaveProperty('tools');
+  expect(basic.body).not.toHaveProperty('versions');
+  const builder = await agentBuilder();
+  await builder
+    .patch('/agents/' + agent.id)
+    .send({ tools: [] })
+    .expect(200);
+  const updated = await read(other).expect(200);
+  expect(updated.body).not.toHaveProperty('versions');
+});
+
+it.each(['APPROVE', 'REJECT', 'STOP'])(
+  'binds a Builder-created agent to its acknowledged response for %s',
+  async (decision) => {
+    currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
+    const agent = await createRecordsAgent();
+    const suppliedId = randomUUID();
+    const { body } = await toolClient()
+      .post('/start')
+      .set('X-LibreChat-MCP-Approval', 'v1')
+      .send({
+        endpoint: 'agents',
+        agent_id: agent.id,
+        conversationId: 'new',
+        text: 'Look up a record',
+        messageId: randomUUID(),
+        responseMessageId: suppliedId,
+      })
+      .expect(200);
+    const { conversationId, responseMessageId } = body;
+    try {
+      expect(responseMessageId).toEqual(expect.any(String));
+      expect(responseMessageId).not.toBe(suppliedId);
+      const card = await waitForApproval({ conversationId, messageId: responseMessageId });
+      expect(calls).toHaveLength(0);
+      if (decision === 'STOP') {
+        await authenticateDirect(directApplicationClient().post('/api/agents/chat/abort'), caller)
+          .set('User-Agent', 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36')
+          .send({ streamId: conversationId, responseMessageId })
+          .expect(200);
+        expect((await decide(card, 'APPROVE').expect(200)).body.status).toBe('CANCELLED');
+      } else {
+        await decide(card, decision).expect(200);
+      }
+      await waitForTurnDisposal(conversationId);
+      expect(calls).toHaveLength(decision === 'APPROVE' ? 1 : 0);
+    } finally {
+      await GenerationJobManager.abortJob(conversationId, { userId: caller.id });
+    }
+  },
+);
 
 async function seedConversation() {
   const conversationId = randomUUID();
@@ -5694,6 +5954,20 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         expect(dispatchedArguments).toEqual([{}]);
       }, 65000);
     }
+
+    it('shows the approval for a saved agent and runs the tool once', async () => {
+      const agent = await createRecordsAgent();
+      await page.goto(app.base + '/c/new?agent_id=' + agent.id);
+      await page.getByText(agent.name, { exact: true }).first().waitFor({ timeout: 15000 });
+      const input = page.locator('#prompt-textarea');
+      await input.fill('Look up a record');
+      await input.press('Enter');
+      await pending(1);
+      expect(calls).toHaveLength(0);
+      await choose(null, 'Approve and run');
+      await status(/^Finished$/);
+      expect(calls).toHaveLength(1);
+    }, 65000);
 
     it('approves and resumes the original call', async () => {
       await submit();

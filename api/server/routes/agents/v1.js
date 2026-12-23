@@ -33,6 +33,7 @@ router.use('/actions', configMiddleware, actions);
  * Get a list of available tools for agents.
  * @route GET /agents/tools
  */
+router.get('/tools/mcp', checkAgentCreate, v1.getAgentMCPTools);
 router.use('/tools', configMiddleware, tools);
 
 /**
@@ -62,7 +63,7 @@ router.get(
     requiredPermission: PermissionBits.VIEW,
     resourceIdParam: 'id',
   }),
-  v1.getAgent,
+  (req, res) => v1.getAgent(req, res, false),
 );
 
 /**

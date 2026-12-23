@@ -189,7 +189,7 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
     return;
   }
   const readOnly = req.method === 'GET' || req.method === 'HEAD';
-  if (readOnly && path === '/agents/categories') {
+  if (readOnly && (path === '/agents/categories' || path === '/agents/tools/mcp')) {
     next();
     return;
   }

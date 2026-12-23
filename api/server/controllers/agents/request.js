@@ -1,6 +1,11 @@
 const { logger } = require('@librechat/data-schemas');
 const { validate: isUUID } = require('uuid');
-const { Constants, ViolationTypes, isEphemeralAgentId } = require('librechat-data-provider');
+const {
+  Constants,
+  ViolationTypes,
+  isAgentsEndpoint,
+  isEphemeralAgentId,
+} = require('librechat-data-provider');
 const {
   sendEvent,
   onDlpSent,
@@ -198,7 +203,10 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
   const userId = req.user.id;
   const governed = isGovernancePilotEnabled();
   const governedMCP =
-    governed && isGovernanceMCPExecutionEnabled() && req.body.ephemeralAgent?.mcp?.length > 0;
+    governed &&
+    isGovernanceMCPExecutionEnabled() &&
+    (req.body.ephemeralAgent?.mcp?.length > 0 ||
+      (isAgentsEndpoint(req.body.endpoint) && (await endpointOption.agent)?.tools?.length > 0));
   const isNewConvo = !reqConversationId || reqConversationId === Constants.NEW_CONVO;
 
   if (governedMCP && !isNewConvo && !isUUID(reqConversationId)) {
