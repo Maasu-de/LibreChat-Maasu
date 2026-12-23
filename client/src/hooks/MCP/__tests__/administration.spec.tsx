@@ -671,6 +671,71 @@ describe('governed MCP cancellation', () => {
     expect(result.current.isCancellable('remote')).toBe(false);
   });
 
+  it.each([1, undefined])(
+    'completes a recovered OAuth result after the same manager restarts polling (generation %s)',
+    async (generation) => {
+      const attempt = { ...original, generation };
+      const reinitialize = Promise.withResolvers<MCPReinitializeResponse>();
+      const poll = Promise.withResolvers<{
+        attemptId: string;
+        attemptGeneration?: number;
+        completed: boolean;
+      }>();
+      mockReinitialize.mockReturnValueOnce(reinitialize.promise);
+      mockGetOAuthStatus.mockReturnValueOnce(poll.promise);
+      mockShowToast.mockClear();
+      const { result } = renderHook(() => useMCPServerManager(), { wrapper: wrapper(false) });
+      await act(async () => jest.advanceTimersByTimeAsync(10));
+
+      let initializing: ReturnType<typeof result.current.initializeServer> | undefined;
+      await act(async () => {
+        initializing = result.current.initializeServer('remote', false);
+        mockConnectionStatus = {
+          remote: { requiresOAuth: true, connectionState: 'connecting', oauthAttempt: attempt },
+        };
+        await result.current.refetchConnectionStatus?.();
+        await jest.advanceTimersByTimeAsync(10);
+      });
+      expect(result.current.isCancellable('remote')).toBe(true);
+      await act(async () => jest.advanceTimersByTimeAsync(5000));
+      expect(mockGetOAuthStatus).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        reinitialize.resolve({
+          success: true,
+          message: 'OAuth required',
+          serverName: 'remote',
+          oauthRequired: true,
+          oauthUrl: originalUrl,
+          oauthAttempt: attempt,
+        });
+        await initializing;
+      });
+      expect(result.current.getOAuthUrl('remote')).toBe(originalUrl);
+
+      mockConnectionStatus = { remote: { connectionState: 'connected', requiresOAuth: true } };
+      mockGetMCPTools.mockResolvedValue({
+        servers: {
+          remote: {
+            authenticated: true,
+            tools: [{ pluginKey: `mcp:id:${'a'.repeat(64)}`, name: 'Lookup' }],
+          },
+        },
+      });
+      await act(async () => {
+        poll.resolve({ attemptId: attempt.id, attemptGeneration: generation, completed: true });
+        await jest.advanceTimersByTimeAsync(5020);
+      });
+      expect(mockShowToast).toHaveBeenCalledTimes(1);
+      expect(mockShowToast).toHaveBeenCalledWith({
+        message: 'com_ui_mcp_authenticated_success',
+        status: 'success',
+      });
+      expect(mockGetOAuthStatus).toHaveBeenCalledTimes(1);
+      expect(result.current.isCancellable('remote')).toBe(false);
+    },
+  );
+
   it.each([
     ['completed', 'older'],
     ['completed', 'same'],

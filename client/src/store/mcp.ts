@@ -1,7 +1,7 @@
 import { atom } from 'jotai';
 import { atomFamily, atomWithStorage } from 'jotai/utils';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
-import type { MCPOAuthAttempt } from 'librechat-data-provider';
+import type { MCPOAuthAttempt, MCPReinitializeResponse } from 'librechat-data-provider';
 import { createTabIsolatedStorage } from './jotai-utils';
 
 /**
@@ -49,6 +49,11 @@ export interface MCPServerInitState {
   oauthOwnerId?: string;
   /** Highest generation observed for this owner, retained after the attempt ends. */
   oauthAttemptGeneration?: number;
+  /** Local reinitialization can race with recovery of the attempt in another manager. */
+  localOAuthInitialization?: {
+    response: Promise<MCPReinitializeResponse>;
+    select: () => void;
+  };
 }
 
 const defaultServerInitState: MCPServerInitState = {
@@ -59,6 +64,7 @@ const defaultServerInitState: MCPServerInitState = {
   oauthAttempt: undefined,
   oauthOwnerId: undefined,
   oauthAttemptGeneration: undefined,
+  localOAuthInitialization: undefined,
 };
 
 /**

@@ -2013,6 +2013,140 @@ for (const completion of [
   }
 }
 
+for (const generation of [1, undefined]) {
+  for (const firstCompletion of ['recovery', 'dialog', 'before reinitialize returns'] as const) {
+    test(`${generation == null ? 'Unversioned' : 'Versioned'} local OAuth completes once when ${firstCompletion === 'before reinitialize returns' ? 'recovery finishes before reinitialize returns' : `${firstCompletion} polling finishes first`}`, async ({
+      page,
+    }) => {
+      const attempt = { flowId: 'overlap-flow', id: 'overlap-attempt', generation };
+      const oauthStatusURL = '/api/mcp/oauth/status/overlap-flow?view=runtime';
+      const initializing = Promise.withResolvers<void>();
+      const returnInitialization = Promise.withResolvers<void>();
+      const recoveryPoll = Promise.withResolvers<Request>();
+      const dialogPoll = Promise.withResolvers<Request>();
+      const finishRecoveryPoll = Promise.withResolvers<void>();
+      const finishDialogPoll = Promise.withResolvers<void>();
+      let connectionState: 'disconnected' | 'connecting' | 'connected' = 'disconnected';
+      let pollCount = 0;
+
+      await enableRuntimeMCP(page);
+      await page.route('**/api/mcp/servers?view=runtime', (route) =>
+        route.fulfill({ json: { records: { ...records, requiresOAuth: true } } }),
+      );
+      await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+        route.fulfill({
+          json: {
+            success: true,
+            connectionStatus: {
+              records: {
+                requiresOAuth: true,
+                connectionState,
+                ...(connectionState === 'connecting' && { oauthAttempt: attempt }),
+              },
+            },
+          },
+        }),
+      );
+      await page.route('**/api/mcp/records/reinitialize?view=runtime', async (route) => {
+        initializing.resolve();
+        await returnInitialization.promise;
+        return route.fulfill({
+          json: {
+            success: true,
+            oauthRequired: true,
+            oauthUrl: 'https://authorization.example.test/authorize',
+            oauthAttempt: attempt,
+          },
+        });
+      });
+      await page.route(`**${oauthStatusURL}`, async (route) => {
+        if (++pollCount === 1) {
+          recoveryPoll.resolve(route.request());
+          await finishRecoveryPoll.promise;
+        } else {
+          dialogPoll.resolve(route.request());
+          await finishDialogPoll.promise;
+        }
+        return route.fulfill({
+          json: {
+            status: 'COMPLETED',
+            completed: true,
+            attemptId: attempt.id,
+            attemptGeneration: generation,
+          },
+        });
+      });
+      await page.route('**/api/agents/chat/**', (route) =>
+        route.fulfill({ status: 403, json: { message: 'Synthetic browser test response' } }),
+      );
+
+      const dialog = page.getByRole('dialog');
+      const success = page.getByText("MCP server 'records' authenticated successfully", {
+        exact: true,
+      });
+      try {
+        await newGovernedChat(page);
+        await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+        await page
+          .getByRole('menuitem', { name: /Eligible records/ })
+          .getByRole('button')
+          .click();
+        await dialog.getByRole('button', { name: 'Authenticate', exact: true }).click();
+        await initializing.promise;
+        connectionState = 'connecting';
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        const recoveryRequest = await recoveryPoll.promise;
+
+        if (firstCompletion === 'before reinitialize returns') {
+          const response = page.waitForResponse((r) => r.request() === recoveryRequest);
+          connectionState = 'connected';
+          finishRecoveryPoll.resolve();
+          await response;
+          await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+          await expect(success).toHaveCount(0);
+          returnInitialization.resolve();
+        } else {
+          returnInitialization.resolve();
+          await expect(dialog.getByRole('button', { name: 'Continue with OAuth' })).toBeVisible();
+          const dialogRequest = await dialogPoll.promise;
+          connectionState = 'connected';
+          const recoveryFirst = firstCompletion === 'recovery';
+          if (recoveryFirst) finishRecoveryPoll.resolve();
+          else finishDialogPoll.resolve();
+          await expect(success).toHaveCount(1);
+          const laterRequest = recoveryFirst ? dialogRequest : recoveryRequest;
+          const laterResponse = page.waitForResponse((r) => r.request() === laterRequest);
+          finishRecoveryPoll.resolve();
+          finishDialogPoll.resolve();
+          await laterResponse;
+        }
+
+        await expect(success).toHaveCount(1);
+        await page.keyboard.press('Escape');
+        await expect(dialog).toHaveCount(0);
+        await page.getByRole('button', { name: 'Eligible records', exact: true }).click();
+        await expect(
+          page.getByRole('menuitemcheckbox', { name: /Eligible records/ }),
+        ).toHaveAttribute('aria-checked', 'true');
+        await page.keyboard.press('Escape');
+        const input = page.getByRole('textbox', { name: 'Message input' });
+        await input.fill('Use the authenticated connection');
+        const [submitted] = await Promise.all([
+          page.waitForRequest(
+            (request) => request.method() === 'POST' && request.url().includes('/api/agents/chat/'),
+          ),
+          input.press('Enter'),
+        ]);
+        expect(submitted.postDataJSON().ephemeralAgent?.mcp).toEqual(['records']);
+      } finally {
+        returnInitialization.resolve();
+        finishRecoveryPoll.resolve();
+        finishDialogPoll.resolve();
+      }
+    });
+  }
+}
+
 for (const expiry of [
   'before polling',
   'during a failed poll',
