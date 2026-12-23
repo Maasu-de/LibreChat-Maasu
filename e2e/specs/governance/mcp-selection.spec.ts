@@ -2098,11 +2098,17 @@ for (const generation of [1, undefined]) {
         const recoveryRequest = await recoveryPoll.promise;
 
         if (firstCompletion === 'before reinitialize returns') {
-          const response = page.waitForResponse((r) => r.request() === recoveryRequest);
+          const refreshedStatus = page.waitForResponse(
+            (r) => r.url().endsWith('/api/mcp/connection/status?view=runtime'),
+            { timeout: 4000 },
+          );
           connectionState = 'connected';
           finishRecoveryPoll.resolve();
-          await response;
-          await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+          expect((await (await refreshedStatus).json()).connectionStatus.records).toEqual({
+            requiresOAuth: true,
+            connectionState: 'connected',
+          });
+          await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(0);
           await expect(success).toHaveCount(0);
           returnInitialization.resolve();
         } else {
@@ -2145,6 +2151,173 @@ for (const generation of [1, undefined]) {
       }
     });
   }
+}
+
+for (const [trigger, generation] of [
+  ['focus', 1],
+  ['reconnect', undefined],
+] as const) {
+  test(`terminal OAuth recovery on ${trigger} refreshes withdrawn eligibility before reinitialize returns`, async ({
+    page,
+  }) => {
+    const attempt = { flowId: 'early-terminal-flow', id: 'early-terminal-attempt', generation };
+    const reportId = '2'.repeat(24);
+    const servers = {
+      records: { ...records, requiresOAuth: true },
+      reports: { title: 'Eligible reports', dbId: reportId },
+    };
+    const startingInitialization = Promise.withResolvers<void>();
+    const returnInitialization = Promise.withResolvers<void>();
+    const earlierStarted = Promise.withResolvers<void>();
+    const releaseEarlier = Promise.withResolvers<void>();
+    const earlierReleased = Promise.withResolvers<void>();
+    const releaseFresh = Promise.withResolvers<void>();
+    const polling = Promise.withResolvers<void>();
+    const finishPoll = Promise.withResolvers<void>();
+    let phase: 'eligible' | 'earlier' | 'withdrawn' = 'eligible';
+
+    await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+      if (phase === 'withdrawn') {
+        await releaseFresh.promise;
+        return route.fulfill({ json: {} });
+      }
+      if (phase === 'earlier') {
+        earlierStarted.resolve();
+        await releaseEarlier.promise;
+        await route.fulfill({ json: servers }).catch(() => {});
+        earlierReleased.resolve();
+        return;
+      }
+      return route.fulfill({ json: servers });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus:
+            phase === 'withdrawn'
+              ? {}
+              : {
+                  records: {
+                    requiresOAuth: true,
+                    connectionState: 'connected',
+                    ...(phase === 'earlier' && { oauthAttempt: attempt }),
+                  },
+                  reports: { requiresOAuth: false, connectionState: 'connected' },
+                },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/tools?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          servers: {
+            records: { authenticated: true, tools: [stockTool] },
+            reports: {
+              authenticated: true,
+              tools: [
+                { ...stockTool, name: 'report', pluginKey: `mcp:${reportId}:${'b'.repeat(64)}` },
+              ],
+            },
+          },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/records/reinitialize?view=runtime', async (route) => {
+      startingInitialization.resolve();
+      await returnInitialization.promise;
+      return route.fulfill({
+        json: {
+          success: true,
+          oauthRequired: true,
+          oauthUrl: 'https://authorization.example.test/authorize',
+          oauthAttempt: attempt,
+        },
+      });
+    });
+    await page.route(`**/api/mcp/oauth/status/${attempt.flowId}?view=runtime`, async (route) => {
+      polling.resolve();
+      await finishPoll.promise;
+      return route.fulfill({
+        json: {
+          status: 'COMPLETED',
+          completed: true,
+          attemptId: attempt.id,
+          attemptGeneration: generation,
+        },
+      });
+    });
+
+    const single = (label: string) => page.locator('button').getByText(label, { exact: true });
+    const group = page.locator('button[aria-label="Used 2 tools"]');
+    const selector = page.getByRole('button', { name: 'MCP Servers', exact: true });
+    const menu = page.getByRole('menu', { name: 'MCP Servers' });
+    const dialog = page.getByRole('dialog');
+    const success = page.getByText("MCP server 'records' authenticated successfully", {
+      exact: true,
+    });
+    try {
+      await openMCPHistory(page);
+      await expect(single('Ran lookup stock')).toBeVisible();
+      await expect(group).toContainText('lookup stock');
+      await selector.click();
+      await expect(menu.getByRole('menuitemcheckbox', { name: /Eligible reports/ })).toBeVisible();
+      await menu
+        .getByRole('menuitemcheckbox', { name: /Eligible records/ })
+        .getByRole('button')
+        .click();
+      await dialog.getByRole('button', { name: 'Reinitialize', exact: true }).click();
+      await startingInitialization.promise;
+
+      phase = 'earlier';
+      await page.evaluate((event) => {
+        if (event === 'focus') {
+          window.dispatchEvent(new Event('blur'));
+          window.dispatchEvent(new Event('focus'));
+        } else {
+          window.dispatchEvent(new Event('offline'));
+          window.dispatchEvent(new Event('online'));
+        }
+      }, trigger);
+      await earlierStarted.promise;
+      await polling.promise;
+      const freshListing = page.waitForRequest(
+        (request) => request.url().endsWith('/api/mcp/servers?view=runtime'),
+        { timeout: 4000 },
+      );
+      phase = 'withdrawn';
+      finishPoll.resolve();
+      const freshRequest = await freshListing;
+
+      releaseEarlier.resolve();
+      await earlierReleased.promise;
+      await expect(single('Ran MCP tool')).toBeVisible();
+      await expect(group).toContainText('MCP tool');
+      await expect(selector).toHaveCount(0);
+      await expect(success).toHaveCount(0);
+      const freshResponse = page.waitForResponse((r) => r.request() === freshRequest);
+      releaseFresh.resolve();
+      expect(await (await freshResponse).json()).toEqual({});
+
+      const confirmation = page.waitForResponse((r) =>
+        r.url().endsWith('/api/mcp/records/reinitialize?view=runtime'),
+      );
+      returnInitialization.resolve();
+      await confirmation;
+      await expect(
+        page.getByText('Failed to initialize MCP server', { exact: true }),
+      ).toBeVisible();
+      await expect(single('Ran MCP tool')).toBeVisible();
+      await expect(group).toContainText('MCP tool');
+      await expect(selector).toHaveCount(0);
+      await expect(success).toHaveCount(0);
+    } finally {
+      returnInitialization.resolve();
+      releaseEarlier.resolve();
+      releaseFresh.resolve();
+      finishPoll.resolve();
+    }
+  });
 }
 
 for (const expiry of [
