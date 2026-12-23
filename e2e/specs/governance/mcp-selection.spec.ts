@@ -1663,6 +1663,240 @@ for (const [completion, change] of [
   });
 }
 
+for (const completion of [
+  'OAuth polling',
+  'unversioned OAuth polling',
+  'initialization',
+] as const) {
+  for (const [trigger, outcome] of [
+    ['focus', 'eligible'],
+    ['reconnect', 'eligible'],
+    ['focus', 'withdrawn'],
+    ['reconnect', 'failed'],
+    ['focus', 'cleared'],
+    ['reconnect', 'replaced'],
+    ['focus', 'hidden'],
+  ] as const) {
+    test(`${completion} follows a superseding ${trigger} refresh when the connection is ${outcome}`, async ({
+      page,
+    }) => {
+      const polling = completion !== 'initialization';
+      const attempt = {
+        flowId: 'completion-flow',
+        id: 'completion-attempt',
+        ...(completion === 'OAuth polling' && { generation: 1 }),
+      };
+      const replacement = { flowId: 'new-flow', id: 'new-attempt', generation: 2 };
+      const server = { ...records, requiresOAuth: true };
+      const finish = Promise.withResolvers<void>();
+      const preCompletionListing = Promise.withResolvers<void>();
+      const pollStarted = Promise.withResolvers<void>();
+      const oldStarted = Promise.withResolvers<void>();
+      const releaseOld = Promise.withResolvers<void>();
+      const oldReleased = Promise.withResolvers<void>();
+      const freshStarted = Promise.withResolvers<void>();
+      const releaseFresh = Promise.withResolvers<void>();
+      let phase: 'initial' | 'completion' | 'replacement' | 'restored' = 'initial';
+      let initializing = false;
+
+      await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+        if (phase === 'completion') {
+          oldStarted.resolve();
+          await releaseOld.promise;
+          await route.fulfill({ json: { records: server } }).catch(() => {});
+          oldReleased.resolve();
+          return;
+        }
+        if (phase === 'replacement') {
+          freshStarted.resolve();
+          await releaseFresh.promise;
+          if (outcome === 'withdrawn') return route.fulfill({ json: {} });
+          if (outcome === 'failed') return route.fulfill({ status: 503, json: {} });
+          if (outcome === 'hidden') {
+            return route.fulfill({ json: { records: { ...server, chatMenu: false } } });
+          }
+        }
+        await route.fulfill({ json: { records: server } });
+        if (initializing) preCompletionListing.resolve();
+      });
+      await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+        route.fulfill({
+          json: {
+            success: true,
+            connectionStatus: {
+              records: {
+                connectionState:
+                  phase !== 'initial' || outcome === 'cleared' ? 'connected' : 'disconnected',
+                requiresOAuth: true,
+                ...(phase === 'replacement' &&
+                  outcome === 'replaced' && { oauthAttempt: replacement }),
+              },
+            },
+          },
+        }),
+      );
+      await page.route('**/api/mcp/records/reinitialize?view=runtime', async (route) => {
+        initializing = true;
+        if (polling) {
+          return route.fulfill({
+            json: {
+              success: true,
+              oauthRequired: true,
+              oauthUrl: 'https://authorization.example.test/authorize',
+              oauthAttempt: attempt,
+            },
+          });
+        }
+        await finish.promise;
+        return route.fulfill({ json: { success: true, oauthRequired: false } });
+      });
+      await page.route('**/api/mcp/oauth/status/completion-flow?view=runtime', async (route) => {
+        pollStarted.resolve();
+        await finish.promise;
+        return route.fulfill({
+          json: {
+            status: 'COMPLETED',
+            completed: true,
+            attemptId: attempt.id,
+            attemptGeneration: attempt.generation,
+          },
+        });
+      });
+      await page.route('**/api/mcp/oauth/status/new-flow?view=runtime', (route) =>
+        route.fulfill({ json: { status: 'PENDING', attemptId: replacement.id } }),
+      );
+      await page.route('**/api/mcp/oauth/cancel/records?view=runtime', (route) => {
+        phase = 'restored';
+        return route.fulfill({ json: { success: true } });
+      });
+      await page.route('**/api/agents/chat/**', (route) =>
+        route.fulfill({ status: 403, json: { message: 'Synthetic browser test response' } }),
+      );
+
+      const selector = (name: string) => page.getByRole('button', { name, exact: true });
+      const menu = page.getByRole('menu', { name: 'MCP Servers' });
+      const option = menu.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+      const dialog = page.getByRole('dialog');
+      const success = page.getByText(
+        polling
+          ? "MCP server 'records' authenticated successfully"
+          : "MCP server 'records' initialized successfully",
+        { exact: true },
+      );
+      const failed = page.getByText('Failed to initialize MCP server', { exact: true });
+      const listingResponse = () =>
+        page.waitForResponse((response) =>
+          response.url().endsWith('/api/mcp/servers?view=runtime'),
+        );
+      try {
+        await enableRuntimeMCP(page);
+        await newGovernedChat(page);
+        await selector('MCP Servers').click();
+        if (outcome === 'cleared') {
+          await option.click();
+          await expect(option).toHaveAttribute('aria-checked', 'true');
+          await option.getByRole('button').click();
+        } else {
+          await menu
+            .getByRole('menuitem', { name: /Eligible records/ })
+            .getByRole('button')
+            .click();
+        }
+        await dialog
+          .getByRole('button', {
+            name: outcome === 'cleared' ? 'Reinitialize' : 'Authenticate',
+            exact: true,
+          })
+          .click();
+        if (polling) {
+          await expect(dialog.getByRole('button', { name: 'Continue with OAuth' })).toBeVisible();
+          await Promise.all([pollStarted.promise, preCompletionListing.promise]);
+        }
+        await page.keyboard.press('Escape');
+        await expect(dialog).toHaveCount(0);
+        phase = 'completion';
+        finish.resolve();
+        await oldStarted.promise;
+        await expect(success).toHaveCount(0);
+
+        phase = 'replacement';
+        await page.evaluate((event) => {
+          if (event === 'focus') {
+            window.dispatchEvent(new Event('blur'));
+            window.dispatchEvent(new Event('focus'));
+          } else {
+            window.dispatchEvent(new Event('offline'));
+            window.dispatchEvent(new Event('online'));
+          }
+        }, trigger);
+        await freshStarted.promise;
+        await expect(success).toHaveCount(0);
+        if (outcome === 'cleared') {
+          await selector('MCP Servers').click();
+          await menu.getByRole('menuitem', { name: 'Clear MCP selection' }).click();
+          await expect
+            .poll(() => page.evaluate(() => localStorage.getItem('LAST_MCP_new')))
+            .toBe('[]');
+          await page.keyboard.press('Escape');
+        }
+
+        const freshResponse = listingResponse();
+        releaseFresh.resolve();
+        await freshResponse;
+        releaseOld.resolve();
+        await oldReleased.promise;
+
+        const selected = outcome === 'eligible';
+        if (outcome === 'withdrawn' || outcome === 'failed') {
+          await expect(failed).toBeVisible();
+          await expect(selector('MCP Servers')).toHaveCount(0);
+        } else if (outcome !== 'replaced') {
+          await expect(success).toHaveCount(1);
+        }
+        if (outcome === 'withdrawn' || outcome === 'failed' || outcome === 'hidden') {
+          phase = 'restored';
+          await Promise.all([
+            listingResponse(),
+            page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+          ]);
+        }
+
+        await selector(selected ? 'Eligible records' : 'MCP Servers').click();
+        await expect(option).toHaveAttribute('aria-checked', String(selected));
+        if (outcome === 'replaced') {
+          const [cancelled] = await Promise.all([
+            page.waitForResponse((r) => r.url().includes('/api/mcp/oauth/cancel/records')),
+            option.getByRole('button', { name: 'Cancel', exact: true }).click(),
+          ]);
+          expect(cancelled.request().postDataJSON()).toEqual({
+            flowId: replacement.flowId,
+            attemptId: replacement.id,
+          });
+        }
+        await page.keyboard.press('Escape');
+        const input = page.getByRole('textbox', { name: 'Message input' });
+        await input.fill('Use the latest MCP selection');
+        const [submitted] = await Promise.all([
+          page.waitForRequest(
+            (r) => r.method() === 'POST' && r.url().includes('/api/agents/chat/'),
+          ),
+          input.press('Enter'),
+        ]);
+        expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(
+          selected ? ['records'] : [],
+        );
+        if (outcome === 'replaced' || outcome === 'withdrawn' || outcome === 'failed') {
+          await expect(success).toHaveCount(0);
+        }
+      } finally {
+        finish.resolve();
+        releaseOld.resolve();
+        releaseFresh.resolve();
+      }
+    });
+  }
+}
+
 for (const expiry of [
   'before polling',
   'during a failed poll',

@@ -10,6 +10,7 @@ import type {
   MCPServersListResponse,
 } from 'librechat-data-provider';
 import { MCPAdministrationContext } from '~/components/SidePanel/MCPBuilder/administration';
+import { runtimeEligibilityKey } from '~/data-provider/MCP/eligibility';
 import { mcpServerDefinitionsKey } from '~/data-provider/MCP';
 import { useMCPServerManager } from '../useMCPServerManager';
 import { useMCPServersQuery } from '~/data-provider';
@@ -936,7 +937,7 @@ it('reports that OAuth was disconnected locally when the provider has no revocat
   queryClient.clear();
 });
 
-describe('OAuth authorization completion polling', () => {
+describe('OAuth authorization completion', () => {
   const oauthAttempt = { flowId: 'flow-id', id: 'current-attempt' };
 
   beforeEach(() => {
@@ -1123,5 +1124,75 @@ describe('OAuth authorization completion polling', () => {
       message: 'com_ui_mcp_init_failed',
       status: 'error',
     });
+  });
+
+  it.each([
+    ['polling', 'another user'],
+    ['polling', 'another tenant'],
+    ['polling', 'a recreated cache entry'],
+    ['initialization', 'another user'],
+    ['initialization', 'another tenant'],
+    ['initialization', 'a recreated cache entry'],
+  ])('retires governed %s completion for %s', async (completion, replacement) => {
+    mockStartupConfig = { governancePilotEnabled: true, governanceMCPExecutionEnabled: true };
+    const queryClient = new QueryClient();
+    const user = { id: mockUserId, tenantId: undefined };
+    queryClient.setQueryData([QueryKeys.user], user);
+    const queryKey = runtimeEligibilityKey(user);
+    const { result, unmount } = renderHook(() => useMCPServerManager(), {
+      wrapper: wrapper(false, queryClient),
+    });
+    const connected = { requiresOAuth: true, connectionState: 'connected' } as const;
+    const tools = {
+      servers: {
+        remote: {
+          name: 'remote',
+          authenticated: true,
+          tools: [{ name: 'lookup', description: '', pluginKey: `mcp:id:${'a'.repeat(64)}` }],
+        },
+      },
+    };
+    const listing = Promise.withResolvers<typeof tools>();
+    try {
+      await act(async () => jest.advanceTimersByTimeAsync(10));
+      if (completion === 'polling') {
+        mockGetOAuthStatus.mockResolvedValueOnce({ attemptId: oauthAttempt.id, completed: true });
+        await act(async () => {
+          await result.current.initializeServer('remote', false);
+        });
+      } else {
+        mockReinitialize.mockResolvedValueOnce({ success: true, oauthRequired: false });
+      }
+      mockConnectionStatus = { remote: connected };
+      mockGetMCPTools.mockReturnValue(listing.promise);
+      await act(async () => {
+        if (completion === 'initialization') void result.current.initializeServer('remote', false);
+        await jest.advanceTimersByTimeAsync(5000);
+      });
+      expect(queryClient.getQueryState(queryKey)?.fetchStatus).toBe('fetching');
+
+      await act(async () => {
+        if (replacement === 'a recreated cache entry') {
+          queryClient.removeQueries({ queryKey, exact: true });
+          queryClient.setQueryData(queryKey, {
+            servers: mockServers,
+            status: { success: true, connectionStatus: mockConnectionStatus },
+            tools,
+          });
+        } else {
+          queryClient.setQueryData([QueryKeys.user], {
+            id: replacement === 'another user' ? 'other-user' : user.id,
+            tenantId: replacement === 'another tenant' ? 'other-tenant' : undefined,
+          });
+        }
+        listing.resolve(tools);
+        await jest.advanceTimersByTimeAsync(10);
+      });
+      expect(mockShowToast).not.toHaveBeenCalled();
+    } finally {
+      listing.resolve(tools);
+      unmount();
+      queryClient.clear();
+    }
   });
 });

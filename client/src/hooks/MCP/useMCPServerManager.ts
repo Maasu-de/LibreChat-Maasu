@@ -22,6 +22,7 @@ import {
 import type {
   TUpdateUserPlugins,
   TPlugin,
+  TUser,
   MCPServersResponse,
   MCPServersListResponse,
   MCPConnectionStatusResponse,
@@ -422,6 +423,71 @@ export function useMCPServerManager({
     ],
   );
 
+  const completeRuntimeInitialization = useCallback(
+    async ({
+      serverName,
+      attempt,
+      generation,
+      isCurrent,
+      select,
+      cleanup,
+      successMessage,
+    }: {
+      serverName: string;
+      attempt?: MCPOAuthAttempt;
+      generation?: number;
+      isCurrent: () => boolean;
+      select: () => void;
+      cleanup: () => void;
+      successMessage: 'com_ui_mcp_authenticated_success' | 'com_ui_mcp_initialized_success';
+    }) => {
+      const filters = { queryKey: runtimeEligibilityKey(runtimeIdentity), exact: true };
+      const cache = queryClient.getQueryCache();
+      const query = cache.find(filters.queryKey);
+      if (!query) return;
+
+      const isApplicable = () => {
+        const user = queryClient.getQueryData<TUser>([QueryKeys.user]);
+        return (
+          isCurrent() &&
+          cache.find(filters.queryKey) === query &&
+          (!user ||
+            (user.id === runtimeIdentity?.id && user.tenantId === runtimeIdentity?.tenantId))
+        );
+      };
+      if (!isApplicable()) return;
+      await refreshRuntime();
+      // Focus and reconnect cancel the old promise. Join the replacement without restarting it.
+      while (isApplicable() && !query.isDisabled() && query.state.fetchStatus !== 'idle') {
+        await queryClient.refetchQueries(filters, { cancelRefetch: false });
+      }
+      if (!isApplicable() || query.state.fetchStatus !== 'idle') return;
+
+      // The status response can report a replacement before the recovery effect has run.
+      const observed = getRuntimeMCPStatusObservation(queryClient, runtimeIdentity)?.status
+        .connectionStatus[serverName]?.oauthAttempt;
+      if (
+        observed &&
+        (generation == null
+          ? !attempt || !isSameOAuthAttempt(observed, attempt)
+          : observed.generation != null && observed.generation > generation)
+      ) {
+        return;
+      }
+
+      const latest = getRuntimeMCPEligibility(queryClient, runtimeIdentity);
+      const config = latest?.servers[serverName];
+      if (!latest || !config || eligibleRuntimeMCPTools(latest, serverName).length === 0) {
+        showToast({ message: localize('com_ui_mcp_init_failed'), status: 'error' });
+      } else {
+        showToast({ message: localize(successMessage, { 0: serverName }), status: 'success' });
+        if (isChatMenuServer(config, config.consumeOnly)) select();
+      }
+      cleanup();
+    },
+    [queryClient, runtimeIdentity, refreshRuntime, showToast, localize],
+  );
+
   const startServerPolling = useCallback(
     function startPolling(
       serverName: string,
@@ -572,67 +638,58 @@ export function useMCPServerManager({
           const completed = oauthAttempt
             ? matchesAttempt && attemptStatus?.completed
             : serverStatus?.connectionState === 'connected';
-          if (recovered && completed) {
-            cleanupServerState(serverName, oauthAttempt);
-            if (runtime) {
-              void refreshRuntime();
-            } else {
-              void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-              void invalidateMCPTools(queryClient);
-            }
-            return;
-          }
           if (completed) {
+            if (!selectOnCompletion) {
+              cleanupServerState(serverName, oauthAttempt);
+              if (runtime) {
+                void refreshRuntime();
+              } else {
+                void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+                void invalidateMCPTools(queryClient);
+              }
+              return;
+            }
+            if (runtime) {
+              const completedState =
+                terminalState ??
+                getServerInitState(serverInitStore.get(initStatesAtom), serverName);
+              await completeRuntimeInitialization({
+                serverName,
+                attempt: oauthAttempt,
+                generation: completedState.oauthAttemptGeneration,
+                isCurrent: () =>
+                  runtimeOwner.current === runtimeIdentity &&
+                  getServerInitState(serverInitStore.get(initStatesAtom), serverName) ===
+                    completedState &&
+                  (terminalState != null || isCurrentPoll()),
+                select: selectOnCompletion,
+                cleanup: () => {
+                  if (!terminalState) cleanupServerState(serverName, oauthAttempt);
+                },
+                successMessage: 'com_ui_mcp_authenticated_success',
+              });
+              return;
+            }
             // The parallel status request may have finished before the OAuth grant was committed.
             if (oauthAttempt) {
-              if (runtime) {
-                await refreshRuntime();
-              } else {
-                await queryClient.refetchQueries([QueryKeys.mcpConnectionStatus]);
-              }
-              const stillCurrent = terminalState
-                ? runtimeOwner.current === runtimeIdentity &&
-                  getServerInitState(serverInitStore.get(initStatesAtom), serverName) ===
-                    terminalState
-                : isCurrentPoll();
-              if (!stillCurrent) return;
+              await queryClient.refetchQueries([QueryKeys.mcpConnectionStatus]);
+              if (!isCurrentPoll()) return;
             }
             if (timeoutId) {
               clearTimeout(timeoutId);
-            }
-            const latest = runtime
-              ? getRuntimeMCPEligibility(queryClient, runtimeIdentity)
-              : undefined;
-            if (runtime) {
-              const check = queryClient.getQueryState(runtimeEligibilityKey(runtimeIdentity));
-              if (check && check.fetchStatus !== 'idle') {
-                cleanupServerState(serverName, oauthAttempt);
-                return;
-              }
-            }
-            const usable =
-              !runtime || (latest && eligibleRuntimeMCPTools(latest, serverName).length > 0);
-            if (!usable) {
-              showToast({ message: localize('com_ui_mcp_init_failed'), status: 'error' });
-              cleanupServerState(serverName, oauthAttempt);
-              return;
             }
 
             showToast({
               message: localize('com_ui_mcp_authenticated_success', { 0: serverName }),
               status: 'success',
             });
+            selectOnCompletion();
 
-            const config = latest?.servers[serverName];
-            if (config?.chatMenu !== false && !config?.consumeOnly) {
-              selectOnCompletion?.();
-            }
-
-            if (!runtime) await invalidateMCPTools(queryClient);
+            await invalidateMCPTools(queryClient);
 
             // This delay is to ensure UI has updated with new connection status before cleanup
             // Otherwise servers will show as disconnected for a second after OAuth flow completes
-            if (terminalState || !isCurrentPoll()) return;
+            if (!isCurrentPoll()) return;
             timeoutId = setTimeout(() => {
               cleanupServerState(serverName, oauthAttempt);
             }, 1000);
@@ -705,6 +762,7 @@ export function useMCPServerManager({
       initStatesAtom,
       serverInitStore,
       observeRuntimeAttempt,
+      completeRuntimeInitialization,
     ],
   );
 
@@ -828,16 +886,26 @@ export function useMCPServerManager({
             administration || runtime ? response.oauthAttempt : undefined,
             selectOnCompletion,
           );
+        } else if (runtime) {
+          await completeRuntimeInitialization({
+            serverName,
+            attempt: startingState.oauthAttempt,
+            generation: startingState.oauthAttemptGeneration,
+            isCurrent: isCurrentInitialization,
+            select: selectOnCompletion,
+            cleanup: () => {
+              if (!startingState.oauthAttempt) cleanupServerState(serverName);
+            },
+            successMessage: 'com_ui_mcp_initialized_success',
+          });
         } else {
-          if (runtime) await refreshRuntime();
-          else
-            await Promise.all([
-              queryClient.invalidateQueries([QueryKeys.mcpServers]),
-              invalidateMCPTools(queryClient),
-              queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
-              queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
-              ...(administration ? [refreshMCPServerDefinitions(queryClient, serverName)] : []),
-            ]);
+          await Promise.all([
+            queryClient.invalidateQueries([QueryKeys.mcpServers]),
+            invalidateMCPTools(queryClient),
+            queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
+            queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
+            ...(administration ? [refreshMCPServerDefinitions(queryClient, serverName)] : []),
+          ]);
           if (!isCurrentInitialization()) return response;
 
           showToast({
@@ -845,21 +913,8 @@ export function useMCPServerManager({
             status: 'success',
           });
 
-          const latest = runtime
-            ? getRuntimeMCPEligibility(queryClient, runtimeIdentity)
-            : undefined;
-          const config = latest?.servers[serverName];
-          const usable =
-            !runtime ||
-            (latest &&
-              config?.chatMenu !== false &&
-              !config?.consumeOnly &&
-              eligibleRuntimeMCPTools(latest, serverName).length > 0);
-          if (usable) {
-            selectOnCompletion();
-          }
-
-          if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+          selectOnCompletion();
+          cleanupServerState(serverName);
         }
         return response;
       } catch (error) {
@@ -884,6 +939,7 @@ export function useMCPServerManager({
       localize,
       cleanupServerState,
       prepareMCPAutoSelection,
+      completeRuntimeInitialization,
     ],
   );
 
