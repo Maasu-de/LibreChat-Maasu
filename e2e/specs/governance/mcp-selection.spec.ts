@@ -101,6 +101,119 @@ test('a governed composer submits an eligible MCP selection and offers personal 
   });
 });
 
+for (const action of [
+  'uncheck',
+  'check',
+  'revoke OAuth',
+  'revoke custom variables',
+  'initialize',
+  'poll OAuth',
+] as const) {
+  test(`ordinary chat drops hidden MCP connections on ${action}`, async ({ page }) => {
+    const revoking = action === 'revoke OAuth' || action === 'revoke custom variables';
+    const selected = action === 'uncheck' || revoking;
+    await page.addInitScript(
+      (mcp) => localStorage.setItem('LAST_MCP_new', JSON.stringify(mcp)),
+      ['hidden', 'consume-only', ...(selected ? ['records'] : [])],
+    );
+    await page.route('**/api/config', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), governancePilotEnabled: false },
+      });
+    });
+    await page.route(/\/api\/roles\/(?:USER|ADMIN)$/, async (route) => {
+      const response = await route.fetch();
+      const role = await response.json();
+      role.permissions.MCP_SERVERS.USE = true;
+      await route.fulfill({ response, json: role });
+    });
+    await page.route('**/api/mcp/servers', (route) =>
+      route.fulfill({
+        json: {
+          records: {
+            ...records,
+            requiresOAuth: true,
+            customUserVars: { API_KEY: { title: 'API key', description: 'Test key' } },
+          },
+          hidden: { title: 'Hidden', chatMenu: false },
+          'consume-only': { title: 'Consume only', consumeOnly: true },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/tools', (route) =>
+      route.fulfill({
+        json: { servers: { records: { name: 'records', authenticated: true, tools: [] } } },
+      }),
+    );
+    await page.route('**/api/mcp/connection/status', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: true } },
+        },
+      }),
+    );
+    await page.route('**/api/user/plugins', (route) => route.fulfill({ json: { success: true } }));
+    await page.route('**/api/mcp/records/reinitialize', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          ...(action === 'poll OAuth' && {
+            oauthRequired: true,
+            oauthUrl: 'https://authorization.example.test/authorize',
+          }),
+        },
+      }),
+    );
+
+    await newGovernedChat(page);
+    await page
+      .getByRole('button', { name: /^(MCP Servers|Eligible records|[23] selected)$/ })
+      .click();
+    const item = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+    await expect(item).toHaveAttribute('aria-checked', String(selected));
+    if (action === 'uncheck' || action === 'check') {
+      await item.click();
+    } else {
+      await item.getByRole('button').click();
+      const dialog = page.getByRole('dialog');
+      if (revoking) {
+        const scope = action === 'revoke OAuth' ? 'button[aria-label]' : 'button:not([aria-label])';
+        await dialog
+          .getByRole('button', { name: 'Revoke', exact: true })
+          .and(dialog.locator(scope))
+          .click();
+        await expect(
+          page.getByText('MCP server access revoked successfully.', { exact: true }),
+        ).toBeVisible();
+      } else {
+        await dialog.getByRole('button', { name: 'Reinitialize', exact: true }).click();
+        const result = action === 'initialize' ? 'initialized' : 'authenticated';
+        await expect(
+          page.getByText(`MCP server 'records' ${result} successfully`, { exact: true }),
+        ).toBeVisible();
+      }
+      await page.keyboard.press('Escape');
+    }
+    await page.keyboard.press('Escape');
+
+    await page.route('**/api/agents/chat/**', (route) =>
+      route.fulfill({ status: 403, json: { message: 'Synthetic browser test response' } }),
+    );
+    const input = page.getByRole('textbox', { name: 'Message input' });
+    await input.fill('Use the current MCP selection');
+    const [submitted] = await Promise.all([
+      page.waitForRequest(
+        (request) => request.method() === 'POST' && request.url().includes('/api/agents/chat/'),
+      ),
+      input.press('Enter'),
+    ]);
+    expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(selected ? [] : ['records']);
+  });
+}
+
 test('a stale sign-in stops and users can clear a hidden selection without losing their draft', async ({
   page,
 }) => {

@@ -23,6 +23,7 @@ import type {
   TUpdateUserPlugins,
   TPlugin,
   MCPServersResponse,
+  MCPServersListResponse,
   MCPConnectionStatusResponse,
   MCPOAuthAttempt,
 } from 'librechat-data-provider';
@@ -71,6 +72,10 @@ type PollIntervals = Record<string, NodeJS.Timeout | null>;
 
 function isSameOAuthAttempt(current: MCPOAuthAttempt | undefined, expected: MCPOAuthAttempt) {
   return current?.id === expected.id && current.flowId === expected.flowId;
+}
+
+function isChatMenuServer(config: Pick<MCPOptions, 'chatMenu'>, consumeOnly?: boolean) {
+  return config.chatMenu !== false && !consumeOnly;
 }
 
 export function useMCPServerManager({
@@ -176,8 +181,25 @@ export function useMCPServerManager({
 
   // Memoize filtered servers for useMCPSelect to prevent infinite loops
   const menuServers = useMemo(
-    () => availableMCPServers.filter((s) => s.config.chatMenu !== false && !s.consumeOnly),
+    () =>
+      availableMCPServers.filter(({ config, consumeOnly }) =>
+        isChatMenuServer(config, consumeOnly),
+      ),
     [availableMCPServers],
+  );
+
+  const filterOrdinaryChatSelection = useCallback(
+    (selection: string[]) => {
+      // OAuth can finish after this manager unmounts or after the menu changes.
+      const catalog = queryClient.getQueryData<MCPServersListResponse>([QueryKeys.mcpServers]);
+      if (!catalog || Object.keys(catalog).length === 0) return selection;
+      return selection.filter(
+        (name) =>
+          Object.hasOwn(catalog, name) &&
+          isChatMenuServer(catalog[name], catalog[name].consumeOnly),
+      );
+    },
+    [queryClient],
   );
 
   const selectableServers = useMemo(
@@ -203,6 +225,7 @@ export function useMCPServerManager({
     servers: selectableServers,
     enabled: !administration && startupConfig != null && (!governedChat || runtime),
     discardUnavailable: currentRuntime != null,
+    filterChatSelection: governedChat ? undefined : filterOrdinaryChatSelection,
   });
 
   // Check if specific permission bit is set

@@ -23,12 +23,14 @@ export function useMCPSelect({
   servers,
   enabled = true,
   discardUnavailable = false,
+  filterChatSelection,
 }: {
   conversationId?: string | null;
   storageContextKey?: string;
   servers: MCPServerDefinition[];
   enabled?: boolean;
   discardUnavailable?: boolean;
+  filterChatSelection?: (selection: string[]) => string[];
 }) {
   const key = conversationId ?? Constants.NEW_CONVO;
   const configuredServers = useMemo(() => {
@@ -132,8 +134,10 @@ export function useMCPSelect({
         return;
       }
       const current = getEphemeralAgent(key)?.mcp ?? store.get(selectionAtom);
-      const value = typeof selection === 'function' ? selection(current) : selection;
-      if (!Array.isArray(value) || (typeof selection === 'function' && value === current)) return;
+      const next = typeof selection === 'function' ? selection(current) : selection;
+      if (!Array.isArray(next)) return;
+      const value = filterChatSelection?.(next) ?? next;
+      if (typeof selection === 'function' && isEqual(value, current)) return;
       const removed = current.filter((name) => !value.includes(name));
       if (removed.length > 0) {
         store.set(removalsAtom, (previous) => {
@@ -162,6 +166,7 @@ export function useMCPSelect({
       key,
       selectionAtom,
       removalsAtom,
+      filterChatSelection,
       store,
       setMCPValuesRaw,
       setEphemeralAgent,
