@@ -237,7 +237,25 @@ export function useMCPServerManager({
   );
 
   const reinitializeMutation = useReinitializeMCPServerMutation(runtime);
-  const revokeAuthorizationMutation = useRevokeMCPAuthorizationMutation(runtime);
+  const revokeAuthorizationMutation = useRevokeMCPAuthorizationMutation(runtime, {
+    onSuccess: ({ provider_revocation: provider }) => {
+      const failed = provider?.outcome === 'failure';
+      const retryable = ['provider_unavailable', 'provider_rejected', 'provider_error'];
+      const providerFailureMessage = retryable.includes(provider?.reason ?? '')
+        ? 'com_ui_mcp_disconnected_provider_retry'
+        : 'com_ui_mcp_disconnected_provider_failed';
+      const failureMessage =
+        provider?.reason === 'not_attempted'
+          ? 'com_ui_mcp_disconnected_no_revocation_endpoint'
+          : providerFailureMessage;
+      showToast({
+        message: localize(failed ? failureMessage : 'com_nav_mcp_access_revoked'),
+        status: failed ? 'error' : 'success',
+      });
+    },
+    onError: () =>
+      showToast({ message: localize('com_nav_mcp_vars_update_error'), status: 'error' }),
+  });
   const cancelOAuthMutation = useCancelMCPOAuthMutation(runtime);
 
   const updateUserPluginsMutation = useUpdateUserPluginsMutation({
@@ -1004,28 +1022,7 @@ export function useMCPServerManager({
   const revokeOAuthForServer = useCallback(
     (serverName: string) => {
       if (administration || runtime) {
-        revokeAuthorizationMutation.mutate(
-          { serverName },
-          {
-            onSuccess: ({ provider_revocation: provider }) => {
-              const failed = provider?.outcome === 'failure';
-              const retryable = ['provider_unavailable', 'provider_rejected', 'provider_error'];
-              const providerFailureMessage = retryable.includes(provider?.reason ?? '')
-                ? 'com_ui_mcp_disconnected_provider_retry'
-                : 'com_ui_mcp_disconnected_provider_failed';
-              const failureMessage =
-                provider?.reason === 'not_attempted'
-                  ? 'com_ui_mcp_disconnected_no_revocation_endpoint'
-                  : providerFailureMessage;
-              showToast({
-                message: localize(failed ? failureMessage : 'com_nav_mcp_access_revoked'),
-                status: failed ? 'error' : 'success',
-              });
-            },
-            onError: () =>
-              showToast({ message: localize('com_nav_mcp_vars_update_error'), status: 'error' }),
-          },
-        );
+        revokeAuthorizationMutation.mutate({ serverName });
         return;
       }
       const payload: TUpdateUserPlugins = {
@@ -1035,14 +1032,7 @@ export function useMCPServerManager({
       };
       updateUserPluginsMutation.mutate(payload);
     },
-    [
-      administration,
-      runtime,
-      revokeAuthorizationMutation,
-      updateUserPluginsMutation,
-      showToast,
-      localize,
-    ],
+    [administration, runtime, revokeAuthorizationMutation, updateUserPluginsMutation],
   );
 
   const handleSave = useCallback(

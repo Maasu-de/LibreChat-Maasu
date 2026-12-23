@@ -1357,6 +1357,9 @@ test('OAuth revocation and both reauthorization outcomes refresh the selector an
     .click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Revoke', exact: true }).click();
+  await expect(
+    page.getByText('MCP server access revoked successfully.', { exact: true }),
+  ).toBeVisible();
   const authenticate = dialog.getByRole('button', { name: 'Authenticate', exact: true });
   await expect(authenticate).toBeVisible();
   await expect(page.locator('button').getByText('Ran MCP tool', { exact: true })).toBeVisible();
@@ -1385,6 +1388,109 @@ test('OAuth revocation and both reauthorization outcomes refresh the selector an
   }
   await expect(menu.getByRole('menuitemcheckbox', { name: /Eligible records/ })).toBeVisible();
 });
+
+for (const [outcome, result, notification] of [
+  [
+    'no provider endpoint',
+    {
+      json: { success: true, provider_revocation: { outcome: 'failure', reason: 'not_attempted' } },
+    },
+    'Disconnected locally. No provider revocation endpoint is available. Revoke access from your provider account if needed.',
+  ],
+  [
+    'provider rejection',
+    {
+      json: {
+        success: true,
+        provider_revocation: { outcome: 'failure', reason: 'provider_rejected' },
+      },
+    },
+    'Disconnected locally. The provider could not revoke access. Select Retry provider revocation to retry.',
+  ],
+  [
+    'unavailable provider tokens',
+    {
+      json: {
+        success: true,
+        provider_revocation: { outcome: 'failure', reason: 'tokens_unavailable' },
+      },
+    },
+    'Disconnected locally. Provider revocation failed; the provider tokens may still be valid.',
+  ],
+  [
+    'local failure',
+    { status: 503, json: { success: false } },
+    'Error updating MCP custom user variables',
+  ],
+] as const) {
+  test(`revocation reports ${outcome} while eligibility refreshes`, async ({ page }) => {
+    const refreshing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const server = { ...records, requiresOAuth: true };
+    let revoked = false;
+    let authorized = true;
+    await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+      if (revoked) {
+        refreshing.resolve();
+        await release.promise;
+      }
+      await route.fulfill({ json: { records: server } });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: {
+            records: {
+              requiresOAuth: true,
+              connectionState: authorized ? 'connected' : 'disconnected',
+            },
+          },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/tools?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          servers: {
+            records: { authenticated: authorized, tools: authorized ? [stockTool] : [] },
+          },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/records/oauth/revoke?view=runtime', (route) => {
+      revoked = true;
+      authorized = outcome === 'local failure';
+      return route.fulfill(result);
+    });
+
+    try {
+      await openMCPHistory(page);
+      await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+      await page
+        .getByRole('menuitemcheckbox', { name: /Eligible records/ })
+        .getByRole('button')
+        .click();
+      const dialog = page.getByRole('dialog');
+      const revoke = dialog.getByRole('button', { name: 'Revoke', exact: true });
+      await revoke.click();
+      await refreshing.promise;
+      await expect(dialog).toBeVisible();
+      await expect(revoke).toHaveCount(0);
+      await expect(page.getByText(notification, { exact: true })).toBeVisible();
+      release.resolve();
+      await expect(
+        dialog.getByRole('button', {
+          name: outcome === 'local failure' ? 'Reinitialize' : 'Authenticate',
+          exact: true,
+        }),
+      ).toBeVisible();
+    } finally {
+      release.resolve();
+    }
+  });
+}
+
 for (const [completion, change] of [
   ['OAuth polling', 'clear another selection'],
   ['OAuth polling', 'add another selection'],

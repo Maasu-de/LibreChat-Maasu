@@ -1,6 +1,7 @@
-import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
-import { useMutation, useQueryClient, UseMutationResult } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { invalidateMCPTools } from 'librechat-data-provider/react-query';
+import { dataService, QueryKeys, ResourceType } from 'librechat-data-provider';
+import type { UseMutationOptions, UseMutationResult } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
 import { mcpServerDefinitionsKey, refreshMCPServerDefinitions } from './queries';
 import { saveMCPServer } from './saveError';
@@ -198,16 +199,18 @@ export const useInspectMCPServerMutation = (): UseMutationResult<
   );
 };
 
+type MCPRevocationTarget = {
+  serverName: string;
+  pendingProviderRevocation?: 'retry' | 'discard';
+};
+
 export const useRevokeMCPAuthorizationMutation = (
   runtime = false,
-): UseMutationResult<
-  t.MCPRevocationResponse,
-  Error,
-  {
-    serverName: string;
-    pendingProviderRevocation?: 'retry' | 'discard';
-  }
-> => {
+  options?: Pick<
+    UseMutationOptions<t.MCPRevocationResponse, Error, MCPRevocationTarget>,
+    'onSuccess' | 'onError'
+  >,
+): UseMutationResult<t.MCPRevocationResponse, Error, MCPRevocationTarget> => {
   const queryClient = useQueryClient();
   return useMutation(
     ({ serverName, pendingProviderRevocation }) => {
@@ -222,6 +225,7 @@ export const useRevokeMCPAuthorizationMutation = (
         : dataService.revokeMCPOAuth(serverName);
     },
     {
+      ...options,
       onSettled: async (_result, _error, { pendingProviderRevocation }) => {
         await Promise.all([
           queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
