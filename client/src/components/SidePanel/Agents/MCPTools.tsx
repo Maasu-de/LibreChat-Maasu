@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect } from 'react';
 import { X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useFormContext } from 'react-hook-form';
@@ -11,7 +11,15 @@ import { useHasAccess, useLocalize } from '~/hooks';
 import { useAgentPanelContext } from '~/Providers';
 import MCPTool from './MCPTool';
 
-export function GovernedMCPTools({ tools = [] }: { tools?: string[] }) {
+export function GovernedMCPTools({
+  tools = [],
+  savedTools = [],
+  toolLabels,
+}: {
+  tools?: string[];
+  savedTools?: readonly string[];
+  toolLabels?: Map<string, string>;
+}) {
   const localize = useLocalize();
   const { setValue } = useFormContext<AgentForm>();
   const { data, isFetching, isSuccess, isError } = useQuery(
@@ -19,17 +27,19 @@ export function GovernedMCPTools({ tools = [] }: { tools?: string[] }) {
     dataService.getAgentMCPTools,
     { cacheTime: 0, staleTime: 0, retry: false, refetchOnWindowFocus: true },
   );
-  const toolLabels = useRef(new Map<string, string>());
   useEffect(() => {
-    if (isSuccess) {
+    if (isSuccess && toolLabels) {
       for (const { pluginKey, serverName, name } of data) {
-        toolLabels.current.set(pluginKey, `${serverName} / ${name}`);
+        toolLabels.set(pluginKey, `${serverName} / ${name}`);
       }
     }
-  }, [data, isSuccess]);
+  }, [data, isSuccess, toolLabels]);
   const available = isSuccess && !isFetching ? data : [];
   const keys = new Set(available.map((tool) => tool.pluginKey));
   const unavailable = tools.filter((key) => key.startsWith('mcp:') && !keys.has(key));
+  const savedPositions = new Map(
+    savedTools.filter((key) => key.startsWith('mcp:')).map((key, index) => [key, index + 1]),
+  );
   const remove = (key: string) =>
     setValue(
       'tools',
@@ -68,18 +78,27 @@ export function GovernedMCPTools({ tools = [] }: { tools?: string[] }) {
       ))}
       {!isFetching && unavailable.length > 0 && (
         <ul className="space-y-2">
-          {unavailable.map((key) => {
+          {unavailable.map((key, index) => {
+            const savedPosition = savedPositions.get(key);
+            const isSaved = savedPosition !== undefined;
             const label =
-              toolLabels.current.get(key) ?? localize('com_agents_mcp_saved_assignment');
-            const removeLabel = localize('com_agents_mcp_remove_assignment', { 0: label });
+              toolLabels?.get(key) ??
+              localize(isSaved ? 'com_agents_mcp_saved_assignment' : 'com_agents_mcp_draft_tool', {
+                0: savedPosition ?? index + 1,
+              });
+            const status = localize(
+              isError ? 'com_agents_mcp_status_unavailable' : 'com_agents_mcp_blocked',
+            );
+            const removeLabel = localize(
+              isSaved ? 'com_agents_mcp_remove_assignment' : 'com_agents_mcp_remove_draft_tool',
+              { 0: label },
+            );
             return (
               <li key={key} className="flex items-center justify-between gap-2 pl-6">
                 <span className="min-w-0 break-words text-text-secondary">
                   {label}
                   <span className="block text-xs">
-                    {localize(
-                      isError ? 'com_agents_mcp_status_unavailable' : 'com_agents_mcp_blocked',
-                    )}
+                    {isSaved ? status : localize('com_agents_mcp_draft_status', { 0: status })}
                   </span>
                 </span>
                 <Button

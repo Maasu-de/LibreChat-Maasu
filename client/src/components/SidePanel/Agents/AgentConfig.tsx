@@ -55,7 +55,13 @@ const inputClass = cn(
   removeFocusOutlines,
 );
 
-export default function AgentConfig() {
+export default function AgentConfig({
+  savedTools,
+  mcpToolLabels,
+}: {
+  savedTools?: readonly string[];
+  mcpToolLabels?: Map<string, string>;
+}) {
   const localize = useLocalize();
   const fileMap = useFileMapContext();
   const { data: startupConfig } = useGetStartupConfig();
@@ -389,7 +395,14 @@ export default function AgentConfig() {
           </div>
         )}
         {/* MCP Section */}
-        {governancePilot && <GovernedMCPTools key={agent_id} tools={tools} />}
+        {governancePilot && (
+          <GovernedMCPTools
+            key={agent_id}
+            tools={tools}
+            savedTools={savedTools}
+            toolLabels={mcpToolLabels}
+          />
+        )}
         {!governancePilot && availableMCPServers != null && availableMCPServers.length > 0 && (
           <MCPTools
             agentId={agent_id}

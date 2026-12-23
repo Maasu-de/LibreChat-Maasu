@@ -212,7 +212,7 @@ export const isAvatarUploadOnlyDirty = (
   return result.sawDirty && result.onlyAvatarDirty;
 };
 
-export default function AgentPanel() {
+export default function AgentPanel({ mcpToolLabels }: { mcpToolLabels?: Map<string, string> }) {
   const localize = useLocalize();
   const { user } = useAuthContext();
   const { showToast } = useToastContext();
@@ -247,6 +247,7 @@ export default function AgentPanel() {
   // Basic details omit assignments. Only save edits initialized from the full configuration.
   const canSaveAgent =
     isNewAgent || (canEditAgent && expandedAgentQuery.data?.id === current_agent_id);
+  const savedTools = !isNewAgent && canSaveAgent ? expandedAgentQuery.data?.tools : undefined;
 
   const models = useMemo(() => modelsQuery.data ?? {}, [modelsQuery.data]);
   const methods = useForm<AgentForm>({
@@ -538,7 +539,7 @@ export default function AgentPanel() {
             <ModelPanel models={models} providers={providers} setActivePanel={setActivePanel} />
           )}
           {canEditAgent && !agentQuery.isInitialLoading && activePanel === Panel.builder && (
-            <AgentConfig />
+            <AgentConfig savedTools={savedTools} mcpToolLabels={mcpToolLabels} />
           )}
           {canEditAgent && !agentQuery.isInitialLoading && activePanel === Panel.advanced && (
             <AdvancedPanel />
