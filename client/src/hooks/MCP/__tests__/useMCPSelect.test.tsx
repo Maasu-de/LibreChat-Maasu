@@ -3,8 +3,8 @@ import { Provider, createStore } from 'jotai';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
 import { RecoilRoot, useRecoilState, useRecoilValue, useSetRecoilState } from 'recoil';
-import { MCPServerDefinition } from '../useMCPServerManager';
 import { useApplyAgentTemplate } from '~/hooks/Agents/useApplyModelSpecAgents';
+import { MCPServerDefinition } from '../useMCPServerManager';
 import { ephemeralAgentByConvoId } from '~/store';
 import { setTimestamp } from '~/utils/timestamps';
 import { useMCPSelect } from '../useMCPSelect';
@@ -81,6 +81,30 @@ describe('useMCPSelect', () => {
     act(() => result.current.applyTemplate(submittedAgent));
     expect(result.current.selection.hasUnavailableSelection).toBe(false);
     expect(result.current.agent).toMatchObject({ mcp: [], web_search: true });
+  });
+
+  it('amends the latest conversation selection before the storage atom catches up', () => {
+    const { Wrapper, servers } = createWrapper(['records', 'personal']);
+    const conversationId = 'existing-conversation';
+    const agentAtom = ephemeralAgentByConvoId(conversationId);
+    const { result } = renderHook(
+      () => ({
+        selection: useMCPSelect({ conversationId, servers }),
+        agent: useRecoilValue(agentAtom),
+        setAgent: useSetRecoilState(agentAtom),
+      }),
+      { wrapper: Wrapper },
+    );
+    const { setMCPValues } = result.current.selection;
+    act(() => setMCPValues(['records']));
+    act(() => {
+      result.current.setAgent({ mcp: [], web_search: true });
+      setMCPValues((current) => [...current, 'personal']);
+    });
+    expect(result.current.agent).toEqual({ mcp: ['personal'], web_search: true });
+    expect(localStorage.getItem(`${LocalStorageKeys.LAST_MCP_}${conversationId}`)).toBe(
+      '["personal"]',
+    );
   });
 
   it('keeps administrative inspection separate from chat and agent selections', () => {

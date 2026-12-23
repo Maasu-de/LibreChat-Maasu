@@ -392,7 +392,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
     },
   };
   const withdrawn: MCPServersResponse = { servers: {} };
-  const snapshot = (tools: MCPServersResponse) => ({ servers, status, tools, attemptsAtStart: {} });
+  const snapshot = (tools: MCPServersResponse) => ({ servers, status, tools });
   const getTools = jest.fn<Promise<MCPServersResponse>, [AbortSignal?]>();
   const mockGet = () =>
     jest.spyOn(request, 'get').mockImplementation((url, config) => {

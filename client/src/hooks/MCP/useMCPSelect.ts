@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
-import { useAtom } from 'jotai';
 import isEqual from 'lodash/isEqual';
 import { useRecoilState } from 'recoil';
+import { useAtom, useStore } from 'jotai';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
-import { ephemeralAgentByConvoId, mcpValuesAtomFamily, mcpPinnedAtom } from '~/store';
+import {
+  ephemeralAgentByConvoId,
+  useGetEphemeralAgent,
+  mcpValuesAtomFamily,
+  mcpPinnedAtom,
+} from '~/store';
 import { MCPServerDefinition } from './useMCPServerManager';
 import { useGetStartupConfig } from '~/data-provider';
 import { setTimestamp } from '~/utils/timestamps';
@@ -39,8 +44,11 @@ export function useMCPSelect({
 
   const { data: startupConfig } = useGetStartupConfig();
   const [isPinned, setIsPinned] = useAtom(mcpPinnedAtom);
-  const [mcpValues, setMCPValuesRaw] = useAtom(mcpValuesAtomFamily(mcpAtomKey));
+  const selectionAtom = mcpValuesAtomFamily(mcpAtomKey);
+  const store = useStore();
+  const [mcpValues, setMCPValuesRaw] = useAtom(selectionAtom);
   const [ephemeralAgent, setEphemeralAgent] = useRecoilState(ephemeralAgentByConvoId(key));
+  const getEphemeralAgent = useGetEphemeralAgent();
   const hasAppliedDefaultPin = useRef(false);
 
   /**
@@ -117,10 +125,17 @@ export function useMCPSelect({
 
   /** Stable memoized setter with dual-write to environment key */
   const setMCPValues = useCallback(
-    (value: string[]) => {
-      if (!enabled || !Array.isArray(value)) {
+    (selection: string[] | ((current: string[]) => string[])) => {
+      if (!enabled) {
         return;
       }
+      let value = selection;
+      if (typeof selection === 'function') {
+        const current = getEphemeralAgent(key)?.mcp ?? store.get(selectionAtom);
+        value = selection(current);
+        if (value === current) return;
+      }
+      if (!Array.isArray(value)) return;
       setMCPValuesRaw(value);
       setEphemeralAgent((prev) => {
         if (!isEqual(prev?.mcp, value)) {
@@ -135,7 +150,16 @@ export function useMCPSelect({
         setTimestamp(envKey);
       }
     },
-    [enabled, setMCPValuesRaw, setEphemeralAgent, storageContextKey],
+    [
+      enabled,
+      getEphemeralAgent,
+      key,
+      selectionAtom,
+      store,
+      setMCPValuesRaw,
+      setEphemeralAgent,
+      storageContextKey,
+    ],
   );
 
   return {

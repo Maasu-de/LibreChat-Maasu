@@ -18,11 +18,25 @@ export type RuntimeMCPEligibility = {
   servers: MCPServersListResponse;
   status: MCPConnectionStatusResponse;
   tools: MCPServersResponse;
+};
+
+type RuntimeMCPStatusObservation = {
+  status: MCPConnectionStatusResponse;
   attemptsAtStart: Record<string, MCPServerInitState>;
 };
 
 export const runtimeEligibilityKey = (user?: RuntimeMCPIdentity) =>
   [...runtimeMCPEligibilityKey, user?.id, user?.tenantId] as const;
+
+const runtimeStatusObservationKey = (user?: RuntimeMCPIdentity) =>
+  [...runtimeEligibilityKey(user), 'statusObservation'] as const;
+
+export function getRuntimeMCPStatusObservation(
+  queryClient: QueryClient,
+  user?: RuntimeMCPIdentity,
+) {
+  return queryClient.getQueryData<RuntimeMCPStatusObservation>(runtimeStatusObservationKey(user));
+}
 
 export function refreshRuntimeMCPEligibility(queryClient: QueryClient, user?: RuntimeMCPIdentity) {
   const filters = { queryKey: runtimeEligibilityKey(user), exact: true };
@@ -60,6 +74,13 @@ export function useRuntimeMCPEligibility({
   );
   const key = useMemo(() => runtimeEligibilityKey(identity), [identity]);
   const enabled = identity != null;
+  const statusQuery = useQuery<RuntimeMCPStatusObservation>({
+    queryKey: runtimeStatusObservationKey(identity),
+    enabled: false,
+    // Recovery compares the state captured at the start of the request by reference.
+    structuralSharing: false,
+    notifyOnChangeProps: pollPendingOAuth ? ['data'] : [],
+  });
   const restart = () => {
     void queryClient.cancelQueries({ queryKey: key, exact: true });
     return 'always' as const;
@@ -72,13 +93,24 @@ export function useRuntimeMCPEligibility({
       await Promise.resolve();
       signal?.throwIfAborted();
       const attemptsAtStart = store.get(runtimeMCPServerInitStatesAtom);
-      const [servers, status, tools] = await Promise.all([
+      const [servers, status, tools] = await Promise.allSettled([
         dataService.getMCPServers(true, signal),
-        dataService.getMCPConnectionStatus(true, signal),
+        dataService.getMCPConnectionStatus(true, signal).then((status) => {
+          signal?.throwIfAborted();
+          if (!status.success) throw new Error('MCP connection status is unavailable');
+          // Verified attempts can be cancelled while either listing is pending or unavailable.
+          queryClient.setQueryData(runtimeStatusObservationKey(identity), {
+            status,
+            attemptsAtStart,
+          });
+          return status;
+        }),
         dataService.getMCPTools(true, signal),
       ]);
-      if (!status.success) throw new Error('MCP connection status is unavailable');
-      return { servers, status, tools, attemptsAtStart };
+      if (servers.status === 'rejected') throw servers.reason;
+      if (status.status === 'rejected') throw status.reason;
+      if (tools.status === 'rejected') throw tools.reason;
+      return { servers: servers.value, status: status.value, tools: tools.value };
     },
     enabled,
     staleTime: Infinity,
@@ -88,8 +120,10 @@ export function useRuntimeMCPEligibility({
     refetchOnWindowFocus: restart,
     refetchOnReconnect: restart,
     refetchInterval: pollPendingOAuth
-      ? (data) =>
-          Object.values(data?.status.connectionStatus ?? {}).some(
+      ? () =>
+          Object.values(
+            getRuntimeMCPStatusObservation(queryClient, identity)?.status.connectionStatus ?? {},
+          ).some(
             ({ requiresOAuth, connectionState, oauthAttempt }) =>
               requiresOAuth && (oauthAttempt != null || connectionState === 'connecting'),
           )
@@ -120,7 +154,7 @@ export function useRuntimeMCPEligibility({
       ? query.data
       : undefined;
 
-  return { query, current };
+  return { query, current, statusObservation: pollPendingOAuth ? statusQuery.data : undefined };
 }
 
 /** All three runtime responses must agree before exposing a usable connection or tool. */
