@@ -1557,6 +1557,158 @@ for (const [completion, change] of [
   });
 }
 
+for (const expiry of [
+  'before polling',
+  'during a failed poll',
+  'during a poll HTTP error',
+] as const) {
+  test(`reauthorization timeout ${expiry} supersedes an earlier positive listing`, async ({
+    page,
+  }) => {
+    const startedEarlierRead = Promise.withResolvers<void>();
+    const releaseEarlierRead = Promise.withResolvers<void>();
+    const earlierReadReleased = Promise.withResolvers<void>();
+    const startedPoll = Promise.withResolvers<void>();
+    const releasePoll = Promise.withResolvers<void>();
+    const server = { ...records, requiresOAuth: true };
+    const attempt = { flowId: 'expiring-flow', id: 'expiring-attempt', generation: 1 };
+    const replacement = { flowId: 'replacement-flow', id: 'replacement-attempt', generation: 2 };
+    const attemptTimeout = expiry === 'before polling' ? 1000 : 8000;
+    let phase: 'eligible' | 'earlier' | 'withdrawn' = 'eligible';
+    let cancelled = false;
+    let didPoll = false;
+
+    await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+      if (phase === 'earlier') {
+        startedEarlierRead.resolve();
+        await releaseEarlierRead.promise;
+        await route.fulfill({ json: { records: server } }).catch(() => {});
+        earlierReadReleased.resolve();
+        return;
+      }
+      await route.fulfill({ json: phase === 'withdrawn' ? {} : { records: server } });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          oauthTimeout: phase === 'withdrawn' ? 600000 : attemptTimeout,
+          connectionStatus: {
+            records: {
+              requiresOAuth: true,
+              connectionState: phase === 'withdrawn' ? 'disconnected' : 'connected',
+              ...(phase === 'withdrawn' && !cancelled && { oauthAttempt: replacement }),
+            },
+          },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/records/reinitialize?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          oauthRequired: true,
+          oauthUrl: 'https://authorization.example.test/authorize',
+          oauthAttempt: attempt,
+        },
+      }),
+    );
+    await page.route('**/api/mcp/oauth/status/expiring-flow?view=runtime', async (route) => {
+      didPoll = true;
+      startedPoll.resolve();
+      await releasePoll.promise;
+      await route.fulfill(
+        expiry === 'during a poll HTTP error'
+          ? { status: 503, json: { message: 'Synthetic poll error' } }
+          : {
+              json: {
+                status: 'FAILED',
+                failed: true,
+                attemptId: attempt.id,
+                attemptGeneration: attempt.generation,
+              },
+            },
+      );
+    });
+    await page.route('**/api/mcp/oauth/status/replacement-flow?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          status: 'PENDING',
+          attemptId: replacement.id,
+          attemptGeneration: replacement.generation,
+        },
+      }),
+    );
+    await page.route('**/api/mcp/oauth/cancel/records?view=runtime', (route) => {
+      cancelled = true;
+      return route.fulfill({ json: { success: true } });
+    });
+
+    try {
+      await openMCPHistory(page);
+      const group = page.locator('button[aria-label="Used 2 tools"]');
+      const single = (label: string) => page.locator('button').getByText(label, { exact: true });
+      await expect(single('Ran lookup stock')).toBeVisible();
+      await expect(group).toContainText('lookup stock');
+      const selector = page.getByRole('button', { name: 'MCP Servers', exact: true });
+      await selector.click();
+      const available = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+      await available.getByRole('button').click();
+      const dialog = page.getByRole('dialog');
+      await page.clock.install();
+      await dialog.getByRole('button', { name: 'Reinitialize', exact: true }).click();
+      await expect(dialog.getByRole('button', { name: 'Continue with OAuth' })).toBeVisible();
+      await expect(single('Ran lookup stock')).toBeVisible();
+
+      phase = 'earlier';
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await startedEarlierRead.promise;
+      const freshListing = page.waitForResponse(
+        (response) => response.url().endsWith('/api/mcp/servers?view=runtime'),
+        { timeout: 4000 },
+      );
+      if (expiry === 'before polling') {
+        phase = 'withdrawn';
+        await page.clock.fastForward(5000);
+      } else {
+        await page.clock.fastForward(5000);
+        await startedPoll.promise;
+        await page.clock.setSystemTime((await page.evaluate(() => Date.now())) + 4000);
+        phase = 'withdrawn';
+        releasePoll.resolve();
+      }
+
+      await expect(
+        page.getByText('OAuth login timed out for records', { exact: true }),
+      ).toBeVisible();
+      expect(await (await freshListing).json()).toEqual({});
+      expect(didPoll).toBe(expiry !== 'before polling');
+      releaseEarlierRead.resolve();
+      await earlierReadReleased.promise;
+      await expect(single('Ran MCP tool')).toBeVisible();
+      await expect(group).toContainText('MCP tool');
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Escape');
+      const menu = page.getByRole('menu', { name: 'MCP Servers' });
+      await expect(menu).toBeHidden();
+      await selector.click();
+      await expect(menu.getByRole('menuitemcheckbox')).toHaveCount(0);
+      const cancel = menu.getByRole('menuitem', { name: /Cancel authorization.*records/ });
+      const [cancelRequest] = await Promise.all([
+        page.waitForRequest((request) => request.url().includes('/api/mcp/oauth/cancel/records')),
+        cancel.click(),
+      ]);
+      expect(cancelRequest.postDataJSON()).toEqual({
+        flowId: replacement.flowId,
+        attemptId: replacement.id,
+      });
+    } finally {
+      releaseEarlierRead.resolve();
+      releasePoll.resolve();
+    }
+  });
+}
+
 for (const [outcome, failure] of [
   ['HTTP rejection', { status: 403, json: { success: false } }],
   ['unsuccessful response', { json: { success: false } }],

@@ -449,6 +449,14 @@ export function useMCPServerManager({
       // Backstop only; the elapsed-time guard governs. Sized above the worst-case poll count.
       let maxAttempts = Math.ceil(oauthTimeoutMs / 5000) + 5;
 
+      const finishFailedPoll = (message: string) => {
+        cleanupServerState(serverName, oauthAttempt);
+        if (runtime && runtimeOwner.current === runtimeIdentity) void refreshRuntime();
+        showToast({ message, status: 'error' });
+      };
+      const finishTimedOutPoll = () =>
+        finishFailedPoll(localize('com_ui_mcp_oauth_timeout', { 0: serverName }));
+
       const pollOnce = async () => {
         if (!isCurrentPoll()) return;
         try {
@@ -460,14 +468,7 @@ export function useMCPServerManager({
             console.warn(
               `[MCP Manager] OAuth timeout for ${serverName} after ${(elapsedTime / 1000).toFixed(0)}s (attempt ${pollAttempts})`,
             );
-            showToast({
-              message: localize('com_ui_mcp_oauth_timeout', { 0: serverName }),
-              status: 'error',
-            });
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-            cleanupServerState(serverName, oauthAttempt);
+            finishTimedOutPoll();
             return;
           }
 
@@ -623,14 +624,7 @@ export function useMCPServerManager({
 
           // Check for OAuth timeout (should align with maxAttempts)
           if (Date.now() - startedAt > oauthTimeoutMs) {
-            showToast({
-              message: localize('com_ui_mcp_oauth_timeout', { 0: serverName }),
-              status: 'error',
-            });
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-            cleanupServerState(serverName, oauthAttempt);
+            finishTimedOutPoll();
             return;
           }
 
@@ -639,15 +633,7 @@ export function useMCPServerManager({
             : !runtime || oauthAttempt?.generation == null;
           const failed = oauthAttempt ? attemptFailed : serverStatus?.connectionState === 'error';
           if (failed) {
-            if (runtime) void refreshRuntime();
-            showToast({
-              message: localize('com_ui_mcp_init_failed'),
-              status: 'error',
-            });
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-            cleanupServerState(serverName, oauthAttempt);
+            finishFailedPoll(localize('com_ui_mcp_init_failed'));
             return;
           }
 
@@ -666,22 +652,21 @@ export function useMCPServerManager({
         } catch (error) {
           if (!isCurrentPoll()) return;
           const status = getResponseStatus(error);
+          if (runtime && Date.now() - startedAt > oauthTimeoutMs) {
+            finishTimedOutPoll();
+            return;
+          }
           if (runtime && oauthAttempt && (status == null || status >= 500)) {
             timeoutId = setTimeout(pollOnce, getPollInterval(pollAttempts));
             pollIntervalsRef.current[serverName] = timeoutId;
             return;
           }
           if (oauthAttempt) {
-            if (runtime) void refreshRuntime();
-            showToast({ message: localize('com_ui_mcp_init_failed'), status: 'error' });
+            finishFailedPoll(localize('com_ui_mcp_init_failed'));
           } else {
             console.error(`[MCP Manager] Error polling server ${serverName}:`, error);
+            cleanupServerState(serverName, oauthAttempt);
           }
-          if (timeoutId) {
-            clearTimeout(timeoutId);
-          }
-          cleanupServerState(serverName, oauthAttempt);
-          return;
         }
       };
 
