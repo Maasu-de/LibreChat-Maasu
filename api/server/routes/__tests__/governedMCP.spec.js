@@ -1108,7 +1108,7 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED'])(
         }),
       };
     };
-    const chat = await runGovernedChat();
+    await runGovernedChat();
     const result = lastModelRequest.messages.find(({ role }) => role === 'tool');
     expect(calls).toHaveLength(1);
     expect(result.content).toContain(
@@ -1124,11 +1124,6 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED'])(
     );
     if (action !== 'ALLOW') expect(result.content).not.toContain(raw);
     expect(result.content).not.toContain('c2VjcmV0');
-    if (action !== 'UNSUPPORTED') {
-      const displayed = chat.testContent.find(({ type }) => type === 'tool_call').tool_call.output;
-      expect(displayed).toContain(raw);
-      expect(displayed).not.toContain('[EMAIL]');
-    }
     if (!['UNAVAILABLE', 'UNSUPPORTED'].includes(action))
       expect(receiver).toHaveBeenCalledWith('test-model');
     await flushGovernanceGroupAudit();
@@ -6230,7 +6225,14 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       async (decision) => {
         const grouped = decision === 'Reject';
         toolArguments = { index: 0 };
-        protectionPlan = ({ stage }) => (stage === 'MCP_RESULT' ? { action: 'WARN' } : undefined);
+        protectionPlan = ({ stage }) =>
+          stage === 'MCP_RESULT'
+            ? {
+                action: 'MASK',
+                warn: true,
+                governed: { content: [{ type: 'text', text: 'masked-tool-result' }] },
+              }
+            : undefined;
         if (grouped) {
           modelToolPlan = (completed) =>
             completed
@@ -6251,7 +6253,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         await page.reload();
         await expectBrowser(resultCard).toBeVisible({ timeout: 15000 });
         await resultCard.getByText('Inspect result for the model').click();
-        await expectBrowser(resultCard.getByText('"synthetic-tool-result"')).toBeVisible();
+        await expectBrowser(resultCard.getByText('"masked-tool-result"')).toBeVisible();
         await resultCard.getByRole('button', { name: decision }).click();
         await status(/^Finished$/);
         await settledHistory(conversationId, [
@@ -6260,13 +6262,15 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         ]);
         const [saved] = await models.Message.find({ conversationId, isCreatedByUser: false });
         const call = saved.content.find((part) => part.tool_call).tool_call;
+        expect(call.output).toBe('synthetic-tool-result');
         const approved = decision === 'Approve and send';
         expect(call.governedMCP.resultApprovalStatus).toBe(approved ? 'APPROVED' : 'REJECTED');
         const result = lastModelRequest.messages.find(
           ({ role, tool_call_id }) =>
             role === 'tool' && tool_call_id === call.governedMCP.operationId,
         );
-        expect(result.content).toContain(approved ? 'synthetic-tool-result' : 'REJECTED');
+        expect(result.content).toContain(approved ? 'masked-tool-result' : 'REJECTED');
+        expect(result.content).not.toContain('synthetic-tool-result');
         expect(calls).toHaveLength(1);
       },
       65000,

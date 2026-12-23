@@ -488,11 +488,11 @@ async function prepareMCPModelInput(
   };
   for (const { message, result, decision } of checked) {
     message.content =
-      decision.status === 'AUTHORIZED' && addResult(result, decision)
-        ? decision.content
-        : JSON.stringify({
-            status: decision.status === 'AUTHORIZED' ? 'EXPIRED' : decision.status,
-          });
+      decision.status === 'AUTHORIZED'
+        ? addResult(result, decision)
+          ? decision.content
+          : JSON.stringify({ status: 'EXPIRED' })
+        : JSON.stringify(decision.unsupported ?? { status: decision.status });
   }
   const savedMessages: GovernanceChatMessage[] = [];
   for (const { result, decision } of history ?? []) {

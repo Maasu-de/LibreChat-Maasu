@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { MCP_APPROVAL_HEADER } from 'librechat-data-provider';
-import type { MCPResultSource } from 'librechat-data-provider';
+import type { MCPResultSource, MCPUnsupportedApproval } from 'librechat-data-provider';
 import type { MCPApprovalPath, ModelReceiver, ToolReceiver } from './approvals';
 import type { MCPExecutionDetails } from './audit';
 import type { ServerRequest } from '~/types/http';
@@ -23,7 +23,7 @@ export interface MCPHistoryResult {
 
 type Transfer = NonNullable<MCPExecutionDetails['result_transfer']>;
 type ResultDecision =
-  | { status: Exclude<Transfer['status'], 'AUTHORIZED'> }
+  | { status: Exclude<Transfer['status'], 'AUTHORIZED'>; unsupported?: MCPUnsupportedApproval }
   | {
       status: 'AUTHORIZED';
       content: string;
@@ -89,9 +89,12 @@ export async function protectMCPResultForModel({
     run_id: req.governanceMCPRunId,
     result_transfer: transfer,
   };
-  const withhold = (status: Exclude<Transfer['status'], 'AUTHORIZED'>) => {
+  const withhold = (
+    status: Exclude<Transfer['status'], 'AUTHORIZED'>,
+    unsupported?: MCPUnsupportedApproval,
+  ) => {
     transfer.status = status;
-    return { status };
+    return { status, unsupported };
   };
   // The result can be considered by concurrent receivers. Each event has its own outbox batch.
   const audit = createGovernanceMCPExecutionAudit(user, source.connectionId, randomUUID());
@@ -157,7 +160,10 @@ export async function protectMCPResultForModel({
         groupIds: initial.groupIds,
       });
       if (result.resolution.status !== 'APPROVED') {
-        return withhold(result.resolution.status);
+        return withhold(
+          result.resolution.status,
+          result.resolution.status === 'UNSUPPORTED' ? result.resolution : undefined,
+        );
       }
       expiresAt = result.expiresAt;
       const current = await check();
