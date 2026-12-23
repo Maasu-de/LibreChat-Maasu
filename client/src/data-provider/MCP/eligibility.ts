@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useStore } from 'jotai';
 import { dataService } from 'librechat-data-provider';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -56,11 +56,13 @@ const pendingMounts = new WeakMap<QueryClient, Set<string>>();
 export function useRuntimeMCPEligibility({
   user,
   enabled: requested,
+  conversationId,
   refreshOnMount = true,
   pollPendingOAuth = false,
 }: {
   user?: RuntimeMCPIdentity;
   enabled: boolean;
+  conversationId?: string | null;
   refreshOnMount?: boolean;
   pollPendingOAuth?: boolean;
 }) {
@@ -74,6 +76,7 @@ export function useRuntimeMCPEligibility({
   );
   const key = useMemo(() => runtimeEligibilityKey(identity), [identity]);
   const enabled = identity != null;
+  const lastRefreshedConversation = useRef(conversationId);
   const statusQuery = useQuery<RuntimeMCPStatusObservation>({
     queryKey: runtimeStatusObservationKey(identity),
     enabled: false,
@@ -134,6 +137,7 @@ export function useRuntimeMCPEligibility({
 
   useEffect(() => {
     if (!enabled || !refreshOnMount) return;
+    lastRefreshedConversation.current = conversationId;
     const hash = JSON.stringify(key);
     const mounts = pendingMounts.get(queryClient) ?? new Set<string>();
     const fetchStatus = queryClient.getQueryState(key)?.fetchStatus;
@@ -143,11 +147,12 @@ export function useRuntimeMCPEligibility({
     pendingMounts.set(queryClient, mounts);
     queueMicrotask(() => mounts.delete(hash));
     void refreshRuntimeMCPEligibility(queryClient, identity);
-  }, [enabled, identity, key, queryClient, refreshOnMount]);
+  }, [conversationId, enabled, identity, key, queryClient, refreshOnMount]);
 
   const current =
     enabled &&
-    (!refreshOnMount || query.isFetchedAfterMount) &&
+    (!refreshOnMount ||
+      (query.isFetchedAfterMount && lastRefreshedConversation.current === conversationId)) &&
     query.isSuccess &&
     !query.isStale &&
     query.fetchStatus === 'idle'

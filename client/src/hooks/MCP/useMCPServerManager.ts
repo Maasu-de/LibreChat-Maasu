@@ -1,5 +1,6 @@
 import { useCallback, useState, useMemo, useRef, useEffect } from 'react';
 import { useAtom, useStore } from 'jotai';
+import { useParams } from 'react-router-dom';
 import { useToastContext } from '@librechat/client';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -92,6 +93,7 @@ export function useMCPServerManager({
 } = {}) {
   const localize = useLocalize();
   const { user } = useAuthContext();
+  const { conversationId: routeConversationId } = useParams();
   const userId = user?.id;
   const tenantId = user?.tenantId;
   const runtimeIdentity = useMemo(
@@ -121,6 +123,7 @@ export function useMCPServerManager({
   } = useRuntimeMCPEligibility({
     user: runtimeIdentity,
     enabled: runtime,
+    conversationId: conversationId == null ? undefined : (routeConversationId ?? conversationId),
     refreshOnMount: refreshRuntimeOnMount,
     pollPendingOAuth: true,
   });

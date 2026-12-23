@@ -1148,14 +1148,14 @@ async function enableRuntimeMCP(page: Page) {
   });
 }
 
-async function openMCPHistory(page: Page) {
-  await enableRuntimeMCP(page);
+async function mockMCPHistory(page: Page, withTools = true) {
   const conversationId = '84262b86-30fc-44d0-bc1f-5d86d10827a8';
   const conversation = {
     conversationId,
     endpoint: 'AI Governance Gateway',
     model: 'e2e-governed-model',
-    title: 'MCP history fixture',
+    title: withTools ? 'MCP history fixture' : 'Text-only history fixture',
+    updatedAt: '2026-01-01T12:00:00.000Z',
   };
   const question = {
     conversationId,
@@ -1183,18 +1183,134 @@ async function openMCPHistory(page: Page) {
           isCreatedByUser: false,
           sender: 'Assistant',
           text: '',
-          content: [
-            call('one'),
-            { type: 'text', text: 'Single and grouped calls' },
-            call('two'),
-            call('three'),
-          ],
+          content: withTools
+            ? [
+                call('one'),
+                { type: 'text', text: 'Single and grouped calls' },
+                call('two'),
+                call('three'),
+              ]
+            : [{ type: 'text', text: 'Saved text reply' }],
         },
       ],
     }),
   );
+  return conversation;
+}
+
+async function openMCPHistory(page: Page) {
+  await enableRuntimeMCP(page);
+  const { conversationId } = await mockMCPHistory(page);
   await page.goto(`/c/${conversationId}`);
   await expect(page.getByRole('textbox', { name: 'Message input' })).toBeVisible();
+}
+
+for (const navigation of ['text-only sidebar', 'tool sidebar', 'browser forward'] as const) {
+  test(`opening saved history via ${navigation} supersedes an earlier eligibility read`, async ({
+    page,
+  }) => {
+    const withTools = navigation === 'tool sidebar';
+    await enableRuntimeMCP(page);
+    const conversation = await mockMCPHistory(page, withTools);
+    await page.route(/\/api\/convos(?:\?.*)?$/, (route) =>
+      route.fulfill({ json: { conversations: [conversation], nextCursor: null } }),
+    );
+    await page.route('**/api/agents/chat/**', (route) =>
+      route.fulfill({ status: 403, json: { message: 'Synthetic browser test response' } }),
+    );
+
+    const oldStarted = Promise.withResolvers<void>();
+    const releaseOld = Promise.withResolvers<void>();
+    const oldReleased = Promise.withResolvers<void>();
+    const freshStarted = Promise.withResolvers<void>();
+    const releaseFresh = Promise.withResolvers<void>();
+    let phase: 'eligible' | 'held' | 'withdrawn' = 'eligible';
+    await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+      if (phase === 'held') {
+        oldStarted.resolve();
+        await releaseOld.promise;
+        await route.fulfill({ json: { records } }).catch(() => {});
+        oldReleased.resolve();
+        return;
+      }
+      if (phase === 'withdrawn') {
+        freshStarted.resolve();
+        await releaseFresh.promise;
+        return route.fulfill({ json: {} });
+      }
+      return route.fulfill({ json: { records } });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
+    );
+
+    try {
+      await newGovernedChat(page);
+      const entry = page.getByRole('button', { name: `${conversation.title} conversation` });
+      const savedURL = new RegExp(`/c/${conversation.conversationId}$`);
+      if (navigation === 'browser forward') {
+        await entry.click();
+        await expect(page).toHaveURL(savedURL);
+        await page.goBack();
+        await expect(page).toHaveURL(/\/c\/new$/);
+      }
+      const selector = page.getByRole('button', { name: 'MCP Servers', exact: true });
+      await expect(selector).toBeVisible();
+      phase = 'held';
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await oldStarted.promise;
+
+      phase = 'withdrawn';
+      if (navigation === 'browser forward') {
+        await page.goForward();
+      } else {
+        await entry.click();
+      }
+      await expect(page).toHaveURL(savedURL);
+      const reply = page.getByText(withTools ? 'Single and grouped calls' : 'Saved text reply');
+      await expect(reply).toBeVisible();
+      await freshStarted.promise;
+      await expect(selector).toHaveCount(0);
+      const freshResponse = page.waitForResponse(
+        (response) =>
+          response.url().endsWith('/api/mcp/servers?view=runtime') && response.status() === 200,
+      );
+      releaseFresh.resolve();
+      expect(await (await freshResponse).json()).toEqual({});
+      releaseOld.resolve();
+      await oldReleased.promise;
+      await expect(selector).toHaveCount(0);
+      if (withTools) {
+        await expect(
+          page.locator('button').getByText('Ran MCP tool', { exact: true }),
+        ).toBeVisible();
+        await expect(page.locator('button[aria-label="Used 2 tools"]')).toContainText('MCP tool');
+      }
+      const input = page.getByRole('textbox', { name: 'Message input' });
+      await input.fill('Continue the saved conversation');
+      if (withTools) {
+        await input.press('Enter');
+        await expect(page.getByText(/Saved tool results cannot be verified/)).toBeVisible();
+        await expect(input).toHaveValue('Continue the saved conversation');
+        return;
+      }
+      const [submitted] = await Promise.all([
+        page.waitForRequest(
+          (request) => request.method() === 'POST' && request.url().includes('/api/agents/chat/'),
+        ),
+        input.press('Enter'),
+      ]);
+      expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual([]);
+    } finally {
+      releaseOld.resolve();
+      releaseFresh.resolve();
+    }
+  });
 }
 
 for (const trigger of ['focus', 'reconnect'] as const) {
