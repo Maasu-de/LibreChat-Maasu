@@ -740,29 +740,39 @@ export function useMCPServerManager({
       });
       const startingState = getCurrentState();
       const selectOnCompletion = prepareMCPAutoSelection(serverName);
+      const isCurrentOwner = () => !runtime || runtimeOwner.current === runtimeIdentity;
       const isCurrentInitialization = () =>
-        !runtime ||
-        (runtimeOwner.current === runtimeIdentity && getCurrentState() === startingState);
+        isCurrentOwner() && (!runtime || getCurrentState() === startingState);
+      const handleFailure = (unavailable = false) => {
+        if (runtime && isCurrentOwner()) void refreshRuntime();
+        if (!isCurrentInitialization()) return;
+        showToast({
+          message: localize(
+            unavailable ? 'com_ui_mcp_oauth_unavailable' : 'com_ui_mcp_init_failed',
+            {
+              0: serverName,
+            },
+          ),
+          status: 'error',
+        });
+        if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+      };
       try {
         const response = await reinitializeMutation.mutateAsync(serverName);
         const runtimeAttempt =
           runtime && response.success && response.oauthRequired && response.oauthUrl
             ? response.oauthAttempt
             : undefined;
-        if (!isCurrentInitialization() && !runtimeAttempt) return response;
         if (
           !response.success ||
           ((administration || runtime) &&
             response.oauthRequired &&
             (!response.oauthUrl || !response.oauthAttempt))
         ) {
-          showToast({
-            message: localize('com_ui_mcp_init_failed', { 0: serverName }),
-            status: 'error',
-          });
-          if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+          handleFailure();
           return response;
         }
+        if (!isCurrentInitialization() && !runtimeAttempt) return response;
 
         if (response.oauthRequired && response.oauthUrl) {
           if (runtimeAttempt) {
@@ -827,20 +837,8 @@ export function useMCPServerManager({
         }
         return response;
       } catch (error) {
-        if (!isCurrentInitialization()) return;
         console.error(`[MCP Manager] Failed to initialize ${serverName}:`, error);
-        const unavailable = runtime && getResponseStatus(error) === 403;
-        showToast({
-          message: localize(
-            unavailable ? 'com_ui_mcp_oauth_unavailable' : 'com_ui_mcp_init_failed',
-            {
-              0: serverName,
-            },
-          ),
-          status: 'error',
-        });
-        if (runtime) void refreshRuntime();
-        if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+        handleFailure(runtime && getResponseStatus(error) === 403);
       }
     },
     [

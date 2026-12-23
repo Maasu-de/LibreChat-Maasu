@@ -1444,6 +1444,119 @@ for (const [completion, change] of [
   });
 }
 
+for (const [outcome, failure] of [
+  ['HTTP rejection', { status: 403, json: { success: false } }],
+  ['unsuccessful response', { json: { success: false } }],
+  ['incomplete OAuth response', { json: { success: true, oauthRequired: true } }],
+] as const) {
+  test(`reauthorization ${outcome} supersedes an earlier listing and preserves a recovered attempt`, async ({
+    page,
+  }) => {
+    const replacement = { flowId: 'reauth-flow', id: 'replacement-attempt', generation: 2 };
+    const initializationStarted = Promise.withResolvers<void>();
+    const releaseFailure = Promise.withResolvers<void>();
+    const earlierReadStarted = Promise.withResolvers<void>();
+    const releaseEarlierRead = Promise.withResolvers<void>();
+    const earlierReadReleased = Promise.withResolvers<void>();
+    const server = { ...records, requiresOAuth: true };
+    let phase: 'initial' | 'earlierRead' | 'withdrawn' = 'initial';
+    let cancelled = false;
+
+    await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+      if (phase === 'earlierRead') {
+        earlierReadStarted.resolve();
+        await releaseEarlierRead.promise;
+        await route.fulfill({ json: { records: server } }).catch(() => {});
+        earlierReadReleased.resolve();
+        return;
+      }
+      await route.fulfill({ json: phase === 'withdrawn' ? {} : { records: server } });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: {
+            records: {
+              requiresOAuth: true,
+              connectionState: phase === 'withdrawn' ? 'disconnected' : 'connected',
+              ...(phase !== 'initial' && !cancelled && { oauthAttempt: replacement }),
+            },
+          },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/records/reinitialize?view=runtime', async (route) => {
+      initializationStarted.resolve();
+      await releaseFailure.promise;
+      await route.fulfill(failure);
+    });
+    await page.route('**/api/mcp/oauth/status/reauth-flow?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          status: 'PENDING',
+          attemptId: replacement.id,
+          attemptGeneration: replacement.generation,
+        },
+      }),
+    );
+    await page.route('**/api/mcp/oauth/cancel/records?view=runtime', (route) => {
+      cancelled = true;
+      return route.fulfill({ json: { success: true } });
+    });
+
+    try {
+      await openMCPHistory(page);
+      const group = page.locator('button[aria-label="Used 2 tools"]');
+      const single = (label: string) => page.locator('button').getByText(label, { exact: true });
+      await expect(single('Ran lookup stock')).toBeVisible();
+      await expect(group).toContainText('lookup stock');
+      const selector = page.getByRole('button', { name: 'MCP Servers', exact: true });
+      await selector.click();
+      const available = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+      await available.getByRole('button').click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('button', { name: 'Reinitialize', exact: true }).click();
+      await initializationStarted.promise;
+
+      phase = 'earlierRead';
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await earlierReadStarted.promise;
+      const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+      await expect(cancel).toBeVisible();
+      await expect(single('Ran MCP tool')).toBeVisible();
+      await expect(group).toContainText('MCP tool');
+
+      phase = 'withdrawn';
+      const freshListing = page.waitForResponse(
+        (response) => response.url().endsWith('/api/mcp/servers?view=runtime'),
+        { timeout: 3000 },
+      );
+      releaseFailure.resolve();
+      expect(await (await freshListing).json()).toEqual({});
+      releaseEarlierRead.resolve();
+      await earlierReadReleased.promise;
+      await expect(cancel).toBeVisible();
+      await expect(single('Ran MCP tool')).toBeVisible();
+      await expect(group).toContainText('MCP tool');
+      await expect(available).toHaveCount(0);
+
+      const [cancelRequest] = await Promise.all([
+        page.waitForRequest((request) => request.url().includes('/api/mcp/oauth/cancel/records')),
+        cancel.click(),
+      ]);
+      expect(cancelRequest.postDataJSON()).toEqual({
+        flowId: replacement.flowId,
+        attemptId: replacement.id,
+      });
+      await expect(selector).toHaveCount(0);
+    } finally {
+      releaseFailure.resolve();
+      releaseEarlierRead.resolve();
+    }
+  });
+}
+
 for (const unavailableListing of ['servers', 'tools'] as const) {
   test(`recovers and replaces the cancellable OAuth attempt while ${unavailableListing} is unavailable`, async ({
     page,
