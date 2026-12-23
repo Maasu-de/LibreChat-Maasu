@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
+import { X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useFormContext } from 'react-hook-form';
-import { Checkbox } from '@librechat/client';
+import { Button, Checkbox } from '@librechat/client';
 import { PermissionTypes, Permissions, QueryKeys, dataService } from 'librechat-data-provider';
 import type { AgentForm } from '~/common';
 import UninitializedMCPTool from './UninitializedMCPTool';
@@ -18,15 +19,25 @@ export function GovernedMCPTools({ tools = [] }: { tools?: string[] }) {
     dataService.getAgentMCPTools,
     { cacheTime: 0, staleTime: 0, retry: false, refetchOnWindowFocus: true },
   );
+  const toolLabels = useRef(new Map<string, string>());
+  useEffect(() => {
+    if (isSuccess) {
+      for (const { pluginKey, serverName, name } of data) {
+        toolLabels.current.set(pluginKey, `${serverName} / ${name}`);
+      }
+    }
+  }, [data, isSuccess]);
   const available = isSuccess && !isFetching ? data : [];
   const keys = new Set(available.map((tool) => tool.pluginKey));
-  const blocked = tools.filter((key) => key.startsWith('mcp:') && !keys.has(key));
-  const toggle = (key: string) =>
-    setValue('tools', tools.includes(key) ? tools.filter((id) => id !== key) : [...tools, key], {
-      shouldDirty: true,
-    });
+  const unavailable = tools.filter((key) => key.startsWith('mcp:') && !keys.has(key));
+  const remove = (key: string) =>
+    setValue(
+      'tools',
+      tools.filter((id) => id !== key),
+      { shouldDirty: true },
+    );
 
-  if (!isFetching && !isError && !available.length && !blocked.length) return null;
+  if (!isFetching && !isError && !available.length && !unavailable.length) return null;
   return (
     <fieldset className="mb-4 space-y-2 text-sm">
       <legend className="font-medium">{localize('com_ui_mcp_servers')}</legend>
@@ -37,7 +48,13 @@ export function GovernedMCPTools({ tools = [] }: { tools?: string[] }) {
           <Checkbox
             aria-labelledby={pluginKey}
             checked={tools.includes(pluginKey)}
-            onCheckedChange={() => toggle(pluginKey)}
+            onCheckedChange={(checked) => {
+              if (checked) {
+                setValue('tools', [...tools, pluginKey], { shouldDirty: true });
+              } else {
+                remove(pluginKey);
+              }
+            }}
           />
           <span id={pluginKey} className="min-w-0 break-words">
             {serverName} / {name}
@@ -49,15 +66,37 @@ export function GovernedMCPTools({ tools = [] }: { tools?: string[] }) {
           </span>
         </label>
       ))}
-      {!isFetching &&
-        blocked.map((key) => (
-          <label key={key} className="flex items-center gap-2">
-            <Checkbox aria-labelledby={key} checked onCheckedChange={() => toggle(key)} />
-            <span id={key} className="min-w-0 break-all" title={key}>
-              {localize('com_agents_mcp_blocked')} ({key.slice(-12)})
-            </span>
-          </label>
-        ))}
+      {!isFetching && unavailable.length > 0 && (
+        <ul className="space-y-2">
+          {unavailable.map((key) => {
+            const label =
+              toolLabels.current.get(key) ?? localize('com_agents_mcp_saved_assignment');
+            const removeLabel = localize('com_agents_mcp_remove_assignment', { 0: label });
+            return (
+              <li key={key} className="flex items-center justify-between gap-2 pl-6">
+                <span className="min-w-0 break-words text-text-secondary">
+                  {label}
+                  <span className="block text-xs">
+                    {localize(
+                      isError ? 'com_agents_mcp_status_unavailable' : 'com_agents_mcp_blocked',
+                    )}
+                  </span>
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-7 shrink-0 text-text-secondary"
+                  aria-label={removeLabel}
+                  title={removeLabel}
+                  onClick={() => remove(key)}
+                >
+                  <X className="size-4" aria-hidden />
+                </Button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </fieldset>
   );
 }

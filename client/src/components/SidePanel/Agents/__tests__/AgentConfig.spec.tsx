@@ -1,7 +1,7 @@
 import React from 'react';
-import { dataService } from 'librechat-data-provider';
+import { QueryKeys, dataService } from 'librechat-data-provider';
 import { FormProvider, useForm } from 'react-hook-form';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AgentForm } from '~/common';
 import { useCreateAgentMutation, useUpdateAgentMutation } from '~/data-provider/Agents/mutations';
@@ -115,10 +115,12 @@ it.each(['create', 'update'])('refreshes eligibility after a rejected %s', async
   );
   fireEvent.click(await screen.findByRole('checkbox', { name: /lookup/ }));
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
-  expect(await screen.findByText(/com_agents_mcp_blocked/)).toBeInTheDocument();
+  expect(await screen.findByText('com_agents_mcp_blocked')).toBeInTheDocument();
+  expect(screen.getByText('records / lookup')).toBeInTheDocument();
   expect(screen.queryByText('com_agents_mcp_confirmation')).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole('checkbox', { name: /com_agents_mcp_blocked/ }));
-  expect(screen.queryByText(/com_agents_mcp_blocked/)).not.toBeInTheDocument();
+  expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'com_agents_mcp_remove_assignment' }));
+  expect(screen.queryByText('com_agents_mcp_blocked')).not.toBeInTheDocument();
 });
 
 it('adds reviewed tools with read-only confirmation and preserves blocked assignments', async () => {
@@ -132,12 +134,65 @@ it('adds reviewed tools with read-only confirmation and preserves blocked assign
     ]);
   renderConfig({ tools: [blocked] }, onSave);
   expect(await screen.findByText('com_agents_mcp_confirmation')).toBeInTheDocument();
-  expect(screen.getByText(/com_agents_mcp_blocked/)).toBeInTheDocument();
-  expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+  expect(screen.getByText('com_agents_mcp_blocked')).toBeInTheDocument();
+  expect(screen.getByText('com_agents_mcp_saved_assignment')).toBeInTheDocument();
+  expect(screen.queryByText(blocked.slice(-12), { exact: false })).not.toBeInTheDocument();
+  expect(screen.queryByTitle(blocked)).not.toBeInTheDocument();
+  expect(screen.getAllByRole('checkbox')).toHaveLength(1);
   fireEvent.click(screen.getByRole('checkbox', { name: /lookup/ }));
   fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
   await waitFor(() => expect(onSave).toHaveBeenCalled());
   expect(onSave.mock.calls[0][0].tools).toEqual([blocked, pluginKey]);
+});
+
+it('shows an unknown status when the policy cannot be checked', async () => {
+  const onSave = jest.fn();
+  const saved = `mcp:${'a'.repeat(24)}:${'b'.repeat(64)}`;
+  jest.mocked(dataService.getAgentMCPTools).mockRejectedValueOnce(new Error('Unavailable'));
+  renderConfig({ tools: [saved] }, onSave);
+  expect(await screen.findByText('com_agents_mcp_status_unavailable')).toBeInTheDocument();
+  expect(screen.queryByText('com_agents_mcp_blocked')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalled());
+  expect(onSave.mock.calls[0][0].tools).toEqual([saved]);
+});
+
+it('keeps each blocked status with its tool name and removes only the chosen assignment', async () => {
+  const queryClient = new QueryClient();
+  const onSave = jest.fn();
+  const tools = ['lookup', 'search', 'export'].map((name, index) => ({
+    name,
+    serverName: 'records',
+    pluginKey: `mcp:${'a'.repeat(24)}:${String(index).repeat(64)}`,
+    requireConfirmation: name === 'lookup',
+  }));
+  const [lookup, search, exportTool] = tools;
+  jest.mocked(dataService.getAgentMCPTools).mockResolvedValueOnce(tools);
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ConfigForm values={{ tools: tools.map(({ pluginKey }) => pluginKey) }} onSave={onSave} />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByRole('checkbox', { name: /search/ })).toBeChecked();
+
+  jest.mocked(dataService.getAgentMCPTools).mockResolvedValueOnce([lookup]);
+  await act(async () => {
+    await queryClient.invalidateQueries([QueryKeys.mcpTools, 'agent']);
+  });
+  const [searchRow, exportRow] = await screen.findAllByRole('listitem');
+  expect(searchRow).toHaveTextContent('records / search');
+  expect(exportRow).toHaveTextContent('records / export');
+  expect(within(searchRow).getByText('com_agents_mcp_blocked')).toBeInTheDocument();
+  expect(within(exportRow).getByText('com_agents_mcp_blocked')).toBeInTheDocument();
+  expect(screen.getByText('com_agents_mcp_confirmation')).toBeInTheDocument();
+
+  fireEvent.click(
+    within(searchRow).getByRole('button', { name: 'com_agents_mcp_remove_assignment' }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+  await waitFor(() => expect(onSave).toHaveBeenCalled());
+  expect(onSave.mock.calls[0][0].tools).toEqual([lookup.pluginKey, exportTool.pluginKey]);
+  expect(onSave.mock.calls[0][0].tools).not.toContain(search.pluginKey);
 });
 
 it('hides private builder metadata and avatar uploads while preserving existing form values', async () => {
