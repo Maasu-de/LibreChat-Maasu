@@ -768,6 +768,7 @@ for (const observation of ['status poll', 'cancellation conflict'] as const) {
     await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
       route.fulfill({
         json: {
+          success: true,
           connectionStatus: {
             personal: { connectionState: 'disconnected', requiresOAuth: true },
           },
@@ -835,6 +836,7 @@ for (const observation of ['status poll', 'cancellation conflict'] as const) {
     await expect(dialog.getByRole('button', { name: 'Authenticate', exact: true })).toBeVisible();
     await expect(dialog.getByRole('button', { name: 'Continue with OAuth' })).toHaveCount(0);
     await expect(cancel).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Authenticate', exact: true }).focus();
     await page.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
     const menu = page.getByRole('menu', { name: 'MCP Servers' });
@@ -872,6 +874,7 @@ test('a known OAuth attempt remains cancellable during a runtime-list outage', a
       ? route.fulfill({ status: 503, json: { error: 'Synthetic outage' } })
       : route.fulfill({
           json: {
+            success: true,
             connectionStatus: {
               personal: { connectionState: 'disconnected', requiresOAuth: true },
             },
