@@ -547,6 +547,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
         return baseline(url, options);
       });
       await act(async () => invalidateMCPTools(queryClient));
+      expect(queryClient.getQueryState(runtimeToolsKey)?.status).toBe('success');
       await waitFor(() => expectLabels('MCP tool'));
 
       get.mockImplementation(baseline);
