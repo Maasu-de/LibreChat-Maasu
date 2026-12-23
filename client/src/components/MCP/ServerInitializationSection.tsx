@@ -31,7 +31,7 @@ export default function ServerInitializationSection({
     connectionStatus,
     revokeOAuthForServer,
     governedRuntime,
-  } = useMCPServerManager({ conversationId, storageContextKey });
+  } = useMCPServerManager({ conversationId, storageContextKey, refreshRuntimeOnMount: false });
 
   const serverStatus = connectionStatus?.[serverName];
   const isConnected = serverStatus?.connectionState === 'connected';

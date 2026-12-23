@@ -1,4 +1,4 @@
-import React, { memo, useMemo } from 'react';
+import React, { memo, useEffect, useMemo } from 'react';
 import * as Ariakit from '@ariakit/react';
 import { ChevronDown } from 'lucide-react';
 import { TooltipAnchor } from '@librechat/client';
@@ -17,6 +17,14 @@ function MCPSelectContent() {
 
   const menuStore = Ariakit.useMenuStore({ focusLoop: true });
   const isOpen = menuStore.useState('open');
+  const hasOptions =
+    !!manager?.menuServers.length ||
+    !!manager?.hasUnavailableSelection ||
+    !!manager?.hiddenPendingOAuthServers.length;
+  const isChecking = manager?.governedRuntime && manager.isFetchingConnectionStatus;
+  useEffect(() => {
+    if (!hasOptions && !isChecking) menuStore.setOpen(false);
+  }, [hasOptions, isChecking, menuStore]);
 
   const selectedServers = useMemo(() => {
     if (!manager?.mcpValues || manager.mcpValues.length === 0) {
@@ -61,6 +69,7 @@ function MCPSelectContent() {
     placeholderText,
     connectionStatus,
     selectableServers,
+    menuServers,
     getConfigDialogProps,
     hiddenPendingOAuthServers,
     cancelOAuthFlow,
@@ -73,6 +82,7 @@ function MCPSelectContent() {
   }
 
   const configDialogProps = getConfigDialogProps();
+  const showMenu = hasOptions || (isOpen && isChecking);
 
   return (
     <>
@@ -90,6 +100,7 @@ function MCPSelectContent() {
                 'hover:bg-surface-hover hover:shadow-md active:shadow-inner',
                 'md:w-fit md:justify-start md:px-3',
                 isOpen && 'bg-surface-hover',
+                !showMenu && 'hidden',
               )}
             />
           }
@@ -121,11 +132,15 @@ function MCPSelectContent() {
           )}
         >
           <div className="flex max-h-[320px] flex-col gap-1 overflow-y-auto">
-            {selectableServers.map((server) => (
+            {!hasOptions && isChecking && (
+              <Ariakit.MenuItem disabled>{localize('com_ui_loading')}</Ariakit.MenuItem>
+            )}
+            {menuServers.map((server) => (
               <MCPServerMenuItem
                 key={server.serverName}
                 server={server}
                 isSelected={mcpValues?.includes(server.serverName) ?? false}
+                configurationOnly={manager.governedRuntime && !selectableServers.includes(server)}
                 connectionStatus={connectionStatus}
                 isInitializing={isInitializing}
                 statusIconProps={getServerStatusIconProps(server.serverName)}
@@ -165,18 +180,13 @@ function MCPSelectContent() {
 
 function MCPSelect() {
   const context = useBadgeRowContext();
-  const { selectableServers, governedRuntime, hasUnavailableSelection, hiddenPendingOAuthServers } =
-    context?.mcpServerManager ?? {};
+  const manager = context?.mcpServerManager;
   const canUseMcp = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,
     permission: Permissions.USE,
   });
 
-  const hasRetainedSelection = governedRuntime && hasUnavailableSelection;
-  if (
-    (!canUseMcp && !governedRuntime) ||
-    (!selectableServers?.length && !hasRetainedSelection && !hiddenPendingOAuthServers?.length)
-  ) {
+  if (!manager?.governedRuntime && (!canUseMcp || !manager?.menuServers.length)) {
     return null;
   }
 

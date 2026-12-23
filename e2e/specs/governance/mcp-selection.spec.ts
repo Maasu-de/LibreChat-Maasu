@@ -1,6 +1,28 @@
 import { expect, test } from '@playwright/test';
-import type { Request } from '@playwright/test';
+import type { Page, Request } from '@playwright/test';
 import { newGovernedChat } from './helpers';
+
+const connectionId = '1'.repeat(24);
+const toolId = 'a'.repeat(64);
+const records = { title: 'Eligible records', dbId: connectionId };
+const stockTool = {
+  name: 'lookup_stock',
+  pluginKey: `mcp:${connectionId}:${toolId}`,
+  description: '',
+};
+
+test.beforeEach(async ({ page }) => {
+  await page.route('**/api/mcp/tools?view=runtime', (route) =>
+    route.fulfill({
+      json: {
+        servers: {
+          records: { name: 'records', authenticated: true, tools: [stockTool] },
+          personal: { name: 'personal', authenticated: false, tools: [] },
+        },
+      },
+    }),
+  );
+});
 
 test('a governed composer submits an eligible MCP selection and offers personal OAuth', async ({
   page,
@@ -15,7 +37,7 @@ test('a governed composer submits an eligible MCP selection and offers personal 
   await page.route('**/api/mcp/servers?view=runtime', (route) =>
     route.fulfill({
       json: {
-        records: { title: 'Eligible records' },
+        records,
         personal: { title: 'Personal records', requiresOAuth: true },
       },
     }),
@@ -53,7 +75,7 @@ test('a governed composer submits an eligible MCP selection and offers personal 
     'true',
   );
   await page
-    .getByRole('menuitemcheckbox', { name: /Personal records/ })
+    .getByRole('menuitem', { name: /Personal records/ })
     .getByRole('button')
     .click();
   const dialog = page.getByRole('dialog');
@@ -95,7 +117,7 @@ test('a stale sign-in stops and users can clear a hidden selection without losin
       ? route.fulfill({ status: 503, json: { error: 'Synthetic outage' } })
       : route.fulfill({
           json: {
-            records: { title: 'Eligible records' },
+            records,
             personal: { title: 'Personal records', requiresOAuth: true },
           },
         }),
@@ -121,7 +143,7 @@ test('a stale sign-in stops and users can clear a hidden selection without losin
   await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
   await page.getByRole('menuitemcheckbox', { name: /Eligible records/ }).click();
   await page
-    .getByRole('menuitemcheckbox', { name: /Personal records/ })
+    .getByRole('menuitem', { name: /Personal records/ })
     .getByRole('button')
     .click();
   const dialog = page.getByRole('dialog');
@@ -191,7 +213,7 @@ test('the composer cancels only the OAuth attempt displayed after reload', async
   await newGovernedChat(page);
   await page.reload();
   await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
-  const server = page.getByRole('menuitemcheckbox', { name: /Personal records/ });
+  const server = page.getByRole('menuitem', { name: /Personal records/ });
   const cancel = server.getByRole('button', { name: 'Cancel' });
   await expect(cancel).toBeVisible();
   const [first, refreshed] = await Promise.all([
@@ -267,7 +289,7 @@ for (const transition of ['cancel', 'provider decline'] as const) {
     await page.reload();
     const selector = page.getByRole('button', { name: 'MCP Servers', exact: true });
     await selector.click();
-    const server = page.getByRole('menuitemcheckbox', { name: /Personal records/ });
+    const server = page.getByRole('menuitem', { name: /Personal records/ });
     await expect(server.getByRole('button', { name: 'Cancel' })).toBeVisible();
     statusWithdrawn = true;
     const status = await page.waitForResponse((response) =>
@@ -382,7 +404,7 @@ for (const transition of ['policy withdrawal', 'runtime-list outage'] as const) 
     const selector = page.getByRole('button', { name: 'MCP Servers', exact: true });
     await selector.click();
     await page
-      .getByRole('menuitemcheckbox', { name: /Personal records/ })
+      .getByRole('menuitem', { name: /Personal records/ })
       .getByRole('button')
       .click();
     const dialog = page.getByRole('dialog');
@@ -444,6 +466,8 @@ for (const ordering of ['replacement from polling', 'stale connection status'] a
     let replacementPolls = 0;
     const statusStarted = Promise.withResolvers<void>();
     const releaseStatus = Promise.withResolvers<void>();
+    const reinitializeStarted = Promise.withResolvers<void>();
+    const releaseReinitialize = Promise.withResolvers<void>();
     await page.route('**/api/mcp/servers?view=runtime', (route) =>
       route.fulfill({
         json: available ? { personal: { title: 'Personal records', requiresOAuth: true } } : {},
@@ -455,31 +479,39 @@ for (const ordering of ['replacement from polling', 'stale connection status'] a
         statusStarted.resolve();
         await releaseStatus.promise;
       }
-      return route.fulfill({
-        json: {
-          success: true,
-          connectionStatus: available
-            ? {
-                personal: {
-                  requiresOAuth: true,
-                  connectionState: stale ? 'connecting' : 'disconnected',
-                  ...(stale && { oauthAttempt: original }),
-                },
-              }
-            : {},
-        },
-      });
+      await route
+        .fulfill({
+          json: {
+            success: true,
+            connectionStatus: available
+              ? {
+                  personal: {
+                    requiresOAuth: true,
+                    connectionState: stale ? 'connecting' : 'disconnected',
+                    ...(stale && { oauthAttempt: original }),
+                  },
+                }
+              : {},
+          },
+        })
+        .catch((error) => {
+          if (!stale) throw error;
+        });
     });
-    await page.route('**/api/mcp/personal/reinitialize?view=runtime', (route) =>
-      route.fulfill({
+    await page.route('**/api/mcp/personal/reinitialize?view=runtime', async (route) => {
+      if (!polling) {
+        reinitializeStarted.resolve();
+        await releaseReinitialize.promise;
+      }
+      return route.fulfill({
         json: {
           success: true,
           oauthRequired: true,
           oauthUrl: 'https://authorization.example.test/authorize',
           oauthAttempt: polling ? original : replacement,
         },
-      }),
-    );
+      });
+    });
     await page.route('**/api/mcp/oauth/status/same-flow?view=runtime', (route) => {
       const attempt = polling && available ? original : replacement;
       if (attempt === replacement) replacementPolls++;
@@ -499,24 +531,24 @@ for (const ordering of ['replacement from polling', 'stale connection status'] a
       await newGovernedChat(page);
       await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
       const configure = page
-        .getByRole('menuitemcheckbox', { name: /Personal records/ })
+        .getByRole('menuitem', { name: /Personal records/ })
         .getByRole('button');
       await expect(configure).toBeVisible();
-      deferStatus = !polling;
       await configure.click();
       const dialog = page.getByRole('dialog');
-      if (!polling) await statusStarted.promise;
       await dialog.getByRole('button', { name: 'Authenticate', exact: true }).click();
+      if (!polling) {
+        await reinitializeStarted.promise;
+        deferStatus = true;
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await statusStarted.promise;
+        deferStatus = false;
+        releaseReinitialize.resolve();
+      }
       const continueButton = dialog.getByRole('button', { name: 'Continue with OAuth' });
       await expect(continueButton).toBeVisible();
       if (!polling) {
-        const staleResponse = page.waitForResponse((response) =>
-          response.url().includes('/api/mcp/connection/status?view=runtime'),
-        );
-        deferStatus = false;
         releaseStatus.resolve();
-        const status = await (await staleResponse).json();
-        expect(status.connectionStatus.personal.oauthAttempt).toEqual(original);
         await expect.poll(() => replacementPolls).toBeGreaterThan(0);
         await expect(continueButton).toBeVisible();
       }
@@ -541,6 +573,7 @@ for (const ordering of ['replacement from polling', 'stale connection status'] a
         attemptId: replacement.id,
       });
     } finally {
+      releaseReinitialize.resolve();
       releaseStatus.resolve();
     }
   });
@@ -644,7 +677,7 @@ for (const scenario of [
       await newGovernedChat(page);
       await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
       const configure = page
-        .getByRole('menuitemcheckbox', { name: /Personal records/ })
+        .getByRole('menuitem', { name: /Personal records/ })
         .getByRole('button');
       await expect(configure).toBeVisible();
       dialogOpening = true;
@@ -680,13 +713,8 @@ for (const scenario of [
         newest.id,
       );
       if (outcome !== 'PENDING') {
-        const staleResponse = page.waitForResponse(
-          (response) => response.request() === heldListRequest,
-        );
         releaseList.resolve();
-        expect((await (await staleResponse).json()).connectionStatus.personal.oauthAttempt.id).toBe(
-          second.id,
-        );
+        await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(0);
       }
 
       available = false;
@@ -791,7 +819,7 @@ for (const observation of ['status poll', 'cancellation conflict'] as const) {
     const button = page.getByRole('button', { name: 'MCP Servers', exact: true });
     await button.click();
     await page
-      .getByRole('menuitemcheckbox', { name: /Personal records/ })
+      .getByRole('menuitem', { name: /Personal records/ })
       .getByRole('button')
       .click();
     const dialog = page.getByRole('dialog');
@@ -873,7 +901,7 @@ test('a known OAuth attempt remains cancellable during a runtime-list outage', a
   await newGovernedChat(page);
   await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
   await page
-    .getByRole('menuitemcheckbox', { name: /Personal records/ })
+    .getByRole('menuitem', { name: /Personal records/ })
     .getByRole('button')
     .click();
   const dialog = page.getByRole('dialog');
@@ -925,7 +953,7 @@ for (const initiallySelected of [true, false]) {
       });
     });
     await page.route('**/api/mcp/servers?view=runtime', (route) =>
-      route.fulfill({ json: { records: { title: 'Eligible records' } } }),
+      route.fulfill({ json: { records } }),
     );
     await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
       route.fulfill({
@@ -951,10 +979,10 @@ for (const initiallySelected of [true, false]) {
     await newGovernedChat(page);
     const input = page.getByRole('textbox', { name: 'Message input' });
     const trigger = page.getByRole('button', { name: 'MCP Servers', exact: true });
-    const records = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+    const recordOption = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
     if (initiallySelected) {
       await trigger.click();
-      await records.click();
+      await recordOption.click();
       await page.keyboard.press('Escape');
     }
     const isSend = (request: Request) =>
@@ -971,8 +999,11 @@ for (const initiallySelected of [true, false]) {
           exact: true,
         })
         .click();
-      await records.click();
-      await expect(records).toHaveAttribute('aria-checked', initiallySelected ? 'false' : 'true');
+      await recordOption.click();
+      await expect(recordOption).toHaveAttribute(
+        'aria-checked',
+        initiallySelected ? 'false' : 'true',
+      );
       await page.keyboard.press('Escape');
     } finally {
       firstSendPending.resolve();
@@ -990,3 +1021,247 @@ for (const initiallySelected of [true, false]) {
     );
   });
 }
+
+async function openMCPHistory(page: Page) {
+  await page.route('**/api/config', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: { ...(await response.json()), governanceMCPExecutionEnabled: true },
+    });
+  });
+  const conversationId = '84262b86-30fc-44d0-bc1f-5d86d10827a8';
+  const conversation = {
+    conversationId,
+    endpoint: 'AI Governance Gateway',
+    model: 'e2e-governed-model',
+    title: 'MCP history fixture',
+  };
+  const question = {
+    conversationId,
+    messageId: 'history-question',
+    parentMessageId: '00000000-0000-0000-0000-000000000000',
+    isCreatedByUser: true,
+    sender: 'User',
+    text: 'Check inventory',
+  };
+  const call = (id: string) => ({
+    type: 'tool_call',
+    tool_call: { id, type: 'tool_call', name: toolId, args: '{}', output: 'done', progress: 1 },
+  });
+  await page.route(`**/api/convos/${conversationId}`, (route) =>
+    route.fulfill({ json: conversation }),
+  );
+  await page.route(`**/api/messages/${conversationId}`, (route) =>
+    route.fulfill({
+      json: [
+        question,
+        {
+          ...conversation,
+          messageId: 'history-answer',
+          parentMessageId: question.messageId,
+          isCreatedByUser: false,
+          sender: 'Assistant',
+          text: '',
+          content: [
+            call('one'),
+            { type: 'text', text: 'Single and grouped calls' },
+            call('two'),
+            call('three'),
+          ],
+        },
+      ],
+    }),
+  );
+  await page.goto(`/c/${conversationId}`);
+  await expect(page.getByRole('textbox', { name: 'Message input' })).toBeVisible();
+}
+
+for (const trigger of ['focus', 'reconnect'] as const) {
+  test(`a newer ${trigger} refresh supersedes withdrawn MCP access in the selector and history`, async ({
+    page,
+  }) => {
+    let withdrawn = false;
+    const releaseOld = Promise.withResolvers<void>();
+    const oldStarted = Promise.withResolvers<void>();
+    const freshStarted = Promise.withResolvers<void>();
+    const releaseFresh = Promise.withResolvers<void>();
+    const oldReleased = Promise.withResolvers<void>();
+    let verifiedAgain = false;
+    await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+      if (withdrawn) {
+        freshStarted.resolve();
+        await releaseFresh.promise;
+        return route.fulfill({ json: {} });
+      }
+      if (!verifiedAgain) {
+        oldStarted.resolve();
+        await releaseOld.promise;
+        // An aborted browser request may have no response channel left here.
+        await route.fulfill({ json: { records } }).catch(() => {});
+        oldReleased.resolve();
+        return;
+      }
+      return route.fulfill({ json: { records } });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: withdrawn
+            ? {}
+            : { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
+    );
+    // Keep the tool listing positive to verify that it cannot establish eligibility by itself.
+    try {
+      await openMCPHistory(page);
+      await oldStarted.promise;
+      await expect(page.locator('button').getByText('Ran MCP tool', { exact: true })).toBeVisible();
+      const group = page.locator('button[aria-label="Used 2 tools"]');
+      await expect(group).toContainText('MCP tool');
+      withdrawn = true;
+      if (trigger === 'focus') {
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event('blur'));
+          window.dispatchEvent(new Event('focus'));
+        });
+      } else {
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event('offline'));
+          window.dispatchEvent(new Event('online'));
+        });
+      }
+      await freshStarted.promise;
+      await expect(page.getByRole('button', { name: 'MCP Servers', exact: true })).toHaveCount(0);
+      await expect(group).toContainText('MCP tool');
+
+      const freshResponse = page.waitForResponse((response) =>
+        response.url().endsWith('/api/mcp/servers?view=runtime'),
+      );
+      releaseFresh.resolve();
+      expect(await (await freshResponse).json()).toEqual({});
+      releaseOld.resolve();
+      await oldReleased.promise;
+      await expect(page.getByRole('button', { name: 'MCP Servers', exact: true })).toHaveCount(0);
+      await expect(page.locator('button').getByText('Ran MCP tool', { exact: true })).toBeVisible();
+      await expect(group).toContainText('MCP tool');
+
+      withdrawn = false;
+      verifiedAgain = true;
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      const selector = page.getByRole('button', { name: 'MCP Servers', exact: true });
+      await selector.click();
+      await expect(page.getByRole('menuitemcheckbox', { name: /Eligible records/ })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(
+        page.locator('button').getByText('Ran lookup stock', { exact: true }),
+      ).toBeVisible();
+      await expect(group).toContainText('lookup stock');
+    } finally {
+      releaseOld.resolve();
+      releaseFresh.resolve();
+    }
+  });
+}
+
+test('OAuth revocation and both reauthorization outcomes refresh the selector and history', async ({
+  page,
+}) => {
+  let authorized = true;
+  let attempt = 0;
+  await page.route('**/api/mcp/servers?view=runtime', (route) =>
+    route.fulfill({ json: { records: { ...records, requiresOAuth: true } } }),
+  );
+  await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+    route.fulfill({
+      json: {
+        success: true,
+        connectionStatus: {
+          records: {
+            connectionState: authorized ? 'connected' : 'disconnected',
+            requiresOAuth: true,
+          },
+        },
+      },
+    }),
+  );
+  await page.route('**/api/mcp/tools?view=runtime', (route) =>
+    route.fulfill({
+      json: {
+        servers: {
+          records: {
+            name: 'records',
+            authenticated: authorized,
+            tools: authorized ? [stockTool] : [],
+          },
+        },
+      },
+    }),
+  );
+  await page.route('**/api/mcp/records/oauth/revoke?view=runtime', (route) => {
+    authorized = false;
+    return route.fulfill({ json: { success: true } });
+  });
+  await page.route('**/api/mcp/records/reinitialize?view=runtime', (route) => {
+    attempt += 1;
+    return route.fulfill({
+      json: {
+        success: true,
+        oauthRequired: true,
+        oauthUrl: 'https://authorization.example.test/authorize',
+        oauthAttempt: { flowId: `test-flow-${attempt}`, id: `attempt-${attempt}` },
+      },
+    });
+  });
+  await page.route(/\/api\/mcp\/oauth\/status\/test-flow-\d+\?view=runtime$/, (route) => {
+    authorized = attempt === 2;
+    return route.fulfill({
+      json: {
+        status: 'COMPLETED',
+        completed: true,
+        failed: false,
+        attemptId: `attempt-${attempt}`,
+      },
+    });
+  });
+  await openMCPHistory(page);
+  const group = page.locator('button[aria-label="Used 2 tools"]');
+  await expect(page.locator('button').getByText('Ran lookup stock', { exact: true })).toBeVisible();
+  await expect(group).toContainText('lookup stock');
+  await page.getByRole('button', { name: 'MCP Servers', exact: true }).click();
+  await page
+    .getByRole('menuitemcheckbox', { name: /Eligible records/ })
+    .getByRole('button')
+    .click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Revoke', exact: true }).click();
+  const authenticate = dialog.getByRole('button', { name: 'Authenticate', exact: true });
+  await expect(authenticate).toBeVisible();
+  await expect(page.locator('button').getByText('Ran MCP tool', { exact: true })).toBeVisible();
+  await expect(group).toContainText('MCP tool');
+
+  const firstCompletion = page.waitForResponse((r) =>
+    r.url().includes('/oauth/status/test-flow-1'),
+  );
+  await authenticate.click();
+  await firstCompletion;
+  await expect(authenticate).toBeVisible();
+  await expect(page.locator('button').getByText('Ran MCP tool', { exact: true })).toBeVisible();
+  await expect(group).toContainText('MCP tool');
+
+  const secondCompletion = page.waitForResponse((r) =>
+    r.url().includes('/oauth/status/test-flow-2'),
+  );
+  await authenticate.click();
+  await secondCompletion;
+  await expect(page.locator('button').getByText('Ran lookup stock', { exact: true })).toBeVisible();
+  await expect(group).toContainText('lookup stock');
+  await page.keyboard.press('Escape');
+  const menu = page.getByRole('menu', { name: 'MCP Servers' });
+  if (!(await menu.isVisible())) {
+    await page.getByRole('button', { name: 'Eligible records', exact: true }).click();
+  }
+  await expect(menu.getByRole('menuitemcheckbox', { name: /Eligible records/ })).toBeVisible();
+});

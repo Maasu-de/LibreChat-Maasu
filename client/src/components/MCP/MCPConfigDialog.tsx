@@ -27,6 +27,7 @@ interface MCPConfigDialogProps {
   conversationId?: string | null;
   storageContextKey?: string;
   cancelPendingOAuth?: () => void;
+  checking?: boolean;
 }
 
 export default function MCPConfigDialog({
@@ -41,6 +42,7 @@ export default function MCPConfigDialog({
   conversationId,
   storageContextKey,
   cancelPendingOAuth,
+  checking = false,
 }: MCPConfigDialogProps) {
   const localize = useLocalize();
 
@@ -159,11 +161,13 @@ export default function MCPConfigDialog({
           </div>
         </OGDialogHeader>
 
-        {cancelPendingOAuth ? (
+        {cancelPendingOAuth && (
           <Button onClick={cancelPendingOAuth} variant="outline">
             {localize('com_ui_cancel')}
           </Button>
-        ) : (
+        )}
+        {!cancelPendingOAuth && checking && <Spinner className="mx-auto size-5" />}
+        {!cancelPendingOAuth && !checking && (
           <>
             <CustomUserVarsSection
               serverName={serverName}

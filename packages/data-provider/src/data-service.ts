@@ -1,11 +1,11 @@
 import type { AxiosResponse } from 'axios';
-import type { TContextProjectionRequest, TContextUsageEvent } from './types/runs';
 import type {
   GovernanceModelsConfig,
   MCPApprovalResolution,
   MCPApprovalResolutionRequest,
   MCPApprovalLookup,
 } from './types/governance';
+import type { TContextProjectionRequest, TContextUsageEvent } from './types/runs';
 import type { TFileConfig } from './file-config';
 import type * as t from './types';
 import * as permissions from './accessPermissions';
@@ -258,8 +258,12 @@ export const bindActionOAuth = (actionId: string): Promise<{ success: boolean }>
   return request.post(endpoints.actionOAuthBind(actionId));
 };
 
-export const getMCPConnectionStatus = (runtime = false): Promise<q.MCPConnectionStatusResponse> => {
-  return request.get(mcpRuntimeView(endpoints.mcpConnectionStatus(), runtime));
+export const getMCPConnectionStatus = (
+  runtime = false,
+  signal?: AbortSignal,
+): Promise<q.MCPConnectionStatusResponse> => {
+  const url = mcpRuntimeView(endpoints.mcpConnectionStatus(), runtime);
+  return signal ? request.get(url, { signal }) : request.get(url);
 };
 
 export const getMCPServerConnectionStatus = (
@@ -710,8 +714,12 @@ export const deleteAgentAction = async ({
  *
  * Ensure and List loaded mcp server configs from the cache Enriched with effective permissions.
  */
-export const getMCPServers = async (runtime = false): Promise<mcp.MCPServersListResponse> => {
-  return request.get(mcpRuntimeView(endpoints.mcp.servers, runtime));
+export const getMCPServers = (
+  runtime = false,
+  signal?: AbortSignal,
+): Promise<mcp.MCPServersListResponse> => {
+  const url = mcpRuntimeView(endpoints.mcp.servers, runtime);
+  return signal ? request.get(url, { signal }) : request.get(url);
 };
 
 /**

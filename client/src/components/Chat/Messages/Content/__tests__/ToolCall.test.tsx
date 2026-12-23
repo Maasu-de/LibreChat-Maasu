@@ -2,12 +2,17 @@ import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { Tools, Constants } from 'librechat-data-provider';
 import { render, screen, fireEvent } from '@testing-library/react';
-import { useGetStartupConfig, useMCPToolsQuery } from '~/data-provider';
+import { useRuntimeMCPEligibility } from '~/data-provider/MCP/eligibility';
 import { useMCPApproval } from '~/data-provider/MCP/approvals';
-import ToolCall from '../ToolCall';
 import translations from '~/locales/en/translation.json';
+import { useGetStartupConfig } from '~/data-provider';
+import ToolCall from '../ToolCall';
 
 // Mock dependencies
+jest.mock('~/hooks/AuthContext', () => ({
+  AuthContext: jest.requireActual('react').createContext({ user: { id: 'caller' } }),
+}));
+
 jest.mock('~/hooks', () => ({
   useAuthContext: () => ({ user: { id: 'caller' } }),
   useLocalize: () => {
@@ -50,9 +55,13 @@ jest.mock('~/hooks/MCP', () => ({
   useMCPIconMap: () => new Map(),
 }));
 
+jest.mock('~/data-provider/MCP/eligibility', () => ({
+  ...jest.requireActual('~/data-provider/MCP/eligibility'),
+  useRuntimeMCPEligibility: jest.fn(() => ({})),
+}));
+
 jest.mock('~/data-provider', () => ({
   useGetStartupConfig: jest.fn(),
-  useMCPToolsQuery: jest.fn(),
 }));
 
 jest.mock('~/components/Chat/Messages/Content/MessageContent', () => ({
@@ -132,7 +141,7 @@ describe('ToolCall', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (useGetStartupConfig as jest.Mock).mockReturnValue({ data: {} });
-    (useMCPToolsQuery as jest.Mock).mockReturnValue({});
+    (useRuntimeMCPEligibility as jest.Mock).mockReturnValue({});
   });
 
   describe('governed MCP tool labels', () => {
@@ -175,14 +184,16 @@ describe('ToolCall', () => {
 
     it('renders the tool name from the current runtime listing', () => {
       enableGovernedMCP();
-      (useMCPToolsQuery as jest.Mock).mockReturnValue({
-        isSuccess: true,
-        isFetchedAfterMount: true,
-        fetchStatus: 'idle',
-        data: {
-          servers: {
-            inventory: {
-              tools: [{ name: 'lookup_stock', pluginKey: `mcp:${'b'.repeat(24)}:${toolId}` }],
+      (useRuntimeMCPEligibility as jest.Mock).mockReturnValue({
+        current: {
+          servers: { inventory: { dbId: 'inventory' } },
+          status: { connectionStatus: { inventory: { connectionState: 'connected' } } },
+          tools: {
+            servers: {
+              inventory: {
+                authenticated: true,
+                tools: [{ name: 'lookup_stock', pluginKey: `mcp:inventory:${toolId}` }],
+              },
             },
           },
         },
@@ -190,8 +201,8 @@ describe('ToolCall', () => {
 
       renderWithRecoil(<ToolCall {...mockProps} name={toolId} />);
 
-      expect(useMCPToolsQuery).toHaveBeenCalledWith(
-        expect.objectContaining({ runtime: true, enabled: true }),
+      expect(useRuntimeMCPEligibility).toHaveBeenCalledWith(
+        expect.objectContaining({ user: { id: 'caller' }, enabled: true }),
       );
       expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed lookup stock');
       expect(screen.queryByText(new RegExp(toolId))).toBeNull();
@@ -199,11 +210,8 @@ describe('ToolCall', () => {
 
     it('uses a generic label when the tool is absent from the runtime listing', () => {
       enableGovernedMCP();
-      (useMCPToolsQuery as jest.Mock).mockReturnValue({
-        isSuccess: true,
-        isFetchedAfterMount: true,
-        fetchStatus: 'idle',
-        data: { servers: {} },
+      (useRuntimeMCPEligibility as jest.Mock).mockReturnValue({
+        current: { servers: {} },
       });
 
       renderWithRecoil(<ToolCall {...mockProps} name={toolId} />);

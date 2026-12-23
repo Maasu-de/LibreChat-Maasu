@@ -1,13 +1,13 @@
-import type { MCPCallStatus } from 'librechat-data-provider';
 import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Tools, Constants, ContentTypes, dataService } from 'librechat-data-provider';
 import type { TAttachment, TMessageContentParts } from 'librechat-data-provider';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useMCPToolsQuery } from '~/data-provider';
-import ToolCallGroup from '../ToolCallGroup';
+import type { MCPCallStatus } from 'librechat-data-provider';
+import { useRuntimeMCPEligibility } from '~/data-provider/MCP/eligibility';
 import { scheduleMessageContentLayoutReconcile } from '~/hooks';
+import ToolCallGroup from '../ToolCallGroup';
 
 jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
@@ -46,11 +46,15 @@ jest.mock('~/hooks', () => ({
   scheduleMessageContentLayoutReconcile: jest.fn(() => jest.fn()),
 }));
 
+jest.mock('~/data-provider/MCP/eligibility', () => ({
+  ...jest.requireActual('~/data-provider/MCP/eligibility'),
+  useRuntimeMCPEligibility: jest.fn(() => ({})),
+}));
+
 jest.mock('~/data-provider', () => ({
   useGetStartupConfig: () => ({
     data: { governancePilotEnabled: true, governanceMCPExecutionEnabled: true },
   }),
-  useMCPToolsQuery: jest.fn(() => ({})),
 }));
 
 jest.mock('~/hooks/MCP', () => ({
@@ -235,14 +239,16 @@ describe('ToolCallGroup image hoisting', () => {
   it('shows names or fallback labels for governed MCP tools in a collapsed group', () => {
     const listed = 'a'.repeat(64);
     const unlisted = 'b'.repeat(64);
-    (useMCPToolsQuery as jest.Mock).mockReturnValue({
-      isSuccess: true,
-      isFetchedAfterMount: true,
-      fetchStatus: 'idle',
-      data: {
-        servers: {
-          inventory: {
-            tools: [{ name: 'lookup_stock', pluginKey: `mcp:inventory:${listed}` }],
+    (useRuntimeMCPEligibility as jest.Mock).mockReturnValue({
+      current: {
+        servers: { inventory: { dbId: 'inventory' } },
+        status: { connectionStatus: { inventory: { connectionState: 'connected' } } },
+        tools: {
+          servers: {
+            inventory: {
+              authenticated: true,
+              tools: [{ name: 'lookup_stock', pluginKey: `mcp:inventory:${listed}` }],
+            },
           },
         },
       },

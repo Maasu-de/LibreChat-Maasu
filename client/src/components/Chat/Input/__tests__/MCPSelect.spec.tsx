@@ -34,7 +34,10 @@ jest.mock('~/Providers', () => ({
   useBadgeRowContext: () => ({
     conversationId: 'test-conv',
     storageContextKey: undefined,
-    mcpServerManager: mockMcpServerManager,
+    mcpServerManager: {
+      ...mockMcpServerManager,
+      menuServers: mockMcpServerManager.selectableServers,
+    },
   }),
 }));
 
