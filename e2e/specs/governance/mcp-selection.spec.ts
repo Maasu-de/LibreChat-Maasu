@@ -1273,20 +1273,26 @@ test('OAuth revocation and both reauthorization outcomes refresh the selector an
   await expect(menu.getByRole('menuitemcheckbox', { name: /Eligible records/ })).toBeVisible();
 });
 for (const [completion, change] of [
-  ['OAuth polling', 'clear'],
-  ['OAuth polling', 'add'],
-  ['initialization', 'clear'],
-  ['initialization', 'add'],
+  ['OAuth polling', 'clear another selection'],
+  ['OAuth polling', 'add another selection'],
+  ['OAuth polling', 'clear the reauthorizing connection'],
+  ['OAuth polling', 'uncheck the reauthorizing connection'],
+  ['initialization', 'clear another selection'],
+  ['initialization', 'add another selection'],
+  ['initialization', 'clear the reauthorizing connection'],
+  ['initialization', 'uncheck the reauthorizing connection'],
 ] as const) {
-  test(`${completion} preserves a selection ${change} made after settings close`, async ({
-    page,
-  }) => {
+  test(`${completion} preserves the choice to ${change} after settings close`, async ({ page }) => {
     const personalId = '2'.repeat(24);
     const personal = { title: 'Personal records', requiresOAuth: true, dbId: personalId };
     const attempt = { flowId: 'selection-flow', id: 'selection-attempt', generation: 1 };
     const finish = Promise.withResolvers<void>();
     const initializing = Promise.withResolvers<void>();
-    let authorized = false;
+    const reauthorizing = change.endsWith('the reauthorizing connection');
+    const uncheck = change.startsWith('uncheck');
+    const adding = change.startsWith('add');
+    const expectedSelection = adding ? ['records', 'personal'] : ['personal'];
+    let authorized = reauthorizing;
     let listingUnavailable = false;
     await page.route('**/api/mcp/servers?view=runtime', (route) =>
       listingUnavailable
@@ -1355,27 +1361,34 @@ for (const [completion, change] of [
     const selector = (name: string) => page.getByRole('button', { name, exact: true });
     const menu = page.getByRole('menu', { name: 'MCP Servers' });
     const recordsOption = menu.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+    const personalOption = menu.getByRole('menuitemcheckbox', { name: /Personal records/ });
     const dialog = page.getByRole('dialog');
     try {
       await enableRuntimeMCP(page);
       await newGovernedChat(page);
       await selector('MCP Servers').click();
-      if (change === 'clear') {
+      if (change === 'clear another selection') {
         await recordsOption.click();
         await expect(recordsOption).toHaveAttribute('aria-checked', 'true');
       }
+      if (reauthorizing) {
+        await personalOption.click();
+        await expect(personalOption).toHaveAttribute('aria-checked', 'true');
+      }
       await menu
-        .getByRole('menuitem', { name: /Personal records/ })
+        .getByRole(reauthorizing ? 'menuitemcheckbox' : 'menuitem', { name: /Personal records/ })
         .getByRole('button')
         .click();
-      await dialog.getByRole('button', { name: 'Authenticate', exact: true }).click();
+      await dialog
+        .getByRole('button', { name: reauthorizing ? 'Reinitialize' : 'Authenticate', exact: true })
+        .click();
       await initializing.promise;
       if (completion === 'OAuth polling') {
         await expect(dialog.getByRole('button', { name: 'Continue with OAuth' })).toBeVisible();
       }
       await page.keyboard.press('Escape');
       await expect(dialog).toHaveCount(0);
-      if (change === 'clear') {
+      if (change.startsWith('clear')) {
         listingUnavailable = true;
         const outage = page.waitForResponse(
           (r) => r.url().endsWith('/api/mcp/servers?view=runtime') && r.status() === 503,
@@ -1388,6 +1401,11 @@ for (const [completion, change] of [
           .poll(() => page.evaluate(() => localStorage.getItem('LAST_MCP_new')))
           .toBe('[]');
         listingUnavailable = false;
+      } else if (uncheck) {
+        if (!(await menu.isVisible())) await selector('Personal records').click();
+        await personalOption.click();
+        await expect(personalOption).toHaveAttribute('aria-checked', 'false');
+        await page.keyboard.press('Escape');
       } else {
         if (!(await menu.isVisible())) await selector('MCP Servers').click();
         await recordsOption.click();
@@ -1395,14 +1413,21 @@ for (const [completion, change] of [
         await page.keyboard.press('Escape');
       }
       finish.resolve();
-      await selector(change === 'clear' ? 'Personal records' : '2 selected').click();
-      await expect(recordsOption).toHaveAttribute(
-        'aria-checked',
-        change === 'clear' ? 'false' : 'true',
-      );
       await expect(
-        menu.getByRole('menuitemcheckbox', { name: /Personal records/ }),
-      ).toHaveAttribute('aria-checked', 'true');
+        page.getByText(
+          completion === 'OAuth polling'
+            ? "MCP server 'personal' authenticated successfully"
+            : "MCP server 'personal' initialized successfully",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      const authorizedLabel = adding ? '2 selected' : 'Personal records';
+      await selector(reauthorizing ? 'MCP Servers' : authorizedLabel).click();
+      await expect(recordsOption).toHaveAttribute('aria-checked', adding ? 'true' : 'false');
+      await expect(personalOption).toHaveAttribute(
+        'aria-checked',
+        reauthorizing ? 'false' : 'true',
+      );
       await page.keyboard.press('Escape');
       const input = page.getByRole('textbox', { name: 'Message input' });
       await input.fill('Use the updated MCP selection');
@@ -1410,8 +1435,8 @@ for (const [completion, change] of [
         page.waitForRequest((r) => r.method() === 'POST' && r.url().includes('/api/agents/chat/')),
         input.press('Enter'),
       ]);
-      expect(submitted.postDataJSON().ephemeralAgent?.mcp).toEqual(
-        change === 'clear' ? ['personal'] : ['records', 'personal'],
+      expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(
+        reauthorizing ? [] : expectedSelection,
       );
     } finally {
       finish.resolve();

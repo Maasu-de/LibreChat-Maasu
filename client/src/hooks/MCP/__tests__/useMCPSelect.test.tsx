@@ -107,6 +107,32 @@ describe('useMCPSelect', () => {
     );
   });
 
+  it('honors removals from another manager for the same conversation and action', () => {
+    const { Wrapper, servers } = createWrapper(['records']);
+    const { result } = renderHook(
+      () => ({
+        composer: useMCPSelect({ conversationId: 'first', servers }),
+        dialog: useMCPSelect({ conversationId: 'first', servers }),
+        other: useMCPSelect({ conversationId: 'other', servers }),
+      }),
+      { wrapper: Wrapper },
+    );
+    act(() => result.current.composer.setMCPValues(['records']));
+    const finish = result.current.dialog.prepareMCPAutoSelection('records');
+    const finishOther = result.current.other.prepareMCPAutoSelection('records');
+    act(() => {
+      result.current.composer.setMCPValues([]);
+      finish();
+      finishOther();
+    });
+    expect(result.current.composer.mcpValues).toEqual([]);
+    expect(result.current.other.mcpValues).toEqual(['records']);
+
+    const finishLater = result.current.dialog.prepareMCPAutoSelection('records');
+    act(finishLater);
+    expect(result.current.composer.mcpValues).toEqual(['records']);
+  });
+
   it('keeps administrative inspection separate from chat and agent selections', () => {
     const { Wrapper, servers } = createWrapper(['remote']);
     const { result } = renderHook(

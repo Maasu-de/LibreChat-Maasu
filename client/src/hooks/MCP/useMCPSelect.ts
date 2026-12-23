@@ -5,6 +5,7 @@ import { useAtom, useStore } from 'jotai';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
 import {
   ephemeralAgentByConvoId,
+  mcpSelectionRemovalsAtomFamily,
   useGetEphemeralAgent,
   mcpValuesAtomFamily,
   mcpPinnedAtom,
@@ -45,6 +46,7 @@ export function useMCPSelect({
   const { data: startupConfig } = useGetStartupConfig();
   const [isPinned, setIsPinned] = useAtom(mcpPinnedAtom);
   const selectionAtom = mcpValuesAtomFamily(mcpAtomKey);
+  const removalsAtom = mcpSelectionRemovalsAtomFamily(mcpAtomKey);
   const store = useStore();
   const [mcpValues, setMCPValuesRaw] = useAtom(selectionAtom);
   const [ephemeralAgent, setEphemeralAgent] = useRecoilState(ephemeralAgentByConvoId(key));
@@ -129,13 +131,17 @@ export function useMCPSelect({
       if (!enabled) {
         return;
       }
-      let value = selection;
-      if (typeof selection === 'function') {
-        const current = getEphemeralAgent(key)?.mcp ?? store.get(selectionAtom);
-        value = selection(current);
-        if (value === current) return;
+      const current = getEphemeralAgent(key)?.mcp ?? store.get(selectionAtom);
+      const value = typeof selection === 'function' ? selection(current) : selection;
+      if (!Array.isArray(value) || (typeof selection === 'function' && value === current)) return;
+      const removed = current.filter((name) => !value.includes(name));
+      if (removed.length > 0) {
+        store.set(removalsAtom, (previous) => {
+          const next = new Map(previous);
+          for (const name of removed) next.set(name, (previous.get(name) ?? 0) + 1);
+          return next;
+        });
       }
-      if (!Array.isArray(value)) return;
       setMCPValuesRaw(value);
       setEphemeralAgent((prev) => {
         if (!isEqual(prev?.mcp, value)) {
@@ -155,11 +161,25 @@ export function useMCPSelect({
       getEphemeralAgent,
       key,
       selectionAtom,
+      removalsAtom,
       store,
       setMCPValuesRaw,
       setEphemeralAgent,
       storageContextKey,
     ],
+  );
+
+  const prepareMCPAutoSelection = useCallback(
+    (serverName: string) => {
+      const removal = store.get(removalsAtom).get(serverName);
+      return () => {
+        if (store.get(removalsAtom).get(serverName) !== removal) return;
+        setMCPValues((current) =>
+          current.includes(serverName) ? current : [...current, serverName],
+        );
+      };
+    },
+    [removalsAtom, setMCPValues, store],
   );
 
   return {
@@ -169,5 +189,6 @@ export function useMCPSelect({
       enabled && (ephemeralAgent?.mcp?.some((name) => !configuredServers.has(name)) ?? false),
     setIsPinned,
     setMCPValues,
+    prepareMCPAutoSelection,
   };
 }

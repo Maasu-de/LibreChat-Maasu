@@ -190,21 +190,20 @@ export function useMCPServerManager({
     [currentRuntime, menuServers],
   );
 
-  const { mcpValues, setMCPValues, hasUnavailableSelection, isPinned, setIsPinned } = useMCPSelect({
+  const {
+    mcpValues,
+    setMCPValues,
+    prepareMCPAutoSelection,
+    hasUnavailableSelection,
+    isPinned,
+    setIsPinned,
+  } = useMCPSelect({
     conversationId,
     storageContextKey,
     servers: selectableServers,
     enabled: !administration && startupConfig != null && (!governedChat || runtime),
     discardUnavailable: currentRuntime != null,
   });
-  const addMCPSelection = useCallback(
-    (serverName: string) => {
-      setMCPValues((current) =>
-        current.includes(serverName) ? current : [...current, serverName],
-      );
-    },
-    [setMCPValues],
-  );
 
   // Check if specific permission bit is set
   const checkEffectivePermission = useCallback(
@@ -383,9 +382,14 @@ export function useMCPServerManager({
   );
 
   const startServerPolling = useCallback(
-    function startPolling(serverName: string, oauthAttempt?: MCPOAuthAttempt, recovered = false) {
+    function startPolling(
+      serverName: string,
+      oauthAttempt?: MCPOAuthAttempt,
+      selectOnCompletion?: () => void,
+    ) {
       stopServerPolling(serverName);
 
+      const recovered = selectOnCompletion == null;
       let pollAttempts = 0;
       let timeoutId: NodeJS.Timeout | null = null;
       const startedAt = Date.now();
@@ -503,7 +507,7 @@ export function useMCPServerManager({
               attemptStatus.attemptId !== oauthAttempt.id &&
               observeRuntimeAttempt(serverName, observed, before)
             ) {
-              startPolling(serverName, observed, true);
+              startPolling(serverName, observed);
               return;
             }
           }
@@ -579,7 +583,7 @@ export function useMCPServerManager({
 
             const config = latest?.servers[serverName];
             if (config?.chatMenu !== false && !config?.consumeOnly) {
-              addMCPSelection(serverName);
+              selectOnCompletion?.();
             }
 
             if (!runtime) await invalidateMCPTools(queryClient);
@@ -666,7 +670,6 @@ export function useMCPServerManager({
       queryClient,
       showToast,
       localize,
-      addMCPSelection,
       cleanupServerState,
       stopServerPolling,
       administration,
@@ -692,7 +695,7 @@ export function useMCPServerManager({
           getServerInitState(statusObservation.attemptsAtStart, serverName),
         )
       ) {
-        startServerPolling(serverName, oauthAttempt, true);
+        startServerPolling(serverName, oauthAttempt);
       }
     }
   }, [statusObservation, observeRuntimeAttempt, startServerPolling]);
@@ -736,6 +739,7 @@ export function useMCPServerManager({
         ...(runtime && { oauthOwnerId: runtimeOwnerId }),
       });
       const startingState = getCurrentState();
+      const selectOnCompletion = prepareMCPAutoSelection(serverName);
       const isCurrentInitialization = () =>
         !runtime ||
         (runtimeOwner.current === runtimeIdentity && getCurrentState() === startingState);
@@ -786,6 +790,7 @@ export function useMCPServerManager({
           startServerPolling(
             serverName,
             administration || runtime ? response.oauthAttempt : undefined,
+            selectOnCompletion,
           );
         } else {
           if (runtime) await refreshRuntime();
@@ -815,7 +820,7 @@ export function useMCPServerManager({
               !config?.consumeOnly &&
               eligibleRuntimeMCPTools(latest, serverName).length > 0);
           if (usable) {
-            addMCPSelection(serverName);
+            selectOnCompletion();
           }
 
           if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
@@ -854,7 +859,7 @@ export function useMCPServerManager({
       showToast,
       localize,
       cleanupServerState,
-      addMCPSelection,
+      prepareMCPAutoSelection,
     ],
   );
 
@@ -945,32 +950,19 @@ export function useMCPServerManager({
 
   const toggleServerSelection = useCallback(
     (serverName: string) => {
-      if (isInitializing(serverName)) {
-        return;
-      }
-
-      const currentValues = mcpValues ?? [];
-      const isCurrentlySelected = currentValues.includes(serverName);
-
-      if (isCurrentlySelected) {
-        const filteredValues = currentValues.filter((name) => name !== serverName);
-        setMCPValues(filteredValues);
-      } else if (!runtime || selectableServers.some((server) => server.serverName === serverName)) {
-        const latest = runtime ? getRuntimeMCPEligibility(queryClient, runtimeIdentity) : undefined;
-        if (!runtime || (latest && eligibleRuntimeMCPTools(latest, serverName).length > 0)) {
-          setMCPValues([...currentValues, serverName]);
-        }
-      }
+      setMCPValues((current) => {
+        if (current.includes(serverName)) return current.filter((name) => name !== serverName);
+        if (isInitializing(serverName)) return current;
+        if (!runtime) return [...current, serverName];
+        const latest = getRuntimeMCPEligibility(queryClient, runtimeIdentity);
+        return latest &&
+          selectableServers.some((server) => server.serverName === serverName) &&
+          eligibleRuntimeMCPTools(latest, serverName).length > 0
+          ? [...current, serverName]
+          : current;
+      });
     },
-    [
-      mcpValues,
-      setMCPValues,
-      isInitializing,
-      runtime,
-      selectableServers,
-      queryClient,
-      runtimeIdentity,
-    ],
+    [setMCPValues, isInitializing, runtime, selectableServers, queryClient, runtimeIdentity],
   );
 
   const handleConfigSave = useCallback(

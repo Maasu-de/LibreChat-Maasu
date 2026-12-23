@@ -51,7 +51,11 @@ jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
   useHasAccess: () => true,
   useAuthContext: () => ({ user: { id: mockUserId } }),
-  useMCPSelect: jest.fn(() => ({ mcpValues: [], setMCPValues: jest.fn() })),
+  useMCPSelect: jest.fn(() => ({
+    mcpValues: [],
+    setMCPValues: jest.fn(),
+    prepareMCPAutoSelection: () => jest.fn(),
+  })),
   useMCPConnectionStatus: () => ({
     connectionStatus: mockConnectionStatus,
     isConnectionStatusSuccess: true,

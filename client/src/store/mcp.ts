@@ -22,6 +22,11 @@ export const mcpValuesAtomFamily = atomFamily((conversationId: string | null) =>
   return atomWithStorage<string[]>(storageKey, [], mcpTabIsolatedStorage, { getOnInit: true });
 });
 
+/** In-memory selection removals shared by the composer and its OAuth dialog. */
+export const mcpSelectionRemovalsAtomFamily = atomFamily((_selectionKey: string) =>
+  atom<ReadonlyMap<string, number>>(new Map()),
+);
+
 /**
  * Global storage atom for MCP pinned state (shared across all conversations)
  */

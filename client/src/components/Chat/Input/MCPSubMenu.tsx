@@ -16,7 +16,7 @@ const MCPSubMenu = React.forwardRef<HTMLButtonElement, MCPSubMenuProps>(
   ({ placeholder, className, ...props }, ref) => {
     const localize = useLocalize();
     const context = useBadgeRowContext();
-    const { storageContextKey, mcpServerManager } = context ?? {};
+    const { conversationId, storageContextKey, mcpServerManager } = context ?? {};
 
     const menuStore = Ariakit.useMenuStore({
       focusLoop: true,
@@ -111,7 +111,11 @@ const MCPSubMenu = React.forwardRef<HTMLButtonElement, MCPSubMenuProps>(
           </Ariakit.Menu>
         </Ariakit.MenuProvider>
         {configDialogProps && (
-          <MCPConfigDialog {...configDialogProps} storageContextKey={storageContextKey} />
+          <MCPConfigDialog
+            {...configDialogProps}
+            conversationId={conversationId}
+            storageContextKey={storageContextKey}
+          />
         )}
       </>
     );
