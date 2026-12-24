@@ -5893,6 +5893,17 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const redisPrefix = 'governed-browser-' + randomUUID();
 
+  async function withBrowserJobStore(check) {
+    const redis = new Redis(process.env.GOVERNED_TEST_REDIS_URI, {
+      keyPrefix: redisPrefix + cacheConfig.GLOBAL_PREFIX_SEPARATOR,
+    });
+    try {
+      return await check(new RedisJobStore(redis));
+    } finally {
+      redis.disconnect();
+    }
+  }
+
   function installBrowserSaveControls(configDir) {
     const { existsSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
     const path = require('node:path');
