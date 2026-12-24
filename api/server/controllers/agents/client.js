@@ -361,6 +361,15 @@ class AgentClient extends BaseClient {
     let promptTokenTotal = 0;
     const encoding = this.getEncoding();
     const formattedMessages = orderedMessages.map((message, i) => {
+      if (
+        this.options.req?.governanceMCPHistory &&
+        message.content?.some((part) => part?.type === 'tool_call')
+      ) {
+        message = {
+          ...message,
+          content: message.content.filter((part) => part?.type !== 'tool_call'),
+        };
+      }
       const formattedMessage = formatMessage({
         message,
         userName: this.options?.name,

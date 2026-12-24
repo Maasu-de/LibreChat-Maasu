@@ -400,6 +400,7 @@ Please follow these instructions when using tools from the respective MCP server
     onUnknownOutcome,
     operationId,
     onCallStatus,
+    onGovernedArguments,
   }: {
     user?: IUser;
     serverName: string;
@@ -430,6 +431,7 @@ Please follow these instructions when using tools from the respective MCP server
     onUnknownOutcome?: () => void;
     operationId?: string;
     onCallStatus?: Parameters<typeof callGovernedMCPTool>[0]['onCallStatus'];
+    onGovernedArguments?: Parameters<typeof callGovernedMCPTool>[0]['onGovernedArguments'];
   }): Promise<t.FormattedToolResponse> {
     if (isGovernancePilotEnabled()) {
       if (
@@ -458,6 +460,7 @@ Please follow these instructions when using tools from the respective MCP server
           onUnknownOutcome,
           operationId,
           onCallStatus,
+          onGovernedArguments,
         },
         (params) => this.getUserConnection(params),
       );

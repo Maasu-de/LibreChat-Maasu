@@ -20,6 +20,7 @@ import type { GovernedMCPConnections, GovernedTool } from './tools';
 import type { GovernanceAgentRequest } from './agents';
 import type { FileContext } from '~/files/context';
 import type { ServerRequest } from '~/types/http';
+import type { CheckedMCPHistory, MCPHistoryResult, ResultDecision } from './results';
 import {
   readReview,
   reviewTtl,
@@ -36,6 +37,10 @@ import {
 import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled, hasGovernanceFileReferences } from './mode';
 import { createGovernanceAgentFetch, agentRequestHeaders } from './agents';
 import { getGovernanceMasking } from './mask';
+import { auditMCPResultWithholding, checkMCPHistory, protectMCPResultForModel } from './results';
+import { loadGovernedMCPAccess } from './access';
+import { pausedMCPDispatchMessage, unknownMCPOutcomeMessage } from './operation';
+import { GenerationJobManager } from '~/stream/GenerationJobManager';
 import { isEnabled } from '~/utils/common';
 
 const DLP_CHAT_COMPLETIONS_PATH = '/v1/chat/completions';
@@ -76,6 +81,13 @@ export type {
 export interface GovernanceChatMessage {
   role: string;
   content: string;
+  tool_call_id?: string;
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+  uninspectableToolMessage?: true;
 }
 
 /** The text-only Chat Completions fields understood by the Governance Backend. */
@@ -103,6 +115,9 @@ export interface GovernanceChatCompletionRequest {
       string,
       { connection_id: string; connection_fingerprint: string; tool_fingerprint: string }
     >;
+    result_ids?: string[];
+    result_model?: string;
+    result_tier?: 'S1' | 'S2';
   };
   /** Return a review instead of calling the model when DLP finds anything. */
   require_user_approval?: boolean;
@@ -114,12 +129,21 @@ export interface GovernanceChatCompletionRequest {
 
 export type GovernanceFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+type CurrentMCPAccess = Awaited<ReturnType<typeof loadGovernedMCPAccess>>;
+type ComparedMCPHistory = { groupIds: string[]; histories: Map<string, CheckedMCPHistory> };
+type CheckComparedMCPHistory = (
+  model: string,
+  signal?: AbortSignal,
+) => Promise<ComparedMCPHistory | undefined>;
+
 export interface GovernanceFetchParams {
   userId: string;
   /** The user's LibreChat group IDs, so the gateway can apply group-scoped policy overrides. */
   groupIds?: string[];
   mcpTools?: Map<string, GovernedTool>;
   refreshMCPTools?: (signal?: AbortSignal) => Promise<GovernedMCPConnections>;
+  mcpRequest?: ServerRequest;
+  checkComparedMCPHistory?: CheckComparedMCPHistory;
   fetch?: GovernanceFetch;
   /** The user's submitted text, which reviews and approvals are bound to. */
   text?: string;
@@ -317,16 +341,13 @@ function toGovernedMCPMessage(
     tool_calls?: { id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
     tool_call_id?: string;
   };
-  if (
-    message.role === 'tool' &&
-    typeof message.content === 'string' &&
-    typeof message.tool_call_id === 'string'
-  ) {
+  if (message.role === 'tool' && typeof message.tool_call_id === 'string') {
     return {
       role: 'tool',
-      content: message.content,
+      content: typeof message.content === 'string' ? message.content : '',
       tool_call_id: message.tool_call_id,
-    } as GovernanceChatMessage & { tool_call_id: string };
+      ...(typeof message.content !== 'string' && { uninspectableToolMessage: true }),
+    };
   }
   if (
     message.role !== 'assistant' ||
@@ -346,7 +367,7 @@ function toGovernedMCPMessage(
       return;
     return {
       id: call.id,
-      type: 'function',
+      type: 'function' as const,
       function: {
         name: call.function.name,
         arguments: call.function.arguments,
@@ -357,8 +378,214 @@ function toGovernedMCPMessage(
   return {
     role: 'assistant',
     content: message.content ?? '',
-    tool_calls: calls,
-  } as GovernanceChatMessage & { tool_calls: typeof calls };
+    tool_calls: calls.filter((call) => call != null),
+  };
+}
+
+function matchesMCPResultAccess(
+  { source }: MCPHistoryResult,
+  reviewed: Extract<ResultDecision, { status: 'AUTHORIZED' }>,
+  current: CurrentMCPAccess,
+): boolean {
+  const connection = current.connections[source.connectionId];
+  return (
+    reviewed.policy.id === current.policy?.id &&
+    reviewed.policy.version === current.policy.version &&
+    JSON.stringify(reviewed.groupIds) === JSON.stringify(current.groupIds) &&
+    connection?.reviewed_fingerprint === source.connectionFingerprint &&
+    connection.tools[source.toolId]?.reviewed_fingerprint === source.toolFingerprint
+  );
+}
+
+async function prepareMCPModelInput(
+  req: ServerRequest,
+  request: GovernanceChatCompletionRequest,
+  groupIds: string[],
+  signal?: AbortSignal,
+  checkComparedMCPHistory?: CheckComparedMCPHistory,
+): Promise<string[]> {
+  let access = request.mcp_access;
+  let effectiveGroups = groupIds;
+  const live = req.governanceGeneration;
+  const records = new Map(
+    await Promise.all(
+      request.messages.flatMap(
+        ({ tool_calls }) =>
+          tool_calls?.map(
+            async (call) =>
+              [
+                call.id,
+                live &&
+                  (await GenerationJobManager.getMCPCall(
+                    live.streamId,
+                    live.generationId,
+                    call.id,
+                  )),
+              ] as const,
+          ) ?? [],
+      ),
+    ),
+  );
+
+  const pending = request.messages.flatMap((message) => {
+    const id = message.tool_call_id;
+    if (!id) {
+      for (const call of message.tool_calls ?? []) {
+        const record = records.get(call.id);
+        if (!record || call.function.name !== record.toolName) {
+          throw new Error('The governed MCP call is unavailable');
+        }
+        call.function.arguments = record.arguments;
+      }
+      return [];
+    }
+    const record = records.get(id);
+    if (!record) throw new Error('The governed MCP result is unavailable');
+    if (record.status !== 'SUCCEEDED' || !record.resultSource) {
+      message.content = JSON.stringify({
+        status: record.status === 'SUCCEEDED' ? 'UNAVAILABLE' : record.status,
+        ...(record.status === 'OUTCOME_UNKNOWN' && { message: unknownMCPOutcomeMessage }),
+        ...(record.status === 'FAILED' && { message: 'The MCP call failed.' }),
+        ...(record.status === 'NOT_EXECUTED' &&
+          message.content ===
+            JSON.stringify({
+              status: 'NOT_EXECUTED',
+              message: pausedMCPDispatchMessage,
+            }) && { message: pausedMCPDispatchMessage }),
+      });
+      return [];
+    }
+    const source = message.uninspectableToolMessage
+      ? { ...record.resultSource, format: 'unsupported' as const }
+      : record.resultSource;
+    delete message.uninspectableToolMessage;
+    const result = { operationId: id, source, output: message.content };
+    return [{ message, result, canPrompt: record.resultApprovalStatus == null }];
+  });
+  const checked = await Promise.all(
+    pending.map(async ({ message, result, canPrompt }) => ({
+      message,
+      result,
+      decision: await protectMCPResultForModel({
+        req,
+        result,
+        model: request.model,
+        signal,
+        canPrompt,
+      }),
+    })),
+  );
+  let history: CheckedMCPHistory | undefined;
+  let latestUser = request.messages.length - 1;
+  if (req.governanceMCPHistory?.length) {
+    while (latestUser >= 0 && request.messages[latestUser].role !== 'user') latestUser--;
+    if (latestUser < 0) throw new Error('The governed chat has no user message');
+    if (req.body.addedConvo) {
+      if (!checkComparedMCPHistory || access || records.size) {
+        throw new Error('The receiving comparison model is unavailable');
+      }
+      const compared = await checkComparedMCPHistory(request.model, signal);
+      history = compared?.histories.get(request.model);
+      if (!compared || !history) throw new Error('The receiving comparison policy is unavailable');
+      effectiveGroups = compared.groupIds;
+    } else {
+      history = await checkMCPHistory(req, request.model, signal);
+    }
+  }
+
+  // A sibling result can wait for user input after this result was authorized.
+  // Load one current actor and policy snapshot for the batch and the model header.
+  const needsSnapshot = !checkComparedMCPHistory && (pending.length > 0 || !!history?.length);
+  const current =
+    needsSnapshot && req.user
+      ? await loadGovernedMCPAccess(req.user, signal).catch(() => undefined)
+      : undefined;
+  if (current) effectiveGroups = current.groupIds;
+  const savedResults = (history ?? []).map((entry) => ({ ...entry }));
+  const deliveries = checkComparedMCPHistory ? checked : [...checked, ...savedResults];
+  const tiers = new Set(
+    deliveries.flatMap(({ decision }) =>
+      decision.status === 'AUTHORIZED' ? [decision.receiver.tier] : [],
+    ),
+  );
+  while (true) {
+    const now = Date.now();
+    const audits = deliveries.flatMap((entry) => {
+      const reviewed = entry.decision;
+      if (reviewed.status !== 'AUTHORIZED') return [];
+      let status: 'EXPIRED' | 'INVALID' | 'UNAVAILABLE' | 'CANCELLED';
+      if (signal?.aborted) status = 'CANCELLED';
+      else if (!current) status = 'UNAVAILABLE';
+      else if (reviewed.expiresAt != null && reviewed.expiresAt <= now) status = 'EXPIRED';
+      else if (
+        !matchesMCPResultAccess(entry.result, reviewed, current) ||
+        tiers.size > 1 ||
+        (access &&
+          (reviewed.policy.id !== access.policy.id ||
+            reviewed.policy.version !== access.policy.version))
+      )
+        status = 'INVALID';
+      else return [];
+      entry.decision = { status };
+      return [auditMCPResultWithholding(req, entry.result, reviewed, status)];
+    });
+    if (!audits.length) break;
+    // Persisting a withholding can outlast another approval's remaining lifetime.
+    await Promise.all(audits);
+  }
+  signal?.throwIfAborted();
+  if (needsSnapshot && !current) {
+    throw new Error('The receiving model policy is unavailable');
+  }
+
+  const addResult = (
+    result: MCPHistoryResult,
+    reviewed: Extract<ResultDecision, { status: 'AUTHORIZED' }>,
+  ) => {
+    access ??= { policy: reviewed.policy, tools: {} };
+    const { source, operationId } = result;
+    access.result_model = reviewed.receiver.model_id;
+    access.result_tier = reviewed.receiver.tier;
+    (access.result_ids ??= []).push(operationId);
+    access.tools[source.toolId] = {
+      connection_id: source.connectionId,
+      connection_fingerprint: source.connectionFingerprint,
+      tool_fingerprint: source.toolFingerprint,
+    };
+  };
+  for (const { message, result, decision } of checked) {
+    if (decision.status === 'AUTHORIZED') addResult(result, decision);
+    message.content =
+      decision.status === 'AUTHORIZED'
+        ? decision.content
+        : JSON.stringify(decision.unsupported ?? { status: decision.status });
+  }
+  const savedMessages: GovernanceChatMessage[] = [];
+  for (const { result, decision } of savedResults) {
+    if (decision.status !== 'AUTHORIZED') {
+      throw new Error('The saved tool results could not be checked for this model');
+    }
+    addResult(result, decision);
+    savedMessages.push(
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: result.operationId,
+            type: 'function',
+            function: { name: result.source.toolId, arguments: '{}' },
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: result.operationId, content: decision.content },
+    );
+  }
+  if (savedMessages.length) {
+    request.messages.splice(latestUser, 0, ...savedMessages);
+  }
+  if (access) request.mcp_access = access;
+  return effectiveGroups;
 }
 
 function parseChatCompletionRequest(
@@ -551,6 +778,13 @@ function rejectCompletion(code: DlpRejectionCode, message: string = DLP_FAILURE_
   });
 }
 
+function rejectMCPHistory(): Response {
+  return rejectCompletion(
+    'dlp_unsupported_request',
+    'Tool results could not be verified for this model.',
+  );
+}
+
 interface ApprovalParams {
   input: RequestInfo | URL;
   init?: RequestInit;
@@ -570,6 +804,29 @@ interface ApprovalParams {
   agentRequest?: (init?: RequestInit) => GovernanceAgentRequest | undefined;
   onAgentApproval?: (context: GovernanceAgentRequest) => void;
   conversationCreatedAt?: () => string | undefined;
+  onMCPPromptApproved?: (original: GovernanceChatMessage[], approved: StoredReview) => void;
+}
+
+const isMCPToolMessage = ({ role, tool_calls }: GovernanceChatMessage) =>
+  role === 'tool' || !!tool_calls?.length;
+
+function applyMCPPromptReview(
+  messages: GovernanceChatMessage[],
+  prompt: GovernanceChatMessage[],
+): GovernanceChatMessage[] | undefined {
+  const current = messages.filter((message) => !isMCPToolMessage(message));
+  if (
+    current.length !== prompt.length ||
+    current.some(
+      (message, index) =>
+        message.role !== prompt[index].role || typeof prompt[index].content !== 'string',
+    )
+  )
+    return;
+  let index = 0;
+  return messages.map((message) =>
+    isMCPToolMessage(message) ? message : { ...message, content: prompt[index++].content },
+  );
 }
 
 function withApproval(
@@ -637,7 +894,11 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
   }
 
   const { messages, dlp_token: dlpToken } = review;
-  if (!messages || !dlpToken) {
+  if (
+    !messages ||
+    !dlpToken ||
+    (params.request.mcp_access && messages.length !== params.request.messages.length)
+  ) {
     return rejectCompletion('dlp_malformed_response');
   }
   if (findings.length === 0 && fileFindings.length === 0 && instructions.length === 0) {
@@ -665,7 +926,10 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
       userId: params.userId,
       model: params.request.model,
       text: approvedText,
-      messages,
+      messages: params.request.mcp_access
+        ? messages.filter((_, index) => !isMCPToolMessage(params.request.messages[index]))
+        : messages,
+      ...(params.request.mcp_access && { mcpPrompt: true }),
       dlpToken,
       comparisonSlot: params.comparisonSlot,
       expiresAt: review.expires_at,
@@ -711,8 +975,12 @@ function isRetryableStatus(status: number): boolean {
 async function sendApproved(params: ApprovalParams, reviewId: string): Promise<Response> {
   const { request, userId, text, reviews, onApprovalKept } = params;
   const stored = await reviews.get(reviewId);
+  const messages = stored?.mcpPrompt
+    ? applyMCPPromptReview(request.messages, stored.messages)
+    : stored?.messages;
   if (
     !stored ||
+    !messages ||
     stored.userId !== userId ||
     stored.model !== request.model ||
     stored.text !== text ||
@@ -743,16 +1011,16 @@ async function sendApproved(params: ApprovalParams, reviewId: string): Promise<R
   };
   let approved: Response;
   try {
-    approved = await params.fetch(
-      params.input,
-      withApproval(params, stored.messages, stored.dlpToken),
-    );
+    approved = await params.fetch(params.input, withApproval(params, messages, stored.dlpToken));
   } catch (error) {
     await restore();
     throw error;
   }
   if (!approved.ok && isRetryableStatus(approved.status)) {
     await restore();
+  }
+  if (approved.ok && request.mcp_access) {
+    params.onMCPPromptApproved?.(request.messages, stored);
   }
   return approved;
 }
@@ -785,6 +1053,8 @@ export function createGovernanceDlpFetch({
   groupIds = [],
   mcpTools,
   refreshMCPTools,
+  mcpRequest,
+  checkComparedMCPHistory,
   fetch = globalThis.fetch,
   text = '',
   reviewId,
@@ -802,6 +1072,7 @@ export function createGovernanceDlpFetch({
   conversationCreatedAt,
 }: GovernanceFetchParams): GovernanceFetch {
   let pendingReviewId = reviewId;
+  let approvedMCPPrompt: { original: GovernanceChatMessage[]; review: StoredReview } | undefined;
   return async (input, init) => {
     if (isGovernancePilotEnabled()) {
       const base = process.env.GOVERNANCE_API_BASE_URL?.replace(/\/+$/, '');
@@ -879,6 +1150,25 @@ export function createGovernanceDlpFetch({
       }
     }
 
+    if (mcpRequest && (request.mcp_access || mcpRequest.governanceMCPHistory?.length)) {
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      try {
+        currentGroupIds = await prepareMCPModelInput(
+          mcpRequest,
+          request,
+          currentGroupIds,
+          signal ?? undefined,
+          checkComparedMCPHistory,
+        );
+      } catch {
+        signal?.throwIfAborted();
+        if (mcpRequest.governanceMCPHistory?.length) {
+          mcpRequest.governanceMCPHistoryUnavailable = true;
+        }
+        return rejectMCPHistory();
+      }
+    }
+
     if (onReview && agentRequest?.(init)) {
       const indices = request.messages.flatMap((message, index) =>
         message.role === 'system' && !reviewedInstructions.has(message.content) ? [index] : [],
@@ -888,8 +1178,29 @@ export function createGovernanceDlpFetch({
       }
     }
 
+    const latestMessage = request.messages[request.messages.length - 1];
+    const continuingMCP = request.mcp_access && latestMessage?.role === 'tool';
+    if (continuingMCP && approvedMCPPrompt) {
+      const prompt = request.messages.filter((message) => !isMCPToolMessage(message));
+      const { original, review } = approvedMCPPrompt;
+      if (
+        prompt.length !== original.length ||
+        prompt.some(
+          (message, index) =>
+            message.role !== original[index].role ||
+            (message.content !== original[index].content &&
+              message.content !== review.messages[index].content),
+        )
+      )
+        return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+      const messages = applyMCPPromptReview(request.messages, review.messages);
+      if (!messages) return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+      request.messages = messages;
+      request.require_user_approval = true;
+      request.dlp_token = review.dlpToken;
+    }
     const response =
-      onReview && !request.tools
+      onReview && !continuingMCP
         ? await sendForApproval({
             input,
             init,
@@ -909,6 +1220,12 @@ export function createGovernanceDlpFetch({
             agentRequest,
             onAgentApproval,
             conversationCreatedAt,
+            onMCPPromptApproved: (messages, review) => {
+              approvedMCPPrompt = {
+                original: messages.filter((message) => !isMCPToolMessage(message)),
+                review,
+              };
+            },
           })
         : await fetch(input, withGovernanceRequest(input, init, request, userId, currentGroupIds));
     if (response.ok) {
@@ -1213,9 +1530,10 @@ function settleComparison(req: ServerRequest): Promise<void> {
 
 /** Waits for `settled`, but not past a stopped turn or the settle timeout; true once settled. */
 async function waitForComparison(
-  settled: Promise<void>,
+  settled: Promise<unknown>,
   signal?: AbortSignal | null,
 ): Promise<boolean> {
+  if (signal?.aborted) return false;
   let release = () => {};
   const released = new Promise<void>((resolve) => {
     release = resolve;
@@ -1229,6 +1547,104 @@ async function waitForComparison(
     signal?.removeEventListener('abort', release);
   }
 }
+
+async function verifyComparedMCPHistory(
+  req: ServerRequest,
+  signal?: AbortSignal,
+): Promise<ComparedMCPHistory | undefined> {
+  const preflight = req.governanceMCPComparedHistory;
+  if (!req.user || !preflight?.size) return;
+  // A receiver's catalog tier can change independently of the active policy version.
+  const histories = await Promise.all(
+    [...preflight.keys()].map(
+      async (model) => [model, await checkMCPHistory(req, model, signal)] as const,
+    ),
+  );
+  const current = await loadGovernedMCPAccess(req.user, signal).catch(() => undefined);
+  const now = Date.now();
+  const valid =
+    !signal?.aborted &&
+    current &&
+    histories.every(([model, history]) => {
+      const previous = preflight.get(model);
+      const first = previous?.[0]?.decision;
+      return (
+        first?.status === 'AUTHORIZED' &&
+        previous?.length === history.length &&
+        previous.every(
+          ({ result, decision }) =>
+            decision.status === 'AUTHORIZED' && matchesMCPResultAccess(result, decision, current),
+        ) &&
+        history.every(
+          ({ result, decision }) =>
+            decision.status === 'AUTHORIZED' &&
+            decision.receiver.model_id === model &&
+            decision.receiver.tier === first.receiver.tier &&
+            (decision.expiresAt == null || decision.expiresAt > now) &&
+            matchesMCPResultAccess(result, decision, current),
+        )
+      );
+    });
+  if (valid) return { groupIds: current.groupIds, histories: new Map(histories) };
+
+  let status: 'CANCELLED' | 'INVALID' | 'UNAVAILABLE' = current ? 'INVALID' : 'UNAVAILABLE';
+  if (signal?.aborted) status = 'CANCELLED';
+  await Promise.all(
+    histories.flatMap(([, history]) =>
+      history.flatMap(({ result, decision }) =>
+        decision.status === 'AUTHORIZED'
+          ? [auditMCPResultWithholding(req, result, decision, status)]
+          : [],
+      ),
+    ),
+  );
+}
+
+/** The first sends wait for both slots and use one current authorization snapshot. */
+function createComparedMCPHistoryGate(req: ServerRequest) {
+  const { promise, resolve } = Promise.withResolvers<ComparedMCPHistory | undefined>();
+  const aborted = new AbortController();
+  const arrivals = new Map<ComparisonSlot, AbortSignal | undefined>();
+  const fail = () => {
+    req.governanceMCPHistoryUnavailable = true;
+    aborted.abort();
+    resolve(undefined);
+  };
+  return {
+    fail,
+    async check(slot: ComparisonSlot, signal?: AbortSignal) {
+      const waiting = signal ? AbortSignal.any([aborted.signal, signal]) : aborted.signal;
+      const first = !arrivals.has(slot);
+      if (waiting.aborted) {
+        if (first) fail();
+        return;
+      }
+      if (first) {
+        arrivals.set(slot, signal);
+        if (arrivals.size === COMPARED_MODELS) {
+          const signals = [...arrivals.values()].filter((value) => value != null);
+          resolve(
+            verifyComparedMCPHistory(req, AbortSignal.any([aborted.signal, ...signals])).catch(
+              () => undefined,
+            ),
+          );
+        }
+      }
+      if (!(await waitForComparison(promise, waiting))) {
+        if (first) fail();
+        return;
+      }
+      const checked = await promise;
+      if (!checked) fail();
+      return checked;
+    },
+  };
+}
+
+const comparedMCPHistoryGates = new WeakMap<
+  ServerRequest,
+  ReturnType<typeof createComparedMCPHistoryGate>
+>();
 
 /**
  * Sets the review a comparison turn ends with, whichever model's call came back first: models the
@@ -1284,17 +1700,28 @@ function createComparisonDlpFetch(
 ): GovernanceFetch {
   req.governanceDlpSent ??= false;
   req.governanceComparisonAnswered ??= false;
+  let historyGate = comparedMCPHistoryGates.get(req);
+  if (req.governanceMCPHistory?.length && !historyGate) {
+    historyGate = createComparedMCPHistoryGate(req);
+    comparedMCPHistoryGates.set(req, historyGate);
+  }
   let firstCall = true;
   return async (input, init) => {
     const counted = firstCall;
     firstCall = false;
     let settled: Promise<void> | undefined;
     const settle = () => (settled ??= counted ? settleComparison(req) : Promise.resolve());
+    const historyRejected = () => isDlpUnsent(req) && req.governanceMCPHistoryUnavailable;
+    const checkSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    let arrived = false;
     let review: GovernanceDlpReview | undefined;
     let restriction: GovernanceModelRestriction | undefined;
     /** Keeps the turn unless a model's review ends it, which then shows that review instead. */
     const notice = async (message: string) => {
-      await waitForComparison(settle(), init?.signal);
+      await waitForComparison(settle(), checkSignal);
+      if (historyRejected()) {
+        return rejectMCPHistory();
+      }
       if (!req.governanceDlpReview) {
         markDlpSent(req);
       }
@@ -1316,6 +1743,26 @@ function createComparisonDlpFetch(
         fileContexts: () => req.governanceDlpFileContexts ?? [],
         showReviewedModel: true,
         comparisonSlot,
+        mcpRequest: req,
+        checkComparedMCPHistory: historyGate
+          ? async (model, signal) => {
+              arrived = true;
+              if (historyRejected()) return;
+              const expected =
+                comparisonSlot === 'primary' ? req.body.model : req.body.addedConvo?.model;
+              if (model !== expected || !req.governanceMCPComparedHistory?.has(model)) {
+                if (counted && !reviewId) historyGate.fail();
+                return;
+              }
+              if (!reviewId) {
+                const checked = await historyGate.check(comparisonSlot, signal);
+                if (counted || !checked) return checked;
+              }
+              // A prompt approval resumes only the reviewed slot. It and later attempts still
+              // revalidate the saved results for both receivers before sending.
+              return verifyComparedMCPHistory(req, signal);
+            }
+          : undefined,
         onReview: (result, restricted) => {
           review = result;
           restriction = restricted;
@@ -1358,6 +1805,11 @@ function createComparisonDlpFetch(
     }
     try {
       const response = await send();
+      if (counted && !arrived) historyGate?.fail();
+      if (historyRejected()) {
+        settle();
+        return response;
+      }
       if (response.ok) {
         settle();
         return isolateStreamFailure(response, init?.signal);
@@ -1380,10 +1832,12 @@ function createComparisonDlpFetch(
         restriction ? comparisonRestrictedMessage(restriction) : COMPARISON_REVIEW_MESSAGE,
       );
     } catch (error) {
+      if (counted && !arrived) historyGate?.fail();
       settle();
-      if (init?.signal?.aborted) {
+      if (checkSignal?.aborted) {
         throw error;
       }
+      if (historyRejected()) return rejectMCPHistory();
       return notice(COMPARISON_FAILURE_MESSAGE);
     }
   };
@@ -1439,6 +1893,7 @@ export function createRequestDlpFetch(
       reviewId: typeof dlpReviewId === 'string' && dlpReviewId !== '' ? dlpReviewId : undefined,
       agentRequest,
       mcpTools: req.governanceMCPTools,
+      mcpRequest: req,
       refreshMCPTools: req.refreshGovernanceMCPTools,
       reviewedInstructions: (req.governanceDlpReviewedInstructions ??= new Set<string>()),
       conversationCreatedAt: () => req.conversationCreatedAt,

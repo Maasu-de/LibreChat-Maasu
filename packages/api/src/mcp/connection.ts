@@ -1388,6 +1388,7 @@ export type MCPToolDispatchObservation =
       status: 'verified';
       connection: MCPGovernanceDefinitions['connection'];
       tool: MCPGovernanceTool;
+      inputSchema: MCPTool['inputSchema'];
       assertSameCredentials: (connection: MCPConnection) => Promise<void>;
       assertCurrentGrant?: () => Promise<void>;
     }
@@ -2880,6 +2881,7 @@ export class MCPConnection extends EventEmitter {
                 status: 'verified',
                 connection,
                 tool,
+                inputSchema: match.inputSchema,
                 assertSameCredentials,
                 ...(oauth && { assertCurrentGrant }),
               },

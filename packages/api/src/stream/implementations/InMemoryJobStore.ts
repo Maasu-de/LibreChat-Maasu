@@ -192,12 +192,15 @@ export class InMemoryJobStore implements IJobStore {
     if (old?.claimed && !record.claimed) return false;
     if (old?.status === record.status && (old.claimed || old.status === 'SUCCEEDED')) {
       const result = record.resultApprovalStatus;
+      const setsGovernedArguments =
+        old.status === 'PENDING' && old.claimed && !old.argumentsChecked && record.argumentsChecked;
       if (
-        old.status !== 'SUCCEEDED' ||
-        !result ||
-        (result === 'PENDING'
-          ? old.resultApprovalStatus != null
-          : old.resultApprovalStatus !== 'PENDING')
+        !setsGovernedArguments &&
+        (old.status !== 'SUCCEEDED' ||
+          !result ||
+          (result === 'PENDING'
+            ? old.resultApprovalStatus != null
+            : old.resultApprovalStatus !== 'PENDING'))
       )
         return false;
     }

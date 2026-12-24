@@ -3,6 +3,7 @@ import { Button } from '@librechat/client';
 import { isTerminalMCPCall, mergeMCPCallProjection } from 'librechat-data-provider';
 import type { ReactNode } from 'react';
 import type { MCPApprovalDecision, MCPCallProjection } from 'librechat-data-provider';
+import { useCategoryLabel } from '~/components/Chat/Input/labels';
 import { useMessageContext } from '~/Providers';
 import { useMCPApproval } from '~/data-provider/MCP/approvals';
 import { useAuthContext, useLocalize } from '~/hooks';
@@ -15,6 +16,7 @@ export default function MCPApproval({
   operation: MCPCallProjection;
 }) {
   const localize = useLocalize();
+  const categoryLabel = useCategoryLabel();
   const { user } = useAuthContext();
   const { messageId, conversationId } = useMessageContext();
   const {
@@ -64,7 +66,16 @@ export default function MCPApproval({
         </p>
       )}
       {approval.confirmation.reasons.includes('DATA_PROTECTION_WARN') && (
-        <p className="text-text-warning">{localize('com_ui_mcp_approval_warning')}</p>
+        <div className="text-text-warning">
+          <p>{localize('com_ui_mcp_approval_warning')}</p>
+          {!!approval.warningCategories?.length && (
+            <ul className="list-disc ps-5">
+              {approval.warningCategories.map((category, index) => (
+                <li key={`${category}-${index}`}>{categoryLabel({ category })}</li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
       <details>
         <summary className="cursor-pointer">

@@ -32,7 +32,7 @@ jest.mock('~/cache', () => ({
 }));
 
 jest.mock('~/utils', () => ({
-  isUserProvided: (val: string) => val === 'user_provided',
+  ...jest.requireActual<typeof import('~/utils')>('~/utils'),
   checkUserKeyExpiry: jest.fn(),
 }));
 

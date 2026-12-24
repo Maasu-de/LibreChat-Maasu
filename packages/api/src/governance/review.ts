@@ -46,6 +46,7 @@ export interface StoredReview {
   model: string;
   text: string;
   messages: GovernanceChatMessage[];
+  mcpPrompt?: true;
   dlpToken: string;
   comparisonSlot?: ComparisonSlot;
   /** Unix seconds at which the gateway's approval token expires. */
@@ -402,6 +403,10 @@ export function createApprovalRetryEvent(
   userMessage?: ReviewedUserMessage,
 ): FinalEvent {
   return { ...createUnsentTurnEvent(userMessage), dlpRetryReviewId: reviewId };
+}
+
+export function createMCPHistoryUnavailableEvent(userMessage?: ReviewedUserMessage): FinalEvent {
+  return { ...createUnsentTurnEvent(userMessage), governanceMCPHistoryUnavailable: true };
 }
 
 function createUnsentTurnEvent(userMessage?: ReviewedUserMessage): FinalEvent {

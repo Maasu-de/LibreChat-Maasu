@@ -54,6 +54,8 @@ export type FinalEvent = {
   dlpReview?: GovernanceDlpReview;
   /** Approved DLP review whose send failed and that the user can send again */
   dlpRetryReviewId?: string;
+  /** Saved tool results could not be authorized before the model call. */
+  governanceMCPHistoryUnavailable?: boolean;
 };
 
 export type ServerSentEvent = StreamEvent | CreatedEvent | FinalEvent;

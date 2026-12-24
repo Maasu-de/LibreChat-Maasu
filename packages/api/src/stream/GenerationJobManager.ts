@@ -17,6 +17,7 @@ import type {
   TTokenUsageEvent,
   Agents,
   MCPCallStatus,
+  MCPResultSource,
   MCPResultApprovalStatus,
 } from 'librechat-data-provider';
 import type { StandardGraph } from '@librechat/agents';
@@ -1731,10 +1732,11 @@ class GenerationJobManagerClass {
     operationId: string,
     status: MCPCallStatus,
     expiresAt?: number,
+    resultSource?: MCPResultSource,
   ): Promise<boolean> {
     const record = await this.getMCPCall(streamId, generationId, operationId);
     if (!record) return false;
-    const next = advanceMCPCall(record, status);
+    const next = advanceMCPCall(record, status, resultSource);
     if (!next) return false;
     const written = await this.jobStore.writeMCPCall(
       streamId,
@@ -1746,6 +1748,23 @@ class GenerationJobManagerClass {
     );
     if (written) await this.auditSkippedMCPCall(streamId, generationId, next);
     return written;
+  }
+
+  async setMCPGovernedArguments(
+    streamId: string,
+    generationId: string,
+    operationId: string,
+    args: string,
+  ): Promise<boolean> {
+    const record = await this.getMCPCall(streamId, generationId, operationId);
+    if (!record?.claimed || record.status !== 'PENDING' || record.argumentsChecked) return false;
+    return this.jobStore.writeMCPCall(
+      streamId,
+      { generationId, stopping: false },
+      { ...record, arguments: args, argumentsChecked: true },
+      'PENDING',
+      processId,
+    );
   }
 
   async setMCPResultApproval(

@@ -481,7 +481,7 @@ it('omits a retained MCP selection from a saved-agent send', () => {
 });
 
 it.each([false, true])(
-  'omits a retained MCP selection from a confirmed text review (comparison: %s)',
+  'preserves tool selection and comparison restrictions when confirming a text review (comparison: %s)',
   (comparison) => {
     const addedConvo = comparison ? { ...savedConversation, model: 'second-model' } : undefined;
     renderChat(
@@ -494,9 +494,18 @@ it.each([false, true])(
     fireEvent.click(screen.getByRole('button', { name: 'Stream review' }));
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_dlp_send_masked' }));
 
-    expect(lastSubmission().dlpReviewId).toBe('review-1');
-    expect(lastSubmission().ephemeralAgent).toBeUndefined();
-    expect(lastSubmission().addedConvo).toEqual(addedConvo);
+    if (comparison) {
+      expect(setSubmission).not.toHaveBeenCalled();
+      expect(mockShowToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'com_ui_mcp_comparison_deselect',
+        }),
+      );
+      expect(screen.getByRole('button', { name: 'com_ui_dlp_send_masked' })).toBeInTheDocument();
+    } else {
+      expect(lastSubmission().dlpReviewId).toBe('review-1');
+      expect(lastSubmission().ephemeralAgent).toEqual({ mcp: ['records'] });
+    }
   },
 );
 
@@ -752,9 +761,13 @@ it('keeps a comparison draft when it would start new calls to a selected MCP con
   );
 });
 
-it.each([false, true])(
-  'keeps a draft that would forward saved tool results (comparison: %s)',
-  (comparison) => {
+it.each(
+  [false, true].flatMap((comparison) =>
+    ['legacy', 'unsupported', 'text', 'json'].map((kind) => ({ comparison, kind })),
+  ),
+)(
+  'allows only inspectable governed history through the composer ($kind, comparison: $comparison)',
+  ({ comparison, kind }) => {
     const result = {
       messageId: 'result',
       parentMessageId: String(Constants.NO_PARENT),
@@ -764,7 +777,25 @@ it.each([false, true])(
       content: [
         {
           type: ContentTypes.TOOL_CALL,
-          tool_call: { type: ToolCallTypes.TOOL_CALL, name: 'records', output: 'Saved result' },
+          tool_call: {
+            type: ToolCallTypes.TOOL_CALL,
+            name: 'records',
+            output: 'Saved result',
+            ...(kind !== 'legacy' && {
+              governedMCP: {
+                operationId: '5ce24a3f-f547-4284-8f35-e8945144cfbc',
+                status: 'SUCCEEDED',
+                arguments: '{}',
+                resultSource: {
+                  connectionId: 'a'.repeat(24),
+                  toolId: 'b'.repeat(64),
+                  connectionFingerprint: `sha256:${'c'.repeat(64)}`,
+                  toolFingerprint: `sha256:${'d'.repeat(64)}`,
+                  format: kind as 'text' | 'json' | 'unsupported',
+                },
+              },
+            }),
+          },
         },
       ],
       createdAt: '2026-01-01T00:00:00.000Z',
@@ -777,6 +808,15 @@ it.each([false, true])(
     const prompt = screen.getByRole('textbox', { name: 'Prompt' });
     fireEvent.change(prompt, { target: { value: 'Discuss the result' } });
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    if (kind === 'text' || kind === 'json') {
+      expect(lastSubmission().userMessage).toMatchObject({
+        text: 'Discuss the result',
+        parentMessageId: result.messageId,
+      });
+      expect(Boolean(lastSubmission().addedConvo)).toBe(comparison);
+      expect(lastSubmission().ephemeralAgent).toBeUndefined();
+      return;
+    }
     expect(prompt).toHaveValue('Discuss the result');
     expect(setSubmission).not.toHaveBeenCalled();
     expect(mockShowToast).toHaveBeenCalledWith(

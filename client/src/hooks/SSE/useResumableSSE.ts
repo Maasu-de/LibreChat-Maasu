@@ -77,6 +77,7 @@ type ChatHelpers = Pick<
 type StreamFinalEvent = NonNullable<AbortStreamResponse['finalEvent']> & {
   dlpReview?: TPendingDlpReview['result'];
   dlpRetryReviewId?: string;
+  governanceMCPHistoryUnavailable?: boolean;
 };
 
 const getStreamStartFailureData = (
@@ -686,6 +687,9 @@ export default function useResumableSSE(
           } else {
             const unsent = data.earlyAbort === true;
             setDlpReview(settleSentDlpReview({ retryReviewId: data.dlpRetryReviewId, unsent }));
+            if (unsent && data.governanceMCPHistoryUnavailable) {
+              onGovernedMCPRejected?.('history', data.requestMessage?.text ?? userMessage.text);
+            }
             /** A sent turn leaves no review that could still restore or delete its files. */
             if (!unsent && data.dlpRetryReviewId == null) {
               setSubmittedFiles(null);
@@ -1428,6 +1432,7 @@ export default function useResumableSSE(
       tapStream,
       tapContent,
       finalizeUsage,
+      onGovernedMCPRejected,
       backfillUsage,
       resetLive,
       seedLive,

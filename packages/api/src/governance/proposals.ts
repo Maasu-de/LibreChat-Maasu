@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { MCPCallStatus } from 'librechat-data-provider';
 import type { MCPCallRecord } from './operation';
-import { isMCPCallIdentifier } from './operation';
+import { isMCPCallIdentifier, mcpArgumentsDigest } from './operation';
+import { hasUninspectableNumber } from './protection';
 
 interface ToolDelta {
   index: number;
@@ -45,15 +46,16 @@ export function createMCPProposals(
     const operationId = randomUUID();
     const duplicate = seen.has(proposal.modelId);
     seen.add(proposal.modelId);
-    let args: string;
-    let validArgs = true;
+    let args = '{}';
+    let validArgs = false;
+    let unsafeNumbers = false;
     try {
       const parsed: unknown = JSON.parse(proposal.arguments);
       validArgs = parsed != null && typeof parsed === 'object' && !Array.isArray(parsed);
-      args = validArgs ? JSON.stringify(parsed) : '{}';
+      unsafeNumbers = validArgs && hasUninspectableNumber(parsed);
+      if (validArgs && !unsafeNumbers) args = JSON.stringify(parsed);
     } catch {
       validArgs = false;
-      args = '{}';
     }
     let status: MCPCallStatus = 'PENDING';
     if (proposal.conflictingId) {
@@ -62,8 +64,17 @@ export function createMCPProposals(
       status = 'UNSUPPORTED';
     } else if (duplicate || !validArgs || !isSupportedTool(proposal.name)) {
       status = 'NOT_EXECUTED';
+    } else if (unsafeNumbers) {
+      status = 'UNAVAILABLE';
     }
-    await write({ operationId, toolName: proposal.name, arguments: args, status, order: order++ });
+    await write({
+      operationId,
+      toolName: proposal.name,
+      arguments: '{}',
+      status,
+      order: order++,
+      proposedArgumentsDigest: mcpArgumentsDigest(args),
+    });
     return {
       index: proposal.index,
       id: operationId,

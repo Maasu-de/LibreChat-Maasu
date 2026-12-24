@@ -9,6 +9,7 @@ import type { Request } from 'express';
 import type { GovernanceAgentRun, GovernanceAgentRequest } from '~/governance/agents';
 import type { GovernedMCPConnections, GovernedTool } from '~/governance/tools';
 import type { DlpFileContext } from '~/governance/review';
+import type { CheckedMCPHistory, MCPHistoryResult } from '~/governance/results';
 
 /**
  * LibreChat-specific request body type that extends Express Request body
@@ -52,6 +53,13 @@ export type ServerRequest = Request<unknown, unknown, RequestBody> & {
   governanceGroupIds?: string[];
   projectMCPProposals?: (response: Response) => Promise<Response>;
   governanceMCPTools?: Map<string, GovernedTool>;
+  governanceMCPRunId?: string;
+  governanceMCPResponseId?: string;
+  governanceGeneration?: { streamId: string; generationId: string };
+  isGovernanceGenerationCurrent?: () => Promise<boolean>;
+  governanceMCPHistory?: MCPHistoryResult[];
+  governanceMCPHistoryUnavailable?: boolean;
+  governanceMCPComparedHistory?: Map<string, CheckedMCPHistory>;
   refreshGovernanceMCPTools?: (signal?: AbortSignal) => Promise<GovernedMCPConnections>;
   /** The user message this turn's gateway calls are correlated with. */
   governanceMessageId?: string;

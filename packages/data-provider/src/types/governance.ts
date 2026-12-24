@@ -42,6 +42,8 @@ export interface MCPApprovalView extends MCPPendingApproval {
   connection: { id: string; name: string };
   tool: { id: string; name: string };
   model?: { model_id: string; tier: string };
+  /** One category per Warn finding. Locations and matched values are omitted. */
+  warningCategories?: string[];
   payload: string;
 }
 
@@ -59,12 +61,21 @@ export type MCPCallStatus =
 
 export type MCPResultApprovalStatus = 'PENDING' | MCPApprovalResolution['status'];
 
+export interface MCPResultSource {
+  connectionId: string;
+  toolId: string;
+  connectionFingerprint: string;
+  toolFingerprint: string;
+  format: 'text' | 'json' | 'unsupported';
+}
+
 export interface MCPCallProjection {
   operationId: string;
   status: MCPCallStatus;
   arguments: string;
   stage?: MCPApprovalStage;
   resultApprovalStatus?: MCPResultApprovalStatus;
+  resultSource?: MCPResultSource;
 }
 
 export function isTerminalMCPCall(status: MCPCallStatus): boolean {

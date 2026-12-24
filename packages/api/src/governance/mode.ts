@@ -6,9 +6,12 @@ export function isGovernancePilotEnabled(): boolean {
   return isEnabled(process.env.GOVERNANCE_PILOT_ENABLED);
 }
 
-/** Release gate. Verified approvals and argument/result protection must be integrated first. */
+/** Opt-in release gate for the governed MCP runtime. */
 export function isGovernanceMCPExecutionEnabled(): boolean {
-  return process.env.NODE_ENV === 'test' && process.env.TEST_GOVERNANCE_MCP_EXECUTION === 'true';
+  return (
+    (isGovernancePilotEnabled() && isEnabled(process.env.GOVERNANCE_MCP_EXECUTION_ENABLED)) ||
+    (process.env.NODE_ENV === 'test' && process.env.TEST_GOVERNANCE_MCP_EXECUTION === 'true')
+  );
 }
 
 /**

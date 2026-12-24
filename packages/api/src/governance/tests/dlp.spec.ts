@@ -412,6 +412,95 @@ describe('Governance DLP', () => {
     expect(groupHeaders).toEqual(['["group-1","group-2"]', '["group-1","group-2"]', '[]']);
   });
 
+  it.each(['WARN', 'MASK'] as const)(
+    'uses the existing %s text review when tools are available before execution',
+    async (action) => {
+      const reviewId = randomUUID();
+      const email = 'fixture@example.com';
+      const approved = action === 'MASK' ? '[EMAIL]' : email;
+      const name = 'a'.repeat(64);
+      const tool: GovernedTool = {
+        name,
+        policy: { id: randomUUID(), version: 1 },
+        connectionId: 'b'.repeat(24),
+        connectionFingerprint: 'c'.repeat(64),
+        toolFingerprint: 'd'.repeat(64),
+        requireConfirmation: true,
+        serverName: 'records',
+        definition: { name: 'lookup', inputSchema: { type: 'object' } },
+      };
+      const tools = new Map([[name, tool]]);
+      const refreshMCPTools = async () => ({
+        configs: {},
+        tools,
+        reauthorization: new Set<string>(),
+        groupIds: [],
+      });
+      const onReview = jest.fn();
+      const fetch = jest
+        .fn<ReturnType<GovernanceFetch>, Parameters<GovernanceFetch>>()
+        .mockResolvedValueOnce(
+          Response.json({
+            dlp: {
+              review_id: reviewId,
+              action,
+              policy_schema: 'governance.policy/v2',
+              findings: [
+                {
+                  location: '/messages/0/content',
+                  start: 0,
+                  end: email.length,
+                  category: 'EMAIL_ADDRESS',
+                  action,
+                  ...(action === 'MASK' && { replacement: '[EMAIL]' }),
+                },
+              ],
+              messages: [{ role: 'user', content: approved }],
+              dlp_token: 'fixture-text-approval',
+              expires_at: Math.floor(Date.now() / 1000) + 600,
+            },
+          }),
+        )
+        .mockResolvedValueOnce(new Response('model response'));
+      const params = { userId: 'user-123', mcpTools: tools, refreshMCPTools, fetch, onReview };
+      const send = (request: GovernanceFetch, text: string) =>
+        request('http://governance.test/v1/chat/completions', {
+          method: 'POST',
+          body: JSON.stringify({
+            model: 'governed-model',
+            messages: [{ role: 'user', content: text }],
+            tools: [{ type: 'function', function: { name } }],
+          }),
+        });
+      try {
+        const initial = await send(createGovernanceDlpFetch({ ...params, text: email }), email);
+        expect(initial.status).toBe(400);
+        expect(onReview).toHaveBeenCalledWith(expect.objectContaining({ decision: action }));
+        const sent = await send(
+          createGovernanceDlpFetch({ ...params, text: approved, reviewId }),
+          approved,
+        );
+        expect(sent.ok).toBe(true);
+        const [reviewRequest, approvedRequest] = fetch.mock.calls.map(([, init]) =>
+          JSON.parse(String(init?.body)),
+        );
+        expect(reviewRequest).toMatchObject({
+          require_user_approval: true,
+          mcp_access: { policy: tool.policy },
+        });
+        expect(approvedRequest).toMatchObject({
+          require_user_approval: true,
+          dlp_token: 'fixture-text-approval',
+          messages: [{ role: 'user', content: approved }],
+          tools: reviewRequest.tools,
+          mcp_access: reviewRequest.mcp_access,
+        });
+      } finally {
+        await getReviewStore().delete(reviewId);
+      }
+    },
+  );
+
   it.each(['verified tool', 'removed tool', 'already text-only', 'title'])(
     'attributes model delivery to refreshed membership for a %s',
     async (path) => {
@@ -462,9 +551,7 @@ describe('Governance DLP', () => {
       expect(new Headers(sent?.headers).get('X-LibreChat-Group-IDs')).toBe('[]');
       const payload = JSON.parse(String(sent?.body));
       expect(Boolean(payload.tools)).toBe(path === 'verified tool');
-      expect(Boolean(payload.require_user_approval)).toBe(
-        path === 'removed tool' || path === 'already text-only',
-      );
+      expect(Boolean(payload.require_user_approval)).toBe(path !== 'title');
     },
   );
 
@@ -1083,6 +1170,56 @@ describe('two-model comparison', () => {
       jest.useRealTimers();
     }
   });
+
+  it.each(['timeout', 'abort'])(
+    'holds saved results when the other comparison slot never arrives (%s)',
+    async (reason) => {
+      jest.useFakeTimers();
+      try {
+        const req = comparisonRequest({ model: 'first-model' });
+        req.governanceMCPHistory = [
+          {
+            operationId: 'saved-result',
+            source: {
+              format: 'text',
+              connectionId: 'connection',
+              toolId: 'tool',
+              connectionFingerprint: 'connection-fingerprint',
+              toolFingerprint: 'tool-fingerprint',
+            },
+            output: 'retained result',
+          },
+        ];
+        req.governanceMCPComparedHistory = new Map([
+          ['first-model', []],
+          ['second-model', []],
+        ]);
+        const upstream = jest.fn(async () => completion());
+        const primary = createRequestDlpFetch(req, upstream);
+        const controller = new AbortController();
+        const result = send(primary, controller.signal, 'first-model').catch(
+          (error: Error) => error,
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        expect(upstream).not.toHaveBeenCalled();
+
+        if (reason === 'abort') {
+          controller.abort();
+          expect(await result).toMatchObject({ name: 'AbortError' });
+        } else {
+          await jest.advanceTimersByTimeAsync(30_000);
+          expect(await result).toMatchObject({ status: 400 });
+        }
+        const retry = await send(primary, undefined, 'first-model');
+        expect(retry.status).toBe(400);
+        expect(req.governanceMCPHistoryUnavailable).toBe(true);
+        expect(isDlpUnsent(req)).toBe(true);
+        expect(upstream).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it('asks the user to review a masked message, ahead of the other model being blocked', async () => {
     const req = comparisonRequest();
