@@ -2281,6 +2281,7 @@ for (const generation of [1, undefined]) {
       );
       await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
         route.fulfill({
+          headers: { 'x-test-connection-state': connectionState },
           json: {
             success: true,
             connectionStatus: {
@@ -2345,7 +2346,9 @@ for (const generation of [1, undefined]) {
 
         if (firstCompletion === 'before reinitialize returns') {
           const refreshedStatus = page.waitForResponse(
-            (r) => r.url().endsWith('/api/mcp/connection/status?view=runtime'),
+            (r) =>
+              r.url().endsWith('/api/mcp/connection/status?view=runtime') &&
+              r.headers()['x-test-connection-state'] === 'connected',
             { timeout: 4000 },
           );
           connectionState = 'connected';
