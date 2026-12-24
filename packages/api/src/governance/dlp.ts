@@ -765,6 +765,29 @@ interface ApprovalParams {
   agentRequest?: (init?: RequestInit) => GovernanceAgentRequest | undefined;
   onAgentApproval?: (context: GovernanceAgentRequest) => void;
   conversationCreatedAt?: () => string | undefined;
+  onMCPPromptApproved?: (original: GovernanceChatMessage[], approved: StoredReview) => void;
+}
+
+const isMCPToolMessage = ({ role, tool_calls }: GovernanceChatMessage) =>
+  role === 'tool' || !!tool_calls?.length;
+
+function applyMCPPromptReview(
+  messages: GovernanceChatMessage[],
+  prompt: GovernanceChatMessage[],
+): GovernanceChatMessage[] | undefined {
+  const current = messages.filter((message) => !isMCPToolMessage(message));
+  if (
+    current.length !== prompt.length ||
+    current.some(
+      (message, index) =>
+        message.role !== prompt[index].role || typeof prompt[index].content !== 'string',
+    )
+  )
+    return;
+  let index = 0;
+  return messages.map((message) =>
+    isMCPToolMessage(message) ? message : { ...message, content: prompt[index++].content },
+  );
 }
 
 function withApproval(
@@ -832,7 +855,11 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
   }
 
   const { messages, dlp_token: dlpToken } = review;
-  if (!messages || !dlpToken) {
+  if (
+    !messages ||
+    !dlpToken ||
+    (params.request.mcp_access && messages.length !== params.request.messages.length)
+  ) {
     return rejectCompletion('dlp_malformed_response');
   }
   if (findings.length === 0 && fileFindings.length === 0 && instructions.length === 0) {
@@ -860,7 +887,10 @@ async function handleReview(params: ApprovalParams, review: GatewayReview): Prom
       userId: params.userId,
       model: params.request.model,
       text: approvedText,
-      messages,
+      messages: params.request.mcp_access
+        ? messages.filter((_, index) => !isMCPToolMessage(params.request.messages[index]))
+        : messages,
+      ...(params.request.mcp_access && { mcpPrompt: true }),
       dlpToken,
       comparisonSlot: params.comparisonSlot,
       expiresAt: review.expires_at,
@@ -906,8 +936,12 @@ function isRetryableStatus(status: number): boolean {
 async function sendApproved(params: ApprovalParams, reviewId: string): Promise<Response> {
   const { request, userId, text, reviews, onApprovalKept } = params;
   const stored = await reviews.get(reviewId);
+  const messages = stored?.mcpPrompt
+    ? applyMCPPromptReview(request.messages, stored.messages)
+    : stored?.messages;
   if (
     !stored ||
+    !messages ||
     stored.userId !== userId ||
     stored.model !== request.model ||
     stored.text !== text ||
@@ -938,16 +972,16 @@ async function sendApproved(params: ApprovalParams, reviewId: string): Promise<R
   };
   let approved: Response;
   try {
-    approved = await params.fetch(
-      params.input,
-      withApproval(params, stored.messages, stored.dlpToken),
-    );
+    approved = await params.fetch(params.input, withApproval(params, messages, stored.dlpToken));
   } catch (error) {
     await restore();
     throw error;
   }
   if (!approved.ok && isRetryableStatus(approved.status)) {
     await restore();
+  }
+  if (approved.ok && request.mcp_access) {
+    params.onMCPPromptApproved?.(request.messages, stored);
   }
   return approved;
 }
@@ -998,6 +1032,7 @@ export function createGovernanceDlpFetch({
   conversationCreatedAt,
 }: GovernanceFetchParams): GovernanceFetch {
   let pendingReviewId = reviewId;
+  let approvedMCPPrompt: { original: GovernanceChatMessage[]; review: StoredReview } | undefined;
   return async (input, init) => {
     if (isGovernancePilotEnabled()) {
       const base = process.env.GOVERNANCE_API_BASE_URL?.replace(/\/+$/, '');
@@ -1105,8 +1140,28 @@ export function createGovernanceDlpFetch({
       }
     }
 
+    const continuingMCP = request.mcp_access && request.messages.at(-1)?.role === 'tool';
+    if (continuingMCP && approvedMCPPrompt) {
+      const prompt = request.messages.filter((message) => !isMCPToolMessage(message));
+      const { original, review } = approvedMCPPrompt;
+      if (
+        prompt.length !== original.length ||
+        prompt.some(
+          (message, index) =>
+            message.role !== original[index].role ||
+            (message.content !== original[index].content &&
+              message.content !== review.messages[index].content),
+        )
+      )
+        return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+      const messages = applyMCPPromptReview(request.messages, review.messages);
+      if (!messages) return rejectCompletion('dlp_approval_invalid', DLP_APPROVAL_INVALID_MESSAGE);
+      request.messages = messages;
+      request.require_user_approval = true;
+      request.dlp_token = review.dlpToken;
+    }
     const response =
-      onReview && !request.mcp_access
+      onReview && !continuingMCP
         ? await sendForApproval({
             input,
             init,
@@ -1126,6 +1181,12 @@ export function createGovernanceDlpFetch({
             agentRequest,
             onAgentApproval,
             conversationCreatedAt,
+            onMCPPromptApproved: (messages, review) => {
+              approvedMCPPrompt = {
+                original: messages.filter((message) => !isMCPToolMessage(message)),
+                review,
+              };
+            },
           })
         : await fetch(input, withGovernanceRequest(input, init, request, userId, currentGroupIds));
     if (response.ok) {

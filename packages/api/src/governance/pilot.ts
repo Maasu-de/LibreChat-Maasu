@@ -259,10 +259,7 @@ export const enforceGovernancePilot: RequestHandler = (req, res, next) => {
       hasUnsupportedSettings(
         body,
         agentChat,
-        isGovernanceMCPExecutionEnabled() &&
-          !agentChat &&
-          body.addedConvo == null &&
-          body.dlpReviewId == null,
+        isGovernanceMCPExecutionEnabled() && !agentChat && body.addedConvo == null,
       )
     ) {
       deny(res);

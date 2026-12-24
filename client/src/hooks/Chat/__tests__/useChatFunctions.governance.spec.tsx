@@ -481,7 +481,7 @@ it('omits a retained MCP selection from a saved-agent send', () => {
 });
 
 it.each([false, true])(
-  'omits a retained MCP selection from a confirmed text review (comparison: %s)',
+  'preserves tool selection and comparison restrictions when confirming a text review (comparison: %s)',
   (comparison) => {
     const addedConvo = comparison ? { ...savedConversation, model: 'second-model' } : undefined;
     renderChat(
@@ -494,9 +494,18 @@ it.each([false, true])(
     fireEvent.click(screen.getByRole('button', { name: 'Stream review' }));
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_dlp_send_masked' }));
 
-    expect(lastSubmission().dlpReviewId).toBe('review-1');
-    expect(lastSubmission().ephemeralAgent).toBeUndefined();
-    expect(lastSubmission().addedConvo).toEqual(addedConvo);
+    if (comparison) {
+      expect(setSubmission).not.toHaveBeenCalled();
+      expect(mockShowToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'com_ui_mcp_comparison_deselect',
+        }),
+      );
+      expect(screen.getByRole('button', { name: 'com_ui_dlp_send_masked' })).toBeInTheDocument();
+    } else {
+      expect(lastSubmission().dlpReviewId).toBe('review-1');
+      expect(lastSubmission().ephemeralAgent).toEqual({ mcp: ['records'] });
+    }
   },
 );
 

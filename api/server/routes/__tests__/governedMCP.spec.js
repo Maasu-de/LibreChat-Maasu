@@ -174,6 +174,7 @@ let groupsRequired;
 let groupDenial;
 let lastModelRequest;
 let modelRequests;
+let promptReview;
 let budgetRefusal;
 let modelGroupHeaders;
 let maxModelToolCalls;
@@ -505,6 +506,11 @@ function serveGovernanceFixture() {
       return;
     }
     lastModelRequest = await read(req);
+    const review = promptReview?.(lastModelRequest);
+    if (review) {
+      res.end(JSON.stringify({ dlp: review }));
+      return;
+    }
     modelRequests.push(lastModelRequest);
     modelGroupHeaders.push(JSON.parse(req.headers['x-librechat-group-ids']));
     if (budgetRefusal) {
@@ -667,6 +673,7 @@ beforeEach(async () => {
   groupDenial = undefined;
   lastModelRequest = undefined;
   modelRequests = [];
+  promptReview = undefined;
   budgetRefusal = undefined;
   modelGroupHeaders = [];
   maxModelToolCalls = 1;
@@ -3113,7 +3120,7 @@ it.each([true, false])(
       expect(modelGroupHeaders.every((groups) => groups.length === 0)).toBe(true);
       expect(calls).toHaveLength(keepTools ? 1 : 0);
       expect(Boolean(modelRequests[0].tools)).toBe(keepTools);
-      expect(Boolean(modelRequests[0].require_user_approval)).toBe(!keepTools);
+      expect(modelRequests[0].require_user_approval).toBe(true);
     } finally {
       await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
     }
@@ -6205,13 +6212,13 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await item.getByRole('button', { name: action }).click();
     };
 
-    async function submit({ waitForNavigation = true } = {}) {
+    async function submit({ waitForNavigation = true, text = 'Look up a record' } = {}) {
       await page.getByRole('button', { name: 'MCP Servers' }).click();
       const selection = page.getByRole('menuitemcheckbox', { name: /records/i });
       if ((await selection.getAttribute('aria-checked')) !== 'true') await selection.click();
       await page.keyboard.press('Escape');
       const input = page.locator('#prompt-textarea');
-      await input.fill('Look up a record', { timeout: 15000 });
+      await input.fill(text, { timeout: 15000 });
       await input.press('Enter');
       if (!waitForNavigation) return;
       await page.waitForURL(/\/c\/[a-f0-9-]{36}$/);
@@ -6314,6 +6321,63 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       ).toBe(JSON.stringify(governed));
       await settledHistory(conversationId, [['SUCCEEDED', governed]]);
     }, 65000);
+
+    it.each(['WARN', 'MASK'])(
+      'retains the %s prompt review before any MCP tool invocation',
+      async (action) => {
+        const text = 'Look up fixture@example.com';
+        const approved = action === 'MASK' ? 'Look up [EMAIL]' : text;
+        const token = 'synthetic-prompt-approval';
+        promptReview = ({ messages, tools, dlp_token, require_user_approval }) => {
+          if (dlp_token) return;
+          const index = messages.findIndex(
+            ({ role, content }) => role === 'user' && content === text,
+          );
+          if (index < 0 || !require_user_approval || !tools?.length) return;
+          return {
+            review_id: randomUUID(),
+            action,
+            policy_schema: 'governance.policy/v2',
+            findings: [
+              {
+                location: `/messages/${index}/content`,
+                start: 8,
+                end: text.length,
+                category: 'EMAIL_ADDRESS',
+                action,
+                ...(action === 'MASK' && { replacement: '[EMAIL]' }),
+              },
+            ],
+            messages: messages.map((message, offset) =>
+              offset === index ? { role: 'user', content: approved } : message,
+            ),
+            dlp_token: token,
+            expires_at: Math.floor(Date.now() / 1000) + 600,
+          };
+        };
+        await submit({ waitForNavigation: false, text });
+        const send = page.getByRole('button', {
+          name: action === 'MASK' ? 'Send masked' : 'Send anyway',
+        });
+        await expectBrowser(send).toBeVisible({ timeout: 15000 });
+        expect(modelRequests).toHaveLength(0);
+        expect(calls).toHaveLength(0);
+        await send.click();
+        await pending(1);
+        expect(modelRequests).toHaveLength(1);
+        expect(calls).toHaveLength(0);
+        await choose(null, 'Approve and run');
+        await status(/^Finished$/);
+        expect(calls).toHaveLength(1);
+        expect(modelRequests).toHaveLength(2);
+        for (const request of modelRequests) {
+          expect(request.dlp_token).toBe(token);
+          expect(request.messages.find(({ role }) => role === 'user').content).toBe(approved);
+        }
+        expect(lastModelRequest.mcp_access.result_ids).toHaveLength(1);
+      },
+      65000,
+    );
 
     it('approves and resumes the original call', async () => {
       await submit();

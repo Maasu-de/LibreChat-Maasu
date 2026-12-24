@@ -333,14 +333,24 @@ arguments used for execution. A result warning has its own card with the
 governed model content. Denied, unsupported or unverified results can still
 appear as saved tool output. The model receives a fixed status message in
 place of the withheld content.
+The runtime withholds structured payloads containing non-finite numbers or
+integers that JavaScript cannot reliably represent. A tool can represent
+large identifiers as strings so the exact digits can be checked.
+
+The usual prompt review still occurs before the first model request with
+tool definitions. Confirming the prompt leaves the separate call and result
+checks in force. After result approvals settle, the runtime refreshes the
+actor's groups and the active policy before constructing the model request.
+It withholds results whose evaluation is stale or whose approval expired and
+records the final withholding decision in the audit trail.
 
 Protected history can be reused after deselecting the tool, provided the
 current policy allows both the source and receiver. Comparisons check saved
 results for both models before either send and offer no new tool calls. A
 saved result that lacks verified provenance or would require a new result
-approval stops the affected turn. If a later model call in the same run
-would need to reuse an already consumed result approval, it receives a
-withheld-result status for that operation.
+approval stops the affected turn and leaves the draft available. If a later
+model call in the same run would need to reuse an already consumed result
+approval, it receives a withheld-result status for that operation.
 The production runtime is opt-in through
 `GOVERNANCE_MCP_EXECUTION_ENABLED=true` on the governed services.
 

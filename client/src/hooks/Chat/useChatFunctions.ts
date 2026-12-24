@@ -373,9 +373,7 @@ export default function useChatFunctions({
     const ephemeralAgent = getEphemeralAgent(conversationId ?? Constants.NEW_CONVO);
     const startupConfig = queryClient.getQueryData<TStartupConfig>(startupConfigKey(true));
     const selectedMCP =
-      startupConfig?.governanceMCPExecutionEnabled &&
-      endpoint === GOVERNANCE_ENDPOINT &&
-      dlpReviewId == null
+      startupConfig?.governanceMCPExecutionEnabled && endpoint === GOVERNANCE_ENDPOINT
         ? ephemeralAgent?.mcp
         : undefined;
     let currentMessages: TMessage[] = overrideMessages ?? getMessages() ?? [];
@@ -798,7 +796,7 @@ export default function useChatFunctions({
     setDlpReview({ ...pendingDlpReview, status: 'sending' });
     /** The reviewed submit already drained the `$` queue, so its skills come from the review.
      *  An explicit list also keeps skills queued since then for the next message. */
-    ask(
+    const sent = ask(
       { text: approvedText },
       {
         dlpReviewId: result.reviewId,
@@ -807,6 +805,10 @@ export default function useChatFunctions({
         addedConvo: pendingDlpReview.addedConvo,
       },
     );
+    if (sent === false) {
+      setDlpReview(pendingDlpReview);
+      return false;
+    }
     return true;
   };
 
