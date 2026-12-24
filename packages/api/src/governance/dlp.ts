@@ -20,7 +20,7 @@ import type { GovernedMCPConnections, GovernedTool } from './tools';
 import type { GovernanceAgentRequest } from './agents';
 import type { FileContext } from '~/files/context';
 import type { ServerRequest } from '~/types/http';
-import type { MCPHistoryResult } from './results';
+import type { MCPHistoryResult, ResultDecision } from './results';
 import {
   readReview,
   reviewTtl,
@@ -37,7 +37,8 @@ import {
 import { GOVERNANCE_ENDPOINT, isGovernancePilotEnabled, hasGovernanceFileReferences } from './mode';
 import { createGovernanceAgentFetch, agentRequestHeaders } from './agents';
 import { getGovernanceMasking } from './mask';
-import { checkMCPHistory, protectMCPResultForModel } from './results';
+import { auditMCPResultWithholding, checkMCPHistory, protectMCPResultForModel } from './results';
+import { loadGovernedMCPAccess } from './access';
 import { pausedMCPDispatchMessage, unknownMCPOutcomeMessage } from './operation';
 import { GenerationJobManager } from '~/stream/GenerationJobManager';
 import { isEnabled } from '~/utils/common';
@@ -456,25 +457,57 @@ async function prepareMCPModelInput(
     history = await checkMCPHistory(req, request.model, signal);
   }
 
+  // A sibling result can wait for user input after this result was authorized.
+  // Load one current actor and policy snapshot for the batch and the model header.
+  const current =
+    (pending.length || history?.length) && req.user
+      ? await loadGovernedMCPAccess(req.user, signal).catch(() => undefined)
+      : undefined;
+  if (current) effectiveGroups = current.groupIds;
+  const savedResults = (history ?? []).map((entry) => ({ ...entry }));
+  const deliveries = [...checked, ...savedResults];
+  const tiers = new Set(
+    deliveries.flatMap(({ decision }) =>
+      decision.status === 'AUTHORIZED' ? [decision.receiver.tier] : [],
+    ),
+  );
+  while (true) {
+    const now = Date.now();
+    const audits = deliveries.flatMap((entry) => {
+      const reviewed = entry.decision;
+      if (reviewed.status !== 'AUTHORIZED') return [];
+      let status: 'EXPIRED' | 'INVALID' | 'UNAVAILABLE' | 'CANCELLED';
+      if (signal?.aborted) status = 'CANCELLED';
+      else if (!current) status = 'UNAVAILABLE';
+      else if (reviewed.expiresAt != null && reviewed.expiresAt <= now) status = 'EXPIRED';
+      else if (
+        reviewed.policy.id !== current.policy?.id ||
+        reviewed.policy.version !== current.policy?.version ||
+        JSON.stringify(reviewed.groupIds) !== JSON.stringify(current.groupIds) ||
+        tiers.size > 1 ||
+        (access &&
+          (reviewed.policy.id !== access.policy.id ||
+            reviewed.policy.version !== access.policy.version))
+      )
+        status = 'INVALID';
+      else return [];
+      entry.decision = { status };
+      return [auditMCPResultWithholding(req, entry.result, reviewed, status)];
+    });
+    if (!audits.length) break;
+    // Persisting a withholding can outlast another approval's remaining lifetime.
+    await Promise.all(audits);
+  }
+  signal?.throwIfAborted();
+  if ((pending.length || history?.length) && !current) {
+    throw new Error('The receiving model policy is unavailable');
+  }
+
   const addResult = (
     result: MCPHistoryResult,
-    reviewed: Extract<
-      Awaited<ReturnType<typeof protectMCPResultForModel>>,
-      { status: 'AUTHORIZED' }
-    >,
+    reviewed: Extract<ResultDecision, { status: 'AUTHORIZED' }>,
   ) => {
-    if (reviewed.expiresAt != null && reviewed.expiresAt <= Date.now()) return false;
-    if (!access) {
-      access = { policy: reviewed.policy, tools: {} };
-      effectiveGroups = reviewed.groupIds;
-    }
-    if (
-      reviewed.policy.id !== access.policy.id ||
-      reviewed.policy.version !== access.policy.version ||
-      (access.result_tier && access.result_tier !== reviewed.receiver.tier) ||
-      JSON.stringify(effectiveGroups) !== JSON.stringify(reviewed.groupIds)
-    )
-      throw new Error('The receiving model policy changed');
+    access ??= { policy: reviewed.policy, tools: {} };
     const { source, operationId } = result;
     access.result_model = reviewed.receiver.model_id;
     access.result_tier = reviewed.receiver.tier;
@@ -484,21 +517,20 @@ async function prepareMCPModelInput(
       connection_fingerprint: source.connectionFingerprint,
       tool_fingerprint: source.toolFingerprint,
     };
-    return true;
   };
   for (const { message, result, decision } of checked) {
+    if (decision.status === 'AUTHORIZED') addResult(result, decision);
     message.content =
       decision.status === 'AUTHORIZED'
-        ? addResult(result, decision)
-          ? decision.content
-          : JSON.stringify({ status: 'EXPIRED' })
+        ? decision.content
         : JSON.stringify(decision.unsupported ?? { status: decision.status });
   }
   const savedMessages: GovernanceChatMessage[] = [];
-  for (const { result, decision } of history ?? []) {
-    if (decision.status !== 'AUTHORIZED' || !addResult(result, decision)) {
+  for (const { result, decision } of savedResults) {
+    if (decision.status !== 'AUTHORIZED') {
       throw new Error('The saved tool results could not be checked for this model');
     }
+    addResult(result, decision);
     savedMessages.push(
       {
         role: 'assistant',

@@ -403,7 +403,8 @@ function serveGovernanceFixture() {
           };
       const connection = currentPolicy.connections[source.connection_id];
       const tool = connection?.tools[source.tool_id];
-      const plan = protectionPlan?.(request) ?? {};
+      const groups = JSON.parse(req.headers['x-librechat-group-ids']);
+      const plan = protectionPlan?.(request, groups) ?? {};
       if (
         !tool ||
         tool.reviewed_fingerprint !== source.tool_fingerprint ||
@@ -1111,17 +1112,8 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED'])(
     await runGovernedChat();
     const result = lastModelRequest.messages.find(({ role }) => role === 'tool');
     expect(calls).toHaveLength(1);
-    expect(result.content).toContain(
-      action === 'ALLOW'
-        ? raw
-        : action === 'MASK'
-          ? '[EMAIL]'
-          : action === 'BLOCK'
-            ? 'DENIED'
-            : action === 'WARN'
-              ? 'UNSUPPORTED'
-              : action,
-    );
+    const expected = { ALLOW: raw, MASK: '[EMAIL]', BLOCK: 'DENIED', WARN: 'UNSUPPORTED' };
+    expect(result.content).toContain(expected[action] ?? action);
     if (action !== 'ALLOW') expect(result.content).not.toContain(raw);
     expect(result.content).not.toContain('c2VjcmV0');
     if (!['UNAVAILABLE', 'UNSUPPORTED'].includes(action))
@@ -2280,6 +2272,87 @@ async function waitForApproval(location, toolCallId) {
   }
   throw new Error('The chat did not pause for approval');
 }
+
+it.each(['REJECT', 'APPROVE', 'EXPIRED'])(
+  'rechecks all results and audits final withholding after a sibling review (%s)',
+  async (scenario) => {
+    toolCallsPerTurn = 2;
+    onToolCall = () => ({
+      content: [],
+      structuredContent: {
+        record: `synthetic-sensitive-result-${dispatchedArguments.at(-1).index}`,
+      },
+    });
+    const groupChanged = scenario !== 'EXPIRED';
+    protectionPlan = ({ stage, result }, groups) => {
+      if (stage !== 'MCP_RESULT') return;
+      const first = result.structuredContent.record.endsWith('-0');
+      if (!groupChanged || !first) return { action: 'WARN' };
+      return { action: groups.includes(group.id) ? 'ALLOW' : 'BLOCK' };
+    };
+    const { location, run, abort } = await startApproval();
+    const modelIds = ['call_lookup', 'call_lookup_1'];
+    try {
+      const argumentsCards = await Promise.all(modelIds.map((id) => waitForApproval(location, id)));
+      if (!groupChanged) {
+        let resultCards = 0;
+        approvalSeconds = () => (++resultCards === 1 ? 4 : 30);
+      }
+      await Promise.all(argumentsCards.map((card) => decide(card, 'APPROVE').expect(200)));
+      const operationIds = await Promise.all(modelIds.map((id) => operationId(location, id)));
+      let withheldId = operationIds[0];
+      let siblingId = operationIds[1];
+      let sibling;
+      if (groupChanged) {
+        sibling = await waitForApproval(location, siblingId);
+        await models.Group.updateOne({ _id: group.id }, { $pull: { memberIds: caller.id } });
+      } else {
+        const cards = await Promise.all(
+          operationIds.map(async (id) => ({
+            id,
+            card: await waitForApproval(location, id),
+          })),
+        );
+        cards.sort((first, second) => first.card.expires_at - second.card.expires_at);
+        const [early, later] = cards;
+        withheldId = early.id;
+        siblingId = later.id;
+        sibling = later.card;
+        await decide(early.card, 'APPROVE').expect(200);
+        await new Promise((resolve) =>
+          setTimeout(resolve, early.card.expires_at * 1000 - Date.now() + 20),
+        );
+      }
+      expect(modelRequests).toHaveLength(1);
+      await decide(sibling, scenario === 'APPROVE' ? 'APPROVE' : 'REJECT').expect(200);
+      await run;
+      const withheld = groupChanged ? 'INVALID' : 'EXPIRED';
+      const resultFor = (id) =>
+        lastModelRequest.messages.find(({ tool_call_id }) => tool_call_id === id);
+      expect(resultFor(withheldId).content).toBe(JSON.stringify({ status: withheld }));
+      expect(lastModelRequest.mcp_access.result_ids ?? []).toEqual(
+        scenario === 'APPROVE' ? [siblingId] : [],
+      );
+      expect(modelGroupHeaders.at(-1)).toEqual(groupChanged ? [] : [group.id]);
+      expect(calls).toHaveLength(2);
+      await flushGovernanceGroupAudit();
+      const transfers = deliveries.filter(
+        ({ action, execution }) =>
+          action === 'mcp.result.decided' && execution.call_id === withheldId,
+      );
+      expect(transfers.map(({ execution }) => execution.result_transfer.status)).toEqual([
+        'AUTHORIZED',
+        withheld,
+      ]);
+      expect(JSON.stringify(deliveries)).not.toContain('synthetic-sensitive-result');
+    } finally {
+      abort.abort();
+      await run.catch(() => {});
+      await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
+    }
+  },
+  15000,
+);
 
 const stopStorageModes = process.env.GOVERNED_TEST_REDIS_URI
   ? ['in-memory', 'Redis']

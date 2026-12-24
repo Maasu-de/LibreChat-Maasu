@@ -22,7 +22,7 @@ export interface MCPHistoryResult {
 }
 
 type Transfer = NonNullable<MCPExecutionDetails['result_transfer']>;
-type ResultDecision =
+export type ResultDecision =
   | { status: Exclude<Transfer['status'], 'AUTHORIZED'>; unsupported?: MCPUnsupportedApproval }
   | {
       status: 'AUTHORIZED';
@@ -34,6 +34,27 @@ type ResultDecision =
     };
 
 export type CheckedMCPHistory = Array<{ result: MCPHistoryResult; decision: ResultDecision }>;
+
+export async function auditMCPResultWithholding(
+  req: ServerRequest,
+  result: MCPHistoryResult,
+  reviewed: Extract<ResultDecision, { status: 'AUTHORIZED' }>,
+  status: 'EXPIRED' | 'INVALID' | 'UNAVAILABLE' | 'CANCELLED',
+): Promise<void> {
+  const user = req.user;
+  if (!user) throw new Error('MCP result has no authenticated actor');
+  const audit = createGovernanceMCPExecutionAudit(user, result.source.connectionId, randomUUID());
+  audit.record('mcp.result.decided', {
+    call_id: result.operationId,
+    tool_id: result.source.toolId,
+    policy: reviewed.policy,
+    decision: 'DENIED',
+    conversation_id: req.governanceGeneration?.streamId ?? req.body.conversationId,
+    run_id: req.governanceMCPRunId,
+    result_transfer: { model_id: reviewed.receiver.model_id, tier: reviewed.receiver.tier, status },
+  });
+  await audit.persist();
+}
 
 const toReceiver = (source: MCPResultSource): ToolReceiver => ({
   kind: 'MCP_TOOL',
@@ -136,6 +157,7 @@ export async function protectMCPResultForModel({
       return withhold('DENIED');
     }
     const { checked, receiver } = initial;
+    let groupIds = initial.groupIds;
     transfer.tier = receiver.tier;
     const parts = checked.governed.content;
     const part = Array.isArray(parts) && parts.length === 1 ? parts[0] : undefined;
@@ -177,6 +199,7 @@ export async function protectMCPResultForModel({
       if (expiresAt == null || expiresAt <= Date.now()) {
         return withhold('EXPIRED');
       }
+      groupIds = current.groupIds;
     }
     signal?.throwIfAborted();
     transfer.status = 'AUTHORIZED';
@@ -187,7 +210,7 @@ export async function protectMCPResultForModel({
       receiver,
       expiresAt,
       policy: checked.evaluation.policy,
-      groupIds: initial.groupIds,
+      groupIds,
     };
   } catch {
     return withhold(signal?.aborted ? 'CANCELLED' : 'UNAVAILABLE');
