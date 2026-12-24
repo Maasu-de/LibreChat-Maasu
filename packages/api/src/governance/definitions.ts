@@ -149,6 +149,62 @@ const sensitiveSchemaText = new Set(['description', 'title', '$comment']);
 const schemaUriKeywords = new Set(['$schema', '$id', '$ref', '$dynamicRef', '$recursiveRef']);
 const draft07SchemaUri = /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/i;
 const currentSchemaUri = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/i;
+
+/** Ajv uses one dialect for the whole document. */
+export function mcpArgumentSchemaDialect(
+  schema: Tool['inputSchema'],
+): 'draft-07' | '2020-12' | undefined {
+  const declared = schema.$schema;
+  const draft07 = typeof declared === 'string' && draft07SchemaUri.test(declared);
+  const dialectUri = draft07 ? draft07SchemaUri : currentSchemaUri;
+  const pending: unknown[] = [schema];
+  let hasReferences = false;
+  for (const value of pending) {
+    const node = asObject(value);
+    if (!node) continue;
+    if ('$schema' in node && (typeof node.$schema !== 'string' || !dialectUri.test(node.$schema))) {
+      return undefined;
+    }
+    hasReferences ||= typeof node.$ref === 'string' || typeof node.$dynamicRef === 'string';
+    for (const [key, child] of Object.entries(node)) {
+      if (schemaMaps.has(key)) pending.push(...Object.values(asObject(child) ?? {}));
+      else if (nestedSchemas.has(key) || unorderedSchemaArrays.has(key)) {
+        pending.push(...(Array.isArray(child) ? child : [child]));
+      }
+    }
+  }
+  if (hasReferences && !supportsMCPArgumentReferences(schema, dialectUri, draft07))
+    return undefined;
+  return draft07 ? 'draft-07' : '2020-12';
+}
+
+/** JSON Pointer references can reach objects outside the standard schema keyword tree. */
+function supportsMCPArgumentReferences(
+  schema: Tool['inputSchema'],
+  dialectUri: RegExp,
+  draft07: boolean,
+): boolean {
+  const pending: object[] = [schema];
+  for (const value of pending) {
+    const node = asObject(value);
+    if (typeof node?.$schema === 'string' && !dialectUri.test(node.$schema)) return false;
+    if (draft07 && node) {
+      // Ajv can index newer anchors or process type and ID siblings before $ref.
+      if (typeof node.$anchor === 'string' || typeof node.$dynamicAnchor === 'string') return false;
+      if (
+        typeof node.$ref === 'string' &&
+        (node.$ref === '' || '$id' in node || ('type' in node && node !== schema))
+      ) {
+        return false;
+      }
+    }
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') pending.push(child);
+    }
+  }
+  return true;
+}
+
 // Credential patterns outside the recognized generic forms are masked and unverified.
 const genericCredentialPattern =
   /^(?:\^0(?:[xX]|\[xX\]|\[Xx\]))?(?:\(\?[:=!]|[.^$*+?()|]|[ :-]\??(?=\[|\\[dDsSwW]|\))|\\[dDsSwW]|\[\^?-?(?:A-Z|a-z|A-F|a-f|0-9|\\[dDsSwW])+-?\]|\{\d+(?:,\d*)?\})+$/;

@@ -830,6 +830,50 @@ it.each([undefined, 'http://json-schema.org/draft-07/schema#'])(
   },
 );
 
+it.each([
+  ['Draft-07', 'http://json-schema.org/draft-07/schema#', 'definitions', false],
+  ['2020-12', 'https://json-schema.org/draft/2020-12/schema', '$defs', true],
+  ['the default dialect', undefined, '$defs', true],
+])(
+  'validates reference siblings under %s in direct calls and chat',
+  async (_label, dialect, definitions, dispatch) => {
+    lookupInputSchema = {
+      ...(dialect && { $schema: dialect }),
+      type: 'object',
+      [definitions]: { placeholder: { const: '[EMAIL]' } },
+      properties: {
+        email: { not: { $ref: `#/${definitions}/placeholder`, minLength: 10 } },
+      },
+      required: ['email'],
+    };
+    const name = `mask_references_${randomUUID().slice(0, 8)}`;
+    const config = await managedConfig(name, {});
+    modelToolId = await reviewAsCaller(name, config);
+    toolArguments = { email: 'private@example.com' };
+    const governed = { email: '[EMAIL]' };
+
+    await direct(caller, 'lookup', toolArguments, config.dbId).expect(200);
+    expect(dispatchedArguments).toEqual([toolArguments]);
+    protectionPlan = ({ stage }) =>
+      stage === 'MCP_ARGUMENTS' ? { action: 'MASK', governed } : undefined;
+    await direct(caller, 'lookup', toolArguments, config.dbId).expect(dispatch ? 200 : 403);
+    const chat = await runGovernedChat(name);
+
+    expect(dispatchedArguments).toEqual(
+      dispatch ? [toolArguments, governed, governed] : [toolArguments],
+    );
+    expect(chat.testContent.find((part) => part?.tool_call)?.tool_call.governedMCP.status).toBe(
+      dispatch ? 'SUCCEEDED' : 'DENIED',
+    );
+    await flushGovernanceGroupAudit();
+    const invalid = deliveries.filter(
+      ({ execution }) => execution?.denial?.reason === 'INVALID_ARGUMENTS',
+    );
+    expect(new Set(invalid.map(({ execution }) => execution.call_id)).size).toBe(dispatch ? 0 : 2);
+    expect(JSON.stringify(deliveries)).not.toMatch(/private@example\.com|\[EMAIL\]/);
+  },
+);
+
 it('uses typed approval outcomes for a non-browser client through the application routes', async () => {
   currentPolicy.connections[connectionId].tools[lookupId].require_confirmation = true;
   const client = directApplicationClient();

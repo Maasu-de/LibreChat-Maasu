@@ -8,6 +8,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { MCPApprovalReason, MCPResultSource } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
 import type { MCPApprovalEvaluation, ToolReceiver } from './approvals';
+import { mcpArgumentSchemaDialect } from './definitions';
 
 type Payload = { call_id: string } & (
   | { stage: 'MCP_ARGUMENTS'; receiver: ToolReceiver; arguments: object }
@@ -190,10 +191,18 @@ export function sameMCPProtection(
 
 export function validMCPArguments(schema: Tool['inputSchema'], args: object): boolean {
   try {
-    const draft7 =
-      typeof schema.$schema === 'string' && /\/draft-07\/schema#?$/i.test(schema.$schema);
-    const options = { strict: false, ownProperties: true, addUsedSchema: false };
-    const ajv = draft7 ? new Ajv(options) : new Ajv2020(options);
+    const dialect = mcpArgumentSchemaDialect(schema);
+    if (!dialect) return false;
+    const options = {
+      strict: false,
+      ownProperties: true,
+      addUsedSchema: false,
+      logger: false as const,
+    };
+    const ajv =
+      dialect === 'draft-07'
+        ? new Ajv({ ...options, ignoreKeywordsWithRef: true })
+        : new Ajv2020(options);
     addFormats(ajv);
     const { $schema: _dialect, ...definition } = schema;
     return ajv.compile(definition)(args) === true;
