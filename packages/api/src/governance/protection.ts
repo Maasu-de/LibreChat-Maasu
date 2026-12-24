@@ -166,10 +166,13 @@ export async function protectGovernedMCP(
   const warn = findings.some((finding) => finding.effect.action === 'WARN');
   const mask = findings.some((finding) => finding.effect.action === 'MASK');
   const reasons: MCPApprovalReason[] = confirmation.required ? confirmation.reasons : [];
+  let expectedAction = 'ALLOW';
+  if (mask) expectedAction = 'MASK';
+  else if (warn) expectedAction = 'WARN';
   if (
     !matches ||
     findings.some((finding) => finding.effect.action === 'BLOCK') ||
-    action !== (mask ? 'MASK' : warn ? 'WARN' : 'ALLOW') ||
+    action !== expectedAction ||
     warn !== reasons.includes('DATA_PROTECTION_WARN') ||
     (receiver.stage === 'MCP_RESULT' && reasons.includes('TOOL_CONFIRMATION'))
   ) {

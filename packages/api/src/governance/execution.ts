@@ -433,14 +433,14 @@ export async function callGovernedMCPTool(
     // A tool can report an execution error after it has already made changes.
     if (result.isError) throw new GovernedMCPExecutionFailure('OUTCOME_UNKNOWN');
     const inspectable = call.onCallStatus && inspectableMCPResult(result);
-    const singleText =
-      inspectable && !inspectable.structuredContent
-        ? inspectable.content.length === 0
-          ? '(No response)'
-          : inspectable.content.length === 1 && inspectable.content[0].type === 'text'
-            ? inspectable.content[0].text || '(No response)'
-            : undefined
-        : undefined;
+    let singleText: string | undefined;
+    if (inspectable && !inspectable.structuredContent) {
+      const [first] = inspectable.content;
+      if (!first) singleText = '(No response)';
+      else if (inspectable.content.length === 1 && first.type === 'text') {
+        singleText = first.text || '(No response)';
+      }
+    }
     const formatted: FormattedToolResponse = inspectable
       ? [singleText ?? JSON.stringify(inspectable), undefined]
       : formatToolContent(result as MCPToolCallResponse, call.provider);
