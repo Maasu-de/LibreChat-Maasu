@@ -247,6 +247,16 @@ describe('axios 401 interceptor — Authorization header guard', () => {
     expect(hrefWrites).toEqual([]);
   });
 
+  it('forwards the existing MCP tool listing cancellation signal', async () => {
+    const { getMCPTools } = await import('../src/data-service');
+    const { signal } = new AbortController();
+    mockAdapter.mockImplementationOnce((config) => createAdapterResponse(config, { servers: {} }));
+
+    await getMCPTools(true, signal);
+
+    expect(getCallsForUrl('/api/mcp/tools?view=runtime')[0]?.[0].signal).toBe(signal);
+  });
+
   it.each([
     [
       'viewer',

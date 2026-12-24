@@ -297,12 +297,15 @@ export type StartupConfigOptions = ReadRequestOptions & {
   context?: config.StartupConfigContext;
 };
 
-export const getStartupConfig = ({ context, ...options }: StartupConfigOptions = {}): Promise<
+export const getStartupConfig = (
+  options?: StartupConfigOptions,
+): Promise<
   config.TStartupConfig & {
     mcpCustomUserVars?: Record<string, { title: string; description: string }>;
   }
 > => {
-  return request.get(endpoints.config(context), options);
+  const { context, ...requestOptions } = options ?? {};
+  return request.get(endpoints.config(context), requestOptions);
 };
 
 export const getAIEndpoints = (): Promise<t.TEndpointsConfig> => {
@@ -449,9 +452,10 @@ export const getAgentMCPTools = (): Promise<q.AgentMCPTool[]> =>
 
 export const getMCPTools = (
   runtime = false,
-  options?: ReadRequestOptions,
+  options?: ReadRequestOptions | AbortSignal,
 ): Promise<q.MCPServersResponse> => {
-  return request.get(mcpRuntimeView(endpoints.mcp.tools, runtime), options);
+  const requestOptions = options && 'aborted' in options ? { signal: options } : options;
+  return request.get(mcpRuntimeView(endpoints.mcp.tools, runtime), requestOptions);
 };
 
 export const getVerifyAgentToolAuth = (
