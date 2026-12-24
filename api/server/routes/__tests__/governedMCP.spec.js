@@ -419,9 +419,16 @@ function serveGovernanceFixture() {
       if (args && tool.require_confirmation) reasons.push('TOOL_CONFIRMATION');
       if (plan.action === 'WARN' || plan.warn) reasons.push('DATA_PROTECTION_WARN');
       const findings = [
-        ...(plan.action === 'MASK' ? [{ action: 'MASK', replacement: '[EMAIL]' }] : []),
-        ...(reasons.includes('DATA_PROTECTION_WARN') ? [{ action: 'WARN' }] : []),
-      ].map((effect, index) => ({
+        ...(plan.action === 'MASK'
+          ? [{ category: 'EMAIL_ADDRESS', effect: { action: 'MASK', replacement: '[EMAIL]' } }]
+          : []),
+        ...(reasons.includes('DATA_PROTECTION_WARN')
+          ? (plan.warningCategories ?? ['EMAIL_ADDRESS']).map((category) => ({
+              category,
+              effect: { action: 'WARN' },
+            }))
+          : []),
+      ].map(({ category, effect }, index) => ({
         finding: {
           finding_id: '00000000-0000-0000-0000-00000000000' + (index + 1),
           location: args ? '/arguments/nested/email' : '/result/content/0/text',
@@ -429,10 +436,10 @@ function serveGovernanceFixture() {
           end: 8,
           source: 'fixture',
           confidence: 1,
-          category: 'EMAIL_ADDRESS',
+          category,
         },
         effect,
-        provenance: { category: 'EMAIL_ADDRESS', source: 'CATEGORY_DEFAULT' },
+        provenance: { category, source: 'CATEGORY_DEFAULT' },
       }));
       res.end(
         JSON.stringify({
@@ -869,7 +876,12 @@ it('uses typed approval outcomes for a non-browser client through the applicatio
 
 it('invalidates a direct argument approval when the governed payload changes', async () => {
   let masked = '[EMAIL]';
-  protectionPlan = () => ({ action: 'MASK', warn: true, governed: { email: masked } });
+  protectionPlan = () => ({
+    action: 'MASK',
+    warn: true,
+    warningCategories: ['EMAIL_ADDRESS', 'PHONE_NUMBER'],
+    governed: { email: masked },
+  });
   const client = directApplicationClient();
   const call = `/api/agents/tools/${encodeURIComponent(`mcp:${connectionId}:${lookupId}`)}/call`;
   const pending = await authenticateDirect(client.post(call), caller)
@@ -882,6 +894,8 @@ it('invalidates a direct argument approval when the governed payload changes', a
     .send({ approval_id: pending.body.approval_id, token: pending.body.token, decision: 'APPROVE' })
     .expect(403);
   expect(dispatchedArguments).toEqual([]);
+  expect(pending.body.warningCategories).toEqual(['EMAIL_ADDRESS', 'PHONE_NUMBER']);
+  expect(JSON.stringify(pending.body)).not.toMatch(/private@example\.com|\/arguments\/nested/);
 });
 
 it('dispatches one direct call and delivers only metadata', async () => {
@@ -6318,7 +6332,14 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       toolArguments = { nested: { email: 'private@example.com', other: [false, 42] } };
       const governed = { nested: { ...toolArguments.nested, email: '[EMAIL]' } };
       protectionPlan = ({ stage }) =>
-        stage === 'MCP_ARGUMENTS' ? { action: 'MASK', warn: true, governed } : undefined;
+        stage === 'MCP_ARGUMENTS'
+          ? {
+              action: 'MASK',
+              warn: true,
+              warningCategories: ['EMAIL_ADDRESS', 'PHONE_NUMBER'],
+              governed,
+            }
+          : undefined;
       const conversationId = await submit();
       await pending(1);
       expect(calls).toHaveLength(0);
@@ -6380,6 +6401,11 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         expect(modelRequests).toHaveLength(0);
         expect(calls).toHaveLength(0);
         await send.click();
+      await expectBrowser(approval().getByRole('listitem')).toHaveText([
+        'Email Address',
+        'Phone Number',
+      ]);
+      await expectBrowser(approval()).not.toContainText('private@example.com');
         await pending(1);
         expect(modelRequests).toHaveLength(1);
         expect(calls).toHaveLength(0);
@@ -6507,7 +6533,13 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         const call = saved.content.find((part) => part.tool_call).tool_call;
         expect(call.output).toBe('synthetic-tool-result');
         const approved = decision === 'Approve and send';
-        expect(call.governedMCP.resultApprovalStatus).toBe(approved ? 'APPROVED' : 'REJECTED');
+        await expectBrowser
+          .poll(async () => {
+            const response = await models.Message.findById(saved._id);
+            return response?.content.find((part) => part.tool_call?.id === call.id)?.tool_call
+              ?.governedMCP?.resultApprovalStatus;
+          })
+          .toBe(approved ? 'APPROVED' : 'REJECTED');
         const result = lastModelRequest.messages.find(
           ({ role, tool_call_id }) =>
             role === 'tool' && tool_call_id === call.governedMCP.operationId,
@@ -6574,6 +6606,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
           ['OUTCOME_UNKNOWN', { index: 2 }],
           ['CANCELLED', { index: 3 }],
         ];
+                warningCategories: ['EMAIL_ADDRESS', 'PHONE_NUMBER'],
         await settledHistory(conversationId, expected);
         await page.reload();
         await status(/^Outcome unknown for/);
@@ -6598,6 +6631,11 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         async ({ termination, resumeBeforeProposal }) => {
           await app.closeApp();
           app = await browserApp(mode, undefined, false);
+        await expectBrowser(resultCard.getByRole('listitem')).toHaveText([
+          'Email Address',
+          'Phone Number',
+        ]);
+        await expectBrowser(resultCard).not.toContainText('synthetic-tool-result');
           const primary = await browserClient(browser, app);
           page = primary.page;
           const resumeEvents = [];

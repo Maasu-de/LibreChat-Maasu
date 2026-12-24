@@ -395,6 +395,11 @@ export async function awaitMCPApproval({
     ...pending,
     ...identity,
     ...(target.stage === 'MCP_RESULT' && { model: target.receiver }),
+    ...(confirmation.reasons.includes('DATA_PROTECTION_WARN') && {
+      warningCategories: evaluation.findings
+        .filter(({ effect }) => effect.action === 'WARN')
+        .map(({ finding }) => finding.category),
+    }),
   };
   const { promise, resolve } = Promise.withResolvers<MCPApprovalResolution>();
   let settled = false;

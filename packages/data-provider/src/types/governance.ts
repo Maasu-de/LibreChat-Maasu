@@ -42,6 +42,8 @@ export interface MCPApprovalView extends MCPPendingApproval {
   connection: { id: string; name: string };
   tool: { id: string; name: string };
   model?: { model_id: string; tier: string };
+  /** One category per Warn finding. Locations and matched values are omitted. */
+  warningCategories?: string[];
   payload: string;
 }
 
