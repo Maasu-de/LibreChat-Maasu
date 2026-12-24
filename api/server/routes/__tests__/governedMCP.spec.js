@@ -1154,13 +1154,16 @@ it('withholds imprecise numeric arguments with both direct calls and governed ch
 
 it.each(
   [false, true].flatMap((comparison) =>
-    ['ALLOW', 'MASK', 'BLOCK', 'WARN'].map((action) => ({ comparison, action })),
+    ['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNSAFE_NUMBER'].map((action) => ({ comparison, action })),
   ),
 )(
   'checks saved results against the current receiver ($action, comparison: $comparison)',
   async ({ comparison, action }) => {
     const operationId = randomUUID();
-    const raw = 'history-sensitive@example.com';
+    const unsafe = action === 'UNSAFE_NUMBER';
+    const raw = unsafe
+      ? '{"content":[],"structuredContent":{"id":9007199254740992}}'
+      : 'history-sensitive@example.com';
     const conversationId = randomUUID();
     const parentMessageId = randomUUID();
     const refs = currentPolicy.connections[connectionId];
@@ -1181,7 +1184,7 @@ it.each(
                   resultSource: {
                     connectionId,
                     toolId: lookupId,
-                    format: 'text',
+                    format: unsafe ? 'json' : 'text',
                     connectionFingerprint: refs.reviewed_fingerprint,
                     toolFingerprint: refs.tools[lookupId].reviewed_fingerprint,
                   },
@@ -1221,7 +1224,7 @@ it.each(
           }),
         );
         await Promise.all(replies.map((reply) => reply.body?.cancel()));
-        if (!comparison && ['WARN', 'BLOCK'].includes(action)) {
+        if (!comparison && ['WARN', 'BLOCK', 'UNSAFE_NUMBER'].includes(action)) {
           expect(req.governanceMCPHistoryUnavailable).toBe(true);
         }
         res.sendStatus(replies.every((reply) => reply.ok) ? 200 : 503);
@@ -1242,7 +1245,7 @@ it.each(
         parentMessageId,
       })
       .expect(allowed ? 200 : rejectedStatus);
-    expect(checked.sort()).toEqual(receivers);
+    expect(checked.sort()).toEqual(unsafe ? [] : receivers);
     expect(modelRequests).toHaveLength(allowed ? receivers.length : 0);
     if (allowed) {
       for (const body of modelRequests) {
@@ -6400,10 +6403,8 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await status(/^Finished$/);
       await settledHistory(conversationId, [['SUCCEEDED', toolArguments]]);
 
-      await page.getByRole('button', { name: 'MCP Servers' }).click();
-      const selection = page.getByRole('menuitemcheckbox', { name: /records/i });
-      if ((await selection.getAttribute('aria-checked')) === 'true') await selection.click();
-      await page.keyboard.press('Escape');
+      await page.reload();
+      await status(/^Completed/);
       protectionPlan = ({ stage }) => (stage === 'MCP_RESULT' ? { action: 'BLOCK' } : undefined);
       const input = page.locator('#prompt-textarea');
       await input.fill('Discuss the saved result');
