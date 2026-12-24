@@ -140,6 +140,7 @@ const jwtStrategy = require('../../../strategies/jwtStrategy');
 const mcpRouter = require('~/server/routes/mcp');
 const convoRouter = require('~/server/routes/convos');
 const messagesRouter = require('~/server/routes/messages');
+const toolCallLimiter = require('~/server/middleware/limiters/toolCallLimiter');
 const AgentController = require('~/server/controllers/agents/request');
 const { getFlowStateManager } = require('~/config');
 const { getLogStores } = require('~/cache');
@@ -668,6 +669,7 @@ beforeAll(async () => {
 }, 60000);
 
 beforeEach(async () => {
+  await Promise.all([toolCallLimiter.resetKey(caller.id), toolCallLimiter.resetKey(other.id)]);
   await mongoose.connection.db.collection('governance_group_audit_outbox').deleteMany({});
   // Backend CI sets NODE_ENV=CI. The execution gate only accepts the test environment.
   process.env.NODE_ENV = 'test';
