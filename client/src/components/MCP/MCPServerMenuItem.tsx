@@ -1,21 +1,22 @@
-import * as Ariakit from '@ariakit/react';
 import { Check } from 'lucide-react';
+import * as Ariakit from '@ariakit/react';
 import { MCPIcon } from '@librechat/client';
 import type { MCPServerDefinition } from '~/hooks/MCP/useMCPServerManager';
 import type { MCPServerStatusIconProps } from './MCPServerStatusIcon';
-import MCPServerStatusIcon from './MCPServerStatusIcon';
 import {
   getStatusColor,
   getStatusTextKey,
   shouldShowActionButton,
   type ConnectionStatusMap,
 } from './mcpServerUtils';
+import MCPServerStatusIcon from './MCPServerStatusIcon';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 
 interface MCPServerMenuItemProps {
   server: MCPServerDefinition;
   isSelected: boolean;
+  configurationOnly?: boolean;
   connectionStatus?: ConnectionStatusMap;
   isInitializing?: (serverName: string) => boolean;
   statusIconProps?: MCPServerStatusIconProps | null;
@@ -25,6 +26,7 @@ interface MCPServerMenuItemProps {
 export default function MCPServerMenuItem({
   server,
   isSelected,
+  configurationOnly = false,
   connectionStatus,
   isInitializing,
   statusIconProps,
@@ -40,21 +42,16 @@ export default function MCPServerMenuItem({
   // Include status in aria-label so screen readers announce it
   const accessibleLabel = `${displayName}, ${statusText}`;
 
-  return (
-    <Ariakit.MenuItemCheckbox
-      hideOnClick={false}
-      name="mcp-servers"
-      value={server.serverName}
-      checked={isSelected}
-      onChange={() => onToggle(server.serverName)}
-      aria-label={accessibleLabel}
-      className={cn(
-        'group flex w-full cursor-pointer items-center gap-3 rounded-lg px-2.5 py-2',
-        'outline-none transition-all duration-150',
-        'hover:bg-surface-hover data-[active-item]:bg-surface-hover',
-        isSelected && 'bg-surface-active-alt',
-      )}
-    >
+  const selected = isSelected && !configurationOnly;
+  const className = cn(
+    'group flex w-full cursor-pointer items-center gap-3 rounded-lg px-2.5 py-2',
+    'outline-none transition-all duration-150',
+    'hover:bg-surface-hover data-[active-item]:bg-surface-hover',
+    selected && 'bg-surface-active-alt',
+  );
+
+  const content = (
+    <>
       {/* Server Icon with Status Dot */}
       <div className="relative flex-shrink-0">
         {server.config?.iconPath ? (
@@ -95,18 +92,46 @@ export default function MCPServerMenuItem({
         </div>
       )}
 
-      {/* Selection Indicator - purely visual, state conveyed by aria-checked on MenuItem */}
-      <span
-        aria-hidden="true"
-        className={cn(
-          'flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm border',
-          isSelected
-            ? 'border-primary bg-primary text-primary-foreground'
-            : 'border-border-xheavy bg-transparent',
-        )}
+      {!configurationOnly && (
+        <span
+          aria-hidden="true"
+          className={cn(
+            'flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm border',
+            selected
+              ? 'border-primary bg-primary text-primary-foreground'
+              : 'border-border-xheavy bg-transparent',
+          )}
+        >
+          {selected && <Check className="h-4 w-4" />}
+        </span>
+      )}
+    </>
+  );
+
+  if (configurationOnly) {
+    return (
+      <Ariakit.MenuItem
+        hideOnClick={false}
+        onClick={showActionButton ? statusIconProps?.onConfigClick : undefined}
+        aria-label={accessibleLabel}
+        className={className}
       >
-        {isSelected && <Check className="h-4 w-4" />}
-      </span>
+        {content}
+      </Ariakit.MenuItem>
+    );
+  }
+
+  return (
+    <Ariakit.MenuItemCheckbox
+      hideOnClick={false}
+      name="mcp-servers"
+      value={server.serverName}
+      checked={selected}
+      onChange={() => onToggle(server.serverName)}
+      aria-label={accessibleLabel}
+      className={className}
+    >
+      {content}
     </Ariakit.MenuItemCheckbox>
   );
 }

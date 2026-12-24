@@ -1,6 +1,7 @@
 import React from 'react';
 import axios from 'axios';
 import { RecoilRoot } from 'recoil';
+import { ContentTypes, ToolCallTypes, QueryKeys, request } from 'librechat-data-provider';
 import {
   act,
   cleanup,
@@ -10,17 +11,16 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
-import { ContentTypes, ToolCallTypes, QueryKeys, request } from 'librechat-data-provider';
-import {
-  invalidateMCPTools,
-  useReinitializeMCPServerMutation,
-} from 'librechat-data-provider/react-query';
 import {
   QueryClient,
   QueryClientProvider,
   focusManager,
   onlineManager,
 } from '@tanstack/react-query';
+import {
+  invalidateMCPTools,
+  useReinitializeMCPServerMutation,
+} from 'librechat-data-provider/react-query';
 import type {
   MCPServersResponse,
   TAttachment,
@@ -57,7 +57,10 @@ jest.mock('~/hooks', () => ({
 
 jest.mock('~/data-provider', () => ({
   useGetStartupConfig: () => ({ data: mockStartupConfig }),
-  useMCPToolsQuery: jest.requireActual('~/data-provider/MCP/queries').useMCPToolsQuery,
+}));
+
+jest.mock('~/hooks/AuthContext', () => ({
+  AuthContext: jest.requireActual('react').createContext({ user: { id: 'history-user' } }),
 }));
 
 jest.mock('~/hooks/MCP', () => ({
@@ -370,7 +373,13 @@ describe('ContentParts integration: MCP image hoist and grouping', () => {
 
 describe('ContentParts integration: governed MCP history labels', () => {
   const toolId = 'a'.repeat(64);
-  const runtimeToolsKey = [QueryKeys.mcpTools, 'runtime'];
+  const runtimeToolsKey = [QueryKeys.mcpTools, 'runtime', 'history-user', undefined];
+  const dbId = 'b'.repeat(64);
+  const servers = { inventory: { dbId, title: 'Inventory' } };
+  const status = {
+    success: true,
+    connectionStatus: { inventory: { connectionState: 'connected', requiresOAuth: false } },
+  };
   const eligible: MCPServersResponse = {
     servers: {
       inventory: {
@@ -378,13 +387,20 @@ describe('ContentParts integration: governed MCP history labels', () => {
         icon: '',
         authenticated: true,
         authConfig: [],
-        tools: [
-          { name: 'lookup_stock', pluginKey: `mcp:${'b'.repeat(64)}:${toolId}`, description: '' },
-        ],
+        tools: [{ name: 'lookup_stock', pluginKey: `mcp:${dbId}:${toolId}`, description: '' }],
       },
     },
   };
   const withdrawn: MCPServersResponse = { servers: {} };
+  const snapshot = (tools: MCPServersResponse) => ({ servers, status, tools });
+  const getTools = jest.fn<Promise<MCPServersResponse>, [AbortSignal?]>();
+  const mockGet = () =>
+    jest.spyOn(request, 'get').mockImplementation((url, config) => {
+      if (url === '/api/mcp/servers?view=runtime') return Promise.resolve(servers);
+      if (url === '/api/mcp/connection/status?view=runtime') return Promise.resolve(status);
+      if (url === '/api/mcp/tools?view=runtime') return getTools(config?.signal as AbortSignal);
+      throw new Error(`Unexpected request: ${url}`);
+    });
 
   const toolCall = (id: string): TMessageContentParts => ({
     type: ContentTypes.TOOL_CALL,
@@ -412,7 +428,8 @@ describe('ContentParts integration: governed MCP history labels', () => {
 
   beforeEach(() => {
     mockStartupConfig = { governancePilotEnabled: true, governanceMCPExecutionEnabled: true };
-    jest.spyOn(request, 'get').mockResolvedValue(withdrawn);
+    getTools.mockReset().mockResolvedValue(withdrawn);
+    mockGet();
   });
 
   afterEach(() => {
@@ -426,7 +443,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
     'revalidates %s listings when history reopens',
     async (state) => {
       const queryClient = new QueryClient({ logger: { ...console, error: jest.fn() } });
-      const get = jest.spyOn(request, 'get').mockResolvedValueOnce(eligible);
+      const get = getTools.mockResolvedValueOnce(eligible);
       const firstVisit = renderHistory(history, queryClient);
       await waitFor(() => expectLabels('lookup stock'));
       firstVisit.unmount();
@@ -447,14 +464,12 @@ describe('ContentParts integration: governed MCP history labels', () => {
         expect(get).toHaveBeenCalledTimes(2);
         expect(queryClient.getQueryState(runtimeToolsKey)?.fetchStatus).toBe('idle');
       });
-      expect(get).toHaveBeenLastCalledWith('/api/mcp/tools?view=runtime', {
-        signal: expect.any(AbortSignal),
-      });
+      expect(get).toHaveBeenLastCalledWith(expect.any(AbortSignal));
       expect(queryClient.getQueryState(runtimeToolsKey)?.status).toBe(
         state === 'failed' ? 'error' : 'success',
       );
       expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(
-        state === 'failed' ? eligible : withdrawn,
+        snapshot(state === 'failed' ? eligible : withdrawn),
       );
       expectLabels('MCP tool');
     },
@@ -466,7 +481,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
     const firstRead = new Promise<MCPServersResponse>((resolve) => {
       completeFirstRead = resolve;
     });
-    const get = jest.spyOn(request, 'get').mockReturnValueOnce(firstRead);
+    const get = getTools.mockReturnValueOnce(firstRead);
     const legacy = (
       <ContentParts {...baseProps} messageId="legacy" content={[makeMcpToolCall('legacy')]} />
     );
@@ -479,25 +494,27 @@ describe('ContentParts integration: governed MCP history labels', () => {
     );
     await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
     rerender(<>{legacy}</>);
-    expect(get.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(get.mock.calls[0][0]?.aborted).toBe(true);
 
     rerender(history);
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn));
+    await waitFor(() =>
+      expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(snapshot(withdrawn)),
+    );
     await act(async () => completeFirstRead(eligible));
-    expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn);
+    expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(snapshot(withdrawn));
     expectLabels('MCP tool');
   });
 
   it('hides names when a refresh fails and restores them after a successful refresh', async () => {
     const queryClient = new QueryClient({ logger: { ...console, error: jest.fn() } });
-    const get = jest.spyOn(request, 'get').mockResolvedValueOnce(eligible);
+    const get = getTools.mockResolvedValueOnce(eligible);
     renderHistory(history, queryClient);
     await waitFor(() => expectLabels('lookup stock'));
     get.mockRejectedValueOnce(new Error('Policy unavailable'));
 
     await act(async () => invalidateMCPTools(queryClient));
-    expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(eligible);
+    expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(snapshot(eligible));
     await waitFor(() => expectLabels('MCP tool'));
 
     get.mockResolvedValueOnce(eligible);
@@ -505,10 +522,44 @@ describe('ContentParts integration: governed MCP history labels', () => {
     await waitFor(() => expectLabels('lookup stock'));
   });
 
+  it.each(['server metadata', 'connection status'])(
+    'requires current %s as well as a positive tool listing',
+    async (missing) => {
+      const queryClient = new QueryClient();
+      getTools.mockResolvedValue(eligible);
+      const get = jest.mocked(request.get);
+      const baseline = get.getMockImplementation()!;
+      renderHistory(history, queryClient);
+      await waitFor(() => expectLabels('lookup stock'));
+
+      get.mockImplementation((url, options) => {
+        if (missing === 'server metadata' && url === '/api/mcp/servers?view=runtime') {
+          return Promise.resolve({});
+        }
+        if (missing === 'connection status' && url === '/api/mcp/connection/status?view=runtime') {
+          return Promise.resolve({
+            success: true,
+            connectionStatus: {
+              inventory: { connectionState: 'disconnected', requiresOAuth: true },
+            },
+          });
+        }
+        return baseline(url, options);
+      });
+      await act(async () => invalidateMCPTools(queryClient));
+      expect(queryClient.getQueryState(runtimeToolsKey)?.status).toBe('success');
+      await waitFor(() => expectLabels('MCP tool'));
+
+      get.mockImplementation(baseline);
+      await act(async () => invalidateMCPTools(queryClient));
+      await waitFor(() => expectLabels('lookup stock'));
+    },
+  );
+
   it('hides cached names while the refresh is paused offline', async () => {
     const queryClient = new QueryClient();
-    queryClient.setQueryData(runtimeToolsKey, eligible);
-    const get = jest.spyOn(request, 'get').mockResolvedValueOnce(eligible);
+    queryClient.setQueryData(runtimeToolsKey, snapshot(eligible));
+    const get = getTools.mockResolvedValueOnce(eligible);
     onlineManager.setOnline(false);
     renderHistory(history, queryClient);
 
@@ -522,12 +573,14 @@ describe('ContentParts integration: governed MCP history labels', () => {
 
   it('revalidates cached history when effects remount in StrictMode', async () => {
     const queryClient = new QueryClient();
-    queryClient.setQueryData(runtimeToolsKey, eligible);
-    const get = jest.spyOn(request, 'get');
+    queryClient.setQueryData(runtimeToolsKey, snapshot(eligible));
+    const get = getTools;
     renderHistory(<React.StrictMode>{history}</React.StrictMode>, queryClient);
 
     expectLabels('MCP tool');
-    await waitFor(() => expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn));
+    await waitFor(() =>
+      expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(snapshot(withdrawn)),
+    );
     expect(get).toHaveBeenCalledTimes(1);
     expectLabels('MCP tool');
   });
@@ -537,8 +590,8 @@ describe('ContentParts integration: governed MCP history labels', () => {
     (startupConfig) => {
       mockStartupConfig = startupConfig;
       const queryClient = new QueryClient();
-      queryClient.setQueryData(runtimeToolsKey, eligible);
-      const get = jest.spyOn(request, 'get');
+      queryClient.setQueryData(runtimeToolsKey, snapshot(eligible));
+      const get = getTools;
       renderHistory(history, queryClient);
 
       expectLabels('MCP tool');
@@ -558,7 +611,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
         },
       },
     };
-    jest.spyOn(request, 'get').mockResolvedValueOnce(legacyTools);
+    getTools.mockResolvedValueOnce(legacyTools);
     renderHistory(history, queryClient);
     await waitFor(() => expect(queryClient.getQueryState(runtimeToolsKey)?.status).toBe('success'));
     expectLabels('MCP tool');
@@ -569,7 +622,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
     ['network reconnect', (active: boolean) => onlineManager.setOnline(active)],
   ])('revalidates visible history on %s', async (_trigger, setActive) => {
     const queryClient = new QueryClient();
-    const get = jest.spyOn(request, 'get').mockResolvedValueOnce(eligible);
+    const get = getTools.mockResolvedValueOnce(eligible);
     renderHistory(history, queryClient);
     await waitFor(() => expectLabels('lookup stock'));
     get.mockResolvedValueOnce(withdrawn);
@@ -590,12 +643,11 @@ describe('ContentParts integration: governed MCP history labels', () => {
       'another group',
     ])('discards an unfinished listing after %s', async (trigger) => {
       const queryClient = new QueryClient();
-      if (hasCachedData) queryClient.setQueryData(runtimeToolsKey, eligible);
+      if (hasCachedData) queryClient.setQueryData(runtimeToolsKey, snapshot(eligible));
 
       let completeOldRead!: (data: MCPServersResponse) => void;
       let completeNewRead!: (data: MCPServersResponse) => void;
-      const get = jest
-        .spyOn(request, 'get')
+      const get = getTools
         .mockImplementationOnce(
           () =>
             new Promise((resolve) => {
@@ -666,7 +718,7 @@ describe('ContentParts integration: governed MCP history labels', () => {
 
       await act(async () => completeOldRead(eligible));
       expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
-      expect(get.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(get.mock.calls[0][0]?.aborted).toBe(true);
       expect(get).toHaveBeenCalledTimes(2);
       expect(screen.getByTestId('progress-text')).toHaveTextContent('Completed MCP tool');
       for (const summary of screen.getAllByRole('button', { name: 'Used 2 tools' })) {
@@ -674,14 +726,14 @@ describe('ContentParts integration: governed MCP history labels', () => {
       }
 
       await act(async () => completeNewRead(withdrawn));
-      expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(withdrawn);
+      expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(snapshot(withdrawn));
       expect(screen.queryByText(/lookup stock/)).not.toBeInTheDocument();
     });
   });
 
   it('keeps names hidden after two overlapping refreshes and a failed latest lookup', async () => {
     const queryClient = new QueryClient({ logger: { ...console, error: jest.fn() } });
-    const get = jest.spyOn(request, 'get').mockResolvedValueOnce(eligible);
+    const get = getTools.mockResolvedValueOnce(eligible);
     renderHistory(history, queryClient);
     await waitFor(() => expectLabels('lookup stock'));
 
@@ -702,10 +754,10 @@ describe('ContentParts integration: governed MCP history labels', () => {
     await waitFor(() => expectLabels('MCP tool'));
 
     await act(async () => outdated.forEach((resolve) => resolve(eligible)));
-    expect(get.mock.calls[1][1]?.signal?.aborted).toBe(true);
-    expect(get.mock.calls[2][1]?.signal?.aborted).toBe(true);
+    expect(get.mock.calls[1][0]?.aborted).toBe(true);
+    expect(get.mock.calls[2][0]?.aborted).toBe(true);
     expect(queryClient.getQueryState(runtimeToolsKey)?.status).toBe('error');
-    expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(eligible);
+    expect(queryClient.getQueryData(runtimeToolsKey)).toEqual(snapshot(eligible));
     expectLabels('MCP tool');
   });
 });

@@ -34,12 +34,16 @@ jest.mock('~/Providers', () => ({
   useBadgeRowContext: () => ({
     conversationId: 'test-conv',
     storageContextKey: undefined,
-    mcpServerManager: mockMcpServerManager,
+    mcpServerManager: {
+      ...mockMcpServerManager,
+      menuServers: mockMcpServerManager.selectableServers,
+    },
   }),
 }));
 
 jest.mock('~/hooks', () => ({
-  useLocalize: () => (key: string) => key,
+  useLocalize: () => (key: string, values?: { 0: number }) =>
+    key === 'com_ui_x_selected' ? `${values?.[0]} selected` : key,
   useHasAccess: () => mockCanUseMcp,
 }));
 
@@ -74,6 +78,17 @@ describe('MCPSelect', () => {
   it('renders the menu button', () => {
     render(<MCPSelect />);
     expect(screen.getByRole('button', { name: /MCP Servers/i })).toBeInTheDocument();
+  });
+
+  it.each([
+    [['hidden-server'], 'MCP Servers'],
+    [['server-a', 'hidden-server'], 'Server A'],
+    [['server-a', 'server-b', 'hidden-server'], '2 selected'],
+  ])('labels the badge from menu selections in %j', (mcpValues, label) => {
+    mockMcpServerManager = { ...defaultMcpServerManager, mcpValues };
+    render(<MCPSelect />);
+
+    expect(screen.getByRole('button', { name: label })).toBeInTheDocument();
   });
 
   it('lets a governed user select eligible servers without administration permissions', async () => {
@@ -197,9 +212,12 @@ describe('MCPSelect', () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it('renders nothing when not pinned and no servers selected', () => {
-    mockMcpServerManager = { ...defaultMcpServerManager, isPinned: false, mcpValues: [] };
-    const { container } = render(<MCPSelect />);
-    expect(container.firstChild).toBeNull();
-  });
+  it.each([[], ['hidden-server']].map((mcpValues) => ({ mcpValues })))(
+    'hides the unpinned badge when no selected server is offered by the menu ($mcpValues)',
+    ({ mcpValues }) => {
+      mockMcpServerManager = { ...defaultMcpServerManager, isPinned: false, mcpValues };
+      const { container } = render(<MCPSelect />);
+      expect(container.firstChild).toBeNull();
+    },
+  );
 });

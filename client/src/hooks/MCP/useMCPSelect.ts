@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
-import { useAtom } from 'jotai';
 import isEqual from 'lodash/isEqual';
 import { useRecoilState } from 'recoil';
+import { useAtom, useStore } from 'jotai';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
-import { ephemeralAgentByConvoId, mcpValuesAtomFamily, mcpPinnedAtom } from '~/store';
-import { MCPServerDefinition } from './useMCPServerManager';
+import type { MCPServerDefinition } from './useMCPServerManager';
+import {
+  ephemeralAgentByConvoId,
+  mcpSelectionRemovalsAtomFamily,
+  useGetEphemeralAgent,
+  mcpValuesAtomFamily,
+  mcpPinnedAtom,
+} from '~/store';
 import { useGetStartupConfig } from '~/data-provider';
 import { setTimestamp } from '~/utils/timestamps';
+import { getModelSpec } from '~/utils/endpoints';
 
 /** Sentinel in `interface.defaultPinnedTools` that pins the MCP dropdown to the prompt bar. */
 const MCP_PIN_KEYWORD = 'mcp';
@@ -15,14 +22,24 @@ export function useMCPSelect({
   conversationId,
   storageContextKey,
   servers,
+  allServers = servers,
+  specName,
+  ownsChatSelection = true,
+  governedRuntime = false,
   enabled = true,
   discardUnavailable = false,
+  filterChatSelection,
 }: {
   conversationId?: string | null;
   storageContextKey?: string;
   servers: MCPServerDefinition[];
+  allServers?: MCPServerDefinition[];
+  specName?: string | null;
+  ownsChatSelection?: boolean;
+  governedRuntime?: boolean;
   enabled?: boolean;
   discardUnavailable?: boolean;
+  filterChatSelection?: (selection: string[], current: string[]) => string[];
 }) {
   const key = conversationId ?? Constants.NEW_CONVO;
   const configuredServers = useMemo(() => {
@@ -38,9 +55,24 @@ export function useMCPSelect({
   const mcpAtomKey = isNewConvo && storageContextKey ? storageContextKey : key;
 
   const { data: startupConfig } = useGetStartupConfig();
+  // An empty ordinary catalog provides no evidence that a connection was removed.
+  const canPrune =
+    discardUnavailable || (ownsChatSelection && !governedRuntime && allServers.length > 0);
+  const retainedServers = useMemo(() => {
+    const assignedServers = governedRuntime
+      ? undefined
+      : getModelSpec({ specName, startupConfig })?.mcpServers;
+    return assignedServers?.length
+      ? new Set([...configuredServers, ...assignedServers])
+      : configuredServers;
+  }, [configuredServers, governedRuntime, specName, startupConfig]);
   const [isPinned, setIsPinned] = useAtom(mcpPinnedAtom);
-  const [mcpValues, setMCPValuesRaw] = useAtom(mcpValuesAtomFamily(mcpAtomKey));
+  const selectionAtom = mcpValuesAtomFamily(mcpAtomKey);
+  const removalsAtom = mcpSelectionRemovalsAtomFamily(mcpAtomKey);
+  const store = useStore();
+  const [mcpValues, setMCPValuesRaw] = useAtom(selectionAtom);
   const [ephemeralAgent, setEphemeralAgent] = useRecoilState(ephemeralAgentByConvoId(key));
+  const getEphemeralAgent = useGetEphemeralAgent();
   const hasAppliedDefaultPin = useRef(false);
 
   /**
@@ -75,35 +107,39 @@ export function useMCPSelect({
     }
   }, [enabled, startupConfig, servers, isPinned, setIsPinned]);
 
-  // Sync ephemeral agent MCP → Jotai atom (strip unconfigured servers)
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || (!ownsChatSelection && !governedRuntime)) {
       return;
     }
-    const mcps = ephemeralAgent?.mcp;
-    if (
-      Array.isArray(mcps) &&
-      mcps.length > 0 &&
-      (configuredServers.size > 0 || discardUnavailable)
-    ) {
-      const activeMcps = mcps.filter((mcp) => configuredServers.has(mcp));
-      if (discardUnavailable && activeMcps.length !== mcps.length) {
-        setEphemeralAgent((previous) => ({ ...previous, mcp: activeMcps }));
-      }
-      if (!isEqual(activeMcps, mcpValues)) {
-        setMCPValuesRaw(activeMcps);
-      }
-    } else if (Array.isArray(mcps) && mcps.length === 0 && mcpValues.length > 0) {
-      // Ephemeral agent explicitly has empty MCP (e.g., spec with no MCP servers) — clear atom
-      setMCPValuesRaw([]);
+    const current = getEphemeralAgent(key)?.mcp;
+    if (!canPrune && current?.length !== 0) {
+      return;
+    }
+    const stored = store.get(selectionAtom);
+    const retained = (current ?? stored).filter((name) => retainedServers.has(name));
+    if (current && retained.length !== current.length) {
+      setEphemeralAgent((previous) => {
+        if (!previous?.mcp) return previous;
+        const mcp = previous.mcp.filter((name) => retainedServers.has(name));
+        return mcp.length === previous.mcp.length ? previous : { ...previous, mcp };
+      });
+    }
+    if (!isEqual(retained, stored)) {
+      setMCPValuesRaw(retained);
     }
   }, [
     enabled,
-    discardUnavailable,
+    ownsChatSelection,
+    governedRuntime,
+    canPrune,
     ephemeralAgent?.mcp,
+    getEphemeralAgent,
+    key,
+    selectionAtom,
+    store,
     setMCPValuesRaw,
     setEphemeralAgent,
-    configuredServers,
+    retainedServers,
     mcpValues,
   ]);
 
@@ -117,9 +153,22 @@ export function useMCPSelect({
 
   /** Stable memoized setter with dual-write to environment key */
   const setMCPValues = useCallback(
-    (value: string[]) => {
-      if (!enabled || !Array.isArray(value)) {
+    (selection: string[] | ((current: string[]) => string[])) => {
+      if (!enabled) {
         return;
+      }
+      const current = getEphemeralAgent(key)?.mcp ?? store.get(selectionAtom);
+      const next = typeof selection === 'function' ? selection(current) : selection;
+      if (!Array.isArray(next)) return;
+      const value = filterChatSelection?.(next, current) ?? next;
+      if (typeof selection === 'function' && isEqual(value, current)) return;
+      const removed = current.filter((name) => !value.includes(name));
+      if (removed.length > 0) {
+        store.set(removalsAtom, (previous) => {
+          const next = new Map(previous);
+          for (const name of removed) next.set(name, (previous.get(name) ?? 0) + 1);
+          return next;
+        });
       }
       setMCPValuesRaw(value);
       setEphemeralAgent((prev) => {
@@ -135,7 +184,31 @@ export function useMCPSelect({
         setTimestamp(envKey);
       }
     },
-    [enabled, setMCPValuesRaw, setEphemeralAgent, storageContextKey],
+    [
+      enabled,
+      getEphemeralAgent,
+      key,
+      selectionAtom,
+      removalsAtom,
+      filterChatSelection,
+      store,
+      setMCPValuesRaw,
+      setEphemeralAgent,
+      storageContextKey,
+    ],
+  );
+
+  const prepareMCPAutoSelection = useCallback(
+    (serverName: string) => {
+      const removal = store.get(removalsAtom).get(serverName);
+      return () => {
+        if (store.get(removalsAtom).get(serverName) !== removal) return;
+        setMCPValues((current) =>
+          current.includes(serverName) ? current : [...current, serverName],
+        );
+      };
+    },
+    [removalsAtom, setMCPValues, store],
   );
 
   return {
@@ -145,5 +218,6 @@ export function useMCPSelect({
       enabled && (ephemeralAgent?.mcp?.some((name) => !configuredServers.has(name)) ?? false),
     setIsPinned,
     setMCPValues,
+    prepareMCPAutoSelection,
   };
 }

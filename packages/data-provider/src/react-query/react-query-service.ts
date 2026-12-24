@@ -5,10 +5,10 @@ import type {
   UseMutationResult,
   QueryObserverResult,
 } from '@tanstack/react-query';
-import { GOVERNANCE_ENDPOINT } from '../types/governance';
 import type { GovernanceModelsConfig } from '../types/governance';
 import { MCPServerConnectionStatusResponse } from '../types/queries';
 import { Constants, Time, initialModelsConfig } from '../config';
+import { GOVERNANCE_ENDPOINT } from '../types/governance';
 import { defaultOrderQuery } from '../types/assistants';
 import * as permissions from '../accessPermissions';
 import { ResourceType } from '../accessPermissions';
@@ -21,11 +21,11 @@ import * as t from '../types';
 
 export { hasPermissions } from '../accessPermissions';
 
-export const runtimeMCPToolsKey = [QueryKeys.mcpTools, 'runtime'] as const;
+export const runtimeMCPEligibilityKey = [QueryKeys.mcpTools, 'runtime'] as const;
 
 /** Discard older runtime reads before asking React Query to refetch. */
 export function invalidateMCPTools(queryClient: QueryClient) {
-  void queryClient.cancelQueries(runtimeMCPToolsKey, { exact: true });
+  void queryClient.cancelQueries(runtimeMCPEligibilityKey);
   return queryClient.invalidateQueries([QueryKeys.mcpTools]);
 }
 

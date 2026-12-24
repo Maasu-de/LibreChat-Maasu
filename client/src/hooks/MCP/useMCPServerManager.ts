@@ -1,5 +1,6 @@
 import { useCallback, useState, useMemo, useRef, useEffect } from 'react';
 import { useAtom, useStore } from 'jotai';
+import { useParams } from 'react-router-dom';
 import { useToastContext } from '@librechat/client';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -22,16 +23,23 @@ import {
 import type {
   TUpdateUserPlugins,
   TPlugin,
+  TUser,
   MCPServersResponse,
+  MCPServersListResponse,
   MCPConnectionStatusResponse,
   MCPOAuthAttempt,
 } from 'librechat-data-provider';
 import type { MCPServerInitState } from '~/store/mcp';
 import type { ConfigFieldDetail } from '~/common';
 import {
-  refreshMCPServerDefinitions,
-  useRevokeMCPAuthorizationMutation,
-} from '~/data-provider/MCP';
+  canAuthorizeRuntimeMCP,
+  eligibleRuntimeMCPTools,
+  getRuntimeMCPEligibility,
+  getRuntimeMCPStatusObservation,
+  refreshRuntimeMCPEligibility,
+  runtimeEligibilityKey,
+  useRuntimeMCPEligibility,
+} from '~/data-provider/MCP/eligibility';
 import {
   useLocalize,
   useHasAccess,
@@ -39,14 +47,17 @@ import {
   useMCPConnectionStatus,
   useAuthContext,
 } from '~/hooks';
-import { useMCPAdministration } from '~/components/SidePanel/MCPBuilder/administration';
-import { useGetStartupConfig, useMCPServersQuery } from '~/data-provider';
 import {
   getServerInitState,
   mcpServerInitStatesAtom,
   runtimeMCPServerInitStatesAtom,
 } from '~/store/mcp';
-import { mcpConnectionStatusKey } from '~/data-provider/Tools/queries';
+import {
+  refreshMCPServerDefinitions,
+  useRevokeMCPAuthorizationMutation,
+} from '~/data-provider/MCP';
+import { useMCPAdministration } from '~/components/SidePanel/MCPBuilder/administration';
+import { useGetStartupConfig, useMCPServersQuery } from '~/data-provider';
 import { getResponseStatus } from '~/utils/errors';
 
 export interface MCPServerDefinition {
@@ -61,22 +72,45 @@ export interface MCPServerDefinition {
 // The init states (isInitializing, isCancellable, etc.) are stored in the global Jotai atom
 type PollIntervals = Record<string, NodeJS.Timeout | null>;
 
+const ordinaryCatalogKey = [QueryKeys.mcpServers] as const;
+const lastOrdinaryCatalog = new WeakMap<
+  object,
+  { ownerId: string; menuNames: ReadonlySet<string> }
+>();
+
 function isSameOAuthAttempt(current: MCPOAuthAttempt | undefined, expected: MCPOAuthAttempt) {
   return current?.id === expected.id && current.flowId === expected.flowId;
+}
+
+function isChatMenuServer(config: Pick<MCPOptions, 'chatMenu'>, consumeOnly?: boolean) {
+  return config.chatMenu !== false && !consumeOnly;
 }
 
 export function useMCPServerManager({
   conversationId,
   storageContextKey,
+  specName,
+  ownsChatSelection = false,
   recoverPendingOAuth = false,
+  refreshRuntimeOnMount = true,
 }: {
   conversationId?: string | null;
   storageContextKey?: string;
+  specName?: string | null;
+  ownsChatSelection?: boolean;
   recoverPendingOAuth?: boolean;
+  refreshRuntimeOnMount?: boolean;
 } = {}) {
   const localize = useLocalize();
   const { user } = useAuthContext();
+  const { conversationId: routeConversationId } = useParams();
   const userId = user?.id;
+  const tenantId = user?.tenantId;
+  const runtimeIdentity = useMemo(
+    () => (userId ? { id: userId, tenantId } : undefined),
+    [userId, tenantId],
+  );
+  const runtimeOwnerId = runtimeIdentity && JSON.stringify([userId, tenantId]);
   const administration = useMCPAdministration();
   const queryClient = useQueryClient();
   const { showToast } = useToastContext();
@@ -91,17 +125,26 @@ export function useMCPServerManager({
   const runtime = governedChat && startupConfig?.governanceMCPExecutionEnabled === true;
   const mcpEnabled =
     administration || runtime || (canUseMcp && startupConfig != null && !governedChat);
+  const serversQuery = useMCPServersQuery({ enabled: mcpEnabled && !runtime });
   const {
-    data: loadedServers,
-    isLoading,
-    isError,
-    isSuccess,
-    isFetching: isFetchingServers,
-    refetch: refetchServers,
-  } = useMCPServersQuery({
-    enabled: mcpEnabled,
-    ...(runtime && { runtime }),
+    query: runtimeQuery,
+    current: currentRuntime,
+    statusObservation,
+  } = useRuntimeMCPEligibility({
+    user: runtimeIdentity,
+    enabled: runtime,
+    conversationId: conversationId == null ? undefined : (routeConversationId ?? conversationId),
+    refreshOnMount: refreshRuntimeOnMount,
+    pollPendingOAuth: true,
   });
+  const listingQuery = runtime ? runtimeQuery : serversQuery;
+  const { isLoading, isError, isFetching: isFetchingServers } = listingQuery;
+  const refreshRuntime = useCallback(
+    () => refreshRuntimeMCPEligibility(queryClient, runtimeIdentity),
+    [queryClient, runtimeIdentity],
+  );
+  const refetchServers = runtime ? refreshRuntime : serversQuery.refetch;
+  const loadedServers = runtime ? currentRuntime?.servers : serversQuery.data;
 
   // Fetch effective permissions for all MCP servers
   const { data: permissionsMap } = useGetAllEffectivePermissionsQuery(ResourceType.MCPSERVER, {
@@ -116,6 +159,13 @@ export function useMCPServerManager({
     const definitions: MCPServerDefinition[] = [];
     if (loadedServers && mcpEnabled && (!runtime || !isError)) {
       for (const [serverName, metadata] of Object.entries(loadedServers)) {
+        if (
+          currentRuntime &&
+          eligibleRuntimeMCPTools(currentRuntime, serverName).length === 0 &&
+          !canAuthorizeRuntimeMCP(currentRuntime, serverName)
+        ) {
+          continue;
+        }
         const { dbId, consumeOnly, ...config } = metadata;
         if (
           administration &&
@@ -141,27 +191,87 @@ export function useMCPServerManager({
       }
     }
     return definitions;
-  }, [loadedServers, permissionsMap, administration, mcpEnabled, runtime, isError]);
+  }, [loadedServers, permissionsMap, administration, mcpEnabled, runtime, isError, currentRuntime]);
 
   // Memoize filtered servers for useMCPSelect to prevent infinite loops
-  const selectableServers = useMemo(
-    () => availableMCPServers.filter((s) => s.config.chatMenu !== false && !s.consumeOnly),
+  const menuServers = useMemo(
+    () =>
+      availableMCPServers.filter(({ config, consumeOnly }) =>
+        isChatMenuServer(config, consumeOnly),
+      ),
     [availableMCPServers],
   );
 
-  const { mcpValues, setMCPValues, hasUnavailableSelection, isPinned, setIsPinned } = useMCPSelect({
+  useEffect(() => {
+    const servers = serversQuery.data;
+    if (!ownsChatSelection || governedChat || !mcpEnabled || !runtimeOwnerId || !servers) return;
+    const entry = queryClient.getQueryCache().find(ordinaryCatalogKey);
+    if (entry && Object.keys(servers).length > 0) {
+      lastOrdinaryCatalog.set(entry, {
+        ownerId: runtimeOwnerId,
+        menuNames: new Set(menuServers.map(({ serverName }) => serverName)),
+      });
+    }
+  }, [
+    ownsChatSelection,
+    governedChat,
+    mcpEnabled,
+    runtimeOwnerId,
+    queryClient,
+    serversQuery.data,
+    menuServers,
+  ]);
+
+  const filterOrdinaryChatSelection = useCallback(
+    (selection: string[], current: string[]) => {
+      // A dialog can finish after unmounting. Keep the composer's last known menu
+      // exclusions through an empty response for the same user and cache entry.
+      const entry = queryClient.getQueryCache().find<MCPServersListResponse>(ordinaryCatalogKey);
+      const live = entry?.state.data;
+      // The composer reconciles existing choices with the active model spec.
+      if (live && Object.keys(live).length > 0) {
+        return selection.filter(
+          (name) =>
+            current.includes(name) ||
+            (Object.hasOwn(live, name) && isChatMenuServer(live[name], live[name].consumeOnly)),
+        );
+      }
+      const last = entry && lastOrdinaryCatalog.get(entry);
+      if (!last || last.ownerId !== runtimeOwnerId) return selection;
+      return selection.filter((name) => current.includes(name) || last.menuNames.has(name));
+    },
+    [queryClient, runtimeOwnerId],
+  );
+
+  const selectableServers = useMemo(
+    () =>
+      currentRuntime
+        ? menuServers.filter(
+            ({ serverName }) => eligibleRuntimeMCPTools(currentRuntime, serverName).length > 0,
+          )
+        : menuServers,
+    [currentRuntime, menuServers],
+  );
+
+  const {
+    mcpValues,
+    setMCPValues,
+    prepareMCPAutoSelection,
+    hasUnavailableSelection,
+    isPinned,
+    setIsPinned,
+  } = useMCPSelect({
     conversationId,
     storageContextKey,
     servers: selectableServers,
+    allServers: availableMCPServers,
+    specName,
+    ownsChatSelection,
+    governedRuntime: runtime,
     enabled: !administration && startupConfig != null && (!governedChat || runtime),
-    discardUnavailable: runtime && isSuccess && !isError,
+    discardUnavailable: currentRuntime != null,
+    filterChatSelection: governedChat ? undefined : filterOrdinaryChatSelection,
   });
-  const mcpValuesRef = useRef(mcpValues);
-
-  // fixes the issue where OAuth flows would deselect all the servers except the one that is being authenticated on success
-  useEffect(() => {
-    mcpValuesRef.current = mcpValues;
-  }, [mcpValues]);
 
   // Check if specific permission bit is set
   const checkEffectivePermission = useCallback(
@@ -172,7 +282,25 @@ export function useMCPServerManager({
   );
 
   const reinitializeMutation = useReinitializeMCPServerMutation(runtime);
-  const revokeAuthorizationMutation = useRevokeMCPAuthorizationMutation(runtime);
+  const revokeAuthorizationMutation = useRevokeMCPAuthorizationMutation(runtime, {
+    onSuccess: ({ provider_revocation: provider }) => {
+      const failed = provider?.outcome === 'failure';
+      const retryable = ['provider_unavailable', 'provider_rejected', 'provider_error'];
+      const providerFailureMessage = retryable.includes(provider?.reason ?? '')
+        ? 'com_ui_mcp_disconnected_provider_retry'
+        : 'com_ui_mcp_disconnected_provider_failed';
+      const failureMessage =
+        provider?.reason === 'not_attempted'
+          ? 'com_ui_mcp_disconnected_no_revocation_endpoint'
+          : providerFailureMessage;
+      showToast({
+        message: localize(failed ? failureMessage : 'com_nav_mcp_access_revoked'),
+        status: failed ? 'error' : 'success',
+      });
+    },
+    onError: () =>
+      showToast({ message: localize('com_nav_mcp_vars_update_error'), status: 'error' }),
+  });
   const cancelOAuthMutation = useCancelMCPOAuthMutation(runtime);
 
   const updateUserPluginsMutation = useUpdateUserPluginsMutation({
@@ -186,9 +314,7 @@ export function useMCPServerManager({
       /** Deselect server from mcpValues when revoking access */
       if (isRevoke && variables.pluginKey?.startsWith(Constants.mcp_prefix)) {
         const serverName = variables.pluginKey.replace(Constants.mcp_prefix, '');
-        const currentValues = mcpValuesRef.current ?? [];
-        const filteredValues = currentValues.filter((name) => name !== serverName);
-        setMCPValues(filteredValues);
+        setMCPValues((current) => current.filter((name) => name !== serverName));
       }
 
       await Promise.all([
@@ -210,30 +336,35 @@ export function useMCPServerManager({
   const initStatesAtom = runtime ? runtimeMCPServerInitStatesAtom : mcpServerInitStatesAtom;
   const [serverInitStates, setServerInitStates] = useAtom(initStatesAtom);
   const serverInitStore = useStore();
-  const runtimeOwner = useRef<string>();
-  runtimeOwner.current = runtime ? userId : undefined;
+  const runtimeOwner = useRef<typeof runtimeIdentity>();
+  runtimeOwner.current = runtime ? runtimeIdentity : undefined;
+  const isCurrentRuntimeOwner = useCallback(() => {
+    if (!runtimeIdentity || runtimeOwner.current !== runtimeIdentity) return false;
+    const user = queryClient.getQueryData<TUser>([QueryKeys.user]);
+    return !user || (user.id === runtimeIdentity.id && user.tenantId === runtimeIdentity.tenantId);
+  }, [queryClient, runtimeIdentity]);
   const getManagedInitState = useCallback(
     (serverName: string) => {
       const state = getServerInitState(serverInitStates, serverName);
-      return runtime && (!userId || state.oauthOwnerId !== userId)
+      return runtime && (!runtimeOwnerId || state.oauthOwnerId !== runtimeOwnerId)
         ? getServerInitState({}, serverName)
         : state;
     },
-    [runtime, userId, serverInitStates],
+    [runtime, runtimeOwnerId, serverInitStates],
   );
 
   // Poll intervals are kept local (not serializable)
   const pollIntervalsRef = useRef<PollIntervals>({});
 
   const hiddenPendingOAuthServers = useMemo(() => {
-    if (!runtime || !userId) return [];
-    const visible = new Set(selectableServers.map(({ serverName }) => serverName));
+    if (!runtime || !runtimeOwnerId) return [];
+    const visible = new Set(menuServers.map(({ serverName }) => serverName));
     const pending = new Set<string>();
     for (const [name, state] of Object.entries(serverInitStates)) {
-      if (state.oauthAttempt && state.oauthOwnerId === userId) pending.add(name);
+      if (state.oauthAttempt && state.oauthOwnerId === runtimeOwnerId) pending.add(name);
     }
     return [...pending].filter((name) => !visible.has(name));
-  }, [runtime, userId, selectableServers, serverInitStates]);
+  }, [runtime, runtimeOwnerId, menuServers, serverInitStates]);
 
   const updateServerInitState = useCallback(
     (serverName: string, updates: Partial<MCPServerInitState>) => {
@@ -257,6 +388,7 @@ export function useMCPServerManager({
   const cleanupServerState = useCallback(
     (serverName: string, attempt?: MCPOAuthAttempt) => {
       const current = getServerInitState(serverInitStore.get(initStatesAtom), serverName);
+      if (runtime && current.oauthOwnerId !== runtimeOwnerId) return;
       if (attempt && !isSameOAuthAttempt(current.oauthAttempt, attempt)) return;
 
       stopServerPolling(serverName);
@@ -266,11 +398,19 @@ export function useMCPServerManager({
         oauthUrl: null,
         oauthStartTime: null,
         oauthAttempt: undefined,
+        localOAuthInitialization: undefined,
         ...(current.oauthAttemptGeneration == null && { oauthOwnerId: undefined }),
         isCancellable: false,
       });
     },
-    [initStatesAtom, serverInitStore, stopServerPolling, updateServerInitState],
+    [
+      initStatesAtom,
+      serverInitStore,
+      stopServerPolling,
+      updateServerInitState,
+      runtime,
+      runtimeOwnerId,
+    ],
   );
 
   const observeRuntimeAttempt = useCallback(
@@ -278,18 +418,27 @@ export function useMCPServerManager({
       serverName: string,
       attempt: MCPOAuthAttempt | Pick<MCPOAuthAttempt, 'generation'>,
       previous: MCPServerInitState,
-      { oauthUrl, terminal = false }: { oauthUrl?: string; terminal?: boolean } = {},
+      {
+        oauthUrl,
+        terminal = false,
+        localOAuthInitialization,
+      }: {
+        oauthUrl?: string;
+        terminal?: boolean;
+        localOAuthInitialization?: MCPServerInitState['localOAuthInitialization'];
+      } = {},
     ) => {
-      if (!userId || runtimeOwner.current !== userId) return false;
+      if (!runtimeOwnerId || !isCurrentRuntimeOwner()) return false;
       const current = getServerInitState(serverInitStore.get(initStatesAtom), serverName);
-      if (current.oauthOwnerId && current.oauthOwnerId !== userId && current !== previous) {
+      if (current.oauthOwnerId && current.oauthOwnerId !== runtimeOwnerId && current !== previous) {
         return false;
       }
       const sameAttempt =
-        current.oauthOwnerId === userId &&
+        current.oauthOwnerId === runtimeOwnerId &&
         'id' in attempt &&
         isSameOAuthAttempt(current.oauthAttempt, attempt);
-      const highest = current.oauthOwnerId === userId ? current.oauthAttemptGeneration : undefined;
+      const highest =
+        current.oauthOwnerId === runtimeOwnerId ? current.oauthAttemptGeneration : undefined;
       if (
         highest != null &&
         (attempt.generation == null ||
@@ -305,7 +454,7 @@ export function useMCPServerManager({
         updateServerInitState(serverName, {
           ...getServerInitState({}, serverName),
           oauthAttemptGeneration: attempt.generation,
-          oauthOwnerId: userId,
+          oauthOwnerId: runtimeOwnerId,
         });
         return true;
       }
@@ -316,30 +465,115 @@ export function useMCPServerManager({
         oauthStartTime: oauthUrl ? Date.now() : null,
         oauthAttempt: attempt,
         oauthAttemptGeneration: attempt.generation,
-        oauthOwnerId: userId,
+        oauthOwnerId: runtimeOwnerId,
+        localOAuthInitialization:
+          localOAuthInitialization ??
+          (current.oauthOwnerId === runtimeOwnerId ? current.localOAuthInitialization : undefined),
         isCancellable: true,
         isInitializing: true,
       });
       return true;
     },
-    [initStatesAtom, serverInitStore, stopServerPolling, updateServerInitState, userId],
+    [
+      initStatesAtom,
+      serverInitStore,
+      stopServerPolling,
+      updateServerInitState,
+      runtimeOwnerId,
+      isCurrentRuntimeOwner,
+    ],
+  );
+
+  const completeRuntimeInitialization = useCallback(
+    async ({
+      serverName,
+      attempt,
+      generation,
+      isCurrent,
+      refreshed,
+      confirmed,
+      select,
+      cleanup,
+      successMessage,
+    }: {
+      serverName: string;
+      attempt?: MCPOAuthAttempt;
+      generation?: number;
+      isCurrent: () => boolean;
+      refreshed: Promise<void>;
+      confirmed?: Promise<boolean>;
+      select: () => void;
+      cleanup?: () => void;
+      successMessage: 'com_ui_mcp_authenticated_success' | 'com_ui_mcp_initialized_success';
+    }) => {
+      const filters = { queryKey: runtimeEligibilityKey(runtimeIdentity), exact: true };
+      const cache = queryClient.getQueryCache();
+      const query = cache.find(filters.queryKey);
+      if (!query) return;
+
+      const isApplicable = () =>
+        isCurrentRuntimeOwner() && isCurrent() && cache.find(filters.queryKey) === query;
+      if (!isApplicable() || (confirmed && !(await confirmed))) return;
+      await refreshed;
+      // Focus and reconnect cancel the old promise. Join the replacement without restarting it.
+      while (isApplicable() && !query.isDisabled() && query.state.fetchStatus !== 'idle') {
+        await queryClient.refetchQueries(filters, { cancelRefetch: false });
+      }
+      if (!isApplicable() || query.state.fetchStatus !== 'idle') return;
+
+      // The status response can report a replacement before the recovery effect has run.
+      const observed = getRuntimeMCPStatusObservation(queryClient, runtimeIdentity)?.status
+        .connectionStatus[serverName]?.oauthAttempt;
+      if (
+        observed &&
+        (generation == null
+          ? !attempt || !isSameOAuthAttempt(observed, attempt)
+          : observed.generation != null && observed.generation > generation)
+      ) {
+        return;
+      }
+
+      const latest = getRuntimeMCPEligibility(queryClient, runtimeIdentity);
+      const config = latest?.servers[serverName];
+      if (!latest || !config || eligibleRuntimeMCPTools(latest, serverName).length === 0) {
+        showToast({ message: localize('com_ui_mcp_init_failed'), status: 'error' });
+      } else {
+        showToast({ message: localize(successMessage, { 0: serverName }), status: 'success' });
+        if (isChatMenuServer(config, config.consumeOnly)) select();
+      }
+      cleanup?.();
+    },
+    [queryClient, runtimeIdentity, isCurrentRuntimeOwner, showToast, localize],
   );
 
   const startServerPolling = useCallback(
-    function startPolling(serverName: string, oauthAttempt?: MCPOAuthAttempt, recovered = false) {
+    function startPolling(
+      serverName: string,
+      oauthAttempt?: MCPOAuthAttempt,
+      selectOnCompletion?: () => void,
+    ) {
       stopServerPolling(serverName);
 
+      const recovered = selectOnCompletion == null;
       let pollAttempts = 0;
       let timeoutId: NodeJS.Timeout | null = null;
       const startedAt = Date.now();
+      const getCurrentState = () =>
+        getServerInitState(serverInitStore.get(initStatesAtom), serverName);
+      const isCurrentRuntimeAttempt = () => {
+        const current = getCurrentState();
+        return (
+          isCurrentRuntimeOwner() &&
+          current.oauthOwnerId === runtimeOwnerId &&
+          oauthAttempt != null &&
+          isSameOAuthAttempt(current.oauthAttempt, oauthAttempt)
+        );
+      };
       const isCurrentPoll = () =>
         pollIntervalsRef.current[serverName] === timeoutId &&
-        (!runtime || runtimeOwner.current === userId) &&
-        (!oauthAttempt ||
-          isSameOAuthAttempt(
-            getServerInitState(serverInitStore.get(initStatesAtom), serverName).oauthAttempt,
-            oauthAttempt,
-          ));
+        (runtime
+          ? isCurrentRuntimeAttempt()
+          : !oauthAttempt || isSameOAuthAttempt(getCurrentState().oauthAttempt, oauthAttempt));
 
       /** OAuth can take several minutes if the user steps away from the consent screen.
        * Poll for the full server-side handling window (MCP_OAUTH_HANDLING_TIMEOUT
@@ -356,12 +590,23 @@ export function useMCPServerManager({
        * connection-status response) so a tuned deadline isn't capped at the default.
        * The cache may be empty at start, so this is refreshed from the first status
        * refetch below rather than captured once. */
-      const connectionData = queryClient.getQueryData<MCPConnectionStatusResponse>(
-        mcpConnectionStatusKey(runtime, userId),
-      );
+      const getConnectionData = () =>
+        runtime
+          ? getRuntimeMCPStatusObservation(queryClient, runtimeIdentity)?.status
+          : queryClient.getQueryData<MCPConnectionStatusResponse>([QueryKeys.mcpConnectionStatus]);
+      const connectionData = getConnectionData();
       let oauthTimeoutMs = connectionData?.oauthTimeout ?? 600000; // default 10 minutes
       // Backstop only; the elapsed-time guard governs. Sized above the worst-case poll count.
       let maxAttempts = Math.ceil(oauthTimeoutMs / 5000) + 5;
+      const hasTimedOut = () => Date.now() - startedAt > oauthTimeoutMs;
+      const timeoutMessage = () => localize('com_ui_mcp_oauth_timeout', { 0: serverName });
+
+      const finishFailedPoll = (message: string) => {
+        cleanupServerState(serverName, oauthAttempt);
+        if (runtime && isCurrentRuntimeOwner()) void refreshRuntime();
+        showToast({ message, status: 'error' });
+      };
+      const finishTimedOutPoll = () => finishFailedPoll(timeoutMessage());
 
       const pollOnce = async () => {
         if (!isCurrentPoll()) return;
@@ -374,29 +619,21 @@ export function useMCPServerManager({
             console.warn(
               `[MCP Manager] OAuth timeout for ${serverName} after ${(elapsedTime / 1000).toFixed(0)}s (attempt ${pollAttempts})`,
             );
-            showToast({
-              message: localize('com_ui_mcp_oauth_timeout', { 0: serverName }),
-              status: 'error',
-            });
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-            cleanupServerState(serverName, oauthAttempt);
+            finishTimedOutPoll();
             return;
           }
 
-          const before = getServerInitState(serverInitStore.get(initStatesAtom), serverName);
-          let refreshStatus: Promise<void> | undefined;
-          if (!recovered) {
-            refreshStatus = runtime
-              ? queryClient.refetchQueries(
-                  { queryKey: mcpConnectionStatusKey(true, userId) },
-                  { cancelRefetch: false },
-                )
-              : queryClient.refetchQueries([QueryKeys.mcpConnectionStatus]);
+          const before = getCurrentState();
+          if (runtime && !recovered) {
+            void queryClient.refetchQueries(
+              { queryKey: runtimeEligibilityKey(runtimeIdentity), exact: true },
+              { cancelRefetch: false },
+            );
           }
           const [, attemptStatus] = await Promise.all([
-            runtime ? undefined : refreshStatus,
+            runtime || recovered
+              ? undefined
+              : queryClient.refetchQueries([QueryKeys.mcpConnectionStatus]),
             oauthAttempt ? dataService.getMCPOAuthStatus(oauthAttempt.flowId, runtime) : undefined,
           ]);
           if (administration && oauthAttempt && attemptStatus?.superseded && isCurrentPoll()) {
@@ -407,14 +644,23 @@ export function useMCPServerManager({
             const generation = attemptStatus.attemptGeneration;
             if (generation != null) {
               if (observeRuntimeAttempt(serverName, { generation }, before, { terminal: true })) {
+                void refreshRuntime();
                 return;
               }
-            } else if (isCurrentPoll() && oauthAttempt.generation == null) {
+            } else if (isCurrentRuntimeAttempt() && oauthAttempt.generation == null) {
               cleanupServerState(serverName, oauthAttempt);
+              void refreshRuntime();
               return;
             }
           }
-          let terminalState: MCPServerInitState | undefined;
+          const freshConnectionData = getConnectionData();
+          // Pick up the configured timeout once the status response lands (cache may have
+          // been empty when polling started), so a tuned deadline is honored mid-flight.
+          if (typeof freshConnectionData?.oauthTimeout === 'number') {
+            oauthTimeoutMs = freshConnectionData.oauthTimeout;
+            maxAttempts = Math.ceil(oauthTimeoutMs / 5000) + 5;
+          }
+
           const versionedTerminal =
             runtime &&
             attemptStatus?.attemptGeneration != null &&
@@ -427,18 +673,47 @@ export function useMCPServerManager({
                 generation: attemptStatus.attemptGeneration,
               }),
             };
-            if (versionedTerminal) {
-              const finishesThisPoll =
-                isSameOAuthAttempt(oauthAttempt, observed) && isCurrentPoll();
-              if (observeRuntimeAttempt(serverName, observed, before, { terminal: true })) {
-                if (!finishesThisPoll) {
-                  if (attemptStatus.completed) {
-                    void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-                    void invalidateMCPTools(queryClient);
-                  }
-                  return;
+            const sameAttempt = isSameOAuthAttempt(oauthAttempt, observed);
+            const currentAttempt = sameAttempt && isCurrentRuntimeAttempt();
+            if (
+              versionedTerminal ||
+              (currentAttempt && (attemptStatus.completed || attemptStatus.failed))
+            ) {
+              const local = currentAttempt ? getCurrentState().localOAuthInitialization : undefined;
+              const terminalAttempt = {
+                ...observed,
+                generation: observed.generation ?? oauthAttempt.generation,
+              };
+              if (observeRuntimeAttempt(serverName, terminalAttempt, before, { terminal: true })) {
+                const terminalState = getCurrentState();
+                // Retire pending eligibility reads even while the local reinitialize request is in flight.
+                const refreshed = refreshRuntime();
+                if (attemptStatus.completed && local) {
+                  const confirmed = local.response.then(
+                    (response) =>
+                      response.success &&
+                      response.oauthRequired === true &&
+                      !!response.oauthUrl &&
+                      isSameOAuthAttempt(response.oauthAttempt, terminalAttempt),
+                    () => false,
+                  );
+                  await completeRuntimeInitialization({
+                    serverName,
+                    attempt: terminalAttempt,
+                    generation: terminalAttempt.generation,
+                    isCurrent: () => getCurrentState() === terminalState,
+                    refreshed,
+                    confirmed,
+                    select: local.select,
+                    successMessage: 'com_ui_mcp_authenticated_success',
+                  });
+                } else if (attemptStatus.failed && currentAttempt) {
+                  showToast({
+                    message: hasTimedOut() ? timeoutMessage() : localize('com_ui_mcp_init_failed'),
+                    status: 'error',
+                  });
                 }
-                terminalState = getServerInitState(serverInitStore.get(initStatesAtom), serverName);
+                return;
               }
             } else if (
               !attemptStatus.completed &&
@@ -446,77 +721,48 @@ export function useMCPServerManager({
               attemptStatus.attemptId !== oauthAttempt.id &&
               observeRuntimeAttempt(serverName, observed, before)
             ) {
-              startPolling(serverName, observed, true);
+              startPolling(serverName, observed);
               return;
             }
           }
-          if (!terminalState && !isCurrentPoll()) return;
+          if (!isCurrentPoll()) return;
 
-          const freshConnectionData = queryClient.getQueryData<MCPConnectionStatusResponse>(
-            mcpConnectionStatusKey(runtime, userId),
-          );
-          // Pick up the configured timeout once the status response lands (cache may have
-          // been empty when polling started), so a tuned deadline is honored mid-flight.
-          if (typeof freshConnectionData?.oauthTimeout === 'number') {
-            oauthTimeoutMs = freshConnectionData.oauthTimeout;
-            maxAttempts = Math.ceil(oauthTimeoutMs / 5000) + 5;
-          }
           const freshConnectionStatus = freshConnectionData?.connectionStatus || {};
 
           const serverStatus = freshConnectionStatus[serverName];
 
-          const matchesAttempt = versionedTerminal
-            ? terminalState != null
-            : attemptStatus?.attemptId === oauthAttempt?.id;
+          const matchesAttempt =
+            !versionedTerminal && attemptStatus?.attemptId === oauthAttempt?.id;
           const completed = oauthAttempt
             ? matchesAttempt && attemptStatus?.completed
             : serverStatus?.connectionState === 'connected';
-          if (recovered && completed) {
-            cleanupServerState(serverName, oauthAttempt);
-            void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-            void invalidateMCPTools(queryClient);
-            return;
-          }
-          if (completed) {
+          if (!runtime && completed) {
+            if (!selectOnCompletion) {
+              cleanupServerState(serverName, oauthAttempt);
+              void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+              void invalidateMCPTools(queryClient);
+              return;
+            }
             // The parallel status request may have finished before the OAuth grant was committed.
             if (oauthAttempt) {
               await queryClient.refetchQueries([QueryKeys.mcpConnectionStatus]);
-              const stillCurrent = terminalState
-                ? runtimeOwner.current === userId &&
-                  getServerInitState(serverInitStore.get(initStatesAtom), serverName) ===
-                    terminalState
-                : isCurrentPoll();
-              if (!stillCurrent) return;
+              if (!isCurrentPoll()) return;
             }
             if (timeoutId) {
               clearTimeout(timeoutId);
-            }
-            const usable =
-              !runtime ||
-              queryClient.getQueryData<MCPConnectionStatusResponse>(
-                mcpConnectionStatusKey(true, userId),
-              )?.connectionStatus?.[serverName]?.connectionState === 'connected';
-            if (!usable) {
-              showToast({ message: localize('com_ui_mcp_init_failed'), status: 'error' });
-              cleanupServerState(serverName, oauthAttempt);
-              return;
             }
 
             showToast({
               message: localize('com_ui_mcp_authenticated_success', { 0: serverName }),
               status: 'success',
             });
-
-            const currentValues = mcpValuesRef.current ?? [];
-            if (!currentValues.includes(serverName)) {
-              setMCPValues([...currentValues, serverName]);
-            }
+            selectOnCompletion();
 
             await invalidateMCPTools(queryClient);
 
             // This delay is to ensure UI has updated with new connection status before cleanup
             // Otherwise servers will show as disconnected for a second after OAuth flow completes
-            if (terminalState || !isCurrentPoll()) return;
+            if (!isCurrentPoll()) return;
             timeoutId = setTimeout(() => {
               cleanupServerState(serverName, oauthAttempt);
             }, 1000);
@@ -525,15 +771,8 @@ export function useMCPServerManager({
           }
 
           // Check for OAuth timeout (should align with maxAttempts)
-          if (Date.now() - startedAt > oauthTimeoutMs) {
-            showToast({
-              message: localize('com_ui_mcp_oauth_timeout', { 0: serverName }),
-              status: 'error',
-            });
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-            cleanupServerState(serverName, oauthAttempt);
+          if (hasTimedOut()) {
+            finishTimedOutPoll();
             return;
           }
 
@@ -542,14 +781,7 @@ export function useMCPServerManager({
             : !runtime || oauthAttempt?.generation == null;
           const failed = oauthAttempt ? attemptFailed : serverStatus?.connectionState === 'error';
           if (failed) {
-            showToast({
-              message: localize('com_ui_mcp_init_failed'),
-              status: 'error',
-            });
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-            cleanupServerState(serverName, oauthAttempt);
+            finishFailedPoll(localize('com_ui_mcp_init_failed'));
             return;
           }
 
@@ -568,21 +800,21 @@ export function useMCPServerManager({
         } catch (error) {
           if (!isCurrentPoll()) return;
           const status = getResponseStatus(error);
+          if (runtime && hasTimedOut()) {
+            finishTimedOutPoll();
+            return;
+          }
           if (runtime && oauthAttempt && (status == null || status >= 500)) {
             timeoutId = setTimeout(pollOnce, getPollInterval(pollAttempts));
             pollIntervalsRef.current[serverName] = timeoutId;
             return;
           }
           if (oauthAttempt) {
-            showToast({ message: localize('com_ui_mcp_init_failed'), status: 'error' });
+            finishFailedPoll(localize('com_ui_mcp_init_failed'));
           } else {
             console.error(`[MCP Manager] Error polling server ${serverName}:`, error);
+            cleanupServerState(serverName, oauthAttempt);
           }
-          if (timeoutId) {
-            clearTimeout(timeoutId);
-          }
-          cleanupServerState(serverName, oauthAttempt);
-          return;
         }
       };
 
@@ -594,87 +826,146 @@ export function useMCPServerManager({
       queryClient,
       showToast,
       localize,
-      setMCPValues,
       cleanupServerState,
       stopServerPolling,
       administration,
       runtime,
-      userId,
+      runtimeIdentity,
+      runtimeOwnerId,
+      isCurrentRuntimeOwner,
+      refreshRuntime,
       initStatesAtom,
       serverInitStore,
       observeRuntimeAttempt,
+      completeRuntimeInitialization,
     ],
   );
 
-  const fetchRuntimeStatus = useCallback(
-    async (signal?: AbortSignal) => {
-      const before = serverInitStore.get(initStatesAtom);
-      const status = await dataService.getMCPConnectionStatus(true);
-      for (const [serverName, { oauthAttempt }] of Object.entries(status.connectionStatus)) {
-        if (!oauthAttempt || (signal?.aborted && oauthAttempt.generation == null)) continue;
-        if (
-          observeRuntimeAttempt(serverName, oauthAttempt, getServerInitState(before, serverName))
-        ) {
-          startServerPolling(serverName, oauthAttempt, true);
-        }
+  useEffect(() => {
+    if (!statusObservation) return;
+    for (const [serverName, { oauthAttempt }] of Object.entries(
+      statusObservation.status.connectionStatus,
+    )) {
+      if (
+        oauthAttempt &&
+        observeRuntimeAttempt(
+          serverName,
+          oauthAttempt,
+          getServerInitState(statusObservation.attemptsAtStart, serverName),
+        )
+      ) {
+        startServerPolling(serverName, oauthAttempt);
       }
-      return status;
-    },
-    [initStatesAtom, observeRuntimeAttempt, serverInitStore, startServerPolling],
-  );
-  const {
-    connectionStatus,
-    isConnectionStatusError,
-    isFetchingConnectionStatus,
-    refetchConnectionStatus,
-  } = useMCPConnectionStatus({
-    enabled: !isLoading && availableMCPServers.length > 0 && (!runtime || !!userId),
-    recoverPendingOAuth: runtime || (administration && recoverPendingOAuth),
-    runtime,
-    userId,
-    fetchStatus: runtime ? fetchRuntimeStatus : undefined,
+    }
+  }, [statusObservation, observeRuntimeAttempt, startServerPolling]);
+
+  const legacyStatus = useMCPConnectionStatus({
+    enabled: !runtime && !isLoading && availableMCPServers.length > 0,
+    recoverPendingOAuth: administration && recoverPendingOAuth,
   });
+  const connectionStatus = runtime
+    ? currentRuntime?.status.connectionStatus
+    : legacyStatus.connectionStatus;
+  const isConnectionStatusError = runtime
+    ? runtimeQuery.isError
+    : legacyStatus.isConnectionStatusError;
+  const isFetchingConnectionStatus = runtime
+    ? runtimeQuery.fetchStatus !== 'idle'
+    : legacyStatus.isFetchingConnectionStatus;
+  const refetchConnectionStatus = runtime ? refreshRuntime : legacyStatus.refetchConnectionStatus;
 
   const initializeServer = useCallback(
     async (serverName: string, autoOpenOAuth: boolean = true) => {
-      if (runtime && (!userId || runtimeOwner.current !== userId)) return;
+      if (runtime) {
+        if (!runtimeOwnerId || !isCurrentRuntimeOwner()) return;
+        const eligibility = getRuntimeMCPEligibility(queryClient, runtimeIdentity);
+        if (
+          !eligibility ||
+          (!canAuthorizeRuntimeMCP(eligibility, serverName) &&
+            eligibleRuntimeMCPTools(eligibility, serverName).length === 0)
+        ) {
+          return;
+        }
+      }
       const getCurrentState = () =>
         getServerInitState(serverInitStore.get(initStatesAtom), serverName);
       const current = getCurrentState();
+      const selectOnCompletion = prepareMCPAutoSelection(serverName);
+      const localOAuthInitialization = runtime
+        ? {
+            response: Promise.resolve().then(() => reinitializeMutation.mutateAsync(serverName)),
+            select: selectOnCompletion,
+          }
+        : undefined;
       updateServerInitState(serverName, {
-        ...(runtime && current.oauthOwnerId !== userId && getServerInitState({}, serverName)),
+        ...(runtime &&
+          current.oauthOwnerId !== runtimeOwnerId &&
+          getServerInitState({}, serverName)),
         isInitializing: true,
-        ...(runtime && { oauthOwnerId: userId }),
+        ...(runtime && { oauthOwnerId: runtimeOwnerId, localOAuthInitialization }),
       });
       const startingState = getCurrentState();
+      const isCurrentOwner = () => !runtime || isCurrentRuntimeOwner();
       const isCurrentInitialization = () =>
-        !runtime || (runtimeOwner.current === userId && getCurrentState() === startingState);
+        isCurrentOwner() && (!runtime || getCurrentState() === startingState);
+      const handleFailure = (unavailable = false) => {
+        if (runtime && isCurrentOwner()) void refreshRuntime();
+        if (!isCurrentInitialization()) return;
+        showToast({
+          message: localize(
+            unavailable ? 'com_ui_mcp_oauth_unavailable' : 'com_ui_mcp_init_failed',
+            {
+              0: serverName,
+            },
+          ),
+          status: 'error',
+        });
+        if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+      };
       try {
-        const response = await reinitializeMutation.mutateAsync(serverName);
+        const response = await (localOAuthInitialization?.response ??
+          reinitializeMutation.mutateAsync(serverName));
         const runtimeAttempt =
           runtime && response.success && response.oauthRequired && response.oauthUrl
             ? response.oauthAttempt
             : undefined;
-        if (!isCurrentInitialization() && !runtimeAttempt) return response;
         if (
           !response.success ||
           ((administration || runtime) &&
             response.oauthRequired &&
             (!response.oauthUrl || !response.oauthAttempt))
         ) {
-          showToast({
-            message: localize('com_ui_mcp_init_failed', { 0: serverName }),
-            status: 'error',
-          });
-          if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+          handleFailure();
           return response;
         }
+        if (runtime && !response.oauthRequired) {
+          if (!isCurrentOwner()) return response;
+          const refreshed = refreshRuntime();
+          if (!isCurrentInitialization()) return response;
+          await completeRuntimeInitialization({
+            serverName,
+            attempt: startingState.oauthAttempt,
+            generation: startingState.oauthAttemptGeneration,
+            isCurrent: isCurrentInitialization,
+            refreshed,
+            select: selectOnCompletion,
+            cleanup: () => {
+              if (!startingState.oauthAttempt) cleanupServerState(serverName);
+            },
+            successMessage: 'com_ui_mcp_initialized_success',
+          });
+          return response;
+        }
+        if (!isCurrentInitialization() && !runtimeAttempt) return response;
 
         if (response.oauthRequired && response.oauthUrl) {
           if (runtimeAttempt) {
+            const pendingLocal = getCurrentState().localOAuthInitialization;
             if (
+              (pendingLocal && pendingLocal !== localOAuthInitialization) ||
               !observeRuntimeAttempt(serverName, runtimeAttempt, startingState, {
                 oauthUrl: response.oauthUrl,
+                localOAuthInitialization,
               })
             ) {
               return response;
@@ -696,6 +987,7 @@ export function useMCPServerManager({
           startServerPolling(
             serverName,
             administration || runtime ? response.oauthAttempt : undefined,
+            selectOnCompletion,
           );
         } else {
           await Promise.all([
@@ -712,39 +1004,22 @@ export function useMCPServerManager({
             status: 'success',
           });
 
-          const currentValues = mcpValues ?? [];
-          if (!currentValues.includes(serverName)) {
-            setMCPValues([...currentValues, serverName]);
-          }
-
-          if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+          selectOnCompletion();
+          cleanupServerState(serverName);
         }
         return response;
       } catch (error) {
-        if (!isCurrentInitialization()) return;
         console.error(`[MCP Manager] Failed to initialize ${serverName}:`, error);
-        const unavailable = runtime && getResponseStatus(error) === 403;
-        showToast({
-          message: localize(
-            unavailable ? 'com_ui_mcp_oauth_unavailable' : 'com_ui_mcp_init_failed',
-            {
-              0: serverName,
-            },
-          ),
-          status: 'error',
-        });
-        if (unavailable) {
-          void queryClient.invalidateQueries([QueryKeys.mcpServers]);
-          void invalidateMCPTools(queryClient);
-          void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-        }
-        if (!runtime || !startingState.oauthAttempt) cleanupServerState(serverName);
+        handleFailure(runtime && getResponseStatus(error) === 403);
       }
     },
     [
       administration,
       runtime,
-      userId,
+      runtimeOwnerId,
+      runtimeIdentity,
+      isCurrentRuntimeOwner,
+      refreshRuntime,
       initStatesAtom,
       serverInitStore,
       updateServerInitState,
@@ -754,47 +1029,53 @@ export function useMCPServerManager({
       queryClient,
       showToast,
       localize,
-      mcpValues,
       cleanupServerState,
-      setMCPValues,
+      prepareMCPAutoSelection,
+      completeRuntimeInitialization,
     ],
   );
 
   const cancelOAuthFlow = useCallback(
-    (serverName: string) => {
+    async (serverName: string) => {
       const state = getServerInitState(serverInitStore.get(initStatesAtom), serverName);
       const attempt =
         state.oauthAttempt ??
         (administration ? connectionStatus?.[serverName]?.oauthAttempt : undefined);
-      if (runtime && (!userId || state.oauthOwnerId !== userId || !attempt)) return;
+      if (runtime && (!runtimeOwnerId || state.oauthOwnerId !== runtimeOwnerId || !attempt)) return;
       if (administration && !attempt) return;
-      cancelOAuthMutation.mutate(attempt ? { serverName, attempt } : serverName, {
-        onSuccess: (response) => {
-          if (!response.success) return;
+      try {
+        // The dialog can unmount its controls while cancellation is in flight.
+        const response = await cancelOAuthMutation.mutateAsync(
+          attempt ? { serverName, attempt } : serverName,
+        );
+        if (!response.success) return;
+      } catch (error) {
+        if (attempt && getResponseStatus(error) === 409) {
           cleanupServerState(serverName, attempt);
-          Promise.all([
-            queryClient.invalidateQueries([QueryKeys.mcpServers]),
-            invalidateMCPTools(queryClient),
-            queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
-            queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
-          ]);
+          if (runtime) void refreshRuntime();
+          else void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
+        }
+        console.error(`[MCP Manager] Failed to cancel OAuth for ${serverName}:`, error);
+        showToast({
+          message: localize('com_ui_mcp_init_failed', { 0: serverName }),
+          status: 'error',
+        });
+        return;
+      }
 
-          showToast({
-            message: localize('com_ui_mcp_oauth_cancelled', { 0: serverName }),
-            status: 'warning',
-          });
-        },
-        onError: (error) => {
-          if (attempt && getResponseStatus(error) === 409) {
-            cleanupServerState(serverName, attempt);
-            void queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]);
-          }
-          console.error(`[MCP Manager] Failed to cancel OAuth for ${serverName}:`, error);
-          showToast({
-            message: localize('com_ui_mcp_init_failed', { 0: serverName }),
-            status: 'error',
-          });
-        },
+      cleanupServerState(serverName, attempt);
+      if (runtime) void refreshRuntime();
+      else
+        void Promise.all([
+          queryClient.invalidateQueries([QueryKeys.mcpServers]),
+          invalidateMCPTools(queryClient),
+          queryClient.invalidateQueries([QueryKeys.mcpAuthValues]),
+          queryClient.invalidateQueries([QueryKeys.mcpConnectionStatus]),
+        ]);
+
+      showToast({
+        message: localize('com_ui_mcp_oauth_cancelled', { 0: serverName }),
+        status: 'warning',
       });
     },
     [
@@ -806,9 +1087,10 @@ export function useMCPServerManager({
       initStatesAtom,
       serverInitStore,
       runtime,
-      userId,
+      runtimeOwnerId,
       administration,
       connectionStatus,
+      refreshRuntime,
     ],
   );
 
@@ -840,21 +1122,19 @@ export function useMCPServerManager({
 
   const toggleServerSelection = useCallback(
     (serverName: string) => {
-      if (isInitializing(serverName)) {
-        return;
-      }
-
-      const currentValues = mcpValues ?? [];
-      const isCurrentlySelected = currentValues.includes(serverName);
-
-      if (isCurrentlySelected) {
-        const filteredValues = currentValues.filter((name) => name !== serverName);
-        setMCPValues(filteredValues);
-      } else {
-        setMCPValues([...currentValues, serverName]);
-      }
+      setMCPValues((current) => {
+        if (current.includes(serverName)) return current.filter((name) => name !== serverName);
+        if (isInitializing(serverName)) return current;
+        if (!runtime) return [...current, serverName];
+        const latest = getRuntimeMCPEligibility(queryClient, runtimeIdentity);
+        return latest &&
+          selectableServers.some((server) => server.serverName === serverName) &&
+          eligibleRuntimeMCPTools(latest, serverName).length > 0
+          ? [...current, serverName]
+          : current;
+      });
     },
-    [mcpValues, setMCPValues, isInitializing],
+    [setMCPValues, isInitializing, runtime, selectableServers, queryClient, runtimeIdentity],
   );
 
   const handleConfigSave = useCallback(
@@ -890,28 +1170,7 @@ export function useMCPServerManager({
   const revokeOAuthForServer = useCallback(
     (serverName: string) => {
       if (administration || runtime) {
-        revokeAuthorizationMutation.mutate(
-          { serverName },
-          {
-            onSuccess: ({ provider_revocation: provider }) => {
-              const failed = provider?.outcome === 'failure';
-              const retryable = ['provider_unavailable', 'provider_rejected', 'provider_error'];
-              const providerFailureMessage = retryable.includes(provider?.reason ?? '')
-                ? 'com_ui_mcp_disconnected_provider_retry'
-                : 'com_ui_mcp_disconnected_provider_failed';
-              const failureMessage =
-                provider?.reason === 'not_attempted'
-                  ? 'com_ui_mcp_disconnected_no_revocation_endpoint'
-                  : providerFailureMessage;
-              showToast({
-                message: localize(failed ? failureMessage : 'com_nav_mcp_access_revoked'),
-                status: failed ? 'error' : 'success',
-              });
-            },
-            onError: () =>
-              showToast({ message: localize('com_nav_mcp_vars_update_error'), status: 'error' }),
-          },
-        );
+        revokeAuthorizationMutation.mutate({ serverName });
         return;
       }
       const payload: TUpdateUserPlugins = {
@@ -921,14 +1180,7 @@ export function useMCPServerManager({
       };
       updateUserPluginsMutation.mutate(payload);
     },
-    [
-      administration,
-      runtime,
-      revokeAuthorizationMutation,
-      updateUserPluginsMutation,
-      showToast,
-      localize,
-    ],
+    [administration, runtime, revokeAuthorizationMutation, updateUserPluginsMutation],
   );
 
   const handleSave = useCallback(
@@ -961,9 +1213,9 @@ export function useMCPServerManager({
 
   const getServerStatusIconProps = useCallback(
     (serverName: string) => {
-      const mcpData = queryClient.getQueryData<MCPServersResponse | undefined>([
-        QueryKeys.mcpTools,
-      ]);
+      const mcpData = runtime
+        ? currentRuntime?.tools
+        : queryClient.getQueryData<MCPServersResponse>([QueryKeys.mcpTools]);
       const serverData = mcpData?.servers?.[serverName];
       const serverStatus = connectionStatus?.[serverName];
       const serverConfig = loadedServers?.[serverName];
@@ -992,6 +1244,7 @@ export function useMCPServerManager({
         };
         setSelectedToolForConfig(configTool);
         setIsConfigModalOpen(true);
+        if (runtime) void refreshRuntime();
       };
 
       const handleCancelClick = (e: React.MouseEvent) => {
@@ -1037,15 +1290,31 @@ export function useMCPServerManager({
       loadedServers,
       runtime,
       administration,
+      refreshRuntime,
+      currentRuntime,
     ],
   );
 
+  const configuredServer = selectedToolForConfig?.name;
+  const configUnavailable =
+    runtime &&
+    configuredServer != null &&
+    !menuServers.some((row) => row.serverName === configuredServer);
+  const canCancelInConfig =
+    configUnavailable && hiddenPendingOAuthServers.includes(configuredServer);
+  const checkingConfig = configUnavailable && runtimeQuery.fetchStatus !== 'idle';
+  const closeUnavailableConfig = configUnavailable && !canCancelInConfig && !checkingConfig;
+
+  useEffect(() => {
+    if (!closeUnavailableConfig) return;
+    setIsConfigModalOpen(false);
+    setSelectedToolForConfig(null);
+    previousFocusRef.current = null;
+  }, [closeUnavailableConfig]);
+
   const getConfigDialogProps = useCallback(() => {
-    if (!selectedToolForConfig) return null;
+    if (!selectedToolForConfig || closeUnavailableConfig) return null;
     const serverName = selectedToolForConfig.name;
-    const terminationOnly =
-      runtime && !selectableServers.some((row) => row.serverName === serverName);
-    if (terminationOnly && !hiddenPendingOAuthServers.includes(serverName)) return null;
 
     const fieldsSchema: Record<string, ConfigFieldDetail> = {};
     if (selectedToolForConfig?.authConfig) {
@@ -1067,7 +1336,7 @@ export function useMCPServerManager({
 
     return {
       serverName,
-      serverStatus: terminationOnly ? undefined : connectionStatus?.[serverName],
+      serverStatus: configUnavailable ? undefined : connectionStatus?.[serverName],
       isOpen: isConfigModalOpen,
       onOpenChange: handleDialogOpenChange,
       fieldsSchema,
@@ -1075,13 +1344,15 @@ export function useMCPServerManager({
       onSave: handleSave,
       onRevoke: handleRevoke,
       isSubmitting: updateUserPluginsMutation.isLoading,
-      ...(terminationOnly && { cancelPendingOAuth: () => cancelOAuthFlow(serverName) }),
+      checking: checkingConfig,
+      ...(canCancelInConfig && { cancelPendingOAuth: () => cancelOAuthFlow(serverName) }),
     };
   }, [
     selectedToolForConfig,
-    runtime,
-    selectableServers,
-    hiddenPendingOAuthServers,
+    configUnavailable,
+    canCancelInConfig,
+    checkingConfig,
+    closeUnavailableConfig,
     cancelOAuthFlow,
     connectionStatus,
     isConfigModalOpen,
@@ -1097,6 +1368,7 @@ export function useMCPServerManager({
     availableMCPServers,
     /** MCP servers filtered for chat menu selection (chatMenu !== false && !consumeOnly) */
     selectableServers,
+    menuServers,
     availableMCPServersMap: mcpEnabled ? loadedServers : undefined,
     isLoading,
     isError,

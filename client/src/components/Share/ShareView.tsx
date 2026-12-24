@@ -1,9 +1,10 @@
-import { memo, useState, useCallback, useContext } from 'react';
+import { memo, useState, useEffect, useCallback, useContext } from 'react';
 import Cookies from 'js-cookie';
 import { useRecoilState } from 'recoil';
 import { useParams } from 'react-router-dom';
 import { buildTree } from 'librechat-data-provider';
 import { CalendarDays, Settings } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useGetSharedMessages } from 'librechat-data-provider/react-query';
 import {
   Spinner,
@@ -17,6 +18,7 @@ import {
   OGDialogTrigger,
 } from '@librechat/client';
 import { ThemeSelector, LangSelector } from '~/components/Nav/SettingsTabs/General/Selectors';
+import { sharedMCPEligibilityKey } from '~/data-provider/MCP/shared';
 import { ShareMessagesProvider } from './ShareMessagesProvider';
 import { useGetSharedStartupConfig } from '~/data-provider';
 import { ShareArtifactsContainer } from './ShareArtifacts';
@@ -31,12 +33,25 @@ function SharedView() {
   const localize = useLocalize();
   const { theme, setTheme } = useContext(ThemeContext);
   const { shareId } = useParams();
+  const queryClient = useQueryClient();
   const { data: config } = useGetSharedStartupConfig(shareId);
   const { data, isLoading } = useGetSharedMessages(shareId ?? '');
   const dataTree = data && buildTree({ messages: data.messages });
   const messagesTree = dataTree?.length === 0 ? null : (dataTree ?? null);
 
   const [langcode, setLangcode] = useRecoilState(store.lang);
+
+  useEffect(() => {
+    const refreshEligibility = (event: Event) => {
+      // The check that renewed an optional token verifies the viewer before reading MCP data.
+      if ('optionalShareAuth' in event && event.optionalShareAuth === true) return;
+      const filters = { queryKey: sharedMCPEligibilityKey(shareId), exact: true };
+      void queryClient.cancelQueries(filters);
+      void queryClient.invalidateQueries(filters);
+    };
+    window.addEventListener('tokenUpdated', refreshEligibility);
+    return () => window.removeEventListener('tokenUpdated', refreshEligibility);
+  }, [queryClient, shareId]);
 
   // configure document title
   useDocumentTitle(data?.title ?? 'Shared conversation');

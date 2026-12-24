@@ -1,7 +1,7 @@
 import { atom } from 'jotai';
 import { atomFamily, atomWithStorage } from 'jotai/utils';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
-import type { MCPOAuthAttempt } from 'librechat-data-provider';
+import type { MCPOAuthAttempt, MCPReinitializeResponse } from 'librechat-data-provider';
 import { createTabIsolatedStorage } from './jotai-utils';
 
 /**
@@ -21,6 +21,11 @@ export const mcpValuesAtomFamily = atomFamily((conversationId: string | null) =>
 
   return atomWithStorage<string[]>(storageKey, [], mcpTabIsolatedStorage, { getOnInit: true });
 });
+
+/** In-memory selection removals shared by the composer and its OAuth dialog. */
+export const mcpSelectionRemovalsAtomFamily = atomFamily((_selectionKey: string) =>
+  atom<ReadonlyMap<string, number>>(new Map()),
+);
 
 /**
  * Global storage atom for MCP pinned state (shared across all conversations)
@@ -44,6 +49,11 @@ export interface MCPServerInitState {
   oauthOwnerId?: string;
   /** Highest generation observed for this owner, retained after the attempt ends. */
   oauthAttemptGeneration?: number;
+  /** Local reinitialization can race with recovery of the attempt in another manager. */
+  localOAuthInitialization?: {
+    response: Promise<MCPReinitializeResponse>;
+    select: () => void;
+  };
 }
 
 const defaultServerInitState: MCPServerInitState = {
@@ -54,6 +64,7 @@ const defaultServerInitState: MCPServerInitState = {
   oauthAttempt: undefined,
   oauthOwnerId: undefined,
   oauthAttemptGeneration: undefined,
+  localOAuthInitialization: undefined,
 };
 
 /**

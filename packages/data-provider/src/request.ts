@@ -5,7 +5,7 @@ import { redirectMCPFrameToLogin } from './frame';
 import { setTokenHeader } from './headers-helpers';
 import * as endpoints from './api-endpoints';
 
-async function _get<T>(url: string, options?: AxiosRequestConfig): Promise<T> {
+async function _get<T>(url: string, options?: RequestConfig): Promise<T> {
   const response = await axios.get(url, { ...options });
   return response.data;
 }
@@ -14,7 +14,7 @@ async function _getResponse<T>(url: string, options?: AxiosRequestConfig): Promi
   return await axios.get(url, { ...options });
 }
 
-async function _post(url: string, data?: any, options?: AxiosRequestConfig) {
+async function _post(url: string, data?: any, options?: RequestConfig) {
   const response = await axios.post(url, JSON.stringify(data), {
     ...options,
     headers: { ...options?.headers, 'Content-Type': 'application/json' },
@@ -70,7 +70,8 @@ const AUTH_REDIRECT_DEDUPE_MS = 15_000;
 const TOKEN_REFRESH_BUFFER_MS = 2 * 60 * 1000;
 const GATEWAY_AUTHENTICATION_REQUIRED = 'AUTHENTICATION_REQUIRED';
 
-type RetryableAxiosRequestConfig = AxiosRequestConfig & { _retry?: boolean };
+type RequestConfig = AxiosRequestConfig & { optionalAuth?: boolean; _authRecovery?: boolean };
+type RetryableAxiosRequestConfig = RequestConfig & { _retry?: boolean };
 
 type AuthRecoveryState = {
   lastRedirectStartedAt: number;
@@ -112,6 +113,9 @@ const stripBasePath = (pathname: string) => {
 
 const isSharePage = () => SHARE_PAGE_PATH_REGEX.test(stripBasePath(window.location.pathname));
 
+const isOptionalShareAuth = (config?: RequestConfig) =>
+  typeof window !== 'undefined' && config?.optionalAuth === true && isSharePage();
+
 const getRequestPathname = (url?: string) => {
   if (typeof url !== 'string') {
     return '';
@@ -137,10 +141,12 @@ const isSharedMessagesRequest = (url?: string, method?: string) =>
   method?.toLowerCase() === 'get' &&
   SHARED_MESSAGES_PATH_REGEX.test(stripBasePath(getRequestPathname(url)));
 
-const dispatchTokenUpdatedEvent = (token: string) => {
+const dispatchTokenUpdatedEvent = (token: string, optionalShareAuth = false) => {
   setTokenHeader(token);
   clearAuthRedirectStartedAt();
-  window.dispatchEvent(new CustomEvent('tokenUpdated', { detail: token }));
+  window.dispatchEvent(
+    Object.assign(new CustomEvent('tokenUpdated', { detail: token }), { optionalShareAuth }),
+  );
 };
 
 const getAuthRecoveryState = (): AuthRecoveryState => {
@@ -206,20 +212,22 @@ const isAuthRecoveryEndpoint = (url?: string) =>
   url?.includes('/api/auth/logout') === true ||
   url?.includes('/api/auth/refresh') === true;
 
-const startAuthRecovery = (retryRefresh?: boolean) => {
+const startAuthRecovery = (retryRefresh?: boolean, optionalShareAuth = false) => {
   const state = getAuthRecoveryState();
   if (state.refreshPromise) {
     return state.refreshPromise;
   }
 
   dispatchAuthRecoveryEvent('started');
-  state.refreshPromise = refreshToken(retryRefresh)
-    .then((response) => {
+  state.refreshPromise = _post(endpoints.refreshToken(retryRefresh), undefined, {
+    _authRecovery: true,
+  })
+    .then((response: t.TRefreshTokenResponse | undefined) => {
       const token = response?.token ?? '';
       if (!token) {
         return null;
       }
-      dispatchTokenUpdatedEvent(token);
+      dispatchTokenUpdatedEvent(token, optionalShareAuth);
       return token;
     })
     .finally(() => {
@@ -315,8 +323,55 @@ const shouldRefreshBeforeRequest = (url?: string) => {
   return timeUntilExpiry > 0 && timeUntilExpiry <= TOKEN_REFRESH_BUFFER_MS;
 };
 
+function recoverRequiredAuth(recovery: Promise<string | null>) {
+  return recovery.catch((error) => {
+    if (isGatewaySessionEnded(error.response) && axios.defaults.headers.common['Authorization']) {
+      reloadForGatewaySignInOnce();
+    }
+    throw error;
+  });
+}
+
+/** Run a shared-view read with at most one renewal, including its proactive renewal. */
+async function withOptionalShareAuth<T>(
+  read: (options: { optionalAuth: true; signal?: AbortSignal }) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const options = { optionalAuth: true as const, signal };
+  const renew = () => startAuthRecovery(false, true).catch(() => null);
+  const renewing = getAuthRecoveryState().refreshPromise != null || shouldRefreshBeforeRequest();
+  if (renewing && !(await renew())) {
+    throw new Error('Shared viewer authentication could not be renewed');
+  }
+
+  signal?.throwIfAborted();
+  try {
+    return await read(options);
+  } catch (error) {
+    if (
+      renewing ||
+      !axios.isAxiosError(error) ||
+      error.response?.status !== 401 ||
+      isGatewaySessionEnded(error.response) ||
+      isAuthRedirectInProgress()
+    ) {
+      throw error;
+    }
+    signal?.throwIfAborted();
+    if (!(await renew())) {
+      throw error;
+    }
+    signal?.throwIfAborted();
+    return read(options);
+  }
+}
+
 if (typeof window !== 'undefined') {
   axios.interceptors.request.use(async (config) => {
+    if (isOptionalShareAuth(config)) {
+      return config;
+    }
     const state = getAuthRecoveryState();
     if (state.refreshPromise && !isAuthRecoveryEndpoint(config.url)) {
       const token = await state.refreshPromise.catch(() => null);
@@ -330,7 +385,7 @@ if (typeof window !== 'undefined') {
       return config;
     }
 
-    const token = await startAuthRecovery(false).catch(() => null);
+    const token = await recoverRequiredAuth(startAuthRecovery(false)).catch(() => null);
     if (token) {
       setRequestAuthorizationHeader(config, token);
     }
@@ -345,6 +400,9 @@ if (typeof window !== 'undefined') {
         return Promise.reject(error);
       }
       if (!originalRequest) {
+        return Promise.reject(error);
+      }
+      if (originalRequest._authRecovery || isOptionalShareAuth(originalRequest)) {
         return Promise.reject(error);
       }
 
@@ -365,9 +423,7 @@ if (typeof window !== 'undefined') {
         return Promise.reject(error);
       }
 
-      /** Skip refresh when the Authorization header has been cleared (e.g. during logout),
-       *  but allow the shared link data request to proceed so private shares can still
-       *  recover auth/redirect without unrelated share-page queries forcing login. */
+      /** Protected share data can recover without an existing bearer token. */
       if (
         !axios.defaults.headers.common['Authorization'] &&
         !(isSharePage() && isSharedMessagesRequest(originalRequest.url, originalRequest.method))
@@ -387,9 +443,9 @@ if (typeof window !== 'undefined') {
         originalRequest._retry = true;
 
         try {
-          const token = await startAuthRecovery(
-            // Handle edge case where we get a blank screen if the initial 401 error is from a refresh token request
-            isRefreshRequest,
+          const token = await recoverRequiredAuth(
+            // An initial 401 from the refresh endpoint can otherwise leave a blank screen.
+            startAuthRecovery(isRefreshRequest),
           );
 
           if (token) {
@@ -419,6 +475,8 @@ export default {
   delete: _delete,
   deleteWithOptions: _deleteWithOptions,
   patch: _patch,
+  isOptionalShareAuth,
+  withOptionalShareAuth,
   refreshToken,
   dispatchTokenUpdatedEvent,
 };

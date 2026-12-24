@@ -1,5 +1,9 @@
-import { useCallback, useMemo } from 'react';
-import { useGetStartupConfig, useMCPToolsQuery } from '~/data-provider';
+import { useCallback, useContext, useMemo } from 'react';
+import { eligibleRuntimeMCPTools, useRuntimeMCPEligibility } from '~/data-provider/MCP/eligibility';
+import { useSharedMCPEligibility } from '~/data-provider/MCP/shared';
+import { useShareContext } from '~/Providers/ShareContext';
+import { useGetStartupConfig } from '~/data-provider';
+import { AuthContext } from '~/hooks/AuthContext';
 import { useLocalize } from '~/hooks';
 
 export function isGovernedMCPToolId(name: string): boolean {
@@ -8,30 +12,34 @@ export function isGovernedMCPToolId(name: string): boolean {
 
 export default function useGovernedMCPToolLabels(hasToolId: boolean) {
   const localize = useLocalize();
-  const { data: startupConfig } = useGetStartupConfig();
-  const isGoverned = startupConfig?.governancePilotEnabled;
-  const enabled =
-    hasToolId && isGoverned === true && startupConfig?.governanceMCPExecutionEnabled === true;
-  const { data, fetchStatus, isFetchedAfterMount, isStale, isSuccess } = useMCPToolsQuery({
-    runtime: enabled,
-    enabled,
+  const { isSharedConvo, shareId } = useShareContext();
+  const authUser = useContext(AuthContext)?.user;
+  const shared = useSharedMCPEligibility(shareId, isSharedConvo === true && hasToolId);
+  const { data: chatConfig } = useGetStartupConfig({ enabled: !isSharedConvo });
+  const { current: chatEligibility } = useRuntimeMCPEligibility({
+    user: authUser,
+    enabled:
+      !isSharedConvo &&
+      hasToolId &&
+      chatConfig?.governancePilotEnabled === true &&
+      chatConfig.governanceMCPExecutionEnabled === true,
   });
-  const currentListing =
-    enabled && isFetchedAfterMount && isSuccess && !isStale && fetchStatus === 'idle'
-      ? data
-      : undefined;
+  const isGoverned = isSharedConvo
+    ? shared?.governancePilotEnabled
+    : chatConfig?.governancePilotEnabled;
+  const current = isSharedConvo ? shared?.eligibility : chatEligibility;
   const labels = useMemo(() => {
     const byId = new Map<string, string>();
-    if (!currentListing?.servers) return byId;
+    if (!current) return byId;
 
-    for (const server of Object.values(currentListing.servers)) {
-      for (const { pluginKey, name } of server.tools) {
+    for (const serverName of Object.keys(current.servers)) {
+      for (const { pluginKey, name } of eligibleRuntimeMCPTools(current, serverName)) {
         const toolId = /^mcp:[^:]+:([a-f0-9]{64})$/.exec(pluginKey)?.[1];
         if (toolId && name) byId.set(toolId, name.replaceAll('_', ' '));
       }
     }
     return byId;
-  }, [currentListing]);
+  }, [current]);
 
   return useCallback(
     (name: string) =>

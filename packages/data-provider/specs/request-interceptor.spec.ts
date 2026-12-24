@@ -1,7 +1,7 @@
 /**
  * @jest-environment @happy-dom/jest-environment
  */
-import axios from 'axios';
+import axios, { AxiosError } from 'axios';
 import type { InternalAxiosRequestConfig } from 'axios';
 import { setTokenHeader } from '../src/headers-helpers';
 import * as frame from '../src/frame';
@@ -34,10 +34,15 @@ function createAdapterResponse(config: InternalAxiosRequestConfig, data: unknown
 }
 
 function create401Error(config: InternalAxiosRequestConfig) {
-  return Promise.reject({
-    response: { status: 401 },
-    config,
-  });
+  return Promise.reject(
+    new AxiosError('Unauthorized', undefined, config, undefined, {
+      status: 401,
+      statusText: 'Unauthorized',
+      headers: {},
+      data: {},
+      config,
+    }),
+  );
 }
 
 function getCallsForUrl(urlPart: string) {
@@ -213,6 +218,118 @@ describe('axios 401 interceptor — Authorization header guard', () => {
     expect(mockAdapter).toHaveBeenCalledTimes(1);
     expect(window.location.href).toBe('http://localhost/share/abc123');
   });
+
+  it('keeps a public share open when optional viewer recovery returns no token', async () => {
+    const { default: request } = await import('../src/request');
+    const { getUser } = await import('../src/data-service');
+    const hrefWrites = setTrackedWindowLocation({
+      href: 'http://localhost/share/abc123',
+      pathname: '/share/abc123',
+    });
+    mockAdapter
+      .mockImplementationOnce(create401Error)
+      .mockImplementationOnce((config) => createAdapterResponse(config, {}));
+
+    await expect(request.withOptionalShareAuth(getUser)).rejects.toMatchObject({
+      response: { status: 401 },
+    });
+    expect(getCallsForUrl('/api/auth/refresh')).toHaveLength(1);
+    expect(hrefWrites).toEqual([]);
+  });
+
+  it('retains the optional request when session recovery itself returns 401', async () => {
+    const { default: request } = await import('../src/request');
+    const { getUser } = await import('../src/data-service');
+    const hrefWrites = setTrackedWindowLocation({
+      href: 'http://localhost/share/abc123',
+      pathname: '/share/abc123',
+    });
+    mockAdapter.mockImplementationOnce(create401Error).mockImplementationOnce(create401Error);
+
+    await expect(request.withOptionalShareAuth(getUser)).rejects.toMatchObject({
+      config: { url: '/api/user', optionalAuth: true },
+      response: { status: 401 },
+    });
+    expect(getCallsForUrl('/api/auth/refresh')).toHaveLength(1);
+    expect(hrefWrites).toEqual([]);
+  });
+
+  it('uses the same optional recovery budget for proactive and reactive renewal', async () => {
+    const { default: request } = await import('../src/request');
+    const { getUser } = await import('../src/data-service');
+    const reload = jest.fn();
+    setWindowLocation({ pathname: '/share/abc123', reload });
+    setTokenHeader(createJwt(Date.now() + 60_000));
+    mockAdapter.mockImplementation((config: InternalAxiosRequestConfig) =>
+      config.url?.includes('/api/auth/refresh')
+        ? createAdapterResponse(config, { token: createJwt(Date.now() + 90_000) })
+        : create401Error(config),
+    );
+
+    await expect(request.withOptionalShareAuth(getUser)).rejects.toMatchObject({
+      response: { status: 401 },
+    });
+    expect(getCallsForUrl('/api/auth/refresh')).toHaveLength(1);
+    expect(getCallsForUrl('/api/user')).toHaveLength(1);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('forwards the existing MCP tool listing cancellation signal', async () => {
+    const { getMCPTools } = await import('../src/data-service');
+    const { signal } = new AbortController();
+    mockAdapter.mockImplementationOnce((config) => createAdapterResponse(config, { servers: {} }));
+
+    await getMCPTools(true, signal);
+
+    expect(getCallsForUrl('/api/mcp/tools?view=runtime')[0]?.[0].signal).toBe(signal);
+  });
+
+  it.each([
+    [
+      'viewer',
+      (service: typeof import('../src/data-service')) => service.getUser({ optionalAuth: true }),
+    ],
+    [
+      'startup config',
+      (service: typeof import('../src/data-service')) =>
+        service.getStartupConfig({ optionalAuth: true }),
+    ],
+    [
+      'MCP servers',
+      (service: typeof import('../src/data-service')) =>
+        service.getMCPServers(true, { optionalAuth: true }),
+    ],
+    [
+      'MCP connection status',
+      (service: typeof import('../src/data-service')) =>
+        service.getMCPConnectionStatus(true, { optionalAuth: true }),
+    ],
+    [
+      'MCP tools',
+      (service: typeof import('../src/data-service')) =>
+        service.getMCPTools(true, { optionalAuth: true }),
+    ],
+  ] as const)(
+    'keeps the share open when the gateway ends a session during %s',
+    async (_name, read) => {
+      const service = await import('../src/data-service');
+      const reload = jest.fn();
+      setWindowLocation({ pathname: '/share/abc123', reload });
+      setTokenHeader('old-token');
+      mockAdapter.mockImplementationOnce((config) =>
+        Promise.reject({
+          config,
+          response: { status: 401, data: { code: 'AUTHENTICATION_REQUIRED' } },
+        }),
+      );
+
+      await expect(read(service)).rejects.toMatchObject({
+        response: { status: 401 },
+      });
+      expect(mockAdapter).toHaveBeenCalledTimes(1);
+      expect(reload).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not treat nested share routes as public shared link pages', async () => {
     expect.assertions(1);
@@ -652,6 +769,44 @@ describe('axios 401 interceptor — governance SSO gateway', () => {
     await expect(request.refreshToken()).rejects.toBeDefined();
     expect(reload).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['proactive', 'reactive'])(
+    'keeps optional %s gateway renewal failures local to the shared view',
+    async (mode) => {
+      const { getUser } = await import('../src/data-service');
+      const { default: request } = await import('../src/request');
+      const reload = jest.fn();
+      setWindowLocation({ pathname: '/share/abc123', reload });
+      setTokenHeader(mode === 'proactive' ? createJwt(Date.now() + 60_000) : 'old-token');
+      mockAdapter.mockImplementation((config: InternalAxiosRequestConfig) =>
+        config.url?.includes('/api/auth/refresh')
+          ? createGatewaySessionEndedError(config)
+          : create401Error(config),
+      );
+
+      await expect(request.withOptionalShareAuth(getUser)).rejects.toBeDefined();
+      expect(getCallsForUrl('/api/auth/refresh')).toHaveLength(1);
+      expect(getCallsForUrl('/api/user')).toHaveLength(mode === 'proactive' ? 0 : 1);
+      expect(reload).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['proactive', 'reactive'])(
+    'retains required gateway navigation during %s renewal of protected share data',
+    async (mode) => {
+      const reload = jest.fn();
+      setWindowLocation({ pathname: '/share/abc123', reload });
+      setTokenHeader(mode === 'proactive' ? createJwt(Date.now() + 60_000) : 'old-token');
+      mockAdapter.mockImplementation((config: InternalAxiosRequestConfig) =>
+        config.url?.includes('/api/auth/refresh')
+          ? createGatewaySessionEndedError(config)
+          : create401Error(config),
+      );
+
+      await expect(axios.get('/api/share/abc123')).rejects.toBeDefined();
+      expect(reload).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('does not reload while logout is navigating away', async () => {
     expect.assertions(2);

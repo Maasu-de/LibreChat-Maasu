@@ -2,6 +2,7 @@ import React from 'react';
 import * as Ariakit from '@ariakit/react';
 import userEvent from '@testing-library/user-event';
 import { render, screen, within } from '@testing-library/react';
+import MCPConfigDialog from '~/components/MCP/MCPConfigDialog';
 import MCPSubMenu from '../MCPSubMenu';
 
 const mockToggleServerSelection = jest.fn();
@@ -18,7 +19,7 @@ const defaultMcpServerManager = {
   ],
   connectionStatus: {},
   isInitializing: () => false,
-  getConfigDialogProps: () => null,
+  getConfigDialogProps: jest.fn(),
   toggleServerSelection: mockToggleServerSelection,
   getServerStatusIconProps: () => null,
 };
@@ -27,6 +28,7 @@ let mockMcpServerManager = { ...defaultMcpServerManager };
 
 jest.mock('~/Providers', () => ({
   useBadgeRowContext: () => ({
+    conversationId: 'existing-conversation',
     storageContextKey: undefined,
     mcpServerManager: mockMcpServerManager,
   }),
@@ -50,7 +52,7 @@ jest.mock('@librechat/client', () => {
 
 jest.mock('~/components/MCP/MCPConfigDialog', () => ({
   __esModule: true,
-  default: () => null,
+  default: jest.fn(() => null),
 }));
 
 function ParentMenu({ children }: { children: React.ReactNode }) {
@@ -74,7 +76,7 @@ function renderSubMenu(props: React.ComponentProps<typeof MCPSubMenu> = {}) {
 describe('MCPSubMenu', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockMcpServerManager = { ...defaultMcpServerManager };
+    mockMcpServerManager = { ...defaultMcpServerManager, getConfigDialogProps: jest.fn() };
   });
 
   it('renders nothing when selectableServers is empty', () => {
@@ -92,6 +94,15 @@ describe('MCPSubMenu', () => {
     renderSubMenu({ placeholder: 'Custom Label' });
     expect(screen.getByText('Custom Label')).toBeInTheDocument();
     expect(screen.queryByText('MCP Servers')).not.toBeInTheDocument();
+  });
+
+  it('binds OAuth settings to the conversation that opened the submenu', () => {
+    mockMcpServerManager.getConfigDialogProps.mockReturnValue({ isOpen: true });
+    renderSubMenu();
+    expect(MCPConfigDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ conversationId: 'existing-conversation', isOpen: true }),
+      expect.anything(),
+    );
   });
 
   it('opens submenu and shows real server items', async () => {
