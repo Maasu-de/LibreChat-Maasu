@@ -254,6 +254,26 @@ describe('axios 401 interceptor — Authorization header guard', () => {
     expect(hrefWrites).toEqual([]);
   });
 
+  it('uses the same optional recovery budget for proactive and reactive renewal', async () => {
+    const { default: request } = await import('../src/request');
+    const { getUser } = await import('../src/data-service');
+    const reload = jest.fn();
+    setWindowLocation({ pathname: '/share/abc123', reload });
+    setTokenHeader(createJwt(Date.now() + 60_000));
+    mockAdapter.mockImplementation((config: InternalAxiosRequestConfig) =>
+      config.url?.includes('/api/auth/refresh')
+        ? createAdapterResponse(config, { token: createJwt(Date.now() + 90_000) })
+        : create401Error(config),
+    );
+
+    await expect(request.withOptionalShareAuth(getUser)).rejects.toMatchObject({
+      response: { status: 401 },
+    });
+    expect(getCallsForUrl('/api/auth/refresh')).toHaveLength(1);
+    expect(getCallsForUrl('/api/user')).toHaveLength(1);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
   it('forwards the existing MCP tool listing cancellation signal', async () => {
     const { getMCPTools } = await import('../src/data-service');
     const { signal } = new AbortController();
