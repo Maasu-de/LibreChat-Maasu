@@ -3,6 +3,7 @@ import isEqual from 'lodash/isEqual';
 import { useRecoilState } from 'recoil';
 import { useAtom, useStore } from 'jotai';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
+import type { MCPServerDefinition } from './useMCPServerManager';
 import {
   ephemeralAgentByConvoId,
   mcpSelectionRemovalsAtomFamily,
@@ -10,7 +11,6 @@ import {
   mcpValuesAtomFamily,
   mcpPinnedAtom,
 } from '~/store';
-import type { MCPServerDefinition } from './useMCPServerManager';
 import { useGetStartupConfig } from '~/data-provider';
 import { setTimestamp } from '~/utils/timestamps';
 import { getModelSpec } from '~/utils/endpoints';

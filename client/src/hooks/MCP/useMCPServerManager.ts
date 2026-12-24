@@ -228,18 +228,17 @@ export function useMCPServerManager({
       // exclusions through an empty response for the same user and cache entry.
       const entry = queryClient.getQueryCache().find<MCPServersListResponse>(ordinaryCatalogKey);
       const live = entry?.state.data;
-      const last = entry && lastOrdinaryCatalog.get(entry);
-      const canAdd =
-        live && Object.keys(live).length > 0
-          ? (name: string) =>
-              Object.hasOwn(live, name) && isChatMenuServer(live[name], live[name].consumeOnly)
-          : last && last.ownerId === runtimeOwnerId
-            ? (name: string) => last.menuNames.has(name)
-            : undefined;
       // The composer reconciles existing choices with the active model spec.
-      return canAdd
-        ? selection.filter((name) => current.includes(name) || canAdd(name))
-        : selection;
+      if (live && Object.keys(live).length > 0) {
+        return selection.filter(
+          (name) =>
+            current.includes(name) ||
+            (Object.hasOwn(live, name) && isChatMenuServer(live[name], live[name].consumeOnly)),
+        );
+      }
+      const last = entry && lastOrdinaryCatalog.get(entry);
+      if (!last || last.ownerId !== runtimeOwnerId) return selection;
+      return selection.filter((name) => current.includes(name) || last.menuNames.has(name));
     },
     [queryClient, runtimeOwnerId],
   );
