@@ -1089,14 +1089,17 @@ async function runGovernedChat(
   }
 }
 
-it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED'])(
+it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED', 'UNSAFE_NUMBER'])(
   'enforces %s on the structured result before the model fetch',
   async (action) => {
     const raw = 'private@example.com';
-    onToolCall = () =>
-      action === 'UNSUPPORTED'
-        ? { content: [{ type: 'audio', data: 'c2VjcmV0', mimeType: 'audio/wav' }] }
-        : { content: [], structuredContent: { nested: { email: raw } } };
+    onToolCall = () => {
+      if (action === 'UNSUPPORTED')
+        return { content: [{ type: 'audio', data: 'c2VjcmV0', mimeType: 'audio/wav' }] };
+      if (action === 'UNSAFE_NUMBER')
+        return { content: [], structuredContent: { nested: [Number.MAX_SAFE_INTEGER + 1] } };
+      return { content: [], structuredContent: { nested: { email: raw } } };
+    };
     protectionOutage = action === 'UNAVAILABLE' ? 'MCP_RESULT' : false;
     const receiver = jest.fn();
     protectionPlan = (request) => {
@@ -1112,16 +1115,35 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED'])(
     await runGovernedChat();
     const result = lastModelRequest.messages.find(({ role }) => role === 'tool');
     expect(calls).toHaveLength(1);
-    const expected = { ALLOW: raw, MASK: '[EMAIL]', BLOCK: 'DENIED', WARN: 'UNSUPPORTED' };
+    const expected = {
+      ALLOW: raw,
+      MASK: '[EMAIL]',
+      BLOCK: 'DENIED',
+      WARN: 'UNSUPPORTED',
+      UNSAFE_NUMBER: 'UNSUPPORTED',
+    };
     expect(result.content).toContain(expected[action] ?? action);
     if (action !== 'ALLOW') expect(result.content).not.toContain(raw);
     expect(result.content).not.toContain('c2VjcmV0');
-    if (!['UNAVAILABLE', 'UNSUPPORTED'].includes(action))
+    if (['UNAVAILABLE', 'UNSUPPORTED', 'UNSAFE_NUMBER'].includes(action)) {
+      expect(receiver).not.toHaveBeenCalled();
+    } else {
       expect(receiver).toHaveBeenCalledWith('test-model');
+    }
     await flushGovernanceGroupAudit();
     expect(JSON.stringify(deliveries)).not.toMatch(/private@example\.com|c2VjcmV0/);
   },
 );
+
+it('withholds imprecise numeric arguments with both direct calls and governed chat', async () => {
+  toolArguments = { nested: [Number.MAX_SAFE_INTEGER + 1] };
+  await direct(caller, 'lookup', toolArguments).expect(503);
+  await runGovernedChat();
+  expect(calls).toHaveLength(0);
+  expect(lastModelRequest.messages.find(({ role }) => role === 'tool').content).toBe(
+    JSON.stringify({ status: 'UNAVAILABLE' }),
+  );
+});
 
 it.each(
   [false, true].flatMap((comparison) =>

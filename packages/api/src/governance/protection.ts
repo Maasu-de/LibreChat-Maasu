@@ -121,6 +121,9 @@ export async function protectGovernedMCP(
   payload: Payload,
   signal?: AbortSignal,
 ) {
+  if (payload.stage === 'MCP_ARGUMENTS' && hasUninspectableNumber(payload.arguments)) {
+    throw new Error('MCP data protection is unavailable');
+  }
   const base = process.env.GOVERNANCE_API_BASE_URL;
   const credential = process.env.LIBRECHAT_SERVICE_CREDENTIAL;
   if (!base || !credential) throw new Error('MCP data protection is unavailable');
@@ -196,6 +199,16 @@ export function validMCPArguments(schema: Tool['inputSchema'], args: object): bo
   }
 }
 
+export function hasUninspectableNumber(value: unknown): boolean {
+  if (typeof value === 'number') {
+    // JSON serialization can discard non-finite values and the SDK can round large integers.
+    return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value));
+  }
+  return (
+    value != null && typeof value === 'object' && Object.values(value).some(hasUninspectableNumber)
+  );
+}
+
 export function inspectableMCPResult(result: CallToolResult) {
   const content = [];
   for (const item of result.content) {
@@ -224,6 +237,13 @@ export function mcpResultPayload(
   if (format === 'text') return { content: [{ type: 'text', text: output }] };
   if (format === 'json') {
     const parsed: unknown = JSON.parse(output);
-    if (parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    if (
+      parsed != null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      !hasUninspectableNumber(parsed)
+    ) {
+      return parsed;
+    }
   }
 }

@@ -24,6 +24,7 @@ import {
 import { createGovernanceMCPExecutionAudit } from './audit';
 import { awaitMCPApproval } from './approvals';
 import {
+  hasUninspectableNumber,
   inspectableMCPResult,
   protectGovernedMCP,
   requiresMCPApproval,
@@ -443,13 +444,16 @@ export async function callGovernedMCPTool(
     const formatted: FormattedToolResponse = inspectable
       ? [singleText ?? JSON.stringify(inspectable), undefined]
       : formatToolContent(result as MCPToolCallResponse, call.provider);
+    let format: MCPResultSource['format'] = 'unsupported';
+    if (singleText != null) format = 'text';
+    else if (inspectable && !hasUninspectableNumber(inspectable.structuredContent)) format = 'json';
     outcome = 'SUCCESS';
     await call.onCallStatus?.('SUCCEEDED', undefined, {
       connectionId,
       toolId,
       connectionFingerprint: `sha256:${dispatch.evidence.connection.fingerprint}`,
       toolFingerprint: `sha256:${dispatch.evidence.tool.fingerprint}`,
-      format: singleText != null ? 'text' : inspectable ? 'json' : 'unsupported',
+      format,
     });
     return formatted;
   } catch (error) {
