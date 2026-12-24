@@ -113,6 +113,9 @@ const stripBasePath = (pathname: string) => {
 
 const isSharePage = () => SHARE_PAGE_PATH_REGEX.test(stripBasePath(window.location.pathname));
 
+const isOptionalShareAuth = (config?: RequestConfig) =>
+  typeof window !== 'undefined' && config?.optionalAuth === true && isSharePage();
+
 const getRequestPathname = (url?: string) => {
   if (typeof url !== 'string') {
     return '';
@@ -348,7 +351,7 @@ if (typeof window !== 'undefined') {
       if (!originalRequest) {
         return Promise.reject(error);
       }
-      const optionalAuth = originalRequest.optionalAuth === true && isSharePage();
+      const optionalAuth = isOptionalShareAuth(originalRequest);
 
       /** A cleared Authorization header means logout is navigating away already */
       if (isGatewaySessionEnded(error.response)) {
@@ -403,7 +406,7 @@ if (typeof window !== 'undefined') {
           }
           return Promise.reject(error);
         } catch (err) {
-          return Promise.reject(err);
+          return Promise.reject(optionalAuth ? error : err);
         }
       }
 
@@ -422,6 +425,7 @@ export default {
   delete: _delete,
   deleteWithOptions: _deleteWithOptions,
   patch: _patch,
+  isOptionalShareAuth,
   refreshToken,
   dispatchTokenUpdatedEvent,
 };

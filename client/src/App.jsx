@@ -5,6 +5,7 @@ import { RouterProvider } from 'react-router-dom';
 import * as RadixToast from '@radix-ui/react-toast';
 import { HTML5Backend } from 'react-dnd-html5-backend';
 import { Toast, ThemeProvider, ToastProvider } from '@librechat/client';
+import { request } from 'librechat-data-provider';
 import { QueryClient, QueryClientProvider, QueryCache } from '@tanstack/react-query';
 import { ScreenshotProvider, useApiErrorBoundary } from './hooks';
 import WakeLockManager from '~/components/System/WakeLockManager';
@@ -31,7 +32,7 @@ const App = () => {
     },
     queryCache: new QueryCache({
       onError: (error) => {
-        if (error?.response?.status === 401) {
+        if (error?.response?.status === 401 && !request.isOptionalShareAuth(error.config)) {
           setError(error);
         }
       },

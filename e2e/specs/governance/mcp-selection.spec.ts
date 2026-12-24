@@ -1399,6 +1399,13 @@ for (const endpoint of ['servers', 'connection/status', 'tools', 'config'] as co
         ? route.fulfill({ status: 401, json: { message: 'Unauthorized' } })
         : route.fallback(),
     );
+    if (endpoint === 'connection/status') {
+      await page.route('**/api/auth/refresh', (route) =>
+        sessionExpired
+          ? route.fulfill({ status: 401, json: { message: 'Session expired' } })
+          : route.fallback(),
+      );
+    }
 
     await page.goto(sharePath);
     await page.getByRole('button', { name: 'Ran agent', exact: true }).click();
@@ -1414,7 +1421,16 @@ for (const endpoint of ['servers', 'connection/status', 'tools', 'config'] as co
       response.url().endsWith('/api/auth/refresh'),
     );
     await page.evaluate(
-      (event) => window.dispatchEvent(new Event(event)),
+      (trigger) =>
+        new Promise<void>((resolve) => {
+          const onRecovery = (event: Event) => {
+            if (!(event instanceof CustomEvent) || event.detail.state !== 'finished') return;
+            window.removeEventListener('authRecovery', onRecovery);
+            resolve();
+          };
+          window.addEventListener('authRecovery', onRecovery);
+          window.dispatchEvent(new Event(trigger));
+        }),
       endpoint === 'config' ? 'tokenUpdated' : 'focus',
     );
     await unauthorized;
@@ -1424,10 +1440,8 @@ for (const endpoint of ['servers', 'connection/status', 'tools', 'config'] as co
 
     await page.context().addCookies(cookies);
     sessionExpired = false;
-    await page.evaluate(() => {
-      window.dispatchEvent(new Event('offline'));
-      window.dispatchEvent(new Event('online'));
-    });
+    await page.context().setOffline(true);
+    await page.context().setOffline(false);
     await sharedMCPLabels(page, 'lookup stock');
     await expect(page).toHaveURL(new RegExp(`${sharePath}$`));
   });

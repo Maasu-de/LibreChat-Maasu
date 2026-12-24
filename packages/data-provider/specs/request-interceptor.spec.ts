@@ -231,6 +231,22 @@ describe('axios 401 interceptor — Authorization header guard', () => {
     expect(hrefWrites).toEqual([]);
   });
 
+  it('retains the optional request when session recovery itself returns 401', async () => {
+    const { getUser } = await import('../src/data-service');
+    const hrefWrites = setTrackedWindowLocation({
+      href: 'http://localhost/share/abc123',
+      pathname: '/share/abc123',
+    });
+    mockAdapter.mockImplementationOnce(create401Error).mockImplementationOnce(create401Error);
+
+    await expect(getUser({ optionalAuth: true })).rejects.toMatchObject({
+      config: { url: '/api/user', optionalAuth: true },
+      response: { status: 401 },
+    });
+    expect(getCallsForUrl('/api/auth/refresh')).toHaveLength(1);
+    expect(hrefWrites).toEqual([]);
+  });
+
   it.each([
     [
       'viewer',
