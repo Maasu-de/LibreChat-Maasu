@@ -31,32 +31,20 @@ function MCPSelectContent() {
       return [];
     }
     const selectedSet = new Set(manager.mcpValues);
-    return manager.selectableServers?.filter((s) => selectedSet.has(s.serverName));
+    return manager.selectableServers.filter((server) => selectedSet.has(server.serverName));
   }, [manager?.selectableServers, manager?.mcpValues]);
 
   const displayText = useMemo(() => {
-    const count = manager?.governedRuntime ? selectedServers?.length : manager?.mcpValues?.length;
-    const selectedCount = count ?? 0;
+    const selectedCount = selectedServers.length;
     if (selectedCount === 0) {
       return null;
     }
     if (selectedCount === 1) {
-      if (manager?.governedRuntime) {
-        return selectedServers?.[0]?.config?.title ?? selectedServers?.[0]?.serverName;
-      }
-      const server = manager?.selectableServers?.find(
-        (s) => s.serverName === manager?.mcpValues?.[0],
-      );
-      return server?.config?.title || manager?.mcpValues?.[0];
+      const server = selectedServers[0];
+      return server.config?.title || server.serverName;
     }
     return localize('com_ui_x_selected', { 0: selectedCount });
-  }, [
-    manager?.selectableServers,
-    manager?.mcpValues,
-    manager?.governedRuntime,
-    selectedServers,
-    localize,
-  ]);
+  }, [selectedServers, localize]);
 
   if (!manager) {
     return null;
@@ -77,7 +65,7 @@ function MCPSelectContent() {
     getServerStatusIconProps,
   } = manager;
 
-  if (!manager.governedRuntime && !isPinned && mcpValues?.length === 0) {
+  if (!manager.governedRuntime && !isPinned && selectedServers.length === 0) {
     return null;
   }
 

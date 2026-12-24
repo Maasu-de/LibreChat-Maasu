@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { Page, Request } from '@playwright/test';
+import { NEW_CHAT_PATH, selectModelSpec } from '../mock/helpers';
 import { newGovernedChat } from './helpers';
 
 const connectionId = '1'.repeat(24);
@@ -277,6 +278,114 @@ for (const [action, transition] of [
       page.getByRole('button', { name: 'Send message' }).click(),
     ]);
     expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(expected);
+  });
+}
+
+for (const [pinned, includesVisibleServer] of [
+  [true, false],
+  [true, true],
+  [false, false],
+  [false, true],
+] as const) {
+  test(`ordinary MCP badge reflects menu-visible model spec assignments (pinned: ${pinned}, visible assignment: ${includesVisibleServer})`, async ({
+    page,
+  }) => {
+    const hiddenAssignments = ['hidden', 'consume-only'];
+    const assignments = [...hiddenAssignments, ...(includesVisibleServer ? ['records'] : [])];
+    const specName = 'mcp-assigned';
+    const specLabel = 'MCP Assigned';
+    await page.addInitScript(
+      (isPinned) => localStorage.setItem('PIN_MCP_', JSON.stringify(isPinned)),
+      pinned,
+    );
+    await page.route('**/api/config', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: {
+          ...(await response.json()),
+          governancePilotEnabled: false,
+          modelSpecs: {
+            prioritize: true,
+            list: [
+              {
+                name: specName,
+                label: specLabel,
+                preset: { endpoint: 'AI Governance Gateway', model: 'e2e-governed-model' },
+                mcpServers: assignments,
+              },
+            ],
+          },
+        },
+      });
+    });
+    await page.route(/\/api\/roles\/(?:USER|ADMIN)$/, async (route) => {
+      const response = await route.fetch();
+      const role = await response.json();
+      role.permissions.MCP_SERVERS.USE = true;
+      await route.fulfill({ response, json: role });
+    });
+    await page.route('**/api/mcp/servers', (route) =>
+      route.fulfill({
+        json: {
+          records,
+          hidden: { title: 'Hidden connection', chatMenu: false },
+          'consume-only': { title: 'Consume-only connection', consumeOnly: true },
+        },
+      }),
+    );
+    await page.route('**/api/mcp/connection/status', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
+    );
+    await page.route('**/api/agents/chat/**', (route) =>
+      route.fulfill({ status: 403, json: { message: 'Synthetic browser test response' } }),
+    );
+
+    await page.goto(NEW_CHAT_PATH);
+    await selectModelSpec(page, specLabel);
+
+    const storedSelection = () =>
+      page.evaluate(() => JSON.parse(localStorage.getItem('LAST_MCP_new') ?? '[]'));
+    await expect.poll(storedSelection).toEqual(assignments);
+
+    const badge = page.getByRole('button', {
+      name: /^(MCP Servers|Eligible records|\d+ selected|hidden|Hidden connection|consume-only|Consume-only connection)$/,
+    });
+    const uncheckVisible = !pinned && includesVisibleServer;
+    if (pinned || includesVisibleServer) {
+      await expect(badge).toHaveAccessibleName(
+        includesVisibleServer ? 'Eligible records' : 'MCP Servers',
+      );
+      await badge.click();
+      const connection = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
+      await expect(connection).toHaveAttribute('aria-checked', String(includesVisibleServer));
+      await expect(page.getByRole('menuitemcheckbox')).toHaveCount(1);
+      if (uncheckVisible) {
+        await connection.click();
+        await expect.poll(storedSelection).toEqual(hiddenAssignments);
+      }
+      await page.keyboard.press('Escape');
+    }
+    if (!pinned) {
+      await expect(badge).toBeHidden();
+    }
+
+    const input = page.getByRole('textbox', { name: 'Message input' });
+    await input.fill('Use the model spec assignment');
+    const [submitted] = await Promise.all([
+      page.waitForRequest(
+        (request) => request.method() === 'POST' && request.url().includes('/api/agents/chat/'),
+      ),
+      page.getByRole('button', { name: 'Send message' }).click(),
+    ]);
+    expect(submitted.postDataJSON().ephemeralAgent?.mcp).toEqual(
+      uncheckVisible ? hiddenAssignments : assignments,
+    );
   });
 }
 
