@@ -1,11 +1,34 @@
 import { useEffect, useMemo } from 'react';
-import { dataService, request } from 'librechat-data-provider';
+import { QueryKeys, dataService, request } from 'librechat-data-provider';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { runtimeMCPEligibilityKey } from 'librechat-data-provider/react-query';
 import { readRuntimeMCPEligibility, refreshMCPEligibilityOnMount } from './eligibility';
 
 export const sharedMCPEligibilityKey = (shareId?: string) =>
   [...runtimeMCPEligibilityKey, { shareId }] as const;
+
+/** Legacy icons are optional decoration and never initiate a session renewal. */
+export function useSharedMCPServersForIcons(shareId?: string) {
+  const config = useQuery({
+    queryKey: [QueryKeys.startupConfig, 'shared-icons', shareId],
+    queryFn: ({ signal }) => dataService.getStartupConfig({ optionalAuth: true, signal }),
+    enabled: !!shareId,
+    staleTime: Infinity,
+    cacheTime: 0,
+    retry: false,
+  });
+  const enabled = !!shareId && config.isSuccess && !config.data.governancePilotEnabled;
+  const servers = useQuery({
+    queryKey: [QueryKeys.mcpServers, 'shared-icons', shareId],
+    queryFn: ({ signal }) => dataService.getMCPServers(false, { optionalAuth: true, signal }),
+    enabled,
+    staleTime: 30 * 1000,
+    cacheTime: 0,
+    retry: false,
+  });
+
+  return enabled && servers.isSuccess ? servers.data : undefined;
+}
 
 export function useSharedMCPEligibility(shareId: string | undefined, enabled: boolean) {
   const queryClient = useQueryClient();

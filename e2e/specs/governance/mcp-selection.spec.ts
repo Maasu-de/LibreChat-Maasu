@@ -1734,6 +1734,128 @@ for (const endpoint of ['servers', 'connection/status', 'tools', 'config'] as co
   });
 }
 
+for (const gatewayEnded of [false, true]) {
+  test(`public shared history survives simultaneous viewer and icon 401s (${gatewayEnded ? 'gateway session ended' : 'no refresh cookie'})`, async ({
+    page,
+  }) => {
+    const sharePath = await mockMCPShare(page, false);
+    let sessionExpired = false;
+    const expiredResponse = {
+      status: 401,
+      json: gatewayEnded ? { code: 'AUTHENTICATION_REQUIRED' } : { message: 'Unauthorized' },
+    };
+    await page.route('**/api/user', (route) =>
+      sessionExpired ? route.fulfill(expiredResponse) : route.fallback(),
+    );
+    await page.route('**/api/mcp/servers', (route) =>
+      route.fulfill(sessionExpired ? expiredResponse : { json: {} }),
+    );
+    await page.route('**/api/mcp/servers?view=runtime', (route) =>
+      route.fulfill({ json: { records } }),
+    );
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
+    );
+
+    const initialIcons = page.waitForResponse((response) =>
+      response.url().endsWith('/api/mcp/servers'),
+    );
+    await page.goto(sharePath);
+    await page.getByRole('button', { name: 'Ran agent', exact: true }).click();
+    await sharedMCPLabels(page, 'lookup stock');
+    expect((await initialIcons).ok()).toBe(true);
+
+    let documentRequests = 0;
+    page.on('request', (request) => {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+        documentRequests += 1;
+      }
+    });
+    const cookies = await page.context().cookies();
+    await page.context().clearCookies();
+    // Advance past the ordinary icon catalog's stale time without expiring the bearer token.
+    await page.clock.setFixedTime(new Date(Date.now() + 31_000));
+    sessionExpired = true;
+    const failures = ['/api/user', '/api/mcp/servers'].map((endpoint) =>
+      page.waitForResponse(
+        (response) => response.url().endsWith(endpoint) && response.status() === 401,
+      ),
+    );
+    const renewal = gatewayEnded
+      ? undefined
+      : page.waitForResponse((response) => response.url().endsWith('/api/auth/refresh'));
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    const responses = await Promise.all(failures);
+    await Promise.all(responses.map((response) => response.finished()));
+    if (renewal) expect(await (await renewal).text()).toBe('Refresh token not provided');
+    await expect(page).toHaveURL(new RegExp(`${sharePath}$`));
+    await expect(page.getByRole('dialog')).toBeVisible();
+    await sharedMCPLabels(page, 'MCP tool');
+    expect(documentRequests).toBe(0);
+
+    await page.context().addCookies(cookies);
+    sessionExpired = false;
+    await page.context().setOffline(true);
+    await page.context().setOffline(false);
+    await sharedMCPLabels(page, 'lookup stock');
+    expect(documentRequests).toBe(0);
+  });
+}
+
+test('an optional icon startup failure leaves verified shared history usable', async ({ page }) => {
+  const sharePath = await mockMCPShare(page, false);
+  const releaseIconConfig = Promise.withResolvers<void>();
+  await page.route('**/api/config', async (route) => {
+    if (await route.request().headerValue('authorization')) return route.fallback();
+    await releaseIconConfig.promise;
+    return route.fulfill({ status: 401, json: { code: 'AUTHENTICATION_REQUIRED' } });
+  });
+  await page.route('**/api/mcp/servers?view=runtime', (route) =>
+    route.fulfill({ json: { records } }),
+  );
+  await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+    route.fulfill({
+      json: {
+        success: true,
+        connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+      },
+    }),
+  );
+
+  try {
+    await page.goto(sharePath);
+    await page.getByRole('button', { name: 'Ran agent', exact: true }).click();
+    await sharedMCPLabels(page, 'lookup stock');
+    let documentRequests = 0;
+    page.on('request', (request) => {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+        documentRequests += 1;
+      }
+    });
+    const failure = page.waitForResponse(
+      (response) => response.url().endsWith('/api/config') && response.status() === 401,
+    );
+    releaseIconConfig.resolve();
+    await (await failure).finished();
+
+    const rechecked = page.waitForResponse(
+      (response) => response.url().endsWith('/api/mcp/servers?view=runtime') && response.ok(),
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await rechecked;
+    await sharedMCPLabels(page, 'lookup stock');
+    await expect(page).toHaveURL(new RegExp(`${sharePath}$`));
+    expect(documentRequests).toBe(0);
+  } finally {
+    releaseIconConfig.resolve();
+  }
+});
+
 for (const outcome of [
   'proactive gateway failure',
   'reactive gateway failure',
