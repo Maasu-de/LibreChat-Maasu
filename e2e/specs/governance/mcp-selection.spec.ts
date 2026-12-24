@@ -101,19 +101,34 @@ test('a governed composer submits an eligible MCP selection and offers personal 
   });
 });
 
-for (const action of [
-  'uncheck',
-  'check',
-  'revoke OAuth',
-  'revoke custom variables',
-  'initialize',
-  'poll OAuth',
+for (const [action, transition] of [
+  ['uncheck', 'available'],
+  ['check', 'available'],
+  ['revoke OAuth', 'available'],
+  ['revoke custom variables', 'available'],
+  ['initialize', 'available'],
+  ['poll OAuth', 'available'],
+  ['revoke OAuth', 'empty'],
+  ['revoke custom variables', 'empty'],
+  ['initialize', 'empty'],
+  ['poll OAuth', 'empty'],
+  ['initialize', 'hide before empty'],
+  ['poll OAuth', 'hide before empty'],
 ] as const) {
-  test(`ordinary chat drops hidden MCP connections on ${action}`, async ({ page }) => {
+  test(`ordinary chat drops hidden MCP connections on ${action} with catalog transition: ${transition}`, async ({
+    page,
+  }) => {
     const revoking = action === 'revoke OAuth' || action === 'revoke custom variables';
     const selected = action === 'uncheck' || revoking;
+    const emptyCatalog = transition !== 'available';
+    let catalog: 'available' | 'hidden' | 'empty' = 'available';
+    if (emptyCatalog) await page.clock.install();
     await page.addInitScript(
-      (mcp) => localStorage.setItem('LAST_MCP_new', JSON.stringify(mcp)),
+      (mcp) => {
+        localStorage.setItem('PIN_MCP_', 'true');
+        localStorage.setItem('LAST_MCP_new', JSON.stringify(mcp));
+        localStorage.setItem('LAST_MCP_new_TIMESTAMP', String(Date.now()));
+      },
       ['hidden', 'consume-only', ...(selected ? ['records'] : [])],
     );
     await page.route('**/api/config', async (route) => {
@@ -131,15 +146,19 @@ for (const action of [
     });
     await page.route('**/api/mcp/servers', (route) =>
       route.fulfill({
-        json: {
-          records: {
-            ...records,
-            requiresOAuth: true,
-            customUserVars: { API_KEY: { title: 'API key', description: 'Test key' } },
-          },
-          hidden: { title: 'Hidden', chatMenu: false },
-          'consume-only': { title: 'Consume only', consumeOnly: true },
-        },
+        json:
+          catalog !== 'empty'
+            ? {
+                records: {
+                  ...records,
+                  chatMenu: catalog !== 'hidden',
+                  requiresOAuth: true,
+                  customUserVars: { API_KEY: { title: 'API key', description: 'Test key' } },
+                },
+                hidden: { title: 'Hidden', chatMenu: false },
+                'consume-only': { title: 'Consume only', consumeOnly: true },
+              }
+            : {},
       }),
     );
     await page.route('**/api/mcp/tools', (route) =>
@@ -155,9 +174,20 @@ for (const action of [
         },
       }),
     );
-    await page.route('**/api/user/plugins', (route) => route.fulfill({ json: { success: true } }));
-    await page.route('**/api/mcp/records/reinitialize', (route) =>
-      route.fulfill({
+    const actionStarted = Promise.withResolvers<void>();
+    const completeAction = Promise.withResolvers<void>();
+    async function beforeActionResponse() {
+      if (!emptyCatalog) return;
+      actionStarted.resolve();
+      await completeAction.promise;
+    }
+    await page.route('**/api/user/plugins', async (route) => {
+      await beforeActionResponse();
+      return route.fulfill({ json: { success: true } });
+    });
+    await page.route('**/api/mcp/records/reinitialize', async (route) => {
+      await beforeActionResponse();
+      return route.fulfill({
         json: {
           success: true,
           ...(action === 'poll OAuth' && {
@@ -165,8 +195,8 @@ for (const action of [
             oauthUrl: 'https://authorization.example.test/authorize',
           }),
         },
-      }),
-    );
+      });
+    });
 
     await newGovernedChat(page);
     await page
@@ -174,6 +204,31 @@ for (const action of [
       .click();
     const item = page.getByRole('menuitemcheckbox', { name: /Eligible records/ });
     await expect(item).toHaveAttribute('aria-checked', String(selected));
+    async function reloadCatalog(next: 'hidden' | 'empty') {
+      catalog = next;
+      await page.clock.setSystemTime((await page.evaluate(() => Date.now())) + 31_000);
+      const listing = page.waitForResponse((response) =>
+        response.url().endsWith('/api/mcp/servers'),
+      );
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      return (await listing).json();
+    }
+    async function emptyCatalogBeforeActionCompletes() {
+      if (!emptyCatalog) return;
+      try {
+        await actionStarted.promise;
+        if (transition === 'hide before empty') {
+          expect(await reloadCatalog('hidden')).toMatchObject({ records: { chatMenu: false } });
+          await expect(page.getByRole('dialog')).toBeHidden();
+        }
+        expect(await reloadCatalog('empty')).toEqual({});
+        await expect(
+          page.getByRole('button', { name: /^(MCP Servers|Eligible records)$/ }),
+        ).toBeHidden();
+      } finally {
+        completeAction.resolve();
+      }
+    }
     if (action === 'uncheck' || action === 'check') {
       await item.click();
     } else {
@@ -185,20 +240,31 @@ for (const action of [
           .getByRole('button', { name: 'Revoke', exact: true })
           .and(dialog.locator(scope))
           .click();
+        await emptyCatalogBeforeActionCompletes();
         await expect(
           page.getByText('MCP server access revoked successfully.', { exact: true }),
         ).toBeVisible();
       } else {
         await dialog.getByRole('button', { name: 'Reinitialize', exact: true }).click();
+        await emptyCatalogBeforeActionCompletes();
         const result = action === 'initialize' ? 'initialized' : 'authenticated';
         await expect(
           page.getByText(`MCP server 'records' ${result} successfully`, { exact: true }),
         ).toBeVisible();
       }
-      await page.keyboard.press('Escape');
+      if (!emptyCatalog) {
+        await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+      }
+      await expect(dialog).toBeHidden();
     }
     await page.keyboard.press('Escape');
 
+    const expected = selected || transition === 'hide before empty' ? [] : ['records'];
+    if (emptyCatalog) {
+      await expect
+        .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('LAST_MCP_new') ?? '[]')))
+        .toEqual(expected);
+    }
     await page.route('**/api/agents/chat/**', (route) =>
       route.fulfill({ status: 403, json: { message: 'Synthetic browser test response' } }),
     );
@@ -208,9 +274,9 @@ for (const action of [
       page.waitForRequest(
         (request) => request.method() === 'POST' && request.url().includes('/api/agents/chat/'),
       ),
-      input.press('Enter'),
+      page.getByRole('button', { name: 'Send message' }).click(),
     ]);
-    expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(selected ? [] : ['records']);
+    expect(submitted.postDataJSON().ephemeralAgent?.mcp ?? []).toEqual(expected);
   });
 }
 

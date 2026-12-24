@@ -72,6 +72,12 @@ export interface MCPServerDefinition {
 // The init states (isInitializing, isCancellable, etc.) are stored in the global Jotai atom
 type PollIntervals = Record<string, NodeJS.Timeout | null>;
 
+const ordinaryCatalogKey = [QueryKeys.mcpServers] as const;
+const lastOrdinaryCatalog = new WeakMap<
+  object,
+  { ownerId: string; menuNames: ReadonlySet<string> }
+>();
+
 function isSameOAuthAttempt(current: MCPOAuthAttempt | undefined, expected: MCPOAuthAttempt) {
   return current?.id === expected.id && current.flowId === expected.flowId;
 }
@@ -83,11 +89,15 @@ function isChatMenuServer(config: Pick<MCPOptions, 'chatMenu'>, consumeOnly?: bo
 export function useMCPServerManager({
   conversationId,
   storageContextKey,
+  specName,
+  ownsChatSelection = false,
   recoverPendingOAuth = false,
   refreshRuntimeOnMount = true,
 }: {
   conversationId?: string | null;
   storageContextKey?: string;
+  specName?: string | null;
+  ownsChatSelection?: boolean;
   recoverPendingOAuth?: boolean;
   refreshRuntimeOnMount?: boolean;
 } = {}) {
@@ -192,18 +202,46 @@ export function useMCPServerManager({
     [availableMCPServers],
   );
 
+  useEffect(() => {
+    const servers = serversQuery.data;
+    if (!ownsChatSelection || governedChat || !mcpEnabled || !runtimeOwnerId || !servers) return;
+    const entry = queryClient.getQueryCache().find(ordinaryCatalogKey);
+    if (entry && Object.keys(servers).length > 0) {
+      lastOrdinaryCatalog.set(entry, {
+        ownerId: runtimeOwnerId,
+        menuNames: new Set(menuServers.map(({ serverName }) => serverName)),
+      });
+    }
+  }, [
+    ownsChatSelection,
+    governedChat,
+    mcpEnabled,
+    runtimeOwnerId,
+    queryClient,
+    serversQuery.data,
+    menuServers,
+  ]);
+
   const filterOrdinaryChatSelection = useCallback(
-    (selection: string[]) => {
-      // OAuth can finish after this manager unmounts or after the menu changes.
-      const catalog = queryClient.getQueryData<MCPServersListResponse>([QueryKeys.mcpServers]);
-      if (!catalog || Object.keys(catalog).length === 0) return selection;
-      return selection.filter(
-        (name) =>
-          Object.hasOwn(catalog, name) &&
-          isChatMenuServer(catalog[name], catalog[name].consumeOnly),
-      );
+    (selection: string[], current: string[]) => {
+      // A dialog can finish after unmounting. Keep the composer's last known menu
+      // exclusions through an empty response for the same user and cache entry.
+      const entry = queryClient.getQueryCache().find<MCPServersListResponse>(ordinaryCatalogKey);
+      const live = entry?.state.data;
+      const last = entry && lastOrdinaryCatalog.get(entry);
+      const canAdd =
+        live && Object.keys(live).length > 0
+          ? (name: string) =>
+              Object.hasOwn(live, name) && isChatMenuServer(live[name], live[name].consumeOnly)
+          : last && last.ownerId === runtimeOwnerId
+            ? (name: string) => last.menuNames.has(name)
+            : undefined;
+      // The composer reconciles existing choices with the active model spec.
+      return canAdd
+        ? selection.filter((name) => current.includes(name) || canAdd(name))
+        : selection;
     },
-    [queryClient],
+    [queryClient, runtimeOwnerId],
   );
 
   const selectableServers = useMemo(
@@ -227,6 +265,10 @@ export function useMCPServerManager({
     conversationId,
     storageContextKey,
     servers: selectableServers,
+    allServers: availableMCPServers,
+    specName,
+    ownsChatSelection,
+    governedRuntime: runtime,
     enabled: !administration && startupConfig != null && (!governedChat || runtime),
     discardUnavailable: currentRuntime != null,
     filterChatSelection: governedChat ? undefined : filterOrdinaryChatSelection,

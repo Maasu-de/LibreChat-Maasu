@@ -17,7 +17,12 @@ jest.mock('~/utils/timestamps', () => ({
 jest.mock('lodash/isEqual', () => jest.fn((a, b) => JSON.stringify(a) === JSON.stringify(b)));
 
 // Mutable startup config so tests can vary `interface.defaultPinnedTools`
-let mockStartupConfig: { interface?: { defaultPinnedTools?: string[] } } | undefined;
+let mockStartupConfig:
+  | {
+      interface?: { defaultPinnedTools?: string[] };
+      modelSpecs?: { list: { name: string; mcpServers: string[] }[] };
+    }
+  | undefined;
 
 jest.mock('~/data-provider', () => ({
   ...jest.requireActual('~/data-provider'),
@@ -54,6 +59,61 @@ describe('useMCPSelect', () => {
     jest.clearAllMocks();
     localStorage.clear();
     mockStartupConfig = undefined;
+  });
+
+  it('preserves known selections through empty catalogs and keeps active model-spec assignments', () => {
+    const { Wrapper, servers } = createWrapper(['records', 'assigned', 'hidden']);
+    const conversationId = 'ordinary-model-spec';
+    const agentAtom = ephemeralAgentByConvoId(conversationId);
+    const storageKey = `${LocalStorageKeys.LAST_MCP_}${conversationId}`;
+    const selectable = servers.slice(0, 1);
+    const unavailable: MCPServerDefinition[] = [];
+    const initial = ['records', 'assigned', 'hidden'];
+    localStorage.setItem(storageKey, JSON.stringify(initial));
+    mockStartupConfig = { modelSpecs: { list: [{ name: 'test', mcpServers: ['assigned'] }] } };
+
+    const { result, rerender } = renderHook(
+      ({ loaded }: { loaded: boolean }) => ({
+        composer: useMCPSelect({
+          conversationId,
+          specName: 'test',
+          servers: loaded ? selectable : unavailable,
+          allServers: loaded ? servers : unavailable,
+        }),
+        dialog: useMCPSelect({ conversationId, servers: selectable, ownsChatSelection: false }),
+        agent: useRecoilValue(agentAtom),
+        setAgent: useSetRecoilState(agentAtom),
+      }),
+      { wrapper: Wrapper, initialProps: { loaded: false } },
+    );
+    act(() => result.current.setAgent({ mcp: initial, web_search: true }));
+    expect(result.current.agent?.mcp).toEqual(initial);
+    expect(result.current.composer.mcpValues).toEqual(initial);
+
+    rerender({ loaded: true });
+    expect(result.current.agent).toEqual({ mcp: ['records', 'assigned'], web_search: true });
+    expect(result.current.dialog.mcpValues).toEqual(['records', 'assigned']);
+    expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual(['records', 'assigned']);
+
+    rerender({ loaded: false });
+    act(() => {
+      result.current.dialog.setMCPValues((current) => current.filter((name) => name !== 'records'));
+    });
+    expect(result.current.agent?.mcp).toEqual(['assigned']);
+    expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual(['assigned']);
+  });
+
+  it('prunes saved choices before an ordinary agent exists when every catalog entry is hidden', () => {
+    const { Wrapper, servers } = createWrapper(['hidden']);
+    const conversationId = 'hidden-only-catalog';
+    const storageKey = `${LocalStorageKeys.LAST_MCP_}${conversationId}`;
+    localStorage.setItem(storageKey, JSON.stringify(['hidden']));
+    const { result } = renderHook(
+      () => useMCPSelect({ conversationId, servers: [], allServers: servers }),
+      { wrapper: Wrapper },
+    );
+    expect(result.current.mcpValues).toEqual([]);
+    expect(localStorage.getItem(storageKey)).toBe('[]');
   });
 
   it('clears an unavailable selection copied into a newly assigned conversation', () => {
