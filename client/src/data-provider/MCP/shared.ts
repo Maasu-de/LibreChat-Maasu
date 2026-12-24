@@ -1,9 +1,10 @@
-import { QueryKeys, dataService, request } from 'librechat-data-provider';
+import { dataService, request } from 'librechat-data-provider';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { runtimeMCPEligibilityKey } from 'librechat-data-provider/react-query';
 import { readRuntimeMCPEligibility } from './eligibility';
 
 export const sharedMCPEligibilityKey = (shareId?: string) =>
-  [QueryKeys.mcpTools, 'sharedHistory', shareId] as const;
+  [...runtimeMCPEligibilityKey, { shareId }] as const;
 
 export function useSharedMCPEligibility(shareId: string | undefined, enabled: boolean) {
   const queryClient = useQueryClient();

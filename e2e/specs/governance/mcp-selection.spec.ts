@@ -1468,7 +1468,6 @@ for (const outcome of [
     const gatewayFailure = proactive || outcome === 'reactive gateway failure';
     const recoverWithShortToken = outcome === 'successful renewal with a near-expiry token';
     let initialToken = '';
-    let nearExpiry: Date;
     await page.route('**/api/auth/refresh', async (route) => {
       if (!exercise) {
         const response = await route.fetch();
@@ -1529,7 +1528,7 @@ for (const outcome of [
         )
       : undefined;
     const { exp } = JSON.parse(Buffer.from(initialToken.split('.')[1], 'base64url').toString());
-    nearExpiry = new Date(exp * 1000 - 90_000);
+    const nearExpiry = new Date(exp * 1000 - 90_000);
     if (proactive) {
       await page.clock.setFixedTime(nearExpiry);
     }

@@ -1,9 +1,9 @@
 import { useCallback, useContext, useMemo } from 'react';
 import { eligibleRuntimeMCPTools, useRuntimeMCPEligibility } from '~/data-provider/MCP/eligibility';
-import { useShareContext } from '~/Providers/ShareContext';
 import { useSharedMCPEligibility } from '~/data-provider/MCP/shared';
-import { AuthContext } from '~/hooks/AuthContext';
+import { useShareContext } from '~/Providers/ShareContext';
 import { useGetStartupConfig } from '~/data-provider';
+import { AuthContext } from '~/hooks/AuthContext';
 import { useLocalize } from '~/hooks';
 
 export function isGovernedMCPToolId(name: string): boolean {
