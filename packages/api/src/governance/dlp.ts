@@ -1140,7 +1140,8 @@ export function createGovernanceDlpFetch({
       }
     }
 
-    const continuingMCP = request.mcp_access && request.messages.at(-1)?.role === 'tool';
+    const latestMessage = request.messages[request.messages.length - 1];
+    const continuingMCP = request.mcp_access && latestMessage?.role === 'tool';
     if (continuingMCP && approvedMCPPrompt) {
       const prompt = request.messages.filter((message) => !isMCPToolMessage(message));
       const { original, review } = approvedMCPPrompt;
