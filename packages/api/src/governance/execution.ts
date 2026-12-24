@@ -252,9 +252,9 @@ export async function callGovernedMCPTool(
       });
       signal?.throwIfAborted();
     };
-    const originalArguments: Record<string, unknown> = JSON.parse(
-      JSON.stringify(call.toolArguments ?? {}),
-    );
+    const args = call.toolArguments ?? {};
+    if (hasUninspectableNumber(args)) throw toolDenial('DECISION_UNAVAILABLE');
+    const originalArguments: Record<string, unknown> = JSON.parse(JSON.stringify(args));
     const protection = async (access: Awaited<ReturnType<typeof readPolicy>>) => {
       const reviewed = access.connections[connectionId];
       const receiver: ToolReceiver = {

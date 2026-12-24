@@ -1142,18 +1142,32 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED', 'UNSAFE
   },
 );
 
-it('withholds imprecise numeric arguments with both direct calls and governed chat', async () => {
-  toolArguments = { nested: [Number.MAX_SAFE_INTEGER + 1] };
-  await direct(caller, 'lookup', toolArguments).expect(503);
-  await runGovernedChat();
-  expect(calls).toHaveLength(0);
-  expect(lastModelRequest.messages.find(({ role }) => role === 'tool').content).toBe(
-    JSON.stringify({ status: 'UNAVAILABLE' }),
-  );
-});
+it.each(['9007199254740992', '1e400', '-1e400'])(
+  'withholds uninspectable nested numeric arguments (%s) in direct calls and streamed chat',
+  async (number) => {
+    const raw = `{"nested":[${number}]}`;
+    const checked = jest.fn();
+    protectionPlan = checked;
+    await toolClient(caller)
+      .post(`/agents/tools/${encodeURIComponent(`mcp:${connectionId}:${lookupId}`)}/call`)
+      .type('json')
+      .send(raw)
+      .expect(503);
+    streamToolFragments = ([call]) => [
+      [{ ...call, function: { ...call.function, arguments: raw.slice(0, 12) } }],
+      [{ index: call.index, function: { arguments: raw.slice(12) } }],
+    ];
+    await runGovernedChat();
+    expect(checked).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    expect(lastModelRequest.messages.find(({ role }) => role === 'tool').content).toBe(
+      JSON.stringify({ status: 'UNAVAILABLE' }),
+    );
+  },
+);
 
-it.each(
-  [false, true].flatMap((comparison) =>
+it.each([
+  ...[false, true].flatMap((comparison) =>
     ['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNSAFE_NUMBER'].map((action) => ({ comparison, action })),
   ),
 )(
