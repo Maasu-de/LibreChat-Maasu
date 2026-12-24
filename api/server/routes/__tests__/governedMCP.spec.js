@@ -169,6 +169,7 @@ let instructions;
 let calls;
 let outage;
 let protectionPlan;
+let fixtureTierChanged;
 let protectionOutage;
 let groupsRequired;
 let groupDenial;
@@ -379,7 +380,10 @@ function serveGovernanceFixture() {
         }
       }
       const snapshot = JSON.stringify(decision);
-      await onAccessLookup?.();
+      if ((await onAccessLookup?.(url)) === 503) {
+        res.writeHead(503).end();
+        return;
+      }
       res.end(snapshot);
       return;
     }
@@ -399,7 +403,7 @@ function serveGovernanceFixture() {
             receiver: {
               kind: 'MODEL',
               model_id: request.model,
-              tier: request.model === 's2-model' ? 'S2' : 'S1',
+              tier: request.model === 's2-model' && !fixtureTierChanged ? 'S2' : 'S1',
             },
           };
       const connection = currentPolicy.connections[source.connection_id];
@@ -709,6 +713,7 @@ beforeEach(async () => {
   approvalSeconds = 30;
   toolArguments = {};
   toolCallsPerTurn = 1;
+  fixtureTierChanged = false;
   modelToolPlan = undefined;
   streamToolFragments = undefined;
   lookupInputSchema = { type: 'object' };
@@ -889,13 +894,13 @@ it('invalidates a direct argument approval when the governed payload changes', a
     .send({ email: 'private@example.com' })
     .expect(409);
   expect(JSON.parse(pending.body.payload)).toEqual({ email: masked });
+  expect(pending.body.warningCategories).toEqual(['EMAIL_ADDRESS', 'PHONE_NUMBER']);
+  expect(JSON.stringify(pending.body)).not.toMatch(/private@example\.com|\/arguments\/nested/);
   masked = '[CHANGED]';
   await authenticateDirect(client.post('/api' + approvalPath + '/resolve'), caller)
     .send({ approval_id: pending.body.approval_id, token: pending.body.token, decision: 'APPROVE' })
     .expect(403);
   expect(dispatchedArguments).toEqual([]);
-  expect(pending.body.warningCategories).toEqual(['EMAIL_ADDRESS', 'PHONE_NUMBER']);
-  expect(JSON.stringify(pending.body)).not.toMatch(/private@example\.com|\/arguments\/nested/);
 });
 
 it('dispatches one direct call and delivers only metadata', async () => {
@@ -1184,9 +1189,16 @@ it.each([
   ...[false, true].flatMap((comparison) =>
     ['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNSAFE_NUMBER'].map((action) => ({ comparison, action })),
   ),
-)(
-  'checks saved results against the current receiver ($action, comparison: $comparison)',
-  async ({ comparison, action }) => {
+  ...['outage', 'membership', 'policy', 'source', 'tier', 'wrong model', 'invalid request'].map(
+    (failure) => ({
+      comparison: true,
+      action: 'ALLOW',
+      failure,
+    }),
+  ),
+])(
+  'checks saved results against the current receiver ($action, comparison: $comparison, failure: $failure)',
+  async ({ comparison, action, failure }) => {
     const operationId = randomUUID();
     const unsafe = action === 'UNSAFE_NUMBER';
     const raw = unsafe
@@ -1238,31 +1250,55 @@ it.each([
       req.user = caller;
       next();
     });
+    const finalAccess = jest.fn();
     app.post('/compare', createGovernanceHistoryGuard(getMessages), async (req, res, next) => {
       try {
-        const models = comparison ? ['test-model', 's2-model'] : ['test-model'];
+        onAccessLookup = (url) => {
+          if (!url.search) {
+            finalAccess();
+            if (failure === 'outage') return 503;
+          }
+        };
+        if (failure === 'membership') {
+          await models.Group.updateOne({ _id: group.id }, { $pull: { memberIds: caller.id } });
+        }
+        if (failure === 'policy') currentPolicy.policy.version += 1;
+        if (failure === 'source') delete currentPolicy.connections[connectionId].tools[lookupId];
+        if (failure === 'tier') fixtureTierChanged = true;
+        const modelIds = comparison ? ['test-model', 's2-model'] : ['test-model'];
         const replies = await Promise.all(
-          models.map((model, index) => {
+          modelIds.map((receiver, index) => {
             const send = createRequestDlpFetch(req, fetch, true, index ? 'added' : 'primary');
+            const model = index && failure === 'wrong model' ? modelIds[0] : receiver;
+            const messages =
+              index && failure === 'invalid request'
+                ? []
+                : [{ role: 'user', content: 'Follow up' }];
             return send(`${gatewayUrl}/v1/chat/completions`, {
               method: 'POST',
               headers: { Authorization: 'Bearer synthetic-test-service' },
-              body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Follow up' }] }),
+              body: JSON.stringify({ model, messages }),
             });
           }),
         );
         await Promise.all(replies.map((reply) => reply.body?.cancel()));
-        if (!comparison && ['WARN', 'BLOCK', 'UNSAFE_NUMBER'].includes(action)) {
+        if (failure || (!comparison && ['WARN', 'BLOCK', 'UNSAFE_NUMBER'].includes(action))) {
           expect(req.governanceMCPHistoryUnavailable).toBe(true);
+          expect(req.governanceDlpSent).toBe(false);
+          if (failure) expect(replies.map(({ status }) => status)).toEqual([400, 400]);
         }
         res.sendStatus(replies.every((reply) => reply.ok) ? 200 : 503);
       } catch (error) {
         next(error);
+      } finally {
+        if (failure === 'membership') {
+          await models.Group.updateOne({ _id: group.id }, { $addToSet: { memberIds: caller.id } });
+        }
       }
     });
-    const allowed = action === 'ALLOW' || action === 'MASK';
+    const allowed = !failure && (action === 'ALLOW' || action === 'MASK');
     const receivers = comparison ? ['s2-model', 'test-model'] : ['test-model'];
-    const rejectedStatus = comparison ? 403 : 503;
+    const rejectedStatus = comparison && !failure ? 403 : 503;
     await request(app)
       .post('/compare')
       .send({
@@ -1273,8 +1309,28 @@ it.each([
         parentMessageId,
       })
       .expect(allowed ? 200 : rejectedStatus);
-    expect(checked.sort()).toEqual(unsafe ? [] : receivers);
+    const refreshed =
+      comparison &&
+      (allowed || ['outage', 'membership', 'policy', 'source', 'tier'].includes(failure));
+    expect(checked.sort()).toEqual(
+      unsafe ? [] : (refreshed ? [...receivers, ...receivers] : receivers).sort(),
+    );
     expect(modelRequests).toHaveLength(allowed ? receivers.length : 0);
+    if (comparison && (allowed || failure)) {
+      expect(finalAccess).toHaveBeenCalledTimes(
+        failure === 'wrong model' || failure === 'invalid request' ? 0 : 1,
+      );
+    }
+    if (failure && refreshed) {
+      await flushGovernanceGroupAudit();
+      const failedStatus = { outage: 'UNAVAILABLE', source: 'DENIED' }[failure] ?? 'INVALID';
+      expect(
+        deliveries
+          .filter(({ execution }) => execution?.result_transfer?.status === failedStatus)
+          .map(({ execution }) => execution.result_transfer.model_id)
+          .sort(),
+      ).toEqual(receivers);
+    }
     if (allowed) {
       for (const body of modelRequests) {
         expect(body.tools).toBeUndefined();
@@ -6345,6 +6401,11 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       expect(calls).toHaveLength(0);
       await approval().locator('summary').click();
       await expectBrowser(approval().locator('pre')).toHaveText(JSON.stringify(governed, null, 2));
+      await expectBrowser(approval().getByRole('listitem')).toHaveText([
+        'Email Address',
+        'Phone Number',
+      ]);
+      await expectBrowser(approval()).not.toContainText('private@example.com');
       const [pendingApproval] = pendingApprovals.values();
       expect(pendingApproval.pending.confirmation.reasons).toEqual([
         'TOOL_CONFIRMATION',
@@ -6401,11 +6462,6 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         expect(modelRequests).toHaveLength(0);
         expect(calls).toHaveLength(0);
         await send.click();
-      await expectBrowser(approval().getByRole('listitem')).toHaveText([
-        'Email Address',
-        'Phone Number',
-      ]);
-      await expectBrowser(approval()).not.toContainText('private@example.com');
         await pending(1);
         expect(modelRequests).toHaveLength(1);
         expect(calls).toHaveLength(0);
@@ -6480,6 +6536,51 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       expect(calls).toHaveLength(1);
     }, 65000);
 
+    it('restores a comparison draft after a final saved-result access failure', async () => {
+      const conversationId = await submit();
+      await pending(1);
+      await choose(null, 'Approve and run');
+      await status(/^Finished$/);
+      await settledHistory(conversationId, [['SUCCEEDED', toolArguments]]);
+
+      await page.reload();
+      await status(/^Completed/);
+      await page.getByRole('button', { name: 'records', exact: true }).click();
+      await page.getByRole('menuitemcheckbox', { name: /records/i }).click();
+      await page.keyboard.press('Escape');
+      await page.getByTestId('add-multi-convo-button').click();
+      const input = page.locator('#prompt-textarea');
+      const draft = 'Compare the saved result';
+      const deliveriesForDraft = () =>
+        modelRequests.filter(({ messages }) =>
+          messages.some(({ role, content }) => role === 'user' && content === draft),
+        );
+      const checkedReceiver = jest.fn();
+      protectionPlan = ({ stage, model }) => {
+        if (stage === 'MCP_RESULT') checkedReceiver(model);
+      };
+      onAccessLookup = (url) => {
+        if (!url.search && checkedReceiver.mock.calls.length > 0) return 503;
+      };
+      await input.fill(draft);
+      await input.press('Enter');
+      await expectBrowser(
+        page.getByLabel('Notifications (F8)').getByText(/Saved tool results cannot be verified/),
+      ).toBeVisible({ timeout: 15000 });
+      await expectBrowser(input).toHaveValue(draft);
+      expect(checkedReceiver).toHaveBeenCalledWith('test-model');
+      expect(deliveriesForDraft()).toEqual([]);
+      expect(await models.Message.countDocuments({ conversationId, text: draft })).toBe(0);
+
+      onAccessLookup = undefined;
+      await input.press('Enter');
+      await expectBrowser.poll(() => deliveriesForDraft().length, { timeout: 15000 }).toBe(2);
+      for (const { messages } of deliveriesForDraft()) {
+        expect(messages.find(({ role }) => role === 'tool').content).toBe('synthetic-tool-result');
+      }
+      expect(calls).toHaveLength(1);
+    }, 65000);
+
     it('expires an approval and continues without dispatch', async () => {
       approvalSeconds = 4;
       await submit();
@@ -6499,6 +6600,7 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
             ? {
                 action: 'MASK',
                 warn: true,
+                warningCategories: ['EMAIL_ADDRESS', 'PHONE_NUMBER'],
                 governed: { content: [{ type: 'text', text: 'masked-tool-result' }] },
               }
             : undefined;
@@ -6523,6 +6625,11 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         await expectBrowser(resultCard).toBeVisible({ timeout: 15000 });
         await resultCard.getByText('Inspect result for the model').click();
         await expectBrowser(resultCard.getByText('"masked-tool-result"')).toBeVisible();
+        await expectBrowser(resultCard.getByRole('listitem')).toHaveText([
+          'Email Address',
+          'Phone Number',
+        ]);
+        await expectBrowser(resultCard).not.toContainText('synthetic-tool-result');
         await resultCard.getByRole('button', { name: decision }).click();
         await status(/^Finished$/);
         await settledHistory(conversationId, [
@@ -6606,7 +6713,6 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
           ['OUTCOME_UNKNOWN', { index: 2 }],
           ['CANCELLED', { index: 3 }],
         ];
-                warningCategories: ['EMAIL_ADDRESS', 'PHONE_NUMBER'],
         await settledHistory(conversationId, expected);
         await page.reload();
         await status(/^Outcome unknown for/);
@@ -6631,11 +6737,6 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
         async ({ termination, resumeBeforeProposal }) => {
           await app.closeApp();
           app = await browserApp(mode, undefined, false);
-        await expectBrowser(resultCard.getByRole('listitem')).toHaveText([
-          'Email Address',
-          'Phone Number',
-        ]);
-        await expectBrowser(resultCard).not.toContainText('synthetic-tool-result');
           const primary = await browserClient(browser, app);
           page = primary.page;
           const resumeEvents = [];

@@ -1171,6 +1171,56 @@ describe('two-model comparison', () => {
     }
   });
 
+  it.each(['timeout', 'abort'])(
+    'holds saved results when the other comparison slot never arrives (%s)',
+    async (reason) => {
+      jest.useFakeTimers();
+      try {
+        const req = comparisonRequest({ model: 'first-model' });
+        req.governanceMCPHistory = [
+          {
+            operationId: 'saved-result',
+            source: {
+              format: 'text',
+              connectionId: 'connection',
+              toolId: 'tool',
+              connectionFingerprint: 'connection-fingerprint',
+              toolFingerprint: 'tool-fingerprint',
+            },
+            output: 'retained result',
+          },
+        ];
+        req.governanceMCPComparedHistory = new Map([
+          ['first-model', []],
+          ['second-model', []],
+        ]);
+        const upstream = jest.fn(async () => completion());
+        const primary = createRequestDlpFetch(req, upstream);
+        const controller = new AbortController();
+        const result = send(primary, controller.signal, 'first-model').catch(
+          (error: Error) => error,
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        expect(upstream).not.toHaveBeenCalled();
+
+        if (reason === 'abort') {
+          controller.abort();
+          expect(await result).toMatchObject({ name: 'AbortError' });
+        } else {
+          await jest.advanceTimersByTimeAsync(30_000);
+          expect(await result).toMatchObject({ status: 400 });
+        }
+        const retry = await send(primary, undefined, 'first-model');
+        expect(retry.status).toBe(400);
+        expect(req.governanceMCPHistoryUnavailable).toBe(true);
+        expect(isDlpUnsent(req)).toBe(true);
+        expect(upstream).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
   it('asks the user to review a masked message, ahead of the other model being blocked', async () => {
     const req = comparisonRequest();
 
