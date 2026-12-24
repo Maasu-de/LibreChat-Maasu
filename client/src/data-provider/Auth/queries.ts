@@ -26,12 +26,13 @@ export function useSharedViewerQuery(shareId: string | undefined, enabled: boole
   return useQuery({
     queryKey: sharedViewerQueryKey(shareId),
     async queryFn({ signal }) {
-      const user = await dataService.getUser({ optionalAuth: true, signal });
+      const options = { optionalAuth: true, signal };
+      const user = await dataService.getUser(options);
       if (!user?.id) throw new Error('Shared viewer identity is unavailable');
       signal?.throwIfAborted();
       // Only the authenticated startup response includes the MCP flags.
       const { governancePilotEnabled, governanceMCPExecutionEnabled } =
-        await dataService.getStartupConfig();
+        await dataService.getStartupConfig(options);
       return { user, governancePilotEnabled, governanceMCPExecutionEnabled };
     },
     enabled: enabled && !!shareId,

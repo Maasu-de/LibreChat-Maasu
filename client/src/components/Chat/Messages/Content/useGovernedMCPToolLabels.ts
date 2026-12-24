@@ -26,6 +26,7 @@ export default function useGovernedMCPToolLabels(hasToolId: boolean) {
     user: isSharedConvo ? verifiedViewer?.user : authUser,
     enabled,
     conversationId: shareId,
+    optionalAuth: isSharedConvo === true,
   });
   const labels = useMemo(() => {
     const byId = new Map<string, string>();

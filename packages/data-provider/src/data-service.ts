@@ -22,6 +22,11 @@ import request from './request';
 import * as s from './schemas';
 import * as r from './roles';
 
+type ReadRequestOptions = {
+  optionalAuth?: boolean;
+  signal?: AbortSignal;
+};
+
 export function testGovernanceConnection(): Promise<q.GovernanceConnectionResponse> {
   return request.get(endpoints.governanceHealth());
 }
@@ -174,10 +179,7 @@ export function getSearchEnabled(): Promise<boolean> {
   return request.get(endpoints.searchEnabled());
 }
 
-export function getUser(options?: {
-  optionalAuth?: boolean;
-  signal?: AbortSignal;
-}): Promise<t.TUser> {
+export function getUser(options?: ReadRequestOptions): Promise<t.TUser> {
   return request.get(endpoints.user(), options);
 }
 
@@ -263,10 +265,9 @@ export const bindActionOAuth = (actionId: string): Promise<{ success: boolean }>
 
 export const getMCPConnectionStatus = (
   runtime = false,
-  signal?: AbortSignal,
+  options?: ReadRequestOptions,
 ): Promise<q.MCPConnectionStatusResponse> => {
-  const url = mcpRuntimeView(endpoints.mcpConnectionStatus(), runtime);
-  return signal ? request.get(url, { signal }) : request.get(url);
+  return request.get(mcpRuntimeView(endpoints.mcpConnectionStatus(), runtime), options);
 };
 
 export const getMCPServerConnectionStatus = (
@@ -292,18 +293,16 @@ export function cancelMCPOAuth(
 
 /* Config */
 
-export type StartupConfigOptions = {
+export type StartupConfigOptions = ReadRequestOptions & {
   context?: config.StartupConfigContext;
 };
 
-export const getStartupConfig = (
-  options?: StartupConfigOptions,
-): Promise<
+export const getStartupConfig = ({ context, ...options }: StartupConfigOptions = {}): Promise<
   config.TStartupConfig & {
     mcpCustomUserVars?: Record<string, { title: string; description: string }>;
   }
 > => {
-  return request.get(endpoints.config(options?.context));
+  return request.get(endpoints.config(context), options);
 };
 
 export const getAIEndpoints = (): Promise<t.TEndpointsConfig> => {
@@ -450,10 +449,9 @@ export const getAgentMCPTools = (): Promise<q.AgentMCPTool[]> =>
 
 export const getMCPTools = (
   runtime = false,
-  signal?: AbortSignal,
+  options?: ReadRequestOptions,
 ): Promise<q.MCPServersResponse> => {
-  const url = mcpRuntimeView(endpoints.mcp.tools, runtime);
-  return signal ? request.get(url, { signal }) : request.get(url);
+  return request.get(mcpRuntimeView(endpoints.mcp.tools, runtime), options);
 };
 
 export const getVerifyAgentToolAuth = (
@@ -719,10 +717,9 @@ export const deleteAgentAction = async ({
  */
 export const getMCPServers = (
   runtime = false,
-  signal?: AbortSignal,
+  options?: ReadRequestOptions,
 ): Promise<mcp.MCPServersListResponse> => {
-  const url = mcpRuntimeView(endpoints.mcp.servers, runtime);
-  return signal ? request.get(url, { signal }) : request.get(url);
+  return request.get(mcpRuntimeView(endpoints.mcp.servers, runtime), options);
 };
 
 /**

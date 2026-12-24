@@ -1378,6 +1378,72 @@ for (const authenticated of [true, false]) {
   });
 }
 
+for (const endpoint of ['servers', 'connection/status', 'tools', 'config'] as const) {
+  test(`public shared MCP history stays open after a 401 from ${endpoint}`, async ({ page }) => {
+    const sharePath = await mockMCPShare(page, false);
+    let sessionExpired = false;
+    await page.route('**/api/mcp/servers?view=runtime', (route) =>
+      route.fulfill({ json: { records } }),
+    );
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
+    );
+    const authPath = endpoint === 'config' ? '/api/config' : `/api/mcp/${endpoint}?view=runtime`;
+    await page.route(`**${authPath}`, (route) =>
+      sessionExpired
+        ? route.fulfill({ status: 401, json: { message: 'Unauthorized' } })
+        : route.fallback(),
+    );
+
+    await page.goto(sharePath);
+    await page.getByRole('button', { name: 'Ran agent', exact: true }).click();
+    await sharedMCPLabels(page, 'lookup stock');
+
+    const cookies = await page.context().cookies();
+    await page.context().clearCookies();
+    sessionExpired = true;
+    const unauthorized = page.waitForResponse(
+      (response) => response.url().endsWith(authPath) && response.status() === 401,
+    );
+    const refresh = page.waitForResponse((response) =>
+      response.url().endsWith('/api/auth/refresh'),
+    );
+    await page.evaluate(
+      (event) => window.dispatchEvent(new Event(event)),
+      endpoint === 'config' ? 'tokenUpdated' : 'focus',
+    );
+    await unauthorized;
+    await refresh;
+    await sharedMCPLabels(page, 'MCP tool');
+    await expect(page).toHaveURL(new RegExp(`${sharePath}$`));
+
+    await page.context().addCookies(cookies);
+    sessionExpired = false;
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await sharedMCPLabels(page, 'lookup stock');
+    await expect(page).toHaveURL(new RegExp(`${sharePath}$`));
+  });
+}
+
+test('private shared messages still require authentication after failed session recovery', async ({
+  page,
+}) => {
+  const sharePath = await mockMCPShare(page, true);
+  await page.context().clearCookies();
+  await page.goto(sharePath);
+  await expect(page).toHaveURL((url) => {
+    return url.pathname === '/login' && url.searchParams.get('redirect_to') === sharePath;
+  });
+});
+
 test('shared MCP history rechecks the viewer after recovery and scopes eligibility to their tenant', async ({
   page,
 }) => {

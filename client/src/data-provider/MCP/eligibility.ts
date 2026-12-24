@@ -59,12 +59,14 @@ export function useRuntimeMCPEligibility({
   conversationId,
   refreshOnMount = true,
   pollPendingOAuth = false,
+  optionalAuth = false,
 }: {
   user?: RuntimeMCPIdentity;
   enabled: boolean;
   conversationId?: string | null;
   refreshOnMount?: boolean;
   pollPendingOAuth?: boolean;
+  optionalAuth?: boolean;
 }) {
   const queryClient = useQueryClient();
   const store = useStore();
@@ -95,10 +97,11 @@ export function useRuntimeMCPEligibility({
       // Coalesce mounts in one React commit before issuing the three requests.
       await Promise.resolve();
       signal?.throwIfAborted();
+      const options = { optionalAuth, signal };
       const attemptsAtStart = store.get(runtimeMCPServerInitStatesAtom);
       const [servers, status, tools] = await Promise.allSettled([
-        dataService.getMCPServers(true, signal),
-        dataService.getMCPConnectionStatus(true, signal).then((status) => {
+        dataService.getMCPServers(true, options),
+        dataService.getMCPConnectionStatus(true, options).then((status) => {
           signal?.throwIfAborted();
           if (!status.success) throw new Error('MCP connection status is unavailable');
           // Verified attempts can be cancelled while either listing is pending or unavailable.
@@ -108,7 +111,7 @@ export function useRuntimeMCPEligibility({
           });
           return status;
         }),
-        dataService.getMCPTools(true, signal),
+        dataService.getMCPTools(true, options),
       ]);
       if (servers.status === 'rejected') throw servers.reason;
       if (status.status === 'rejected') throw status.reason;

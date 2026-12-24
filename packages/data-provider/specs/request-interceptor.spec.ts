@@ -231,24 +231,52 @@ describe('axios 401 interceptor — Authorization header guard', () => {
     expect(hrefWrites).toEqual([]);
   });
 
-  it('leaves an optional shared viewer lookup generic when the gateway session ends', async () => {
-    const { getUser } = await import('../src/data-service');
-    const reload = jest.fn();
-    setWindowLocation({ pathname: '/share/abc123', reload });
-    setTokenHeader('old-token');
-    mockAdapter.mockImplementationOnce((config) =>
-      Promise.reject({
-        config,
-        response: { status: 401, data: { code: 'AUTHENTICATION_REQUIRED' } },
-      }),
-    );
+  it.each([
+    [
+      'viewer',
+      (service: typeof import('../src/data-service')) => service.getUser({ optionalAuth: true }),
+    ],
+    [
+      'startup config',
+      (service: typeof import('../src/data-service')) =>
+        service.getStartupConfig({ optionalAuth: true }),
+    ],
+    [
+      'MCP servers',
+      (service: typeof import('../src/data-service')) =>
+        service.getMCPServers(true, { optionalAuth: true }),
+    ],
+    [
+      'MCP connection status',
+      (service: typeof import('../src/data-service')) =>
+        service.getMCPConnectionStatus(true, { optionalAuth: true }),
+    ],
+    [
+      'MCP tools',
+      (service: typeof import('../src/data-service')) =>
+        service.getMCPTools(true, { optionalAuth: true }),
+    ],
+  ] as const)(
+    'keeps the share open when the gateway ends a session during %s',
+    async (_name, read) => {
+      const service = await import('../src/data-service');
+      const reload = jest.fn();
+      setWindowLocation({ pathname: '/share/abc123', reload });
+      setTokenHeader('old-token');
+      mockAdapter.mockImplementationOnce((config) =>
+        Promise.reject({
+          config,
+          response: { status: 401, data: { code: 'AUTHENTICATION_REQUIRED' } },
+        }),
+      );
 
-    await expect(getUser({ optionalAuth: true })).rejects.toMatchObject({
-      response: { status: 401 },
-    });
-    expect(mockAdapter).toHaveBeenCalledTimes(1);
-    expect(reload).not.toHaveBeenCalled();
-  });
+      await expect(read(service)).rejects.toMatchObject({
+        response: { status: 401 },
+      });
+      expect(mockAdapter).toHaveBeenCalledTimes(1);
+      expect(reload).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not treat nested share routes as public shared link pages', async () => {
     expect.assertions(1);
