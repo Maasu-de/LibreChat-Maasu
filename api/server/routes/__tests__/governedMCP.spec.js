@@ -6405,19 +6405,38 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
 
       await page.reload();
       await status(/^Completed/);
-      protectionPlan = ({ stage }) => (stage === 'MCP_RESULT' ? { action: 'BLOCK' } : undefined);
+      const checkedReceiver = jest.fn();
+      protectionPlan = ({ stage, model }) => {
+        if (stage !== 'MCP_RESULT') return;
+        checkedReceiver(model);
+        return { action: 'BLOCK' };
+      };
       const input = page.locator('#prompt-textarea');
       await input.fill('Discuss the saved result');
       await input.press('Enter');
-      await expectBrowser(page.getByText(/Saved tool results cannot be verified/)).toBeVisible();
+      const notice = page
+        .getByLabel('Notifications (F8)')
+        .getByText(/Saved tool results cannot be verified/);
+      await expectBrowser(notice).toBeVisible({ timeout: 15000 });
       await expectBrowser(input).toHaveValue('Discuss the saved result');
-      expect(
-        modelRequests.filter(({ messages }) =>
+      expect(checkedReceiver).toHaveBeenCalledWith('test-model');
+      const followUp = () =>
+        modelRequests.find(({ messages }) =>
           messages.some(
             ({ role, content }) => role === 'user' && content === 'Discuss the saved result',
           ),
-        ),
-      ).toHaveLength(0);
+        );
+      expect(followUp()).toBeUndefined();
+
+      protectionPlan = undefined;
+      modelToolPlan = () => [];
+      await input.press('Enter');
+      await expectBrowser
+        .poll(() => followUp()?.messages.find(({ role }) => role === 'tool')?.content)
+        .toBe('synthetic-tool-result');
+      await expectBrowser
+        .poll(() => models.Message.countDocuments({ conversationId, isCreatedByUser: false }))
+        .toBe(2);
       expect(calls).toHaveLength(1);
     }, 65000);
 
