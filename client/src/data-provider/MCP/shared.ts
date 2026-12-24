@@ -1,22 +1,27 @@
+import { useEffect, useMemo } from 'react';
 import { dataService, request } from 'librechat-data-provider';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { runtimeMCPEligibilityKey } from 'librechat-data-provider/react-query';
-import { readRuntimeMCPEligibility } from './eligibility';
+import { readRuntimeMCPEligibility, refreshMCPEligibilityOnMount } from './eligibility';
 
 export const sharedMCPEligibilityKey = (shareId?: string) =>
   [...runtimeMCPEligibilityKey, { shareId }] as const;
 
 export function useSharedMCPEligibility(shareId: string | undefined, enabled: boolean) {
   const queryClient = useQueryClient();
-  const queryKey = sharedMCPEligibilityKey(shareId);
+  const activeShareId = enabled ? shareId : undefined;
+  const queryKey = useMemo(() => sharedMCPEligibilityKey(activeShareId), [activeShareId]);
   const restart = () => {
     void queryClient.cancelQueries({ queryKey, exact: true });
     return 'always' as const;
   };
   const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) =>
-      request.withOptionalShareAuth(async (options) => {
+    async queryFn({ signal }) {
+      // Mount effects can replace the initial automatic fetch before it sends requests.
+      await Promise.resolve();
+      signal?.throwIfAborted();
+      return request.withOptionalShareAuth(async (options) => {
         const user = await dataService.getUser(options);
         if (!user?.id) throw new Error('Shared viewer identity is unavailable');
         signal?.throwIfAborted();
@@ -29,8 +34,9 @@ export function useSharedMCPEligibility(shareId: string | undefined, enabled: bo
             ? await readRuntimeMCPEligibility(options)
             : undefined;
         return { governancePilotEnabled, eligibility };
-      }, signal),
-    enabled: enabled && !!shareId,
+      }, signal);
+    },
+    enabled: !!activeShareId,
     cacheTime: 0,
     staleTime: Infinity,
     refetchOnMount: false,
@@ -40,7 +46,18 @@ export function useSharedMCPEligibility(shareId: string | undefined, enabled: bo
     retry: false,
   });
 
-  if (enabled && query.isSuccess && !query.isStale && query.fetchStatus === 'idle') {
+  useEffect(() => {
+    if (!activeShareId) return;
+    refreshMCPEligibilityOnMount(queryClient, queryKey);
+  }, [activeShareId, queryClient, queryKey]);
+
+  if (
+    activeShareId &&
+    query.isFetchedAfterMount &&
+    query.isSuccess &&
+    !query.isStale &&
+    query.fetchStatus === 'idle'
+  ) {
     return query.data;
   }
 }

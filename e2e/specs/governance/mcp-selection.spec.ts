@@ -1269,7 +1269,7 @@ async function mockMCPHistory(page: Page, withTools = true) {
   return conversation;
 }
 
-async function mockMCPShare(page: Page, isPrivate: boolean) {
+async function mockMCPShare(page: Page, isPrivate: boolean, dialogOnly = false) {
   const shareId = '84262b86-30fc-44d0-bc1f-5d86d10827a8';
   const {
     conversation,
@@ -1282,18 +1282,23 @@ async function mockMCPShare(page: Page, isPrivate: boolean) {
     {
       ...answer,
       content: [
-        {
-          ...single,
-          tool_call: {
-            ...single.tool_call,
-            governedMCP: {
-              operationId: 'single',
-              stage: 'MCP_ARGUMENTS',
-              status: 'SUCCEEDED',
-              arguments: '{}',
+        dialogOnly
+          ? {
+              ...single,
+              tool_call: { ...single.tool_call, name: 'calculator' },
+            }
+          : {
+              ...single,
+              tool_call: {
+                ...single.tool_call,
+                governedMCP: {
+                  operationId: 'single',
+                  stage: 'MCP_ARGUMENTS',
+                  status: 'SUCCEEDED',
+                  arguments: '{}',
+                },
+              },
             },
-          },
-        },
         {
           type: 'tool_call',
           tool_call: {
@@ -1303,7 +1308,14 @@ async function mockMCPShare(page: Page, isPrivate: boolean) {
             args: '{}',
             output: 'Done',
             progress: 1,
-            subagent_content: [call('first'), call('second')],
+            subagent_content: dialogOnly
+              ? [
+                  call('first'),
+                  { type: 'text', text: 'Single and grouped calls' },
+                  call('second'),
+                  call('third'),
+                ]
+              : [call('first'), call('second')],
           },
         },
       ],
@@ -1327,6 +1339,101 @@ function sharedMCPLabels(page: Page, name: string) {
     expect(page.locator('button').getByText(`Completed ${name}`, { exact: true })).toBeVisible(),
     expect(page.getByRole('button', { name: 'Used 2 tools', exact: true })).toContainText(name),
   ]);
+}
+
+for (const trigger of ['focus', 'reconnect'] as const) {
+  for (const previous of ['settled', 'pending'] as const) {
+    test(`reopened shared MCP history replaces a ${previous} check after ${trigger}`, async ({
+      page,
+    }) => {
+      const sharePath = await mockMCPShare(page, true, true);
+      const oldStarted = Promise.withResolvers<void>();
+      const releaseOld = Promise.withResolvers<void>();
+      const oldReleased = Promise.withResolvers<void>();
+      const reopenStarted = Promise.withResolvers<void>();
+      const releaseReopen = Promise.withResolvers<void>();
+      let phase: 'eligible' | 'held' | 'withdrawn' = 'eligible';
+      let reopenedChecks = 0;
+      await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+        if (phase === 'held') {
+          oldStarted.resolve();
+          await releaseOld.promise;
+          await route.fulfill({ json: { records } }).catch(() => {});
+          oldReleased.resolve();
+          return;
+        }
+        if (phase === 'withdrawn') {
+          reopenedChecks++;
+          reopenStarted.resolve();
+          await releaseReopen.promise;
+          return route.fulfill({ json: {} });
+        }
+        return route.fulfill({ json: { records } });
+      });
+      await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+        route.fulfill({
+          json: {
+            success: true,
+            connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+          },
+        }),
+      );
+
+      const open = page.getByRole('button', { name: 'Ran agent', exact: true });
+      const dialog = page.getByRole('dialog');
+      const single = (label: string) => dialog.getByRole('button', { name: `Ran ${label}` });
+      const grouped = dialog.getByRole('button', { name: 'Used 2 tools', exact: true });
+      try {
+        await page.goto(sharePath);
+        await open.click();
+        await expect(single('lookup stock')).toBeVisible();
+        await expect(grouped).toContainText('lookup stock');
+        if (previous === 'pending') {
+          phase = 'held';
+          await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+          await oldStarted.promise;
+          await expect(single('MCP tool')).toBeVisible();
+        }
+        await page.keyboard.press('Escape');
+        await expect(dialog).toBeHidden();
+
+        phase = 'withdrawn';
+        await page.evaluate((trigger) => {
+          if (trigger === 'reconnect') {
+            window.dispatchEvent(new Event('offline'));
+            window.dispatchEvent(new Event('online'));
+          } else {
+            window.dispatchEvent(new Event('focus'));
+          }
+        }, trigger);
+        if (previous === 'pending') {
+          releaseOld.resolve();
+          await oldReleased.promise;
+        }
+
+        await open.click();
+        await expect(single('MCP tool')).toBeVisible();
+        await expect(grouped).toContainText('MCP tool');
+        await reopenStarted.promise;
+        const denied = page.waitForResponse((response) =>
+          response.url().endsWith('/api/mcp/servers?view=runtime'),
+        );
+        releaseReopen.resolve();
+        expect(await (await denied).json()).toEqual({});
+        await expect(single('MCP tool')).toBeVisible();
+        await expect(grouped).toContainText('MCP tool');
+        expect(reopenedChecks).toBe(1);
+
+        phase = 'eligible';
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await expect(single('lookup stock')).toBeVisible();
+        await expect(grouped).toContainText('lookup stock');
+      } finally {
+        releaseOld.resolve();
+        releaseReopen.resolve();
+      }
+    });
+  }
 }
 
 for (const trigger of ['focus', 'reconnect'] as const) {

@@ -8,7 +8,7 @@ import type {
   MCPServersListResponse,
   MCPServersResponse,
 } from 'librechat-data-provider';
-import type { QueryClient } from '@tanstack/react-query';
+import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import type { MCPServerInitState } from '~/store/mcp';
 import { runtimeMCPServerInitStatesAtom } from '~/store/mcp';
 
@@ -59,7 +59,11 @@ export function getRuntimeMCPStatusObservation(
 }
 
 export function refreshRuntimeMCPEligibility(queryClient: QueryClient, user?: RuntimeMCPIdentity) {
-  const filters = { queryKey: runtimeEligibilityKey(user), exact: true };
+  return refreshMCPEligibility(queryClient, runtimeEligibilityKey(user));
+}
+
+function refreshMCPEligibility(queryClient: QueryClient, queryKey: QueryKey) {
+  const filters = { queryKey, exact: true };
   void queryClient.cancelQueries(filters);
   return queryClient.invalidateQueries(filters);
 }
@@ -72,6 +76,19 @@ export function getRuntimeMCPEligibility(queryClient: QueryClient, user?: Runtim
 }
 
 const pendingMounts = new WeakMap<QueryClient, Set<string>>();
+
+/** Several tool cards can activate the same eligibility query in a single commit. */
+export function refreshMCPEligibilityOnMount(queryClient: QueryClient, key: QueryKey) {
+  const hash = JSON.stringify(key);
+  const mounts = pendingMounts.get(queryClient) ?? new Set<string>();
+  const fetchStatus = queryClient.getQueryState(key)?.fetchStatus;
+  if (mounts.has(hash) && fetchStatus && fetchStatus !== 'idle') return;
+
+  mounts.add(hash);
+  pendingMounts.set(queryClient, mounts);
+  queueMicrotask(() => mounts.delete(hash));
+  void refreshMCPEligibility(queryClient, key);
+}
 
 export function useRuntimeMCPEligibility({
   user,
@@ -147,16 +164,8 @@ export function useRuntimeMCPEligibility({
   useEffect(() => {
     if (!enabled || !refreshOnMount) return;
     lastRefreshedConversation.current = conversationId;
-    const hash = JSON.stringify(key);
-    const mounts = pendingMounts.get(queryClient) ?? new Set<string>();
-    const fetchStatus = queryClient.getQueryState(key)?.fetchStatus;
-    if (mounts.has(hash) && fetchStatus && fetchStatus !== 'idle') return;
-
-    mounts.add(hash);
-    pendingMounts.set(queryClient, mounts);
-    queueMicrotask(() => mounts.delete(hash));
-    void refreshRuntimeMCPEligibility(queryClient, identity);
-  }, [conversationId, enabled, identity, key, queryClient, refreshOnMount]);
+    refreshMCPEligibilityOnMount(queryClient, key);
+  }, [conversationId, enabled, key, queryClient, refreshOnMount]);
 
   const current =
     enabled &&
