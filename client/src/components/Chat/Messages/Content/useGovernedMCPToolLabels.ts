@@ -1,9 +1,9 @@
 import { useCallback, useContext, useMemo } from 'react';
 import { eligibleRuntimeMCPTools, useRuntimeMCPEligibility } from '~/data-provider/MCP/eligibility';
-import { useSharedViewerQuery } from '~/data-provider/Auth/queries';
-import { useGetStartupConfig } from '~/data-provider';
-import { AuthContext } from '~/hooks/AuthContext';
 import { useShareContext } from '~/Providers/ShareContext';
+import { useSharedMCPEligibility } from '~/data-provider/MCP/shared';
+import { AuthContext } from '~/hooks/AuthContext';
+import { useGetStartupConfig } from '~/data-provider';
 import { useLocalize } from '~/hooks';
 
 export function isGovernedMCPToolId(name: string): boolean {
@@ -14,20 +14,20 @@ export default function useGovernedMCPToolLabels(hasToolId: boolean) {
   const localize = useLocalize();
   const { isSharedConvo, shareId } = useShareContext();
   const authUser = useContext(AuthContext)?.user;
-  const viewer = useSharedViewerQuery(shareId, isSharedConvo === true && hasToolId);
-  const verifiedViewer =
-    viewer.isSuccess && !viewer.isStale && viewer.fetchStatus === 'idle' ? viewer.data : undefined;
+  const shared = useSharedMCPEligibility(shareId, isSharedConvo === true && hasToolId);
   const { data: chatConfig } = useGetStartupConfig({ enabled: !isSharedConvo });
-  const startupConfig = isSharedConvo ? verifiedViewer : chatConfig;
-  const isGoverned = startupConfig?.governancePilotEnabled;
-  const enabled =
-    hasToolId && isGoverned === true && startupConfig?.governanceMCPExecutionEnabled === true;
-  const { current } = useRuntimeMCPEligibility({
-    user: isSharedConvo ? verifiedViewer?.user : authUser,
-    enabled,
-    conversationId: shareId,
-    optionalAuth: isSharedConvo === true,
+  const { current: chatEligibility } = useRuntimeMCPEligibility({
+    user: authUser,
+    enabled:
+      !isSharedConvo &&
+      hasToolId &&
+      chatConfig?.governancePilotEnabled === true &&
+      chatConfig.governanceMCPExecutionEnabled === true,
   });
+  const isGoverned = isSharedConvo
+    ? shared?.governancePilotEnabled
+    : chatConfig?.governancePilotEnabled;
+  const current = isSharedConvo ? shared?.eligibility : chatEligibility;
   const labels = useMemo(() => {
     const byId = new Map<string, string>();
     if (!current) return byId;

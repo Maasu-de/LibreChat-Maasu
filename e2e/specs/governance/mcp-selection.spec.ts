@@ -1330,7 +1330,12 @@ for (const trigger of ['focus', 'reconnect'] as const) {
       await sharedMCPLabels(page, 'lookup stock');
 
       phase = 'failed';
+      const failed = page.waitForResponse(
+        (response) =>
+          response.url().endsWith('/api/mcp/servers?view=runtime') && response.status() === 503,
+      );
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await failed;
       await sharedMCPLabels(page, 'MCP tool');
     } finally {
       releaseOld.resolve();
@@ -1447,6 +1452,102 @@ for (const endpoint of ['servers', 'connection/status', 'tools', 'config'] as co
   });
 }
 
+for (const outcome of [
+  'proactive gateway failure',
+  'reactive gateway failure',
+  'persistent listing 401',
+  'successful renewal with a near-expiry token',
+] as const) {
+  test(`shared MCP verification settles after one renewal on ${outcome}`, async ({ page }) => {
+    const sharePath = await mockMCPShare(page, false);
+    let exercise = false;
+    let renewals = 0;
+    let viewerReads = 0;
+    let listings = 0;
+    const proactive = outcome === 'proactive gateway failure';
+    const gatewayFailure = proactive || outcome === 'reactive gateway failure';
+    const recoverWithShortToken = outcome === 'successful renewal with a near-expiry token';
+    let initialToken = '';
+    let nearExpiry: Date;
+    await page.route('**/api/auth/refresh', async (route) => {
+      if (!exercise) {
+        const response = await route.fetch();
+        initialToken = (await response.json()).token;
+        return route.fulfill({ response });
+      }
+      renewals += 1;
+      if (gatewayFailure) {
+        return route.fulfill({ status: 401, json: { code: 'AUTHENTICATION_REQUIRED' } });
+      }
+      if (recoverWithShortToken) {
+        return route.fulfill({ json: { token: initialToken } });
+      }
+      return route.fallback();
+    });
+    await page.route('**/api/user', (route) => {
+      if (exercise) viewerReads += 1;
+      return route.fallback();
+    });
+    await page.route('**/api/mcp/servers?view=runtime', async (route) => {
+      if (exercise) {
+        listings += 1;
+        if (recoverWithShortToken && listings === 1) {
+          // Enter the renewal window after the initial read has started.
+          await page.clock.setFixedTime(nearExpiry);
+        }
+        if (!proactive && (!recoverWithShortToken || listings === 1)) {
+          return route.fulfill({ status: 401, json: { message: 'Unauthorized' } });
+        }
+      }
+      return route.fulfill({ json: { records } });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
+    );
+
+    await page.goto(sharePath);
+    await page.getByRole('button', { name: 'Ran agent', exact: true }).click();
+    await sharedMCPLabels(page, 'lookup stock');
+
+    let documentRequests = 0;
+    page.on('request', (request) => {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+        documentRequests += 1;
+      }
+    });
+    const renewed = page.waitForResponse((response) =>
+      response.url().endsWith('/api/auth/refresh'),
+    );
+    const finalListing = !gatewayFailure
+      ? page.waitForResponse(
+          (response) => response.url().endsWith('/api/mcp/servers?view=runtime') && listings === 2,
+        )
+      : undefined;
+    const { exp } = JSON.parse(Buffer.from(initialToken.split('.')[1], 'base64url').toString());
+    nearExpiry = new Date(exp * 1000 - 90_000);
+    if (proactive) {
+      await page.clock.setFixedTime(nearExpiry);
+    }
+    exercise = true;
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    expect((await renewed).status()).toBe(gatewayFailure ? 401 : 200);
+    await finalListing;
+    await sharedMCPLabels(page, recoverWithShortToken ? 'lookup stock' : 'MCP tool');
+    await expect(page).toHaveURL(new RegExp(`${sharePath}$`));
+    expect(documentRequests).toBe(0);
+    expect(renewals).toBe(1);
+    const startedChecks = proactive ? 0 : 1;
+    const retriedChecks = gatewayFailure ? 0 : 1;
+    expect(viewerReads).toBe(startedChecks + retriedChecks);
+    expect(listings).toBe(startedChecks + retriedChecks);
+  });
+}
+
 test('private shared messages still require authentication after failed session recovery', async ({
   page,
 }) => {
@@ -1458,71 +1559,80 @@ test('private shared messages still require authentication after failed session 
   });
 });
 
-test('shared MCP history rechecks the viewer after recovery and scopes eligibility to their tenant', async ({
-  page,
-}) => {
-  const sharePath = await mockMCPShare(page, true);
-  const viewerStarted = Promise.withResolvers<void>();
-  const releaseViewer = Promise.withResolvers<void>();
-  const replacementStarted = Promise.withResolvers<void>();
-  let tenantId = 'original-tenant';
-  let failViewer = true;
-  let requireRefresh = false;
-  let replacementVerified = false;
-  await page.route('**/api/user', async (route) => {
-    if (failViewer) {
-      return route.fulfill({ status: 503, json: { message: 'Viewer unavailable' } });
-    }
-    const response = await route.fetch();
-    if (!response.ok()) return route.fulfill({ response });
-    if (tenantId === 'replacement-tenant') {
-      viewerStarted.resolve();
-      await releaseViewer.promise;
-      replacementVerified = true;
-    }
-    return route.fulfill({ response, json: { ...(await response.json()), tenantId } });
-  });
-  await page.route('**/api/mcp/servers?view=runtime', (route) => {
-    if (requireRefresh) {
-      requireRefresh = false;
-      return route.fulfill({ status: 401, json: { message: 'Refresh required' } });
-    }
-    if (replacementVerified) replacementStarted.resolve();
-    return route.fulfill({ json: tenantId === 'original-tenant' ? { records } : {} });
-  });
-  await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
-    route.fulfill({
-      json: {
-        success: true,
-        connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
-      },
-    }),
-  );
-
-  try {
-    const viewerFailed = page.waitForResponse(
-      (response) => response.url().endsWith('/api/user') && response.status() === 503,
+for (const changedIdentity of ['viewer', 'tenant'] as const) {
+  test(`shared MCP history verifies the replacement ${changedIdentity} after renewal`, async ({
+    page,
+  }) => {
+    const sharePath = await mockMCPShare(page, true);
+    const viewerStarted = Promise.withResolvers<void>();
+    const releaseViewer = Promise.withResolvers<void>();
+    const replacementStarted = Promise.withResolvers<void>();
+    let failViewer = true;
+    let requireRefresh = false;
+    let identityChanged = false;
+    let replacementVerified = false;
+    await page.route('**/api/auth/refresh', async (route) => {
+      const response = await route.fetch();
+      if (!requireRefresh && !failViewer && response.ok()) identityChanged = true;
+      return route.fulfill({ response });
+    });
+    await page.route('**/api/user', async (route) => {
+      if (failViewer) {
+        return route.fulfill({ status: 503, json: { message: 'Viewer unavailable' } });
+      }
+      const response = await route.fetch();
+      if (!response.ok()) return route.fulfill({ response });
+      const user = await response.json();
+      if (identityChanged) {
+        viewerStarted.resolve();
+        await releaseViewer.promise;
+        replacementVerified = true;
+        if (changedIdentity === 'tenant') user.tenantId = 'replacement-tenant';
+        if (changedIdentity === 'viewer') user.id = 'replacement-viewer';
+      }
+      return route.fulfill({ response, json: user });
+    });
+    await page.route('**/api/mcp/servers?view=runtime', (route) => {
+      if (requireRefresh) {
+        requireRefresh = false;
+        return route.fulfill({ status: 401, json: { message: 'Refresh required' } });
+      }
+      if (replacementVerified) replacementStarted.resolve();
+      return route.fulfill({ json: identityChanged ? {} : { records } });
+    });
+    await page.route('**/api/mcp/connection/status?view=runtime', (route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          connectionStatus: { records: { connectionState: 'connected', requiresOAuth: false } },
+        },
+      }),
     );
-    await page.goto(sharePath);
-    await viewerFailed;
-    await page.getByRole('button', { name: 'Ran agent', exact: true }).click();
-    await sharedMCPLabels(page, 'MCP tool');
-    failViewer = false;
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await sharedMCPLabels(page, 'lookup stock');
 
-    tenantId = 'replacement-tenant';
-    requireRefresh = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await viewerStarted.promise;
-    await sharedMCPLabels(page, 'MCP tool');
-    releaseViewer.resolve();
-    await replacementStarted.promise;
-    await sharedMCPLabels(page, 'MCP tool');
-  } finally {
-    releaseViewer.resolve();
-  }
-});
+    try {
+      const viewerFailed = page.waitForResponse(
+        (response) => response.url().endsWith('/api/user') && response.status() === 503,
+      );
+      await page.goto(sharePath);
+      await viewerFailed;
+      await page.getByRole('button', { name: 'Ran agent', exact: true }).click();
+      await sharedMCPLabels(page, 'MCP tool');
+      failViewer = false;
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await sharedMCPLabels(page, 'lookup stock');
+
+      requireRefresh = true;
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await viewerStarted.promise;
+      await sharedMCPLabels(page, 'MCP tool');
+      releaseViewer.resolve();
+      await replacementStarted.promise;
+      await sharedMCPLabels(page, 'MCP tool');
+    } finally {
+      releaseViewer.resolve();
+    }
+  });
+}
 
 async function openMCPHistory(page: Page) {
   await enableRuntimeMCP(page);

@@ -18,7 +18,7 @@ import {
   OGDialogTrigger,
 } from '@librechat/client';
 import { ThemeSelector, LangSelector } from '~/components/Nav/SettingsTabs/General/Selectors';
-import { sharedViewerQueryKey } from '~/data-provider/Auth/queries';
+import { sharedMCPEligibilityKey } from '~/data-provider/MCP/shared';
 import { ShareMessagesProvider } from './ShareMessagesProvider';
 import { useGetSharedStartupConfig } from '~/data-provider';
 import { ShareArtifactsContainer } from './ShareArtifacts';
@@ -42,11 +42,15 @@ function SharedView() {
   const [langcode, setLangcode] = useRecoilState(store.lang);
 
   useEffect(() => {
-    const refreshViewer = () => {
-      void queryClient.invalidateQueries({ queryKey: sharedViewerQueryKey(shareId), exact: true });
+    const refreshEligibility = (event: Event) => {
+      // The check that renewed an optional token verifies the viewer before reading MCP data.
+      if ('optionalShareAuth' in event && event.optionalShareAuth === true) return;
+      const filters = { queryKey: sharedMCPEligibilityKey(shareId), exact: true };
+      void queryClient.cancelQueries(filters);
+      void queryClient.invalidateQueries(filters);
     };
-    window.addEventListener('tokenUpdated', refreshViewer);
-    return () => window.removeEventListener('tokenUpdated', refreshViewer);
+    window.addEventListener('tokenUpdated', refreshEligibility);
+    return () => window.removeEventListener('tokenUpdated', refreshEligibility);
   }, [queryClient, shareId]);
 
   // configure document title
