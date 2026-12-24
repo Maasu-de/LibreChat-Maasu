@@ -1,6 +1,7 @@
 import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { Tools, Constants } from 'librechat-data-provider';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { useRuntimeMCPEligibility } from '~/data-provider/MCP/eligibility';
 import { useMCPApproval } from '~/data-provider/MCP/approvals';
@@ -135,7 +136,12 @@ describe('ToolCall', () => {
   };
 
   const renderWithRecoil = (component: React.ReactElement) => {
-    return render(<RecoilRoot>{component}</RecoilRoot>);
+    const queryClient = new QueryClient();
+    return render(<RecoilRoot>{component}</RecoilRoot>, {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
   };
 
   beforeEach(() => {

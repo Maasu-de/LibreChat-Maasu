@@ -19,6 +19,32 @@ export const useGetUserQuery = (
   });
 };
 
+export const sharedViewerQueryKey = (shareId?: string) =>
+  [QueryKeys.user, 'share', shareId] as const;
+
+export function useSharedViewerQuery(shareId: string | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: sharedViewerQueryKey(shareId),
+    async queryFn({ signal }) {
+      const user = await dataService.getUser({ optionalAuth: true, signal });
+      if (!user?.id) throw new Error('Shared viewer identity is unavailable');
+      signal?.throwIfAborted();
+      // Only the authenticated startup response includes the MCP flags.
+      const { governancePilotEnabled, governanceMCPExecutionEnabled } =
+        await dataService.getStartupConfig();
+      return { user, governancePilotEnabled, governanceMCPExecutionEnabled };
+    },
+    enabled: enabled && !!shareId,
+    cacheTime: 0,
+    staleTime: Infinity,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchOnMount: false,
+    retryOnMount: false,
+    retry: false,
+  });
+}
+
 export interface UseGraphTokenQueryOptions {
   scopes?: string;
   enabled?: boolean;

@@ -174,8 +174,11 @@ export function getSearchEnabled(): Promise<boolean> {
   return request.get(endpoints.searchEnabled());
 }
 
-export function getUser(): Promise<t.TUser> {
-  return request.get(endpoints.user());
+export function getUser(options?: {
+  optionalAuth?: boolean;
+  signal?: AbortSignal;
+}): Promise<t.TUser> {
+  return request.get(endpoints.user(), options);
 }
 
 export function getUserBalance(): Promise<t.TBalanceResponse> {

@@ -5,7 +5,7 @@ import { redirectMCPFrameToLogin } from './frame';
 import { setTokenHeader } from './headers-helpers';
 import * as endpoints from './api-endpoints';
 
-async function _get<T>(url: string, options?: AxiosRequestConfig): Promise<T> {
+async function _get<T>(url: string, options?: RequestConfig): Promise<T> {
   const response = await axios.get(url, { ...options });
   return response.data;
 }
@@ -70,7 +70,8 @@ const AUTH_REDIRECT_DEDUPE_MS = 15_000;
 const TOKEN_REFRESH_BUFFER_MS = 2 * 60 * 1000;
 const GATEWAY_AUTHENTICATION_REQUIRED = 'AUTHENTICATION_REQUIRED';
 
-type RetryableAxiosRequestConfig = AxiosRequestConfig & { _retry?: boolean };
+type RequestConfig = AxiosRequestConfig & { optionalAuth?: boolean };
+type RetryableAxiosRequestConfig = RequestConfig & { _retry?: boolean };
 
 type AuthRecoveryState = {
   lastRedirectStartedAt: number;
@@ -347,10 +348,11 @@ if (typeof window !== 'undefined') {
       if (!originalRequest) {
         return Promise.reject(error);
       }
+      const optionalAuth = originalRequest.optionalAuth === true && isSharePage();
 
       /** A cleared Authorization header means logout is navigating away already */
       if (isGatewaySessionEnded(error.response)) {
-        if (axios.defaults.headers.common['Authorization']) {
+        if (!optionalAuth && axios.defaults.headers.common['Authorization']) {
           reloadForGatewaySignInOnce();
         }
         return Promise.reject(error);
@@ -365,11 +367,10 @@ if (typeof window !== 'undefined') {
         return Promise.reject(error);
       }
 
-      /** Skip refresh when the Authorization header has been cleared (e.g. during logout),
-       *  but allow the shared link data request to proceed so private shares can still
-       *  recover auth/redirect without unrelated share-page queries forcing login. */
+      /** Only share data and an explicit viewer lookup can recover without a bearer token. */
       if (
         !axios.defaults.headers.common['Authorization'] &&
+        !optionalAuth &&
         !(isSharePage() && isSharedMessagesRequest(originalRequest.url, originalRequest.method))
       ) {
         return Promise.reject(error);
@@ -397,7 +398,9 @@ if (typeof window !== 'undefined') {
             return await axios(originalRequest);
           }
 
-          redirectToLoginOnce();
+          if (!optionalAuth) {
+            redirectToLoginOnce();
+          }
           return Promise.reject(error);
         } catch (err) {
           return Promise.reject(err);

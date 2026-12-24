@@ -214,6 +214,42 @@ describe('axios 401 interceptor — Authorization header guard', () => {
     expect(window.location.href).toBe('http://localhost/share/abc123');
   });
 
+  it('keeps a public share open when optional viewer recovery returns no token', async () => {
+    const { getUser } = await import('../src/data-service');
+    const hrefWrites = setTrackedWindowLocation({
+      href: 'http://localhost/share/abc123',
+      pathname: '/share/abc123',
+    });
+    mockAdapter
+      .mockImplementationOnce(create401Error)
+      .mockImplementationOnce((config) => createAdapterResponse(config, {}));
+
+    await expect(getUser({ optionalAuth: true })).rejects.toMatchObject({
+      response: { status: 401 },
+    });
+    expect(getCallsForUrl('/api/auth/refresh')).toHaveLength(1);
+    expect(hrefWrites).toEqual([]);
+  });
+
+  it('leaves an optional shared viewer lookup generic when the gateway session ends', async () => {
+    const { getUser } = await import('../src/data-service');
+    const reload = jest.fn();
+    setWindowLocation({ pathname: '/share/abc123', reload });
+    setTokenHeader('old-token');
+    mockAdapter.mockImplementationOnce((config) =>
+      Promise.reject({
+        config,
+        response: { status: 401, data: { code: 'AUTHENTICATION_REQUIRED' } },
+      }),
+    );
+
+    await expect(getUser({ optionalAuth: true })).rejects.toMatchObject({
+      response: { status: 401 },
+    });
+    expect(mockAdapter).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
   it('does not treat nested share routes as public shared link pages', async () => {
     expect.assertions(1);
     setTokenHeader(undefined);
