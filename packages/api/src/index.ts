@@ -104,7 +104,11 @@ export {
   startGovernanceGroupAuditDelivery,
   replayGovernanceGroupAudit,
 } from './governance/audit';
-export { createReviewEvent, createApprovalRetryEvent } from './governance/review';
+export {
+  createReviewEvent,
+  createApprovalRetryEvent,
+  createMCPHistoryUnavailableEvent,
+} from './governance/review';
 /* Files */
 export * from './files';
 /* Storage */

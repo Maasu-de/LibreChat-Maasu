@@ -2139,8 +2139,10 @@ describe('useResumableSSE - approved DLP review on its way', () => {
     return typeof update === 'function' ? update(review) : update;
   };
 
-  const openStream = async (submission = buildSubmission()) => {
-    const { unmount } = renderHook(() => useResumableSSE(submission, buildChatHelpers()));
+  const openStream = async (submission = buildSubmission(), onGovernedMCPRejected?: jest.Mock) => {
+    const { unmount } = renderHook(() =>
+      useResumableSSE(submission, buildChatHelpers(), false, 0, onGovernedMCPRejected),
+    );
     await act(async () => {
       await Promise.resolve();
     });
@@ -2243,6 +2245,18 @@ describe('useResumableSSE - approved DLP review on its way', () => {
     expect(settle(sendingReview)).toEqual({ ...sendingReview, status: 'rejected' });
     expect(settle(openReview)).toBe(openReview);
     expect(mockSetSubmittedFiles).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it('restores the draft when saved results cannot be reauthorized after the stream starts', async () => {
+    const submission = buildSubmission();
+    const rejected = jest.fn();
+    const { sse, unmount } = await openStream(submission, rejected);
+
+    await emitFinal(sse, { governanceMCPHistoryUnavailable: true });
+
+    expect(mockFinalHandler).toHaveBeenCalled();
+    expect(rejected).toHaveBeenCalledWith('history', submission.userMessage.text);
     unmount();
   });
 

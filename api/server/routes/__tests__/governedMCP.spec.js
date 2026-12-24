@@ -1123,9 +1123,13 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN', 'UNAVAILABLE', 'UNSUPPORTED'])(
   },
 );
 
-it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN'])(
-  'checks saved tool results for both comparison receivers before either send (%s)',
-  async (secondAction) => {
+it.each(
+  [false, true].flatMap((comparison) =>
+    ['ALLOW', 'MASK', 'BLOCK', 'WARN'].map((action) => ({ comparison, action })),
+  ),
+)(
+  'checks saved results against the current receiver ($action, comparison: $comparison)',
+  async ({ comparison, action }) => {
     const operationId = randomUUID();
     const raw = 'history-sensitive@example.com';
     const conversationId = randomUUID();
@@ -1163,8 +1167,11 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN'])(
     protectionPlan = ({ model }) => {
       expect(modelRequests).toHaveLength(0);
       checked.push(model);
-      if (model !== 's2-model') return;
-      return { action: secondAction, governed: { content: [{ type: 'text', text: '[EMAIL]' }] } };
+      if (comparison && model !== 's2-model') return;
+      return {
+        action,
+        ...(action === 'MASK' && { governed: { content: [{ type: 'text', text: '[EMAIL]' }] } }),
+      };
     };
     const app = express();
     app.use(express.json(), (req, res, next) => {
@@ -1173,7 +1180,7 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN'])(
     });
     app.post('/compare', createGovernanceHistoryGuard(getMessages), async (req, res, next) => {
       try {
-        const models = ['test-model', 's2-model'];
+        const models = comparison ? ['test-model', 's2-model'] : ['test-model'];
         const replies = await Promise.all(
           models.map((model, index) => {
             const send = createRequestDlpFetch(req, fetch, true, index ? 'added' : 'primary');
@@ -1185,29 +1192,34 @@ it.each(['ALLOW', 'MASK', 'BLOCK', 'WARN'])(
           }),
         );
         await Promise.all(replies.map((reply) => reply.body?.cancel()));
+        if (!comparison && ['WARN', 'BLOCK'].includes(action)) {
+          expect(req.governanceMCPHistoryUnavailable).toBe(true);
+        }
         res.sendStatus(replies.every((reply) => reply.ok) ? 200 : 503);
       } catch (error) {
         next(error);
       }
     });
-    const allowed = secondAction === 'ALLOW' || secondAction === 'MASK';
+    const allowed = action === 'ALLOW' || action === 'MASK';
+    const receivers = comparison ? ['s2-model', 'test-model'] : ['test-model'];
+    const rejectedStatus = comparison ? 403 : 503;
     await request(app)
       .post('/compare')
       .send({
         text: 'Follow up',
         model: 'test-model',
-        addedConvo: { model: 's2-model' },
+        ...(comparison && { addedConvo: { model: 's2-model' } }),
         conversationId,
         parentMessageId,
       })
-      .expect(allowed ? 200 : 403);
-    expect(checked.sort()).toEqual(['s2-model', 'test-model']);
-    expect(modelRequests).toHaveLength(allowed ? 2 : 0);
+      .expect(allowed ? 200 : rejectedStatus);
+    expect(checked.sort()).toEqual(receivers);
+    expect(modelRequests).toHaveLength(allowed ? receivers.length : 0);
     if (allowed) {
       for (const body of modelRequests) {
         expect(body.tools).toBeUndefined();
         expect(body.messages.find(({ role }) => role === 'tool').content).toBe(
-          body.model === 's2-model' ? '[EMAIL]' : raw,
+          action === 'MASK' && (!comparison || body.model === 's2-model') ? '[EMAIL]' : raw,
         );
       }
     }
@@ -6293,6 +6305,33 @@ if (process.env.GOVERNED_BROWSER_BINARY) {
       await status(/^Finished$/);
       expect(dispatchedArguments).toEqual([toolArguments]);
       expect(modelRequests.at(-1).messages.some(({ role }) => role === 'tool')).toBe(true);
+    }, 65000);
+
+    it('restores the draft when the saved result is denied for the current model', async () => {
+      const conversationId = await submit();
+      await pending(1);
+      await choose(null, 'Approve and run');
+      await status(/^Finished$/);
+      await settledHistory(conversationId, [['SUCCEEDED', toolArguments]]);
+
+      await page.getByRole('button', { name: 'MCP Servers' }).click();
+      const selection = page.getByRole('menuitemcheckbox', { name: /records/i });
+      if ((await selection.getAttribute('aria-checked')) === 'true') await selection.click();
+      await page.keyboard.press('Escape');
+      protectionPlan = ({ stage }) => (stage === 'MCP_RESULT' ? { action: 'BLOCK' } : undefined);
+      const input = page.locator('#prompt-textarea');
+      await input.fill('Discuss the saved result');
+      await input.press('Enter');
+      await expectBrowser(page.getByText(/Saved tool results cannot be verified/)).toBeVisible();
+      await expectBrowser(input).toHaveValue('Discuss the saved result');
+      expect(
+        modelRequests.filter(({ messages }) =>
+          messages.some(
+            ({ role, content }) => role === 'user' && content === 'Discuss the saved result',
+          ),
+        ),
+      ).toHaveLength(0);
+      expect(calls).toHaveLength(1);
     }, 65000);
 
     it('expires an approval and continues without dispatch', async () => {

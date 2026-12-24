@@ -13,6 +13,7 @@ import {
   GOVERNANCE_ENDPOINT,
   getEndpointField,
   isAgentsEndpoint,
+  isTerminalMCPCall,
   parseCompactConvo,
   replaceSpecialVars,
   isAssistantsEndpoint,
@@ -88,12 +89,36 @@ const hasPendingAssistantParent = (message: TMessage | null) =>
   message.updatedAt == null &&
   !hasStreamStartFailed(message);
 
-function hasSavedToolResult(messages: TMessage[], parentId: string): boolean {
+function hasUnsupportedToolHistory(
+  messages: TMessage[],
+  parentId: string,
+  executionEnabled: boolean,
+): boolean {
   const byId = new Map(messages.map((message) => [message.messageId, message]));
   const visited = new Set<string>();
   let message = byId.get(parentId);
   while (message && !visited.has(message.messageId)) {
-    if (message.content?.some((part) => part?.type === ContentTypes.TOOL_CALL)) return true;
+    if (
+      message.content?.some((part) => {
+        if (part?.type !== ContentTypes.TOOL_CALL) return false;
+        const call = part.tool_call;
+        if (!executionEnabled || !call || !('governedMCP' in call)) return true;
+        const operation = call.governedMCP;
+        if (!operation || !isTerminalMCPCall(operation.status)) return true;
+        if (operation.status !== 'SUCCEEDED') return false;
+        const source = operation.resultSource;
+        return (
+          !operation.operationId ||
+          !source?.connectionId ||
+          !source.toolId ||
+          !source.connectionFingerprint ||
+          !source.toolFingerprint ||
+          (source.format !== 'text' && source.format !== 'json') ||
+          typeof call.output !== 'string'
+        );
+      })
+    )
+      return true;
     visited.add(message.messageId);
     message = byId.get(message.parentMessageId ?? '');
   }
@@ -362,7 +387,11 @@ export default function useChatFunctions({
       }
       if (
         conversationId !== Constants.NEW_CONVO &&
-        hasSavedToolResult(currentMessages, parentMessageId)
+        hasUnsupportedToolHistory(
+          currentMessages,
+          parentMessageId,
+          startupConfig.governanceMCPExecutionEnabled === true,
+        )
       ) {
         showToast({ message: localize('com_ui_mcp_history_unavailable'), status: 'warning' });
         return false;

@@ -58,6 +58,7 @@ export type ServerRequest = Request<unknown, unknown, RequestBody> & {
   governanceGeneration?: { streamId: string; generationId: string };
   isGovernanceGenerationCurrent?: () => Promise<boolean>;
   governanceMCPHistory?: MCPHistoryResult[];
+  governanceMCPHistoryUnavailable?: boolean;
   governanceMCPComparedHistory?: Map<string, CheckedMCPHistory>;
   refreshGovernanceMCPTools?: (signal?: AbortSignal) => Promise<GovernedMCPConnections>;
   /** The user message this turn's gateway calls are correlated with. */

@@ -1086,6 +1086,9 @@ export function createGovernanceDlpFetch({
         );
       } catch {
         signal?.throwIfAborted();
+        if (mcpRequest.governanceMCPHistory?.length) {
+          mcpRequest.governanceMCPHistoryUnavailable = true;
+        }
         return rejectCompletion(
           'dlp_unsupported_request',
           'Tool results could not be verified for this model.',

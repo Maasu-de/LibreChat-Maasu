@@ -404,6 +404,10 @@ export function createApprovalRetryEvent(
   return { ...createUnsentTurnEvent(userMessage), dlpRetryReviewId: reviewId };
 }
 
+export function createMCPHistoryUnavailableEvent(userMessage?: ReviewedUserMessage): FinalEvent {
+  return { ...createUnsentTurnEvent(userMessage), governanceMCPHistoryUnavailable: true };
+}
+
 function createUnsentTurnEvent(userMessage?: ReviewedUserMessage): FinalEvent {
   return {
     final: true,

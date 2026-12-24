@@ -15,6 +15,7 @@ const {
   createReviewEvent,
   getReferencedQuotes,
   createApprovalRetryEvent,
+  createMCPHistoryUnavailableEvent,
   getRetryableDlpReviewId,
   getBudgetErrorMessage,
   resolveTitleTiming,
@@ -784,6 +785,12 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
         } else if (wasAborted) {
           logger.debug(`[ResumableAgentController] Generation aborted for ${streamId}`);
           // abortJob already handled emitDone and completeJob
+        } else if (isDlpUnsent(req) && req.governanceMCPHistoryUnavailable) {
+          await GenerationJobManager.emitDone(
+            streamId,
+            createMCPHistoryUnavailableEvent(userMessage),
+          );
+          GenerationJobManager.completeJob(streamId, undefined, job.generationId);
         } else if (retryReviewId) {
           logger.error(
             `[ResumableAgentController] Approved DLP review not sent for ${streamId}:`,
